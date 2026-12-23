@@ -1,0 +1,1278 @@
+/// The permission checks of docs/permissions.md §7 (Rust `crucible_ir::validate::authorization`):
+/// what holds of a lowered service's permission vocabulary and of every operation's and
+/// channel's requirement declarations, whichever front end declared them. Each finding names
+/// the shape it is about and, for a clause, its index in the requirement list.
+namespace crucible.ir
+
+/// One identifier of a resource and the shape it has.
+@derive(Eq)
+pub struct IdentifierType {
+    pub name: str
+    pub shape: ShapeId
+}
+
+/// What lowering knows that the IR does not keep. Without them the checks that need them are
+/// skipped (`permissions_from_ir`).
+@derive(Eq)
+pub struct PermissionFacts {
+    /// Each resource's identifiers, parent first, with their shapes.
+    pub resources: IdMap<Vec<IdentifierType>> = IdMap { entries: [] }
+    /// The operations that list a collection.
+    pub collection_operations: IdSet = IdSet { items: [] }
+    /// Each resource-bound operation's input member for each identifier.
+    pub identifier_members: IdMap<StrMap<str>> = IdMap { entries: [] }
+}
+
+/// How bad a finding is.
+@derive(Copy, Eq, Show)
+pub enum FindingSeverity {
+    Error
+    Warning
+    /// A question for the author, never a failure.
+    Advice
+}
+
+/// The severity as diagnostics print it.
+pub fn FindingSeverity.label(s: FindingSeverity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+        .Advice => "advice"
+    }
+}
+
+/// One problem with a service's permissions.
+@derive(Eq)
+pub struct PermissionFinding {
+    pub severity: FindingSeverity
+    /// `permissions.unknown` and the like, stable for tooling.
+    pub code: str
+    pub shape: ShapeId
+    /// The clause's index, for a finding about one clause.
+    pub requirement: Option<u64> = .None
+    pub message: str
+}
+
+/// `code: message`, as diagnostics print it.
+pub fn PermissionFinding.text(f: PermissionFinding) -> str {
+    "${f.code}: ${f.message}"
+}
+
+/// `shape: severity: code: message` (Rust `Display`).
+pub fn PermissionFinding.display(f: PermissionFinding) -> str {
+    "${f.shape.text()}: ${f.severity.label()}: ${f.text()}"
+}
+
+/// Whether some clause names an instance the caller may not see, so that the operation answers
+/// not-found for it: every clause but a root resource's `(*)`.
+pub fn needs_not_found(requirements: Requirements, permissions: IdMap<ResourcePermissions>) -> bool {
+    for clause in requirements.clauses() {
+        let root = match permissions.get(clause.resource) {
+            .Some(r) => r.identifiers.len() == 1
+            .None => false
+        }
+        if !(root && binds_all_only(clause.bindings)) { return true }
+    }
+    false
+}
+
+/// `[*]`.
+priv fn binds_all_only(bindings: Vec<PermissionBinding>) -> bool {
+    if bindings.len() != 1 { return false }
+    match bindings.get_view(0) {
+        .Some(b) => b is .All
+        .None => false
+    }
+}
+
+/// Whether the requirements attach the service's not-found error: `needs_not_found`, or a
+/// `requires pending` operation of a service that designates its own.
+pub fn attaches_not_found(designated: bool, requirements: Requirements, permissions: IdMap<ResourcePermissions>) -> bool {
+    needs_not_found(requirements, permissions) || (designated && requirements is .Pending { .. })
+}
+
+/// Whether `value` is a permission value: lowercase-led segments of letters and digits joined
+/// by `:`, with single `-` inside a segment.
+pub fn permission_value_valid(value: str) -> bool {
+    if value.is_empty() { return false }
+    for segment in value.split(":") {
+        if !permission_segment_valid(segment) { return false }
+    }
+    true
+}
+
+priv fn ascii_word(part: str) -> bool {
+    if part.is_empty() { return false }
+    for i in 0..part.len() {
+        if !std.text.is_ascii_alnum(part.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn permission_segment_valid(segment: str) -> bool {
+    let parts = segment.split("-")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !ascii_word(part) { return false }
+        let b = part.byte(0)
+        if i == 0 && !std.text.is_ascii_lower(b) { return false }
+        if i > 0 && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    !parts.is_empty()
+}
+
+/// The authorization name a resource gets by default: its shape name, first letter lowered.
+pub fn derived_authorization_name(shape: str) -> str {
+    if shape.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(shape.len())
+    for i in 0..shape.len() {
+        let c = shape.byte(i)
+        if i == 0 { b.push_byte(std.text.ascii_lower(c)) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? shape.clone()
+}
+
+priv fn lower_camel(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// The permission checks, with lowering's facts.
+pub fn permissions(service: Service, facts: PermissionFacts) -> Vec<PermissionFinding> {
+    authorization_check(service, facts, true)
+}
+
+/// The permission checks a lowered service supports on its own: those that need lowering's
+/// facts are skipped.
+pub fn permissions_from_ir(service: Service) -> Vec<PermissionFinding> {
+    authorization_check(service, PermissionFacts {}, false)
+}
+
+priv fn authorization_check(service: Service, facts: PermissionFacts, complete: bool) -> Vec<PermissionFinding> {
+    let c = AuthCheck { complete, facts: facts.clone(), findings: [] }
+    auth_vocabulary(service, mut c)
+    auth_permission_types(service, mut c)
+    auth_designated_not_found(service, mut c)
+    for op in service.operations {
+        auth_operation(service, op, mut c)
+    }
+    for channel in service.channels {
+        auth_channel(service, channel, mut c)
+    }
+    c.findings
+}
+
+priv struct AuthCheck {
+    /// `facts` came from lowering.
+    priv complete: bool
+    priv facts: PermissionFacts
+    priv findings: Vec<PermissionFinding>
+}
+
+priv fn AuthCheck.push(mut c: AuthCheck, severity: FindingSeverity, code: str, shape: ShapeId, at: Option<u64>, message: str) {
+    c.findings.push(PermissionFinding { severity, code: code.clone(), shape: shape.clone(), requirement: at, message: message.clone() })
+}
+
+priv fn AuthCheck.error(mut c: AuthCheck, code: str, shape: ShapeId, at: Option<u64>, message: str) {
+    c.push(.Error, code, shape, at, message)
+}
+
+priv fn AuthCheck.warning(mut c: AuthCheck, code: str, shape: ShapeId, at: Option<u64>, message: str) {
+    c.push(.Warning, code, shape, at, message)
+}
+
+/// One member a path passes through.
+priv struct AuthStep {
+    priv member: Member
+    /// The member is a union arm.
+    priv arm: bool
+}
+
+/// Why a member path does not resolve.
+@derive(Eq)
+priv enum PathProblem {
+    NoInput
+    /// No member at this index.
+    Missing(u64)
+    /// The member at this index is a list or map.
+    Collection(u64, str)
+    /// The path continues past a member that is not a structure or union.
+    Scalar(u64)
+}
+
+priv struct Resolved {
+    priv steps: Vec<AuthStep>
+    priv problem: Option<PathProblem>
+}
+
+priv fn path_text(path: Vec<str>) -> str {
+    std.text.join(path, ".")
+}
+
+/// `path[..n]`.
+priv fn path_prefix(path: Vec<str>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(n, path.len()) {
+        out.push(path[i].clone())
+    }
+    out
+}
+
+priv fn paths_contain(paths: Vec<Vec<str>>, path: Vec<str>) -> bool {
+    for p in paths {
+        if p == path { return true }
+    }
+    false
+}
+
+priv fn strs_contain(items: Vec<str>, x: str) -> bool {
+    for s in items {
+        if s == x { return true }
+    }
+    false
+}
+
+/// Whether some operation or channel requirement names `symbol` on `resource`.
+priv fn auth_required(service: Service, resource: ShapeId, symbol: str) -> bool {
+    for op in service.operations {
+        for clause in op.requirements.clauses() {
+            if clause.resource == resource && clause.permission == symbol { return true }
+        }
+    }
+    for channel in service.channels {
+        for clause in channel.requirements.clauses() {
+            if clause.resource == resource && clause.permission == symbol { return true }
+        }
+    }
+    false
+}
+
+// ---- checks 1-5 -----------------------------------------------------------------------------
+
+priv fn auth_vocabulary(service: Service, mut c: AuthCheck) {
+    let names: StrMap<ShapeId> = StrMap.new()
+    for entry in service.permissions.entries {
+        let id = entry.key
+        let resource = entry.value
+        if !lower_camel(resource.name) {
+            c.error("permissions.name", id, .None, "the authorization name `${resource.name}` is not lowerCamelCase; grants and audit records store it")
+        }
+        let clash: Option<str> = match names.get(resource.name) {
+            .Some(other) => .Some("`${other.name}` and `${id.name}` both have the authorization name `${resource.name}`; give one an `@authorizationName`")
+            .None => .None
+        }
+        names.insert(resource.name.clone(), id.clone())
+        if clash is .Some(message) { c.error("permissions.name", id, .None, message) }
+        if !c.complete && resource.identifiers.is_empty() {
+            c.error("permissions.identifier", id, .None, "`${id.name}` declares permissions but has no identifier; a permission is held on an instance, named by its identifiers")
+        }
+        let symbols = StrSet.new()
+        let values: StrMap<str> = StrMap.new()
+        for permission in resource.permissions {
+            let site = id.with_member(permission.symbol)
+            if !symbols.insert(permission.symbol.clone()) {
+                c.error("permissions.duplicate", site, .None, "`${id.name}` declares the permission `${permission.symbol}` twice")
+            }
+            if !permission_value_valid(permission.value) {
+                c.error("permissions.value", site, .None, "${rust_debug_str(permission.value)} is not a permission value: write lowercase-led segments of letters and digits, joined by `:`, with single `-` inside a segment, such as \"mail:send\" or \"api-key:manage\"")
+            }
+            let lower = ascii_lower(permission.value)
+            let duplicate: Option<str> = match values.get(lower) {
+                .Some(other) => if other == permission.value {
+                    .Some("`${id.name}` declares the value ${rust_debug_str(permission.value)} twice")
+                } else {
+                    .Some("${rust_debug_str(permission.value)} differs from ${rust_debug_str(other)} only in case; values are compared case-sensitively, so one would be a different permission that reads as the same")
+                }
+                .None => .None
+            }
+            match duplicate {
+                .Some(message) => c.error("permissions.duplicate", site, .None, message)
+                .None => {
+                    values.insert(lower, permission.value.clone())
+                }
+            }
+            let named = auth_required(service, id, permission.symbol)
+            match permission.alias_of {
+                .Some(primary) => {
+                    match resource.permission(primary) {
+                        .None => c.error("permissions.alias", site, .None, "`${permission.symbol}` is an alias of `${primary}`, which `${id.name}` does not declare")
+                        .Some(target) => {
+                            if target.alias_of is .Some(next) {
+                                c.error("permissions.alias", site, .None, "`${permission.symbol}` is an alias of `${primary}`, itself an alias; name the primary `${next}`")
+                            } else if target.tier != permission.tier {
+                                c.error("permissions.alias", site, .None, "`${permission.symbol}` is an alias of `${primary}` but in another tier; an alias is in its primary's tier")
+                            }
+                        }
+                    }
+                    if permission.notes.deprecated.is_none() {
+                        c.error("permissions.alias", site, .None, "the alias `${permission.symbol}` must be `@deprecated`: it is kept for grants stored under ${rust_debug_str(permission.value)} until it is removed")
+                    }
+                }
+                .None => if permission.tier == .Public && !named {
+                    c.warning("permissions.unrequired", site, .None, "no operation requires `${permission.symbol}`; declare it `@permissionOnly` if the service's policy checks it, or require it")
+                }
+            }
+        }
+    }
+}
+
+// ---- check 6 --------------------------------------------------------------------------------
+
+priv fn auth_permission_types(service: Service, mut c: AuthCheck) {
+    let .Some(types) = service.permission_types else { return }
+    let shape = types.shape
+    let values: Vec<str> = []
+    let external_enum = false
+    match service.shape(shape) {
+        .Some(.Enum(e)) => {
+            for v in e.values {
+                values.push(v.value.clone())
+            }
+            external_enum = !e.internal && !service.internal
+        }
+        _ => {
+            c.error("permissions.types", shape, .None, "`@permissionTypes` applies to a string enum")
+            return
+        }
+    }
+    let names: StrMap<ShapeId> = StrMap.new()
+    for entry in service.permissions.entries {
+        names.insert(entry.value.name.clone(), entry.key.clone())
+    }
+    if external_enum {
+        if service.shape(shape) is .Some(.Enum(e)) {
+            for value in e.values {
+                if !value.internal {
+                    if names.get(value.value) is .Some(id) {
+                        let internal = match service.resources.get(id) {
+                            .Some(r) => r.internal
+                            .None => false
+                        }
+                        if internal {
+                            c.error("permissions.types", shape, .None, "${rust_debug_str(value.value)} names `${id.name}`, which is internal, and is part of the external contract: mark the value `internal`")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for value in values {
+        if !names.contains(value) {
+            let known: Vec<str> = ["`${n.key}`" for n in names.entries]
+            let suffix = if known.is_empty() { "" } else { "; those are ${std.text.join(known, ", ")}" }
+            c.error("permissions.types", shape, .None, "${rust_debug_str(value)} is not the authorization name of a resource that declares permissions${suffix}")
+        }
+    }
+    for excluded in types.excluded {
+        match service.permissions.get(excluded) {
+            .None => c.error("permissions.types", shape, .None, "`${excluded.name}` is excluded but declares no permissions")
+            .Some(r) => if strs_contain(values, r.name) {
+                c.error("permissions.types", shape, .None, "`${excluded.name}` is excluded but ${rust_debug_str(r.name)} is one of the values")
+            }
+        }
+    }
+    for entry in service.permissions.entries {
+        let id = entry.key
+        let resource = entry.value
+        let grantable = false
+        for p in resource.permissions {
+            if p.alias_of.is_none() && (p.tier == .Public || p.tier == .PermissionOnly) { grantable = true }
+        }
+        let excluded = false
+        for x in types.excluded {
+            if x == id { excluded = true }
+        }
+        if grantable && !strs_contain(values, resource.name) && !excluded {
+            let n = rust_debug_str(resource.name)
+            c.error("permissions.types", shape, .None, "`${id.name}` has grantable permissions but ${n} is not a value; add `${resource.name} = ${n}`, or exclude it: `@permissionTypes(exclude: [${id.name}])`")
+        }
+    }
+}
+
+// ---- checks 7-18 ----------------------------------------------------------------------------
+
+/// The same clause twice, whatever its documentation says.
+priv fn same_clause(a: Requirement, b: Requirement) -> bool {
+    a.mode == b.mode && a.resource == b.resource && a.permission == b.permission && a.bindings == b.bindings && a.when == b.when
+}
+
+priv fn auth_operation(service: Service, op: Operation, mut c: AuthCheck) {
+    let id = op.id
+    // No caller to authorize: declared anonymous, or no scheme at all.
+    let anonymous = op.anonymous || op.auth.is_empty()
+    if op.requirements is .Undeclared {
+        if !anonymous && !service.permissions.is_empty() {
+            c.error("permissions.undeclared", id, .None, "`${op.name()}` says nothing about authorization, and the service declares permissions: add `requires <permission> on <Resource>`, `filters`, `requires none` (with a `///` saying why) or `requires pending because \"..\"`")
+        }
+        return
+    }
+    if anonymous {
+        let why = if op.anonymous || !service.auth.is_empty() { "is anonymous" } else { "has no authentication scheme (the service declares none)" }
+        c.error("permissions.anonymous", id, .None, "`${op.name()}` ${why}, so there is no caller to authorize; remove its requirement declarations")
+        return
+    }
+    match op.requirements {
+        .None { .. } => return
+        .Internal => return
+        .Pending { reason, .. } => {
+            if reason.trim().is_empty() {
+                c.error("permissions.reason", id, .None, "`requires pending` needs a nonempty reason: say what checks the operation until it declares its requirements")
+            } else {
+                c.warning("permissions.pending", id, .None, "`${op.name()}` has no declared requirements yet: ${reason}")
+            }
+            return
+        }
+        .List { clauses, .. } => if clauses.is_empty() {
+            c.error("permissions.requires", id, .None, "`${op.name()}` lists no requirement; an operation that needs no permission says `requires none`")
+            return
+        }
+        _ => {}
+    }
+    let clauses = op.requirements.clauses()
+    let seen: Vec<u64> = []
+    let filters: u64 = 0
+    for index in 0..clauses.len() {
+        let clause = clauses[index]
+        let duplicate = false
+        for j in seen {
+            if same_clause(clauses[j], clause) { duplicate = true }
+        }
+        if duplicate {
+            c.error("permissions.duplicate-clause", id, .Some(index), "`${clause.permission}` on `${clause.resource.name}` is required twice")
+            continue
+        }
+        seen.push(index)
+        if clause.mode == .Filter {
+            filters += 1
+            if filters == 2 {
+                c.error("permissions.filters", id, .Some(index), "an operation filters by one permission: `filters` appears once")
+            }
+        }
+        auth_clause(service, op, index, clause, mut c)
+    }
+    // `filters` with a `requires` on the same resource.
+    for index in 0..clauses.len() {
+        let clause = clauses[index]
+        if clause.mode == .Filter {
+            let checked = false
+            for other in clauses {
+                if other.mode == .Check && other.resource == clause.resource { checked = true }
+            }
+            if checked {
+                c.warning("permissions.filters", id, .Some(index), "`${op.name()}` both filters and requires a permission on `${clause.resource.name}`; a caller without the requirement never sees the filtered listing")
+            }
+        }
+    }
+    auth_not_found(service, op, mut c)
+    auth_unchecked_references(service, op, mut c)
+    auth_other_instances(service, op, mut c)
+}
+
+priv fn auth_channel(service: Service, channel: Channel, mut c: AuthCheck) {
+    let id = channel.id
+    if channel.requirements is .Undeclared {
+        if !channel.auth.is_empty() && !service.permissions.is_empty() {
+            c.error("permissions.undeclared", id, .None, "an authenticated channel declares its connect permissions with `requires`, or says `requires none`")
+        }
+        return
+    }
+    if channel.auth.is_empty() {
+        c.error("permissions.anonymous", id, .None, "a channel without authentication has no principal for connect permissions")
+        return
+    }
+    match channel.requirements {
+        .Pending { reason, .. } => {
+            if reason.trim().is_empty() {
+                c.error("permissions.reason", id, .None, "`requires pending` needs a nonempty reason")
+            } else {
+                c.warning("permissions.pending", id, .None, "`${id.name}` has no declared connect permissions yet: ${reason}")
+            }
+        }
+        .List { clauses, .. } => if clauses.is_empty() {
+            c.error("permissions.requires", id, .None, "an empty permission list must be written as `requires none`")
+        }
+        _ => {}
+    }
+    let seen: Vec<(ShapeId, str, bool)> = []
+    let clauses = channel.requirements.clauses()
+    for index in 0..clauses.len() {
+        let clause = clauses[index]
+        let .Some(resource) = auth_declared(service, id, index, clause, mut c) else { continue }
+        // A literal handshake path supplies no modeled input members.
+        if clause.when.is_some() {
+            c.error("permissions.channel-binding", id, .Some(index), "remove `when`: a channel handshake has no input members to test")
+        }
+        let problem: Option<str> = match clause.mode {
+            .Check => if resource.identifiers.len() > 1 {
+                .Some("use `on Resource by handler` for a nested resource: its parent identifiers cannot come from a channel handshake")
+            } else if !binds_all_only(clause.bindings) {
+                .Some("use `on Resource(*)` or `on Resource by handler`: a channel handshake cannot bind message members")
+            } else { .None }
+            .Handler => if !clause.bindings.is_empty() { .Some("remove the bindings from `by handler`: the connect handler supplies the resource") } else { .None }
+            .Filter => .Some("`filters` belongs on a listing operation")
+        }
+        if problem is .Some(message) { c.error("permissions.channel-binding", id, .Some(index), message) }
+        let handler = clause.mode == .Handler
+        let duplicate = false
+        for s in seen {
+            let (r, p, h) = s
+            if r == clause.resource && p == clause.permission && h == handler { duplicate = true }
+        }
+        if duplicate {
+            c.error("permissions.duplicate-clause", id, .Some(index), "`${clause.permission}` on `${clause.resource.name}` is required twice")
+        } else {
+            seen.push((clause.resource.clone(), clause.permission.clone(), handler))
+        }
+    }
+}
+
+/// The names of the resources that declare a permission with this symbol.
+priv fn permission_owners(service: Service, symbol: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in service.permissions.entries {
+        if entry.value.permission(symbol).is_some() { out.push(entry.key.name.clone()) }
+    }
+    out
+}
+
+priv fn backticked(items: Vec<str>) -> str {
+    let quoted: Vec<str> = ["`${x}`" for x in items]
+    std.text.join(quoted, ", ")
+}
+
+/// The clause's resource, when it declares the clause's permission; otherwise why not.
+priv fn auth_declared(service: Service, id: ShapeId, index: u64, clause: Requirement, mut c: AuthCheck) -> Option<ResourcePermissions> {
+    let at: Option<u64> = .Some(index)
+    let .Some(resource) = service.permissions.get(clause.resource) else {
+        let message = if !c.complete || c.facts.resources.contains(clause.resource) {
+            let owners = permission_owners(service, clause.permission)
+            let tail = if owners.is_empty() { "" } else { "; `${clause.permission}` is a permission of ${backticked(owners)}" }
+            "`${clause.resource.name}` declares no permissions${tail}"
+        } else {
+            "`${clause.resource.name}` is not a resource of this service"
+        }
+        c.error("permissions.unknown", id, at, message)
+        return .None
+    }
+    match resource.permission(clause.permission) {
+        .None => {
+            let message = "`${clause.resource.name}` declares no permission `${clause.permission}`"
+            let owners = permission_owners(service, clause.permission)
+            if !owners.is_empty() {
+                message.push("; it is a permission of ${backticked(owners)}")
+            } else {
+                let symbols: Vec<str> = []
+                for entry in service.permissions.entries {
+                    for p in entry.value.permissions {
+                        symbols.push(p.symbol.clone())
+                    }
+                }
+                if closest_word(clause.permission, symbols) is .Some(near) {
+                    message.push("; did you mean `${near}`?")
+                }
+            }
+            c.error("permissions.unknown", id, at, message)
+        }
+        .Some(permission) => {
+            if permission.alias_of is .Some(primary) {
+                c.error("permissions.alias", id, at, "`${clause.permission}` is a deprecated alias; requirements name primaries: did you mean `${primary}`?")
+            }
+            if permission.tier == .PermissionOnly {
+                c.error("permissions.tier", id, at, "`${clause.permission}` is `@permissionOnly`: no operation requires it; remove the annotation to require it")
+            }
+        }
+    }
+    .Some(resource.to_owned())
+}
+
+priv fn auth_clause(service: Service, op: Operation, index: u64, clause: Requirement, mut c: AuthCheck) {
+    let id = op.id
+    let at: Option<u64> = .Some(index)
+    let .Some(resource) = auth_declared(service, id, index, clause, mut c) else { return }
+    if clause.mode == .Handler {
+        if !clause.bindings.is_empty() || clause.when.is_some() {
+            c.error("permissions.handler", id, at, "`by handler` takes no bindings and no `when`: the handler supplies the resource and decides whether the requirement applies")
+        }
+        return
+    }
+    if clause.mode == .Filter {
+        if c.complete && !c.facts.collection_operations.contains(id) {
+            c.error("permissions.filters", id, at, "`filters` answers a listing: it belongs on a `lists` or `on .. collection` operation")
+        }
+        // What the listing returns is what it filters.
+        if op.resource is .Some(listed) {
+            if listed != clause.resource {
+                c.error("permissions.filters", id, at, "`${op.name()}` is bound to `${listed.name}`, so `filters` names a permission of `${listed.name}`, the resource the listing returns; a permission on `${clause.resource.name}` is a `requires`")
+            }
+        }
+        if clause.when.is_some() {
+            c.error("permissions.filters", id, at, "`filters` takes no `when`")
+        }
+        let last_all = match clause.bindings.get_view(clause.bindings.len().saturating_sub(1)) {
+            .Some(b) => b is .All
+            .None => false
+        }
+        if !last_all || clause.bindings.is_empty() {
+            c.error("permissions.filters", id, at, "`filters` binds the parent, like a collection requirement: its own identifier is `*`")
+        }
+    }
+    let guaranteed: Vec<Vec<str>> = match clause.when {
+        .Some(when) => condition_present(when, 0)
+        .None => []
+    }
+    if clause.when is .Some(when) { auth_condition(service, op, index, when, 0, mut c) }
+    auth_bindings(service, op, index, clause, resource, guaranteed, mut c)
+    let internal = match resource.permission(clause.permission) {
+        .Some(p) => p.tier == .Internal
+        .None => true
+    }
+    if !internal && !op.internal && !service.internal {
+        auth_client_contract(service, op, index, clause, mut c)
+    }
+}
+
+/// A clause a client sees is part of the client contract: its bindings and its `when` are
+/// published, so they cannot read an internal member or compare with an internal enum value.
+priv fn auth_client_contract(service: Service, op: Operation, index: u64, clause: Requirement, mut c: AuthCheck) {
+    let shared = false
+    for other in service.operations {
+        if !other.internal {
+            let others = other.requirements.clauses()
+            for at in 0..others.len() {
+                let x = others[at]
+                if (other.id != op.id || at != index) && x.mode != .Filter && x.resource == clause.resource && x.permission == clause.permission { shared = true }
+            }
+        }
+    }
+    let advice = if shared {
+        "read only what clients send; the permission is required elsewhere too, and making it `internal` would hide those requirements from clients as well"
+    } else {
+        "make the permission `internal`, or read only what clients send"
+    }
+    let paths: Vec<(Vec<str>, str)> = []
+    for binding in clause.bindings {
+        if binding is .Member(path) { paths.push((path.clone(), "it binds")) }
+    }
+    if clause.when is .Some(when) {
+        for path in when.paths() {
+            paths.push((path.clone(), "its `when` reads"))
+        }
+    }
+    let reported: Vec<Vec<str>> = []
+    for entry in paths {
+        let (path, what) = entry
+        // A path that does not resolve is reported already.
+        let resolved = auth_resolve(service, op, path, true)
+        if resolved.problem.is_some() { continue }
+        let hidden: Option<u64> = .None
+        for depth in 0..resolved.steps.len() {
+            let step = resolved.steps[depth]
+            let target_internal = match service.shape(step.member.target) {
+                .Some(s) => s.internal()
+                .None => false
+            }
+            if hidden.is_none() && (step.member.internal || target_internal) { hidden = .Some(depth) }
+        }
+        if hidden is .Some(depth) {
+            if !paths_contain(reported, path) {
+                reported.push(path.clone())
+                let through = if depth + 1 == path.len() {
+                    "an internal member"
+                } else {
+                    "which passes through the internal member `${path_text(path_prefix(path, depth + 1))}`"
+                }
+                c.error("permissions.internal-member", op.id, .Some(index), "`${clause.permission}` on `${clause.resource.name}` is visible to clients, but ${what} `${path_text(path)}`, ${through}; ${advice}")
+            }
+        }
+    }
+    let .Some(when) = clause.when else { return }
+    let compared: Vec<(Vec<str>, std.json.Value)> = []
+    compared_values(when, 0, mut compared)
+    for entry in compared {
+        let (path, value) = entry
+        let resolved = auth_resolve(service, op, path, true)
+        if resolved.problem.is_some() { continue }
+        let .Some(step) = resolved.steps.get_view(resolved.steps.len().saturating_sub(1)) else { continue }
+        let internal = match service.shape(step.member.target) {
+            .Some(.Enum(e)) => {
+                let hit = false
+                for v in e.values {
+                    if v.internal && value is .Str { .. } && json_str_is(value, v.value) { hit = true }
+                }
+                hit
+            }
+            .Some(.IntEnum(e)) => {
+                let hit = false
+                for v in e.values {
+                    if v.internal && json_as_i64(value) == .Some(v.value.to_i64()) { hit = true }
+                }
+                hit
+            }
+            _ => false
+        }
+        if internal {
+            c.error("permissions.internal-member", op.id, .Some(index), "`${clause.permission}` on `${clause.resource.name}` is visible to clients, but its `when` compares `${path_text(path)}` with ${json_compact(value)}, an internal value of `${step.member.target.name}`; ${advice}")
+        }
+    }
+}
+
+/// Whether `v` is the string `s`.
+priv fn json_str_is(v: std.json.Value, s: str) -> bool {
+    match v {
+        .Str { value } => value == s
+        _ => false
+    }
+}
+
+/// serde_json `Value::as_i64` with arbitrary precision: the number's text as an `i64`.
+priv fn json_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let text = value.text
+            let n: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            n
+        }
+        _ => .None
+    }
+}
+
+/// serde_json `Value::as_f64` with arbitrary precision: the number's text as a finite `f64`.
+priv fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let text = value.text
+            let n: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+            match n {
+                .Some(x) => if x.is_finite() { .Some(x) } else { .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// The members `path` passes through, from the operation's input. A list or map is refused
+/// anywhere on a binding's path; a condition may end on one (`has tags`).
+priv fn auth_resolve(service: Service, op: Operation, path: Vec<str>, ends_on_collection: bool) -> Resolved {
+    let .Some(input) = op.input else { return Resolved { steps: [], problem: .Some(.NoInput) } }
+    let current = input.clone()
+    let steps: Vec<AuthStep> = []
+    for index in 0..path.len() {
+        let segment = path[index]
+        let found: Option<Member> = .None
+        let arm = false
+        match service.shape(current) {
+            .Some(.Structure(s)) => {
+                if s.member(segment) is .Some(m) { found = .Some(m.to_owned()) }
+            }
+            .Some(.Union(s)) => {
+                arm = true
+                if s.member(segment) is .Some(m) { found = .Some(m.to_owned()) }
+            }
+            _ => return Resolved { steps: [], problem: .Some(.Scalar(index)) }
+        }
+        let .Some(member) = found else { return Resolved { steps: [], problem: .Some(.Missing(index)) } }
+        let last = index + 1 == path.len()
+        match service.shape(member.target) {
+            .Some(.List(_)) => if !(last && ends_on_collection) { return Resolved { steps: [], problem: .Some(.Collection(index, "list")) } }
+            .Some(.Map(_)) => if !(last && ends_on_collection) { return Resolved { steps: [], problem: .Some(.Collection(index, "map")) } }
+            _ => {}
+        }
+        current = member.target.clone()
+        steps.push(AuthStep { member, arm })
+    }
+    Resolved { steps, problem: .None }
+}
+
+priv fn auth_path_problem(op: Operation, path: Vec<str>, problem: PathProblem, what: str) -> (str, str) {
+    let text = path_text(path)
+    match problem {
+        .NoInput => ("permissions.binding", "${what} `${text}`, but `${op.name()}` has no input")
+        .Missing(at) => {
+            let owner = if at == 0 { "the input" } else { "`${path_text(path_prefix(path, at))}`" }
+            let name = match path.get_view(at) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            ("permissions.binding", "${what} `${text}`, but ${owner} has no member `${name}`")
+        }
+        .Collection(at, kind) => ("permissions.list-binding", "${what} `${text}`, which passes through the ${kind} `${path_text(path_prefix(path, at + 1))}`; a requirement binds one instance, never an element: authorize on a shared parent every element belongs to, or check each element `by handler`")
+        .Scalar(at) => ("permissions.binding", "${what} `${text}`, but `${path_text(path_prefix(path, at))}` is not a structure or union")
+    }
+}
+
+priv fn auth_bindings(service: Service, op: Operation, index: u64, clause: Requirement, resource: ResourcePermissions, guaranteed: Vec<Vec<str>>, mut c: AuthCheck) {
+    let id = op.id
+    let at: Option<u64> = .Some(index)
+    let identifiers = resource.identifiers
+    if clause.bindings.len() != identifiers.len() {
+        c.error("permissions.binding", id, at, "`${clause.resource.name}` has ${identifiers.len()} identifiers (${std.text.join(identifiers, ", ")}) and the requirement binds ${clause.bindings.len()}; bind each exactly once")
+        return
+    }
+    let last = identifiers.len().saturating_sub(1)
+    for position in 0..identifiers.len() {
+        let identifier = identifiers[position]
+        let path: Vec<str> = match clause.bindings[position] {
+            .All => {
+                if position != last {
+                    c.error("permissions.binding", id, at, "`*` binds only `${clause.resource.name}`'s own identifier, never a parent: there is no cross-tenant wildcard; bind `${identifier}` from the input")
+                }
+                continue
+            }
+            .Member(p) => p.clone()
+        }
+        let what = "`${identifier}` of `${clause.resource.name}` is bound to"
+        let resolved = auth_resolve(service, op, path, false)
+        if resolved.problem is .Some(problem) {
+            let (code, message) = auth_path_problem(op, path, problem, what)
+            let collection = c.facts.collection_operations.contains(id) && op.resource == .Some(clause.resource.clone())
+            if problem == .Missing(0) && position == last && collection {
+                message.push("; a collection operation has no instance: write `${clause.resource.name}(*)` to require it on every instance, or require it on a parent")
+            }
+            c.error(code, id, at, message)
+            continue
+        }
+        let steps = resolved.steps
+        // Check 13: every optional member or union arm on the way is made present by the
+        // condition.
+        for depth in 0..steps.len() {
+            let step = steps[depth]
+            if step.arm || step.member.optional_on_server() {
+                let prefix = path_prefix(path, depth + 1)
+                if !paths_contain(guaranteed, prefix) {
+                    let p = path_text(prefix)
+                    c.error("permissions.unguarded", id, at, "`${path_text(path)}` passes through `${p}`, which a request may leave out: add `when has ${p}`")
+                    break
+                }
+            }
+        }
+        // Check 10: the member is the identifier's own type.
+        let .Some(step) = steps.get_view(steps.len().saturating_sub(1)) else { continue }
+        let .Some(types) = c.facts.resources.get(clause.resource) else { continue }
+        let .Some(expected_type) = types.get_view(position) else { continue }
+        let expected = expected_type.shape.clone()
+        let target = step.member.target.clone()
+        if target != expected {
+            let same = match service.shape(target) {
+                .Some(.Simple(a)) => match service.shape(expected) {
+                    .Some(.Simple(b)) => a.kind == .String && b.kind == .String && a.constraints == b.constraints
+                    // The prelude `String`, when the model holds no copy: it has no constraints.
+                    .None => a.kind == .String && a.constraints == Constraints {} && expected == ShapeId.prelude("String")
+                    _ => false
+                }
+                _ => false
+            }
+            let message = "${what} `${path_text(path)}`, a `${target.name}`; the identifier is a `${expected.name}`"
+            if same {
+                c.warning("permissions.binding-type", id, at, "${message} with the same constraints; use `${expected.name}` so the two cannot drift")
+            } else {
+                c.error("permissions.binding", id, at, "${message}; bind a member of that type")
+            }
+        }
+    }
+}
+
+priv fn auth_condition(service: Service, op: Operation, index: u64, condition: Condition, depth: u64, mut c: AuthCheck) {
+    if depth > MAX_CONDITION_DEPTH { return }
+    let at: Option<u64> = .Some(index)
+    match condition {
+        .And(parts) => for part in parts { auth_condition(service, op, index, part, depth + 1, mut c) }
+        .Or(parts) => for part in parts { auth_condition(service, op, index, part, depth + 1, mut c) }
+        .Not(inner) => auth_condition(service, op, index, inner.view(), depth + 1, mut c)
+        .Has(path) => {
+            let .Some(steps) = auth_condition_path(service, op, index, path, mut c) else { return }
+            let all_required = true
+            for s in steps {
+                if s.arm || s.member.optional_on_server() { all_required = false }
+            }
+            if all_required {
+                c.warning("permissions.always-true", op.id, at, "`has ${path_text(path)}` is always true: every member on the way is required")
+            }
+        }
+        .Equals(path, value) => {
+            if auth_condition_path(service, op, index, path, mut c) is .Some(steps) {
+                auth_compared(service, op, index, path, steps, [value.clone()], mut c)
+            }
+        }
+        .In(path, values) => {
+            if values.is_empty() {
+                c.error("permissions.condition", op.id, at, "`${path_text(path)} in []` is never true")
+            }
+            if auth_condition_path(service, op, index, path, mut c) is .Some(steps) {
+                auth_compared(service, op, index, path, steps, values, mut c)
+            }
+        }
+    }
+}
+
+priv fn auth_condition_path(service: Service, op: Operation, index: u64, path: Vec<str>, mut c: AuthCheck) -> Option<Vec<AuthStep>> {
+    let resolved = auth_resolve(service, op, path, true)
+    match resolved.problem {
+        .None => .Some(resolved.steps)
+        .Some(problem) => {
+            let (code, message) = auth_path_problem(op, path, problem, "`when` reads")
+            let code = if code == "permissions.binding" { "permissions.condition" } else { code }
+            c.error(code, op.id, .Some(index), "${message}; `when` reads input members only")
+            .None
+        }
+    }
+}
+
+/// Rust's `{:?}` of a simple kind: `BigInteger`, `String`.
+priv fn simple_kind_debug(k: SimpleKind) -> str {
+    let name = k.name()
+    if name.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if i == 0 { b.push_byte(std.text.ascii_upper(c)) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? name.clone()
+}
+
+/// The largest magnitude an `f64` has that `as f32` does not round to infinity.
+priv const F32_ROUNDING_LIMIT: f64 = 340282356779733661637539395458142568448.0
+
+priv fn json_integer_in(v: std.json.Value, min: i64, max: i64) -> bool {
+    match json_as_i64(v) {
+        .Some(n) => n >= min && n <= max
+        .None => false
+    }
+}
+
+/// Whether the literal `v` is a value of the simple kind `kind`.
+priv fn literal_fits(kind: SimpleKind, v: std.json.Value) -> bool {
+    match kind {
+        .String => v is .Str { .. }
+        .Boolean => v is .Bool { .. }
+        .Byte => json_integer_in(v, -128, 127)
+        .Short => json_integer_in(v, -32768, 32767)
+        .Integer => json_integer_in(v, -2147483648, 2147483647)
+        .Long => json_as_i64(v).is_some()
+        .Float => match json_as_f64(v) {
+            .Some(x) => x < F32_ROUNDING_LIMIT && x > -F32_ROUNDING_LIMIT
+            .None => false
+        }
+        .Double => json_as_f64(v).is_some()
+        _ => false
+    }
+}
+
+/// The values compared against a member fit its type.
+priv fn auth_compared(service: Service, op: Operation, index: u64, path: Vec<str>, steps: Vec<AuthStep>, values: Vec<std.json.Value>, mut c: AuthCheck) {
+    let .Some(step) = steps.get_view(steps.len().saturating_sub(1)) else { return }
+    let text = path_text(path)
+    let target = step.member.target
+    let problem: Option<str> = match service.shape(target) {
+        .Some(.Enum(e)) => {
+            let found: Option<str> = .None
+            for v in values {
+                if found.is_none() {
+                    match v {
+                        .Str { value } => {
+                            let known = false
+                            for ev in e.values {
+                                if ev.value == value { known = true }
+                            }
+                            if !known {
+                                let listed: Vec<str> = [rust_debug_str(ev.value) for ev in e.values]
+                                found = .Some("${rust_debug_str(value)} is not a value of `${target.name}`; its values are ${std.text.join(listed, ", ")}")
+                            }
+                        }
+                        _ => {
+                            found = .Some("`${text}` is an enum, compared with ${json_compact(v)}")
+                        }
+                    }
+                }
+            }
+            found
+        }
+        .Some(.IntEnum(e)) => {
+            let found: Option<str> = .None
+            for v in values {
+                let known = false
+                if json_as_i64(v) is .Some(n) {
+                    for ev in e.values {
+                        if ev.value.to_i64() == n { known = true }
+                    }
+                }
+                if found.is_none() && !known {
+                    found = .Some("${json_compact(v)} is not a value of `${target.name}`")
+                }
+            }
+            found
+        }
+        .Some(.Simple(s)) => if s.kind == .BigInteger || s.kind == .BigDecimal {
+            // Arbitrary precision has no one equality every generator agrees on.
+            .Some("`${text}` is a ${simple_kind_debug(s.kind)} value, which a condition cannot compare; test it with `has`")
+        } else {
+            let found: Option<str> = .None
+            for v in values {
+                if found.is_none() && !literal_fits(s.kind, v) {
+                    found = .Some("`${text}` is a ${simple_kind_debug(s.kind)} value and cannot be compared with ${json_compact(v)}")
+                }
+            }
+            found
+        }
+        _ => .Some("`${text}` is not a scalar or enum; compare a scalar, or test it with `has`")
+    }
+    if problem is .Some(message) { c.error("permissions.condition", op.id, .Some(index), message) }
+}
+
+/// The service's own not-found error, when it designates one (check 17): a client error with
+/// HTTP status 404, declared in the service's own namespace.
+priv fn auth_designated_not_found(service: Service, mut c: AuthCheck) {
+    let .Some(id) = service.not_found else { return }
+    let problem: Option<str> = if id.ns != service.id.ns {
+        .Some("`${id.text()}` is not declared in the service's namespace `${service.id.ns}`; the service's not-found error is its own")
+    } else {
+        match service.shape(id) {
+            .Some(.Structure(s)) => match s.error {
+                .Some(error) => if error.status == 404 && error.fault == .Client { .None } else {
+                    .Some("`${id.name}` answers ${error.status}; the service's not-found error is a client error with status 404")
+                }
+                .None => .Some("`${id.name}` is not an error")
+            }
+            .Some(_) => .Some("`${id.name}` is not an error")
+            .None => .Some("`${id.text()}`, the service's not-found error, is not in the model")
+        }
+    }
+    if problem is .Some(message) { c.error("permissions.not-found-error", service.id, .None, message) }
+}
+
+priv fn ids_contain(ids: Vec<ShapeId>, id: ShapeId) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Check 17.
+priv fn auth_not_found(service: Service, op: Operation, mut c: AuthCheck) {
+    let designated = service.not_found.is_some()
+    if !attaches_not_found(designated, op.requirements, service.permissions) { return }
+    let not_found = service.not_found_error()
+    let modelled = service.shape(not_found).is_some()
+    if !ids_contain(op.errors, not_found) || !modelled {
+        // A designated error that is not in the model is reported once, against the service.
+        if !designated {
+            c.error("permissions.not-found", op.id, .None, "a requirement attaches `crucible.errors#NotFoundException`, which the model does not contain: import the `crucible.errors` package, or designate the service's own 404 with `notFound` in the service")
+        } else if modelled {
+            c.error("permissions.not-found", op.id, .None, "a requirement attaches `${not_found.text()}`, the service's not-found error, which `${op.name()}` does not declare")
+        }
+        return
+    }
+    for error in op.errors {
+        if error != not_found {
+            let is_404 = match service.shape(error) {
+                .Some(.Structure(s)) => match s.error {
+                    .Some(e) => e.status == 404
+                    .None => false
+                }
+                _ => false
+            }
+            if is_404 {
+                let framework = if designated { "the service's not-found error `${not_found.name}`" } else { "the framework NotFoundException" }
+                c.warning("permissions.second-not-found", op.id, .None, "`${op.name()}` also declares `${error.name}`, another 404; report genuine absence with ${framework}, so a hidden resource and a missing one answer alike")
+            }
+        }
+    }
+}
+
+/// The clause's resource, when it is the operation's own resource or an ancestor of it (its
+/// identifiers a prefix of `chain`) and the clause binds each of its identifiers.
+priv fn clause_on_chain(service: Service, chain: Vec<IdentifierType>, clause: Requirement) -> Option<ResourcePermissions> {
+    let .Some(resource) = service.permissions.get(clause.resource) else { return .None }
+    if resource.identifiers.len() > chain.len() { return .None }
+    for i in 0..resource.identifiers.len() {
+        if resource.identifiers[i] != chain[i].name { return .None }
+    }
+    if clause.mode != .Handler && clause.bindings.len() == resource.identifiers.len() { .Some(resource.to_owned()) } else { .None }
+}
+
+/// The identifiers the clause binds from another member than the operation's own binding:
+/// `(identifier, path, member)`.
+priv fn clause_mismatches(clause: Requirement, resource: ResourcePermissions, bound: StrMap<str>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for i in 0..std.num.min(resource.identifiers.len(), clause.bindings.len()) {
+        let identifier = resource.identifiers[i]
+        if clause.bindings[i] is .Member(path) {
+            if bound.get(identifier) is .Some(member) {
+                if !(path.len() == 1 && path[0] == member) {
+                    out.push((identifier.clone(), path_text(path), member.to_owned()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A clause on the operation's own resource, or on an ancestor, that binds one of its
+/// identifiers from another member than the operation is bound by: the check authorizes an
+/// instance the handler does not load. Not reported when another clause checks the loaded
+/// instance, which makes the second one deliberate.
+priv fn auth_other_instances(service: Service, op: Operation, mut c: AuthCheck) {
+    let .Some(bound) = c.facts.identifier_members.get(op.id) else { return }
+    let .Some(own) = op.resource else { return }
+    let .Some(chain) = c.facts.resources.get(own) else { return }
+    let clauses = op.requirements.clauses()
+    let found: Vec<(u64, str)> = []
+    for index in 0..clauses.len() {
+        let clause = clauses[index]
+        let .Some(resource) = clause_on_chain(service, chain, clause) else { continue }
+        let mismatches = clause_mismatches(clause, resource, bound)
+        let .Some(first) = mismatches.get_view(0) else { continue }
+        let loaded_checked = false
+        for other in clauses {
+            if other.resource == clause.resource && clause_on_chain(service, chain, other).is_some() && clause_mismatches(other, resource, bound).is_empty() { loaded_checked = true }
+        }
+        if !loaded_checked {
+            let (identifier, path, member) = first.to_owned()
+            found.push((index, "`${identifier}` of `${clause.resource.name}` is bound to `${path}`, but `${op.name()}` is bound to `${own.name}` through `${member}`: the check authorizes another instance than the handler loads; bind `${member}`, or also require a permission on the instance the operation is bound to"))
+        }
+    }
+    for f in found {
+        let (index, message) = f
+        c.warning("permissions.other-instance", op.id, .Some(index), message)
+    }
+}
+
+/// Check 18.
+priv fn auth_unchecked_references(service: Service, op: Operation, mut c: AuthCheck) {
+    let .Some(input_id) = op.input else { return }
+    let .Some(.Structure(input)) = service.shape(input_id) else { return }
+    let covered: Vec<str> = []
+    for clause in op.requirements.clauses() {
+        if service.permissions.get(clause.resource) is .Some(r) {
+            for identifier in r.identifiers {
+                covered.push(identifier.clone())
+            }
+        }
+    }
+    for member in input.members {
+        for entry in service.permissions.entries {
+            let own = match entry.value.identifiers.get_view(entry.value.identifiers.len().saturating_sub(1)) {
+                .Some(last) => last == member.name
+                .None => false
+            }
+            if own && !strs_contain(covered, member.name) {
+                c.push(.Advice, "permissions.unchecked-reference", op.id, .None, "the input binds `${member.name}` of `${entry.key.name}`, and no requirement covers it; decide whether `${op.name()}` needs a permission on it")
+            }
+        }
+    }
+}
+
+/// Every literal a condition compares a member with.
+priv fn compared_values(condition: Condition, depth: u64, mut out: Vec<(Vec<str>, std.json.Value)>) {
+    if depth > MAX_CONDITION_DEPTH { return }
+    match condition {
+        .Has(_) => {}
+        .Equals(path, value) => out.push((path.clone(), value.clone()))
+        .In(path, values) => for v in values { out.push((path.clone(), v.clone())) }
+        .And(parts) => for part in parts { compared_values(part, depth + 1, mut out) }
+        .Or(parts) => for part in parts { compared_values(part, depth + 1, mut out) }
+        .Not(inner) => compared_values(inner.view(), depth + 1, mut out)
+    }
+}
+
+/// Every prefix of `path`.
+priv fn path_prefixes(path: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for n in 1..path.len() + 1 {
+        out.push(path_prefix(path, n))
+    }
+    out
+}
+
+/// The member paths a condition guarantees present when it holds.
+priv fn condition_present(condition: Condition, depth: u64) -> Vec<Vec<str>> {
+    if depth > MAX_CONDITION_DEPTH { return [] }
+    match condition {
+        .Has(path) => path_prefixes(path)
+        .Equals(path, _) => path_prefixes(path)
+        .In(path, _) => path_prefixes(path)
+        .And(parts) => {
+            let out: Vec<Vec<str>> = []
+            for part in parts {
+                for p in condition_present(part, depth + 1) {
+                    if !paths_contain(out, p) { out.push(p.clone()) }
+                }
+            }
+            out
+        }
+        .Or(parts) => {
+            let acc: Vec<Vec<str>> = []
+            for i in 0..parts.len() {
+                let set = condition_present(parts[i], depth + 1)
+                if i == 0 {
+                    acc = set
+                } else {
+                    let kept: Vec<Vec<str>> = []
+                    for p in acc {
+                        if paths_contain(set, p) { kept.push(p.clone()) }
+                    }
+                    acc = kept
+                }
+            }
+            acc
+        }
+        .Not(_) => []
+    }
+}
+
+/// The candidate within a small edit distance of `word`, if any: the nearest, ties broken by
+/// the smaller text.
+priv fn closest_word(word: str, candidates: Vec<str>) -> Option<str> {
+    let limit = std.num.max(word.len() / 3, 2)
+    let best: Option<(u64, str)> = .None
+    for candidate in candidates {
+        let d = edit_distance(word, candidate)
+        if d <= limit {
+            let better = match best {
+                .Some(b) => {
+                    let (bd, bc) = b
+                    d < bd || (d == bd && candidate < bc)
+                }
+                .None => true
+            }
+            if better { best = .Some((d, candidate.clone())) }
+        }
+    }
+    match best {
+        .Some(b) => {
+            let (_, c) = b
+            .Some(c)
+        }
+        .None => .None
+    }
+}
+
+/// The ASCII-lowercased scalars of `s`.
+priv fn lower_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let v: u32 = ch
+        out.push(if v >= 'A' && v <= 'Z' { v + 32 } else { v })
+    }
+    out
+}
+
+/// The Levenshtein distance between `a` and `b`, case-insensitively.
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let xs = lower_scalars(a)
+    let ys = lower_scalars(b)
+    let row: Vec<u64> = [j for j in 0..ys.len() + 1]
+    for i in 0..xs.len() {
+        let previous = row[0]
+        row[0] = i + 1
+        for j in 0..ys.len() {
+            let substitution = previous + (if xs[i] != ys[j] { 1 } else { 0 })
+            previous = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(substitution, row[j] + 1), previous + 1)
+        }
+    }
+    row[ys.len()]
+}
