@@ -1,0 +1,527 @@
+/// Verifying bearer tokens: signature, registered claims, then one complete token rule.
+///
+/// Rejection order matters. Nothing is fetched for a token this authenticator could not accept
+/// anyway: size, header, algorithm and the unverified issuer are checked first, and those
+/// checks only ever refuse. Acceptance always rests on signed bytes.
+namespace crucible.auth
+
+/// The longest key ID looked up.
+priv const MAX_KID_BYTES: u64 = 256
+
+/// The most shared secrets one authenticator may hold, which bounds the HMACs one token costs.
+pub const MAX_SHARED_SECRETS: u64 = 16
+
+/// What an authenticator says about a presented credential. An outage fails closed as a server
+/// failure, never as an invalid credential.
+@derive(std.Eq)
+pub enum AuthenticateResult {
+    Refused,
+    Unavailable { cause: crucible.wire.Error },
+    Authenticated { principal: Principal },
+}
+
+/// An HMAC secret and the one algorithm it is for. It prints as `<REDACTED>`.
+pub struct SharedSecret {
+    /// When set, only a token naming this `kid` is checked against the secret.
+    pub kid: Option<str> = .None
+    pub algorithm: JwtAlgorithm
+    pub key: std.Redacted<Vec<u8>>
+}
+
+/// A secret for `algorithm`, taking ownership of the bytes.
+pub fn SharedSecret.new(algorithm: JwtAlgorithm, kid: Option<str>, move key: Vec<u8>) -> SharedSecret {
+    SharedSecret { kid: kid.clone(), algorithm, key: crucible.compat_pure.redact_bytes(move key) }
+}
+
+/// One issuer's isolated trust store. Neither `iss` nor `jku` from a token selects a URL.
+///
+/// It holds locks: close it with `close()`. Requests share it by borrowing.
+pub struct JwtAuthenticator {
+    priv config: IssuerConfig
+    priv headers: Vec<str>
+    priv secrets: Vec<SharedSecret>
+    priv timing: JwksTiming
+    priv seed: CacheSeed
+    /// Held by the one request that may fetch, so others wait and reuse its result.
+    priv refresh: std.sync.Semaphore
+    priv state: std.sync.Mutex<JwksState>
+}
+
+/// An authenticator that fetches its key set from `config.jwks_url` through `JwksSource`.
+pub fn JwtAuthenticator.new(config: IssuerConfig, seed: CacheSeed) -> JwtAuthenticator fails { AuthError } {
+    check_public_key_config(config)?
+    jwt_authenticator(config, seed, [], jwks_state()?)
+}
+
+/// Validates and pins a public key set for the authenticator's lifetime, without fetching.
+/// Cache and stale limits do not apply, and an unknown key is refused without network access;
+/// replace the authenticator to rotate keys. The set must come from trusted configuration. A
+/// key that does not parse is an error here, unlike in a fetched set, where it is skipped.
+pub fn JwtAuthenticator.with_jwks(config: IssuerConfig, jwks: std.json.Value, seed: CacheSeed)
+    -> JwtAuthenticator
+    fails { AuthError }
+{
+    check_public_key_config(config)?
+    let parsed = parse_keys(crucible.wire.json_text(jwks), config.algorithms)?
+    if parsed.skipped.get_view(0) is .Some(bad) {
+        fail AuthError.Configuration("JWKS key \"${bad.kid}\" does not parse: ${bad.reason}")
+    }
+    let state = jwks_state()?
+    install_keys(mut state, move parsed, 0)
+    state.pinned = true
+    jwt_authenticator(config, seed, [], move state)
+}
+
+/// An authenticator for tokens signed with shared secrets. It trusts no public key and
+/// `config.jwks_url` is not used, so an HMAC never meets a published key.
+pub fn JwtAuthenticator.with_shared_secrets(
+    config: IssuerConfig,
+    move secrets: Vec<SharedSecret>,
+    seed: CacheSeed,
+) -> JwtAuthenticator fails { AuthError } {
+    check_issuer_config(config)?
+    check_shared_secrets(config, secrets)?
+    let state = jwks_state()?
+    state.pinned = true
+    jwt_authenticator(config, seed, move secrets, move state)
+}
+
+priv fn jwt_authenticator(
+    config: IssuerConfig,
+    seed: CacheSeed,
+    move secrets: Vec<SharedSecret>,
+    move state: JwksState,
+) -> JwtAuthenticator {
+    JwtAuthenticator {
+        config: config.clone(),
+        headers: [AUTHORIZATION],
+        secrets,
+        timing: jwks_timing(config),
+        seed: seed_copy(seed),
+        refresh: std.sync.Semaphore.new(1),
+        state: std.sync.Mutex.new(move state),
+    }
+}
+
+priv fn check_public_key_config(c: IssuerConfig) fails { AuthError } {
+    check_issuer_config(c)?
+    check_trust_url(c.jwks_url, c.allow_insecure_loopback)?
+    if c.algorithms.is_empty() {
+        fail AuthError.Configuration("at least one algorithm must be allowed")
+    }
+    for a in c.algorithms {
+        if a.is_symmetric() {
+            fail AuthError.Configuration("a public key set cannot verify HMAC algorithms")
+        }
+    }
+}
+
+priv fn check_shared_secrets(c: IssuerConfig, secrets: Vec<SharedSecret>) fails { AuthError } {
+    if secrets.is_empty() || secrets.len() > MAX_SHARED_SECRETS {
+        fail AuthError.Configuration("shared secrets must number between 1 and $MAX_SHARED_SECRETS")
+    }
+    if c.algorithms.is_empty() {
+        fail AuthError.Configuration("at least one algorithm must be allowed")
+    }
+    for a in c.algorithms {
+        if !a.is_symmetric() {
+            fail AuthError.Configuration("shared secrets verify only HMAC algorithms")
+        }
+    }
+    let named: Vec<str> = []
+    for s in secrets {
+        if !c.algorithms.contains(s.algorithm) {
+            fail AuthError.Configuration("a shared secret's algorithm is not allowed")
+        }
+        if s.key.expose().len() < min_secret_bytes(s.algorithm) {
+            fail AuthError.Configuration("a shared secret is shorter than its hash")
+        }
+        if s.kid is .Some(kid) {
+            if kid.is_empty() || kid.len() > MAX_KID_BYTES || named.contains(kid) {
+                fail AuthError.Configuration("shared secrets need distinct, nonempty key IDs")
+            }
+            named.push(kid.clone())
+        }
+    }
+}
+
+/// RFC 7518 section 3.2: a key at least as long as the hash output.
+priv fn min_secret_bytes(a: JwtAlgorithm) -> u64 {
+    match a {
+        .HS384 => 48,
+        .HS512 => 64,
+        _ => 32,
+    }
+}
+
+/// Wipes the shared secrets and releases the locks.
+pub fn JwtAuthenticator.close(move a: JwtAuthenticator) {
+    let JwtAuthenticator { config: _, headers: _, secrets, timing: _, seed, refresh: _, state } = move a
+    seed_wipe(move seed)
+    Vec.drain_with<SharedSecret>(move secrets) { move s =>
+        let SharedSecret { kid: _, algorithm: _, key } = move s
+        wipe_redacted(move key)
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Headers to read the token from, in order: the first one present is the only one read, so a
+/// later header never rescues a refused token. Repeated values of it are refused.
+pub fn JwtAuthenticator.set_credential_headers(mut a: JwtAuthenticator, names: Vec<str>) fails { AuthError } {
+    check_credential_headers(names, "JWT")?
+    a.headers = names.clone()
+}
+
+pub fn JwtAuthenticator.issuer(a: JwtAuthenticator) -> str {
+    a.config.issuer.clone()
+}
+
+/// The keys the last fetched set named that did not parse, for the service log.
+pub fn JwtAuthenticator.skipped_keys(a: JwtAuthenticator) -> Vec<SkippedKey> {
+    a.state.with({ mut s => s.skipped.clone() })
+}
+
+/// Whether it accepts only access tokens from the `Authorization` header, as MCP requires.
+priv fn accepts_only_access_tokens(a: JwtAuthenticator) -> bool {
+    if a.headers.len() != 1 || !crucible.wire.ascii_eq_ignore_case(a.headers[0], AUTHORIZATION) {
+        return false
+    }
+    for rule in a.config.token_rules {
+        if rule.kind != TokenKind.Access {
+            return false
+        }
+    }
+    true
+}
+
+/// The token a request carries. A header that is present but unusable is `Ambiguous`, so it is
+/// refused rather than taken for an anonymous request.
+pub fn JwtAuthenticator.presented(a: JwtAuthenticator, h: crucible.wire.Headers) -> PresentedCredential {
+    let .Some(name) = credential_header(h, a.headers) else { return PresentedCredential.absent() }
+    let values: Vec<str> = h.get_all(name)
+    if values.len() != 1 {
+        return PresentedCredential.ambiguous()
+    }
+    let token = parse_bearer(values[0])
+    if token.presence == Presence.Present { token } else { PresentedCredential.ambiguous() }
+}
+
+/// Verifies the token a request carries.
+pub fn JwtAuthenticator.authenticate(a: JwtAuthenticator, h: crucible.wire.Headers)
+    -> AuthenticateResult
+    needs { JwksSource, std.sys.Clock }
+{
+    let shown = a.presented(h)
+    if shown.presence != Presence.Present {
+        return AuthenticateResult.Refused
+    }
+    try {
+        AuthenticateResult.Authenticated(a.verify(shown.credential.expose())?)
+    } catch {
+        AuthError.Refused => AuthenticateResult.Refused,
+        e => AuthenticateResult.Unavailable(e.to_wire()),
+    }
+}
+
+/// Verifies a compact JWT and returns who it names. `Refused` never says which check failed.
+pub fn JwtAuthenticator.verify(a: JwtAuthenticator, token: str)
+    -> Principal
+    needs { JwksSource, std.sys.Clock }
+    fails { AuthError }
+{
+    let .Some(parts) = read_unverified(token) else { fail AuthError.Refused }
+    if !a.config.algorithms.contains(parts.algorithm) || parts.issuer != a.config.issuer {
+        // A foreign token must not fetch this issuer's keys or use up its refresh cooldown.
+        fail AuthError.Refused
+    }
+    let payload: str = if a.secrets.is_empty() {
+        let kid: str = parts.kid ?? ""
+        if kid.is_empty() || kid.len() > MAX_KID_BYTES {
+            fail AuthError.Refused
+        }
+        let key = a.signing_key(kid, parts.algorithm)?
+        verify_with_public_key(token, key, parts.algorithm)?
+    } else {
+        verify_with_secrets(token, a.secrets, parts)?
+    }
+    let claims = crucible.wire.parse_json_opt(payload) ?? fail AuthError.Refused
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    if now.ns < 0 {
+        fail AuthError.Unavailable("system clock before epoch")
+    }
+    let method = if a.secrets.is_empty() { AuthMethod.JwtPublicKey } else { AuthMethod.JwtSharedSecret }
+    accept_claims(a.config, claims, parts.typ, now.ns.to_u64() / 1_000_000_000)?.with_method(method)
+}
+
+/// What a token says about itself before its signature is checked. Used only to refuse, and to
+/// name a key among trusted ones.
+priv struct UnverifiedToken {
+    priv algorithm: JwtAlgorithm
+    priv kid: Option<str>
+    priv typ: Option<str>
+    priv issuer: str
+}
+
+priv fn read_unverified(token: str) -> Option<UnverifiedToken> {
+    let bytes: [u8] = token
+    if bytes.len > crucible.compat.MAX_JWS_BYTES {
+        return .None
+    }
+    let .Some(first) = next_dot(bytes, 0) else { return .None }
+    let .Some(second) = next_dot(bytes, first + 1) else { return .None }
+    if next_dot(bytes, second + 1).is_some() {
+        return .None
+    }
+    let .Some(header) = decode_object(bytes[..first]) else { return .None }
+    let .Some(claims) = decode_object(bytes[first + 1..second]) else { return .None }
+    // An extension the issuer marked critical is one this verifier does not implement.
+    if crucible.wire.json_get(header, "crit").is_some() {
+        return .None
+    }
+    let .Some(algorithm) = JwtAlgorithm.parse(claim_text(header, "alg") ?? "") else { return .None }
+    let .Some(kid) = optional_text(header, "kid") else { return .None }
+    let .Some(typ) = optional_text(header, "typ") else { return .None }
+    let .Some(issuer) = claim_text(claims, "iss") else { return .None }
+    .Some(UnverifiedToken { algorithm, kid, typ, issuer })
+}
+
+/// The offset of the first `.` at or after `from`.
+priv fn next_dot(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len {
+        if bytes[i] == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A base64url segment holding one JSON object that repeats no member: which of two values
+/// counts must not depend on the parser.
+priv fn decode_object(segment: [u8]) -> Option<std.json.Value> {
+    let .Some(raw) = crucible.wire.decode_base64_url_nopad(segment) else { return .None }
+    let .Some(v) = crucible.wire.parse_json_opt(raw) else { return .None }
+    if crucible.wire.json_object_len(v).is_none() || crucible.wire.json_duplicate_key(v).is_some() {
+        return .None
+    }
+    .Some(v)
+}
+
+/// The string member `name` when there is one, or `.None` when it is not a string.
+priv fn optional_text(v: std.json.Value, name: str) -> Option<Option<str>> {
+    match crucible.wire.json_get(v, name) {
+        .None => .Some(.None),
+        .Some(std.json.Value.Str { value }) => .Some(.Some(value.clone())),
+        .Some(_) => .None,
+    }
+}
+
+/// The key `kid` for `algorithm`, fetching the set when the cache cannot answer and the refresh
+/// policy allows it. An outage serves a stale key for as long as configured.
+priv fn JwtAuthenticator.signing_key(a: JwtAuthenticator, kid: str, algorithm: JwtAlgorithm)
+    -> SigningKey
+    needs { JwksSource, std.sys.Clock }
+    fails { AuthError }
+{
+    let t: JwksTiming = a.timing
+    let now: u64 = std.sys.Clock.now()
+    let cached = a.state.with({ mut s => lookup_key(s, kid, algorithm, t, now) })
+    if !(cached is .Fetch) {
+        return settled_key(cached)?
+    }
+    let absent_key: str = cache_key(a.seed, kid)
+    a.refresh.acquire(1)
+    defer a.refresh.release(1)
+    let claimed_at: u64 = std.sys.Clock.now()
+    let claimed = a.state.with({ mut s => claim_refresh(mut s, kid, absent_key, algorithm, t, claimed_at) })
+    if !(claimed is .Fetch) {
+        return settled_key(claimed)?
+    }
+    try {
+        let document = JwksSource.fetch(a.config.jwks_url)?
+        let parsed = parse_keys(document, a.config.algorithms)?
+        let fetched_at: u64 = std.sys.Clock.now()
+        a.state.with({ mut s => install_keys(mut s, move parsed, fetched_at) })
+    } catch {
+        JwksSourceError { message } => return a.stale_key(kid, algorithm, message)?
+        AuthError.Unavailable { message } => return a.stale_key(kid, algorithm, message)?
+        e => fail e
+    }
+    let checked_at: u64 = std.sys.Clock.now()
+    settled_key(a.state.with({ mut s => key_after_fetch(mut s, kid, absent_key, algorithm, t, checked_at) }))?
+}
+
+/// The answer after a failed fetch: a key still inside the stale limit, or the outage. A fetch
+/// cut short with its own request says nothing about the provider, so it holds no one else off
+/// for longer than the floor.
+priv fn JwtAuthenticator.stale_key(a: JwtAuthenticator, kid: str, algorithm: JwtAlgorithm, cause: str)
+    -> SigningKey
+    needs { std.sys.Clock }
+    fails { AuthError }
+{
+    let max_age: u64 = a.timing.max_age
+    let now: u64 = std.sys.Clock.now()
+    let provider_failed: bool = !std.tasks.scope_cancelled()
+    let stale = a.state.with({ mut s =>
+        s.failed = provider_failed
+        cached_key(s, kid, algorithm, max_age, now)
+    })
+    stale ?? fail AuthError.Unavailable(cause.clone())
+}
+
+priv fn settled_key(answer: KeyAnswer) -> SigningKey fails { AuthError } {
+    match answer {
+        .Found { key } => key.clone(),
+        .Refused => fail AuthError.Refused,
+        .CoolingDown | .Fetch => fail AuthError.Unavailable("JWKS refresh is cooling down"),
+    }
+}
+
+/// The signed payload, when `key` made the signature with exactly `algorithm`.
+priv fn verify_with_public_key(token: str, k: SigningKey, algorithm: JwtAlgorithm) -> str fails { AuthError } {
+    let asymmetric: crucible.compat.AsymJwsAlg = match algorithm {
+        .RS256 => crucible.compat.AsymJwsAlg.RS256,
+        .RS384 => crucible.compat.AsymJwsAlg.RS384,
+        .RS512 => crucible.compat.AsymJwsAlg.RS512,
+        .ES256 => crucible.compat.AsymJwsAlg.ES256,
+        .EdDSA => return verify_with_ed25519(token, k.key)?,
+        .HS256 | .HS384 | .HS512 => fail AuthError.Refused,
+    }
+    try { crucible.compat.verify_jws_asym(token, k.key, [asymmetric])?.payload_json } catch {
+        _ => fail AuthError.Refused
+    }
+}
+
+priv fn verify_with_ed25519(token: str, key: crucible.compat.JwkKey) -> str fails { AuthError } {
+    let crucible.compat.JwkKey.Ed25519 { key: public } = key else { fail AuthError.Refused }
+    try {
+        let vk = crucible.compat_pure.jwt_verifying_key_ed25519(public.public_key)?
+        // Only the signature is judged here; `accept_claims` checks the dates.
+        crucible.compat_pure.jwt_verify(token, vk, .{
+            allowed_algorithms: .only(.EdDSA),
+            now: 0i64,
+            leeway: std.u64.MAX,
+            require_exp: false,
+        })?.payload_json
+    } catch { _ => fail AuthError.Refused }
+}
+
+/// The signed payload, when a secret for the token's algorithm and `kid` made its HMAC.
+priv fn verify_with_secrets(token: str, secrets: Vec<SharedSecret>, parts: UnverifiedToken) -> str fails { AuthError } {
+    for s in secrets {
+        let named: bool = s.kid.is_none() || s.kid == parts.kid
+        if s.algorithm == parts.algorithm && named {
+            let payload: Option<str> = try { .Some(verify_with_secret(token, s)?) } catch { AuthError.Refused => .None, e => fail e }
+            if payload is .Some(text) {
+                return text.clone()
+            }
+        }
+    }
+    fail AuthError.Refused
+}
+
+priv fn verify_with_secret(token: str, s: SharedSecret) -> str fails { AuthError } {
+    let secret: [u8] = s.key.expose().view_of()
+    try {
+        let vk = match s.algorithm {
+            .HS256 => crucible.compat_pure.jwt_verifying_key_hs256(secret)?,
+            .HS384 => crucible.compat_pure.jwt_verifying_key_hs384(secret)?,
+            .HS512 => crucible.compat_pure.jwt_verifying_key_hs512(secret)?,
+            _ => fail AuthError.Refused,
+        }
+        defer vk.wipe()
+        crucible.compat_pure.jwt_verify(token, vk, .{
+            allowed_algorithms: .only(vk.algorithm()),
+            now: 0i64,
+            leeway: std.u64.MAX,
+            require_exp: false,
+        })?.payload_json
+    } catch { _ => fail AuthError.Refused }
+}
+
+/// Checks signed claims at `now` (Unix seconds) and builds the principal they name.
+priv fn accept_claims(c: IssuerConfig, claims: std.json.Value, typ: Option<str>, now: u64) -> Principal fails { AuthError } {
+    let registered = TokenClaims.read(claims) ?? fail AuthError.Refused
+    if registered.issuer != c.issuer || !registered.valid_at(now, c.leeway) {
+        fail AuthError.Refused
+    }
+    let scopes = scope_claim(claims) ?? fail AuthError.Refused
+    let groups = groups_claim(claims) ?? fail AuthError.Refused
+    for rule in c.token_rules {
+        if rule_client(rule, claims, typ, scopes) is .Some(client) {
+            return Principal.new(registered.subject, c.issuer, rule.kind)
+                .with_client_id(client)
+                .with_scopes(scopes)
+                .with_groups(groups)
+                .with_claims(claims)
+        }
+    }
+    fail AuthError.Refused
+}
+
+/// The client a token names under `rule`, when the token satisfies all of it.
+priv fn rule_client(rule: TokenRule, claims: std.json.Value, typ: Option<str>, scopes: Vec<str>) -> Option<str> {
+    if rule.header_type.is_some() && rule.header_type != typ {
+        return .None
+    }
+    for required in rule.required_claims {
+        if claim_text(claims, required.name) != .Some(required.value.clone()) {
+            return .None
+        }
+    }
+    for scope in rule.required_scopes {
+        if !scopes.contains(scope) {
+            return .None
+        }
+    }
+    let named: Vec<str> = match rule.client_claim {
+        // One malformed member refuses the whole list, even when another member matches.
+        .Audience => match crucible.wire.json_get(claims, "aud") {
+            .Some(v) => string_or_list(v) ?? [],
+            .None => [],
+        },
+        .ClientId => match claim_text(claims, "client_id") {
+            .Some(text) => [text],
+            .None => [],
+        },
+    }
+    for client in named {
+        if rule.allowed_clients.contains(client) {
+            return .Some(client.clone())
+        }
+    }
+    .None
+}
+
+/// The space-separated `scope` claim, or `.None` when it is not a string.
+priv fn scope_claim(claims: std.json.Value) -> Option<Vec<str>> {
+    let .Some(member) = optional_text(claims, "scope") else { return .None }
+    .Some(split_words(member ?? ""))
+}
+
+/// The Cognito groups claim, or `.None` when it is not a list of strings.
+priv fn groups_claim(claims: std.json.Value) -> Option<Vec<str>> {
+    match crucible.wire.json_get(claims, "cognito:groups") {
+        .Some(v) => string_list(v),
+        .None => .Some([]),
+    }
+}
+
+/// The words of `text` between runs of whitespace.
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !word.is_empty() {
+                out.push(word)
+            }
+            word = ""
+        } else {
+            word.push_char(c)
+        }
+    }
+    if !word.is_empty() {
+        out.push(word)
+    }
+    out
+}

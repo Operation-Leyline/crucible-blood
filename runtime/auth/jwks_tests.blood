@@ -1,0 +1,225 @@
+namespace crucible.auth
+
+/// The key IDs `text` yields, or why it is unusable.
+priv fn parsed_kids(text: str) -> str {
+    try {
+        let parsed = parse_keys(text, [JwtAlgorithm.RS256, JwtAlgorithm.ES256])?
+        std.text.join(parsed.keys.map(|k: SigningKey| -> str { k.kid.clone() }), " ")
+    } catch { e => e.message() }
+}
+
+test "a fetched set keeps the signing keys and skips what it cannot use" {
+    let encryption: str = r#"{"kty":"RSA","kid":"enc","use":"enc","n":"AQAB","e":"AQAB"}"#
+    let no_modulus: str = r#"{"kty":"RSA","kid":"no-n","e":"AQAB"}"#
+    let bad_modulus: str = r#"{"kty":"RSA","kid":"bad-n","n":"***","e":"AQAB"}"#
+    let symmetric: str = r#"{"kty":"oct","kid":"hmac","k":"AAAA"}"#
+    let ed25519: str = r#"{"kty":"OKP","crv":"Ed25519","kid":"ed","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#
+    let unnamed: str = r#"{"kty":"RSA","n":"AQAB","e":"AQAB"}"#
+    let document: str = "{\"keys\":[$encryption,$no_modulus,$RSA_1_JWK,$symmetric,$ed25519,$unnamed,7,$EC_1_JWK,$bad_modulus]}"
+    assert parsed_kids(document) == "rsa-1 ec-1"
+    let parsed = parse_keys(document, [JwtAlgorithm.RS256])?
+    assert parsed.skipped.map(|k: SkippedKey| -> str { k.kid.clone() }) == ["no-n", "bad-n"]
+    // Ed25519 keys count only when EdDSA is allowed.
+    assert parse_keys(document, [JwtAlgorithm.EdDSA])?.keys.len() == 3
+}
+
+test "an unusable document is an outage, never an empty trust store" {
+    for text in ["", "nope", "[]", "{}", r#"{"keys":{}}"#, r#"{"keys":[]}"#, r#"{"keys":[{"kty":"RSA"}]}"#] {
+        assert parsed_kids(text).contains("identity provider unavailable")
+    }
+    let many: Vec<str> = Vec.filled<str>(257, "{}")
+    assert parsed_kids("{\"keys\":[${std.text.join(many, ",")}]}").contains("too many keys")
+}
+
+test "a malformed entry sharing a good key's kid makes the set ambiguous, whichever comes first" {
+    let twin: str = r#"{"kty":"EC","crv":"P-256","kid":"ec-1","x":"***","y":"***"}"#
+    assert parsed_kids("{\"keys\":[$EC_1_JWK,$twin]}").contains("duplicate kid")
+    assert parsed_kids("{\"keys\":[$twin,$EC_1_JWK]}").contains("duplicate kid")
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const TIMING: JwksTiming = JwksTiming { ttl: 3600 * SECOND, max_age: 90_000 * SECOND, interval: 30 * SECOND }
+
+test "an unseen kid waits only for the floor; a missing one or an outage waits the interval" {
+    let s = jwks_state()?
+    let t: u64 = 1000 * SECOND
+    assert !cooling_down(s, "new", TIMING, t)
+    // A successful fetch just now, which a forged `kid` caused.
+    s.last_attempt = .Some(t)
+    lru_put(mut s.absent, "forged", t)
+    assert cooling_down(s, "new", TIMING, t)
+    assert cooling_down(s, "new", TIMING, t + SECOND - 1)
+    assert !cooling_down(s, "new", TIMING, t + SECOND)
+    assert cooling_down(s, "forged", TIMING, t + SECOND)
+    assert cooling_down(s, "forged", TIMING, t + 30 * SECOND - 1)
+    assert !cooling_down(s, "forged", TIMING, t + 30 * SECOND)
+    s.failed = true
+    assert cooling_down(s, "new", TIMING, t + 30 * SECOND - 1)
+    assert !cooling_down(s, "new", TIMING, t + 30 * SECOND)
+}
+
+test "fetched keys expire, stay usable while stale, then go; pinned keys never do" {
+    let s = jwks_state()?
+    install_keys(mut s, parse_keys("{\"keys\":[$EC_1_JWK]}", [JwtAlgorithm.ES256])?, 0)
+    let es256: JwtAlgorithm = JwtAlgorithm.ES256
+    assert cached_key(s, "ec-1", es256, TIMING.ttl, TIMING.ttl - 1).is_some()
+    assert cached_key(s, "ec-1", es256, TIMING.ttl, TIMING.ttl).is_none()
+    assert cached_key(s, "ec-1", es256, TIMING.max_age, TIMING.ttl).is_some()
+    assert cached_key(s, "ec-1", es256, TIMING.max_age, TIMING.max_age).is_none()
+    assert cached_key(s, "ec-1", JwtAlgorithm.RS256, TIMING.ttl, 0).is_none()
+    s.pinned = true
+    assert cached_key(s, "ec-1", es256, TIMING.ttl, std.u64.MAX).is_some()
+    assert lookup_key(s, "other", es256, TIMING, std.u64.MAX) is .Refused
+}
+
+/// A fetching authenticator for the fixture issuer.
+priv fn remote() -> JwtAuthenticator fails { AuthError } {
+    JwtAuthenticator.new(fixture_config([JwtAlgorithm.RS256, JwtAlgorithm.ES256]), CacheSeed.fixed())?
+}
+
+/// Serves exactly `keys` from the fixture issuer's key-set URL.
+priv fn serve(keys: Vec<str>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/jwks", 200u16, "{\"keys\":[${std.text.join(keys, ",")}]}")
+}
+
+test "a key set is fetched once and then served from cache" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([RSA_1_JWK, EC_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        for token in [RS256_VALID, ES256_VALID, RS256_VALID] {
+            assert verdict(auth, token) == "person"
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a rotated key is fetched once the floor has passed, and the retired one is refused" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([RSA_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        assert verdict(auth, RS256_VALID) == "person"
+        serve([RSA_2_JWK])
+        assert verdict(auth, RS256_ROTATED) == "refused"
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert verdict(auth, RS256_ROTATED) == "person"
+        assert verdict(auth, RS256_VALID) == "refused"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+/// An ID token by an unknown key, naming `kid`. Its claims pass every check made before the key
+/// is looked up.
+priv fn forged(kid: str) -> str {
+    let header: str = "{\"alg\":\"RS256\",\"kid\":\"$kid\"}"
+    let claims: view str = RS256_VALID[(next_dot(RS256_VALID, 0) ?? 0)..]
+    let standard: str = crucible.wire.base64_standard(header)
+    let unpadded: str = std.text.replace(std.text.replace(standard, "=", ""), "+", "-")
+    "${std.text.replace(unpadded, "/", "_")}$claims"
+}
+
+test "forged key IDs cause at most one fetch a second, and one that is missing waits the interval" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        serve([RSA_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        for i in 0..20 {
+            assert verdict(auth, forged("f$i")) == "refused"
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert verdict(auth, forged("f0")) == "refused"
+        assert http.ClientStubCtrl.request_count() == 1
+        assert verdict(auth, forged("fresh")) == "refused"
+        assert http.ClientStubCtrl.request_count() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(29))
+        assert verdict(auth, forged("f0")) == "refused"
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "an outage serves stale keys, throttles fetches and is never a refusal" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1200))
+        serve([RSA_1_JWK])
+        let config = fixture_config([JwtAlgorithm.RS256])
+        config.cache_ttl = std.time.seconds(100)
+        config.max_stale = std.time.seconds(200)
+        let auth = JwtAuthenticator.new(config, CacheSeed.fixed())?
+        defer JwtAuthenticator.close(move auth)
+        assert verdict(auth, RS256_VALID) == "person"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/jwks", 500u16, "down")
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        assert verdict(auth, RS256_VALID) == "person"
+        assert verdict(auth, RS256_VALID) == "person"
+        assert http.ClientStubCtrl.request_count() == 2
+        assert verdict(auth, forged("new")).contains("cooling down")
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+        assert verdict(auth, RS256_VALID).contains("answered 500")
+        assert verdict(auth, RS256_VALID).contains("cooling down")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "tokens that could not be accepted anyway never cause a fetch" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([RSA_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        for token in [RS256_WRONG_ISSUER, RS384_VALID, RS256_NO_KID, RS256_CRITICAL, RS256_REPEATED_CLAIM, "junk", forged(std.text.repeat("k", 257))] {
+            assert verdict(auth, token) == "refused"
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "redirects, junk and oversized documents are outages" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        for (status, body) in [(302u16, ""), (404u16, ""), (200u16, "<html>"), (200u16, "{\"keys\":[]}"), (200u16, std.text.repeat(" ", MAX_JWKS_DOCUMENT_BYTES + 1))] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/jwks", status, body)
+            let auth = remote()?
+            defer JwtAuthenticator.close(move auth)
+            assert verdict(auth, RS256_VALID).contains("unavailable")
+        }
+    }
+}
+
+test "a malformed key is reported, not trusted, and costs no other key" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([r#"{"kty":"RSA","kid":"bad","n":"***","e":"AQAB"}"#, RSA_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        assert verdict(auth, RS256_VALID) == "person"
+        assert auth.skipped_keys().map(|k: SkippedKey| -> str { k.kid.clone() }) == ["bad"]
+    }
+}
+
+test "requests waiting for one refresh reuse its result" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([RSA_1_JWK, EC_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        scope {
+            let a = fork { verdict(auth, RS256_VALID) }
+            let b = fork { verdict(auth, ES256_VALID) }
+            let c = fork { verdict(auth, RS256_VALID) }
+            let a_said: str = std.tasks.Task.join_ok(move a)
+            let b_said: str = std.tasks.Task.join_ok(move b)
+            let c_said: str = std.tasks.Task.join_ok(move c)
+            assert a_said == "person" && b_said == "person" && c_said == "person"
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

@@ -1,0 +1,225 @@
+namespace crucible.auth
+
+/// A source no test here may reach.
+priv layer NoFetch: JwksSource {
+    fn fetch(_url: str) -> Vec<u8> fails { JwksSourceError } {
+        fail JwksSourceError { message: "a test fetched unexpectedly" }
+    }
+}
+
+priv fn operation(id: str, schemes: Option<Vec<crucible.wire.AuthScheme>>) -> crucible.wire.OperationDescriptor {
+    crucible.wire.OperationDescriptor {
+        info: crucible.wire.OperationInfo { id: id.clone(), name: id.clone(), method: "GET" },
+        auth_schemes: schemes.clone(),
+    }
+}
+
+priv fn bearer_operation(id: str) -> crucible.wire.OperationDescriptor {
+    operation(id, .Some([crucible.wire.AuthScheme.Bearer]))
+}
+
+/// Adds an API-key authenticator, then a JWT one that pins `issuer`'s key.
+priv fn fill_chain(mut c: AuthenticatorChain, issuer: TestTokenIssuer) fails { AuthError } {
+    let keys = keys_with(ApiKeyPolicy.new("pgn_"))?
+    c.add_api_keys(move keys)
+    let jwt = JwtAuthenticator.with_jwks(issuer.config(["client"]), issuer.jwks(), CacheSeed.fixed())?
+    c.add_jwt(move jwt)
+}
+
+/// The outcome in brief: "anonymous", the subject, or the status and challenge.
+priv fn outcome_text(o: AuthOutcome) -> str {
+    match o {
+        .Anonymous => "anonymous",
+        .Authenticated { principal } => principal.subject.clone(),
+        .Rejected { rejection } => "${rejection.status} ${rejection.challenge ?? "-"}",
+    }
+}
+
+priv const INVALID: str = "401 Bearer error=\"invalid_token\""
+
+test "a chain sends each credential to the authenticator that recognizes it" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let issuer = TestTokenIssuer.new(ISSUER, "known")
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, issuer)?
+        let op = bearer_operation("svc#Get")
+        chain.prepare([op.clone()])?
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        let token: str = issuer.mint(issuer.id_claims("person", "client", 0))?
+        assert outcome_text(chain.authenticate(op, bearer_headers(KEY))) == "key-1"
+        assert outcome_text(chain.authenticate(op, bearer_headers(token))) == "person"
+        // The token never cost a store read.
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+        assert outcome_text(chain.authenticate(op, crucible.wire.Headers.new())) == "401 Bearer"
+        assert outcome_text(chain.authenticate(op, bearer_headers("junk"))) == INVALID
+        assert outcome_text(chain.authenticate(op, bearer_headers("pgn_unknown"))) == INVALID
+        assert outcome_text(chain.authenticate(op, headers_of([("authorization", "Basic dXNlcg==")]))) == INVALID
+    }
+}
+
+test "an outage ends the request as a sanitized 500 with its cause for the log" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, TestTokenIssuer.new(ISSUER, "known"))?
+        let op = bearer_operation("svc#Get")
+        chain.prepare([op.clone()])?
+        ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        let AuthOutcome.Rejected { rejection } = chain.authenticate(op, bearer_headers(KEY)) else {
+            assert false
+            return
+        }
+        assert rejection.status == 500u16 && rejection.challenge.is_none()
+        assert !rejection.service_error().message.contains("store")
+        let cause = rejection.cause ?? crucible.wire.Error.new("")
+        assert cause.chain().starts_with("authentication provider unavailable: API key store unavailable")
+    }
+}
+
+test "operations without a scheme are anonymous, and optional ones admit callers without a credential" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, TestTokenIssuer.new(ISSUER, "known"))?
+        let open = operation("svc#Ping", .Some([]))
+        let optional = bearer_operation("svc#List")
+        chain.set_optional(["svc#List"])
+        chain.prepare([open.clone(), optional.clone()])?
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        let nothing = crucible.wire.Headers.new()
+        assert chain.authenticate(open, nothing) == AuthOutcome.Anonymous
+        assert chain.authenticate(open, bearer_headers("junk")) == AuthOutcome.Anonymous
+        assert chain.authenticate(optional, nothing) == AuthOutcome.Anonymous
+        assert outcome_text(chain.authenticate(optional, bearer_headers(KEY))) == "key-1"
+        // A credential that is presented must be valid, and an ambiguous one is not absent.
+        assert outcome_text(chain.authenticate(optional, bearer_headers("junk"))) == INVALID
+        let twice = headers_of([("authorization", "Bearer $KEY"), ("authorization", "Bearer $KEY")])
+        assert outcome_text(chain.authenticate(optional, twice)) == INVALID
+    }
+}
+
+/// Why `prepare` refuses `operations`, or "prepared".
+priv fn prepare_problem(mut c: AuthenticatorChain, operations: Vec<crucible.wire.OperationDescriptor>) -> str {
+    try {
+        c.prepare(operations)?
+        "prepared"
+    } catch { AuthError.Configuration { message } => message, e => e.message() }
+}
+
+test "prepare reports every mistake at once, and an unprepared operation is refused" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        let versioned = bearer_operation("svc#Old")
+        versioned.api_version = .Some("2024-01-01")
+        let contradictory = bearer_operation("svc#Both")
+        contradictory.anonymous = true
+        chain.set_optional(["svc#Gone"])
+        let problem: str = prepare_problem(mut chain, [operation("svc#New", .None), versioned.clone(), contradictory])
+        for expected in [
+            "svc#New: authentication metadata missing; regenerate bindings",
+            "svc#Old (API version 2024-01-01): no authenticator for ",
+            "svc#Both: declared anonymous but names authentication schemes",
+            "svc#Gone: optional authentication names an operation that is not served",
+        ] {
+            assert problem.contains(expected)
+        }
+        assert outcome_text(chain.authenticate(versioned, crucible.wire.Headers.new())) == "500 -"
+    }
+}
+
+test "each API version of an operation keeps its own schemes" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, TestTokenIssuer.new(ISSUER, "known"))?
+        let old = operation("svc#Get", .Some([]))
+        old.api_version = .Some("1")
+        let new = bearer_operation("svc#Get")
+        new.api_version = .Some("2")
+        chain.prepare([old.clone(), new.clone()])?
+        assert chain.authenticate(old, crucible.wire.Headers.new()) == AuthOutcome.Anonymous
+        assert outcome_text(chain.authenticate(new, crucible.wire.Headers.new())) == "401 Bearer"
+    }
+}
+
+test "a service's modelled refusal keeps the challenge" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, TestTokenIssuer.new(ISSUER, "known"))?
+        chain.set_refusal(crucible.wire.ModelledErrorValue {
+            info: crucible.wire.error_info("NotSignedIn", 401u16, crucible.wire.Fault.Client, false, false, []),
+            members: std.json.Value.Null,
+        })
+        let op = bearer_operation("svc#Get")
+        chain.prepare([op.clone()])?
+        let AuthOutcome.Rejected { rejection } = chain.authenticate(op, crucible.wire.Headers.new()) else {
+            assert false
+            return
+        }
+        assert rejection.service_error().code == "NotSignedIn"
+        assert rejection.headers().get(WWW_AUTHENTICATE) == .Some("Bearer")
+    }
+}
+
+/// Reads `x-session`: "good" is a session, anything else is refused.
+priv layer SessionAuth: ExternalAuthenticator {
+    fn has_credentials(id: str, h: crucible.wire.Headers) -> bool {
+        id == "session" && h.contains("x-session")
+    }
+    fn authenticate(id: str, h: crucible.wire.Headers, _scheme: crucible.wire.AuthScheme) -> AuthenticateResult {
+        if h.get("x-session") == .Some("good") {
+            AuthenticateResult.Authenticated(Principal.new("session-user", id, TokenKind.Other("session")))
+        } else {
+            AuthenticateResult.Refused
+        }
+    }
+}
+
+test "authenticators are tried in the order they were added, and a refusal lets the next one try" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, SessionAuth, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move first)
+        first.add_external("session", [crucible.wire.AuthScheme.Bearer])
+        let first_keys = keys_with(ApiKeyPolicy.new("pgn_"))?
+        first.add_api_keys(move first_keys)
+        let last = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move last)
+        let last_keys = keys_with(ApiKeyPolicy.new("pgn_"))?
+        last.add_api_keys(move last_keys)
+        last.add_external("session", [crucible.wire.AuthScheme.Bearer])
+        let op = bearer_operation("svc#Get")
+        first.prepare([op.clone()])?
+        last.prepare([op.clone()])?
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        let both = headers_of([("authorization", "Bearer $KEY"), ("x-session", "good")])
+        assert outcome_text(first.authenticate(op, both)) == "session-user"
+        assert outcome_text(last.authenticate(op, both)) == "key-1"
+        let stale = headers_of([("authorization", "Bearer $KEY"), ("x-session", "stale")])
+        assert outcome_text(first.authenticate(op, stale)) == "key-1"
+        assert outcome_text(first.authenticate(op, headers_of([("x-session", "stale")]))) == INVALID
+    }
+}
+
+test "a chain forgets revoked keys and runs refreshes for its authenticators" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chain = AuthenticatorChain.new()
+        defer AuthenticatorChain.close(move chain)
+        fill_chain(mut chain, TestTokenIssuer.new(ISSUER, "known"))?
+        let op = bearer_operation("svc#Get")
+        chain.prepare([op.clone()])?
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert outcome_text(chain.authenticate(op, bearer_headers(KEY))) == "key-1"
+        advance(250)
+        assert outcome_text(chain.authenticate(op, bearer_headers(KEY))) == "key-1"
+        assert chain.run_refreshes() == 1
+        assert ApiKeyStoreMemoryCtrl.revoke(api_key_digest(KEY))
+        chain.forget_digest(api_key_digest(KEY))
+        assert outcome_text(chain.authenticate(op, bearer_headers(KEY))) == INVALID
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        chain.forget_credential(KEY)
+        assert outcome_text(chain.authenticate(op, bearer_headers(KEY))) == "key-1"
+    }
+}

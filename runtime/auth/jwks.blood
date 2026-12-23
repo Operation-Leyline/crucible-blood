@@ -1,0 +1,329 @@
+/// A public key set: where it comes from, how it is parsed, and when it may be fetched again.
+///
+/// The refresh rules are pure functions of `JwksState` and an explicit monotonic time, so tests
+/// drive them without waiting.
+namespace crucible.auth
+
+/// The largest key-set document read (1 MiB).
+pub const MAX_JWKS_DOCUMENT_BYTES: u64 = 1_048_576
+
+/// How long one key-set request may take.
+pub const JWKS_TIMEOUT_MS: u64 = 10_000
+
+/// The shortest gap between fetches that a key ID no fetch has yet been found to lack may cause
+/// (capped by `min_refresh_interval`). Such a `kid` is unverified, so this is what an attacker
+/// minting random key IDs can make the authenticator fetch: about one document a second.
+priv const UNKNOWN_KID_FLOOR_NS: u64 = 1_000_000_000
+
+/// Key IDs remembered as missing from a fetched key set. Forgetting one only lets it cause one
+/// more fetch, still under the floor.
+priv const ABSENT_CAPACITY: u64 = 1024
+
+/// Why a key-set document could not be read. The message is for the service log.
+pub struct JwksSourceError {
+    pub message: str
+}
+
+/// Where key-set documents come from. Tests provide a layer of their own, or put
+/// `http.Client.Stub` under `JwksSource.Https`.
+pub shareable service JwksSource {
+    /// The document at `url`, which always comes from configuration and never from a token.
+    fn fetch(url: str) -> Vec<u8> fails { JwksSourceError };
+}
+
+/// Fetches over HTTPS through `crucible.compat`. Do not stack `http.Client.Redirects` under it:
+/// a redirect could move the trust store to another origin.
+pub layer JwksSource.Https: JwksSource needs { http.Client } {
+    fn fetch(url: str) -> Vec<u8> fails { JwksSourceError } {
+        let options = crucible.compat.HttpRequestOptions {
+            timeout_ms: JWKS_TIMEOUT_MS,
+            max_response_bytes: MAX_JWKS_DOCUMENT_BYTES,
+        }
+        let response = try { crucible.compat.http_get(url, options)? } catch {
+            e => fail JwksSourceError { message: http.ClientError.describe(e) }
+        }
+        if response.status < 200u16 || response.status > 299u16 {
+            fail JwksSourceError { message: "the key-set endpoint answered ${response.status}" }
+        }
+        response.body.clone()
+    }
+}
+
+/// The key families a verification key belongs to. A key's family is provider configuration,
+/// never a choice made by a token.
+@derive(std.Eq, std.Show, Copy)
+priv enum KeyFamily {
+    Rsa,
+    EcP256,
+    Ed25519,
+}
+
+priv fn key_family(a: JwtAlgorithm) -> Option<KeyFamily> {
+    match a {
+        .RS256 | .RS384 | .RS512 => .Some(KeyFamily.Rsa),
+        .ES256 => .Some(KeyFamily.EcP256),
+        .EdDSA => .Some(KeyFamily.Ed25519),
+        .HS256 | .HS384 | .HS512 => .None,
+    }
+}
+
+/// One usable public key.
+priv struct SigningKey {
+    priv kid: str
+    priv family: KeyFamily
+    /// The key's own `alg`, which then is the only algorithm it verifies.
+    priv algorithm: Option<JwtAlgorithm>
+    priv key: crucible.compat.JwkKey
+}
+
+priv fn key_accepts(k: SigningKey, a: JwtAlgorithm) -> bool {
+    match k.algorithm {
+        .Some(own) => own == a,
+        .None => key_family(a) == .Some(k.family),
+    }
+}
+
+/// A signing entry that did not parse.
+@derive(std.Eq, std.Show)
+pub struct SkippedKey {
+    pub kid: str
+    pub reason: str
+}
+
+priv struct ParsedKeys {
+    priv keys: Vec<SigningKey>
+    priv skipped: Vec<SkippedKey>
+}
+
+/// The signing keys of a key-set document.
+priv fn parse_keys(document: [u8], allowed: Vec<JwtAlgorithm>) -> ParsedKeys fails { AuthError } {
+    let .Some(root) = crucible.wire.parse_json_opt(document) else {
+        fail AuthError.Unavailable("the key set is not JSON")
+    }
+    let .Some(std.json.Value.List { items }) = crucible.wire.json_get(root, "keys") else {
+        fail AuthError.Unavailable("JWKS keys must be an array")
+    }
+    if items.len() > crucible.compat.MAX_JWKS_KEYS {
+        fail AuthError.Unavailable("JWKS contains too many keys")
+    }
+    let out = ParsedKeys { keys: [], skipped: [] }
+    // Every kid a signing entry names, parsed or not: a duplicate is refused even when one of
+    // the two would be skipped, so which entry the set means never depends on which one parses.
+    let named: Vec<str> = []
+    for i in 0..items.len() {
+        let entry: std.json.Value = items.get(i).clone()
+        let .Some(family) = signing_entry_family(entry, allowed) else { continue }
+        let .Some(kid) = text_member(entry, "kid") else { continue }
+        if kid.is_empty() {
+            continue
+        }
+        if named.contains(kid) {
+            fail AuthError.Unavailable("JWKS contains duplicate kid")
+        }
+        named.push(kid.clone())
+        let algorithm: Option<JwtAlgorithm> = match text_member(entry, "alg") {
+            .Some(name) => JwtAlgorithm.parse(name),
+            .None => .None,
+        }
+        try {
+            let key = crucible.compat.parse_jwk(crucible.wire.canonical_json(entry))?
+            out.keys.push(SigningKey { kid, family, algorithm, key })
+        } catch {
+            e => out.skipped.push(SkippedKey { kid, reason: "$e" })
+        }
+    }
+    if out.keys.is_empty() {
+        fail AuthError.Unavailable("JWKS contains no supported signing keys")
+    }
+    out
+}
+
+/// The family of an entry this authenticator could verify with, or `.None` to pass over it.
+/// RS256 and ES256 keys are always kept, as in Rust; others only when configured.
+priv fn signing_entry_family(entry: std.json.Value, allowed: Vec<JwtAlgorithm>) -> Option<KeyFamily> {
+    if crucible.wire.json_get(entry, "use") is .Some(usage) && crucible.wire.json_as_str(usage) != .Some("sig") {
+        return .None
+    }
+    if crucible.wire.json_get(entry, "key_ops") is .Some(operations) {
+        let can_verify: bool = match operations {
+            std.json.Value.List { items } => {
+                let found: bool = false
+                for i in 0..items.len() {
+                    if crucible.wire.json_as_str(items.get(i)) == .Some("verify") {
+                        found = true
+                    }
+                }
+                found
+            }
+            _ => false,
+        }
+        if !can_verify {
+            return .None
+        }
+    }
+    let kty: str = text_member(entry, "kty") ?? ""
+    let crv: str = text_member(entry, "crv") ?? ""
+    let (family, default) = if kty == "RSA" {
+        (KeyFamily.Rsa, JwtAlgorithm.RS256)
+    } else if kty == "EC" && crv == "P-256" {
+        (KeyFamily.EcP256, JwtAlgorithm.ES256)
+    } else if kty == "OKP" && crv == "Ed25519" {
+        (KeyFamily.Ed25519, JwtAlgorithm.EdDSA)
+    } else {
+        return .None
+    }
+    let algorithm: JwtAlgorithm = match crucible.wire.json_get(entry, "alg") {
+        .None => default,
+        .Some(v) => {
+            let .Some(a) = JwtAlgorithm.parse(crucible.wire.json_as_str(v) ?? "") else { return .None }
+            a
+        }
+    }
+    if key_family(algorithm) != .Some(family) {
+        return .None
+    }
+    let supported: bool = algorithm == JwtAlgorithm.RS256 || algorithm == JwtAlgorithm.ES256 || allowed.contains(algorithm)
+    if supported { .Some(family) } else { .None }
+}
+
+priv fn text_member(v: std.json.Value, name: str) -> Option<str> {
+    let .Some(member) = crucible.wire.json_get(v, name) else { return .None }
+    crucible.wire.json_as_str(member)
+}
+
+/// The refresh policy, in nanoseconds.
+@derive(Copy)
+priv struct JwksTiming {
+    priv ttl: u64
+    priv max_age: u64
+    priv interval: u64
+}
+
+priv fn jwks_timing(c: IssuerConfig) -> JwksTiming {
+    let ttl: u64 = duration_ns(c.cache_ttl)
+    JwksTiming { ttl, max_age: ttl.saturating_add(duration_ns(c.max_stale)), interval: duration_ns(c.min_refresh_interval) }
+}
+
+/// One issuer's cached key set.
+priv struct JwksState {
+    priv keys: Vec<SigningKey>
+    priv skipped: Vec<SkippedKey>
+    /// Monotonic times, in nanoseconds.
+    priv fetched: Option<u64>
+    priv last_attempt: Option<u64>
+    /// Whether the last fetch failed: an outage holds every fetch off for the full interval.
+    priv failed: bool
+    /// When a successful fetch was found not to contain each key ID.
+    priv absent: BoundedLru<u64>
+    /// Keys from configuration, replaced by rebuilding the authenticator and never by fetching.
+    priv pinned: bool
+}
+
+priv fn jwks_state() -> JwksState fails { AuthError } {
+    JwksState {
+        keys: [],
+        skipped: [],
+        fetched: .None,
+        last_attempt: .None,
+        failed: false,
+        absent: bounded_lru<u64>(ABSENT_CAPACITY)?,
+        pinned: false,
+    }
+}
+
+/// What the cache says about a key.
+priv enum KeyAnswer {
+    Found { key: SigningKey },
+    Refused,
+    CoolingDown,
+    Fetch,
+}
+
+priv fn named_key(s: JwksState, kid: str) -> Option<SigningKey> {
+    for key in s.keys {
+        if key.kid == kid {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}
+
+/// The key `kid` when it verifies `algorithm` and the set is younger than `max_age`.
+priv fn cached_key(s: JwksState, kid: str, algorithm: JwtAlgorithm, max_age: u64, now: u64) -> Option<SigningKey> {
+    let fresh: bool = s.pinned || set_age_below(s, max_age, now)
+    if !fresh {
+        return .None
+    }
+    let .Some(key) = named_key(s, kid) else { return .None }
+    if key_accepts(key, algorithm) { .Some(key) } else { .None }
+}
+
+priv fn set_age_below(s: JwksState, limit: u64, now: u64) -> bool {
+    match s.fetched {
+        .Some(at) => elapsed_ns(now, at) < limit,
+        .None => false,
+    }
+}
+
+/// The answer before any refresh is considered.
+priv fn lookup_key(s: JwksState, kid: str, algorithm: JwtAlgorithm, t: JwksTiming, now: u64) -> KeyAnswer {
+    if named_key(s, kid) is .Some(known) && !key_accepts(known, algorithm) {
+        return KeyAnswer.Refused
+    }
+    match cached_key(s, kid, algorithm, t.ttl, now) {
+        .Some(key) => KeyAnswer.Found(key),
+        .None => if s.pinned { KeyAnswer.Refused } else { KeyAnswer.Fetch },
+    }
+}
+
+/// The answer for the one request holding the refresh: another may have refreshed the set while
+/// it waited. `Fetch` records the attempt, so failed fetches are throttled too and an outage
+/// cannot amplify traffic.
+priv fn claim_refresh(mut s: JwksState, kid: str, absent_key: str, algorithm: JwtAlgorithm, t: JwksTiming, now: u64) -> KeyAnswer {
+    if cached_key(s, kid, algorithm, t.ttl, now) is .Some(key) {
+        return KeyAnswer.Found(key)
+    }
+    if !cooling_down(s, absent_key, t, now) {
+        s.last_attempt = .Some(now)
+        return KeyAnswer.Fetch
+    }
+    if cached_key(s, kid, algorithm, t.max_age, now) is .Some(key) {
+        return KeyAnswer.Found(key)
+    }
+    if set_age_below(s, t.ttl, now) { KeyAnswer.Refused } else { KeyAnswer.CoolingDown }
+}
+
+/// Whether a lookup must not fetch yet. A failed fetch holds every fetch off for the interval,
+/// and so does a `kid` the last fetches did not contain. A `kid` not looked up yet waits only
+/// for the floor, so a forged one cannot hold a newly rotated key off for the whole interval.
+priv fn cooling_down(s: JwksState, absent_key: str, t: JwksTiming, now: u64) -> bool {
+    let .Some(last) = s.last_attempt else { return false }
+    let since: u64 = elapsed_ns(now, last)
+    if s.failed {
+        return since < t.interval
+    }
+    if lru_peek(s.absent, absent_key) is .Some(at) && elapsed_ns(now, at) < t.interval {
+        return true
+    }
+    since < std.num.min(t.interval, UNKNOWN_KID_FLOOR_NS)
+}
+
+/// Installs a fetched set, replacing the previous one and so removing retired keys.
+priv fn install_keys(mut s: JwksState, move parsed: ParsedKeys, now: u64) {
+    let ParsedKeys { keys, skipped } = move parsed
+    s.keys = keys
+    s.skipped = skipped
+    s.fetched = .Some(now)
+    s.failed = false
+}
+
+/// The key after a successful fetch; one that is still missing is remembered as absent.
+priv fn key_after_fetch(mut s: JwksState, kid: str, absent_key: str, algorithm: JwtAlgorithm, t: JwksTiming, now: u64) -> KeyAnswer {
+    match cached_key(s, kid, algorithm, t.ttl, now) {
+        .Some(key) => KeyAnswer.Found(key),
+        .None => {
+            lru_put(mut s.absent, absent_key, now)
+            KeyAnswer.Refused
+        }
+    }
+}

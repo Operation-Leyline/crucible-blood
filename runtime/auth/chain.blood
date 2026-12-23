@@ -1,0 +1,303 @@
+/// Authenticating a modelled operation: which authenticators are tried, in what order, and what
+/// an unauthenticated caller is told.
+///
+/// Schemes and authenticators are resolved once in `prepare`, before the first request. For each
+/// request an authenticator whose credential is absent is passed over, a refusal lets the next
+/// one try, and an outage ends the request as a server failure.
+namespace crucible.auth
+
+/// An authenticator of the service's own. `id` is the name the chain was given.
+pub shareable service ExternalAuthenticator {
+    /// Whether this authenticator's credential is present at all.
+    fn has_credentials(id: str, h: crucible.wire.Headers) -> bool;
+    /// Verifies it. The principal's `method` should stay `AuthMethod.External`.
+    fn authenticate(id: str, h: crucible.wire.Headers, scheme: crucible.wire.AuthScheme) -> AuthenticateResult;
+}
+
+/// For services that add no authenticator of their own.
+pub layer ExternalAuthenticator.None: ExternalAuthenticator {
+    fn has_credentials(_id: str, _h: crucible.wire.Headers) -> bool {
+        false
+    }
+
+    fn authenticate(_id: str, _h: crucible.wire.Headers, _scheme: crucible.wire.AuthScheme) -> AuthenticateResult {
+        AuthenticateResult.Refused
+    }
+}
+
+/// Which kind of authenticator an entry is; the index is into that kind's list.
+@derive(std.Eq, Copy)
+priv enum EntryKind {
+    Jwt,
+    ApiKey,
+    External,
+}
+
+@derive(Copy)
+priv struct ChainEntry {
+    priv kind: EntryKind
+    priv index: u64
+}
+
+priv struct ExternalEntry {
+    priv id: str
+    priv schemes: Vec<crucible.wire.AuthScheme>
+}
+
+/// One authenticator to try for one modelled scheme.
+@derive(Copy)
+priv struct Attempt {
+    priv entry: ChainEntry
+    priv scheme: crucible.wire.AuthScheme
+}
+
+/// How one served operation is authenticated.
+priv struct AuthenticationPlan {
+    priv attempts: Vec<Attempt>
+    /// A request without credentials is let through as anonymous.
+    priv optional: bool
+    priv bearer: bool
+}
+
+/// What authentication decided about a request.
+@derive(std.Eq)
+pub enum AuthOutcome {
+    /// The operation needs no credential, and none was presented.
+    Anonymous,
+    Authenticated { principal: Principal },
+    Rejected { rejection: AuthRejection },
+}
+
+/// What trying a list of authenticators came to.
+priv enum ChainAnswer {
+    /// No authenticator saw a credential of its own.
+    Absent,
+    Refused,
+    Unavailable { cause: crucible.wire.Error },
+    Authenticated { principal: Principal },
+}
+
+/// The authenticators of a service, tried in the order they were added. It owns them: close it
+/// with `close()`.
+pub struct AuthenticatorChain {
+    priv jwt: Vec<JwtAuthenticator>
+    priv api_keys: Vec<ApiKeyAuthenticator>
+    priv external: Vec<ExternalEntry>
+    priv order: Vec<ChainEntry>
+    priv optional: Vec<str>
+    priv plans: std.Map<str, AuthenticationPlan>
+    priv refusal: Option<crucible.wire.ModelledErrorValue>
+}
+
+pub fn AuthenticatorChain.new() -> AuthenticatorChain {
+    AuthenticatorChain {
+        jwt: Vec.new_linear<JwtAuthenticator>(),
+        api_keys: Vec.new_linear<ApiKeyAuthenticator>(),
+        external: [],
+        order: [],
+        optional: [],
+        plans: std.Map.new<str, AuthenticationPlan>(),
+        refusal: .None,
+    }
+}
+
+pub fn AuthenticatorChain.add_jwt(mut c: AuthenticatorChain, move a: JwtAuthenticator) {
+    c.order.push(ChainEntry { kind: EntryKind.Jwt, index: Vec.len_linear(c.jwt) })
+    c.jwt.push_linear(move a)
+}
+
+pub fn AuthenticatorChain.add_api_keys(mut c: AuthenticatorChain, move a: ApiKeyAuthenticator) {
+    c.order.push(ChainEntry { kind: EntryKind.ApiKey, index: Vec.len_linear(c.api_keys) })
+    c.api_keys.push_linear(move a)
+}
+
+/// Adds the `ExternalAuthenticator` named `id` for `schemes`.
+pub fn AuthenticatorChain.add_external(mut c: AuthenticatorChain, id: str, schemes: Vec<crucible.wire.AuthScheme>) {
+    c.order.push(ChainEntry { kind: EntryKind.External, index: c.external.len() })
+    c.external.push(ExternalEntry { id: id.clone(), schemes: schemes.clone() })
+}
+
+/// Operations (by ID) that serve callers without a credential although the model names a
+/// scheme. A credential that is presented must still be valid. Call it before `prepare`.
+pub fn AuthenticatorChain.set_optional(mut c: AuthenticatorChain, operation_ids: Vec<str>) {
+    c.optional = operation_ids.clone()
+}
+
+/// The service's own modelled 401, sent instead of the framework's.
+pub fn AuthenticatorChain.set_refusal(mut c: AuthenticatorChain, refusal: crucible.wire.ModelledErrorValue) {
+    c.refusal = .Some(refusal.clone())
+}
+
+/// Closes every authenticator. No request may still be using the chain.
+pub fn AuthenticatorChain.close(move c: AuthenticatorChain) {
+    let AuthenticatorChain { jwt, api_keys, external: _, order: _, optional: _, plans: _, refusal: _ } = move c
+    Vec.drain_with<JwtAuthenticator>(move jwt) { move a => JwtAuthenticator.close(move a) }
+    Vec.drain_with<ApiKeyAuthenticator>(move api_keys) { move a => ApiKeyAuthenticator.close(move a) }
+}
+
+/// Plans every served operation, and reports every mistake at once: an operation whose scheme no
+/// authenticator supports would otherwise refuse all callers at run time. An operation served at
+/// several API versions has one plan for each, since an older version keeps its own schemes.
+pub fn AuthenticatorChain.prepare(mut c: AuthenticatorChain, operations: Vec<crucible.wire.OperationDescriptor>) fails { AuthError } {
+    let plans = std.Map.new<str, AuthenticationPlan>()
+    let errors: Vec<str> = []
+    let known: Vec<str> = []
+    for op in operations {
+        known.push(op.info.id.clone())
+        let label: str = match op.api_version {
+            .Some(version) => "${op.info.id} (API version $version)",
+            .None => op.info.id.clone(),
+        }
+        match op.auth_schemes {
+            .None => errors.push("$label: authentication metadata missing; regenerate bindings"),
+            .Some(schemes) => {
+                if op.anonymous && !schemes.is_empty() {
+                    errors.push("$label: declared anonymous but names authentication schemes")
+                }
+                let plan = plan_schemes(c, schemes, label, mut errors)
+                plan.optional = schemes.is_empty() || c.optional.contains(op.info.id)
+                plans.insert(plan_key(op), move plan)
+            }
+        }
+    }
+    for id in c.optional {
+        if !known.contains(id) {
+            errors.push("$id: optional authentication names an operation that is not served")
+        }
+    }
+    if !errors.is_empty() {
+        fail AuthError.Configuration(std.text.join(errors, "\n"))
+    }
+    c.plans = move plans
+}
+
+priv fn plan_schemes(c: AuthenticatorChain, schemes: Vec<crucible.wire.AuthScheme>, label: str, mut errors: Vec<str>) -> AuthenticationPlan {
+    let attempts: Vec<Attempt> = []
+    for scheme in schemes {
+        let before: u64 = attempts.len()
+        for entry in c.order {
+            if entry_supports(c, entry, scheme) {
+                attempts.push(Attempt { entry, scheme })
+            }
+        }
+        if attempts.len() == before {
+            errors.push("$label: no authenticator for $scheme")
+        }
+    }
+    AuthenticationPlan { attempts, optional: false, bearer: schemes.contains(crucible.wire.AuthScheme.Bearer) }
+}
+
+priv fn plan_key(op: crucible.wire.OperationDescriptor) -> str {
+    "${op.info.id}\n${op.api_version ?? ""}"
+}
+
+priv fn entry_supports(c: AuthenticatorChain, entry: ChainEntry, scheme: crucible.wire.AuthScheme) -> bool {
+    match entry.kind {
+        .Jwt | .ApiKey => scheme == crucible.wire.AuthScheme.Bearer,
+        .External => c.external[entry.index].schemes.contains(scheme),
+    }
+}
+
+/// Authenticates a request to `op`, which must have been given to `prepare`.
+pub fn AuthenticatorChain.authenticate(c: AuthenticatorChain, op: crucible.wire.OperationDescriptor, h: crucible.wire.Headers)
+    -> AuthOutcome
+    needs { JwksSource, ApiKeyStore, ApiKeyUsageRecorder, ExternalAuthenticator, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(plan) = c.plans.get_view(plan_key(op)) else {
+        return AuthOutcome.Rejected(AuthRejection.internal(
+            crucible.wire.Error.internal("authentication plan missing"),
+        ))
+    }
+    let refused: bool = match try_attempts(c, plan.attempts, h) {
+        .Authenticated { principal } => return AuthOutcome.Authenticated(principal.clone())
+        .Unavailable { cause } => return AuthOutcome.Rejected(AuthRejection.internal(
+            crucible.wire.Error.new("authentication provider unavailable").caused_by(cause),
+        ))
+        .Refused => true,
+        .Absent => false,
+    }
+    if plan.optional && !refused {
+        return AuthOutcome.Anonymous
+    }
+    let rejection = AuthRejection.unauthenticated(
+        if plan.bearer { .Some(missing_or_invalid_challenge(refused, [])) } else { .None },
+    )
+    rejection.modelled = c.refusal.clone()
+    AuthOutcome.Rejected(rejection)
+}
+
+/// The challenge for a 401: `invalid_token` only when a credential was refused.
+priv fn missing_or_invalid_challenge(refused: bool, scopes: Vec<str>) -> str {
+    let error: Option<str> = if refused { .Some("invalid_token") } else { .None }
+    bearer_challenge(error, scopes)
+}
+
+/// Tries each attempt whose credential is present, until one accepts or cannot answer.
+priv fn try_attempts(c: AuthenticatorChain, attempts: Vec<Attempt>, h: crucible.wire.Headers)
+    -> ChainAnswer
+    needs { JwksSource, ApiKeyStore, ApiKeyUsageRecorder, ExternalAuthenticator, std.sys.Clock, std.tasks.Tasks }
+{
+    let refused: bool = false
+    for attempt in attempts {
+        let .Some(result) = try_attempt(c, attempt, h) else { continue }
+        match result {
+            .Authenticated { principal } => return ChainAnswer.Authenticated(principal.clone())
+            .Unavailable { cause } => return ChainAnswer.Unavailable(cause.clone())
+            .Refused => refused = true
+        }
+    }
+    if refused { ChainAnswer.Refused } else { ChainAnswer.Absent }
+}
+
+/// One authenticator's answer, or `.None` when its credential is absent.
+priv fn try_attempt(c: AuthenticatorChain, attempt: Attempt, h: crucible.wire.Headers)
+    -> Option<AuthenticateResult>
+    needs { JwksSource, ApiKeyStore, ApiKeyUsageRecorder, ExternalAuthenticator, std.sys.Clock, std.tasks.Tasks }
+{
+    let at: u64 = attempt.entry.index
+    match attempt.entry.kind {
+        .Jwt => {
+            if c.jwt[at].presented(h).presence == Presence.Absent {
+                return .None
+            }
+            .Some(c.jwt[at].authenticate(h))
+        }
+        .ApiKey => {
+            if c.api_keys[at].presented(h).presence == Presence.Absent {
+                return .None
+            }
+            .Some(c.api_keys[at].authenticate(h))
+        }
+        .External => {
+            let id: str = c.external[at].id.clone()
+            if !ExternalAuthenticator.has_credentials(id, h) {
+                return .None
+            }
+            .Some(ExternalAuthenticator.authenticate(id, h, attempt.scheme))
+        }
+    }
+}
+
+/// Runs every API-key authenticator's queued refresh-ahead reads; see
+/// `ApiKeyAuthenticator.run_refreshes`.
+pub fn AuthenticatorChain.run_refreshes(c: AuthenticatorChain) -> u64 needs { ApiKeyStore, std.sys.Clock, std.tasks.Tasks } {
+    let ran: u64 = 0
+    for i in 0..Vec.len_linear(c.api_keys) {
+        ran += c.api_keys[i].run_refreshes()
+    }
+    ran
+}
+
+/// Drops a key from every API-key authenticator's caches; see `ApiKeyAuthenticator.forget`.
+pub fn AuthenticatorChain.forget_credential(c: AuthenticatorChain, credential: str) {
+    for i in 0..Vec.len_linear(c.api_keys) {
+        c.api_keys[i].forget_credential(credential)
+    }
+}
+
+/// `forget_credential` by digest, for a service that no longer has the credential.
+pub fn AuthenticatorChain.forget_digest(c: AuthenticatorChain, digest: str) {
+    for i in 0..Vec.len_linear(c.api_keys) {
+        c.api_keys[i].forget(digest)
+    }
+}
