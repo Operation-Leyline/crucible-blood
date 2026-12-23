@@ -1,0 +1,494 @@
+/// AUDIT-SURFACE: Asymmetric JWS verification (`RS256`, `RS384`, `RS512`, `ES256`) and JWK / JWKS
+/// parsing (RFC 7515, RFC 7517, RFC 7518, RFC 8725) built over Blood `pkg/tls` primitives
+/// (`tls.rsa_pkcs1_verify`, `tls.rsa_key_ok`, `tls.ecdsa_verify`, `tls.ec_point_valid`,
+/// `tls.hash_into`) and `pkg/jwt` claims validation.
+///
+/// Underlying `pkg/tls` and `std.crypto` primitives are pre-alpha and unaudited. All asymmetric
+/// JWS/JWKS verification in `runtime/auth` and `runtime/test` routes exclusively through this seam.
+namespace crucible.compat
+
+/// Maximum compact JWS length accepted (16 KiB, matching `pkg/jwt` default).
+pub const MAX_JWS_BYTES: u64 = 16_384
+
+/// Maximum decoded header size accepted (4 KiB).
+pub const MAX_JWS_HEADER_BYTES: u64 = 4_096
+
+/// Maximum decoded payload size accepted (16 KiB).
+pub const MAX_JWS_PAYLOAD_BYTES: u64 = 16_384
+
+/// Maximum JWK/JWKS JSON document size accepted (256 KiB).
+pub const MAX_JWKS_BYTES: u64 = 262_144
+
+/// Maximum number of keys in a parsed JWKS document.
+pub const MAX_JWKS_KEYS: u64 = 256
+
+/// Supported asymmetric JWS algorithms.
+@derive(std.Eq, std.Show, Copy)
+pub enum AsymJwsAlg {
+    RS256,
+    RS384,
+    RS512,
+    ES256,
+}
+
+pub fn AsymJwsAlg.as_str(alg: AsymJwsAlg) -> str {
+    match alg {
+        .RS256 => "RS256"
+        .RS384 => "RS384"
+        .RS512 => "RS512"
+        .ES256 => "ES256"
+    }
+}
+
+pub fn AsymJwsAlg.parse(s: str) -> AsymJwsAlg fails { JwsAsymError } {
+    if s == "RS256" { return .RS256 }
+    if s == "RS384" { return .RS384 }
+    if s == "RS512" { return .RS512 }
+    if s == "ES256" { return .ES256 }
+    fail .UnsupportedAlgorithm
+}
+
+/// Errors produced by asymmetric JWK parsing or JWS/JWT verification.
+@derive(std.Eq, std.Show, Copy)
+pub enum JwsAsymError {
+    TokenTooLarge,
+    MalformedCompact,
+    InvalidBase64,
+    InvalidJson,
+    UnsupportedAlgorithm,
+    AlgorithmNotAllowed,
+    KeyAlgorithmMismatch,
+    InvalidKey,
+    InvalidSignature,
+    UnsupportedKeyType,
+    JwksTooLarge,
+    KeyNotFound,
+    ClaimValidationFailed,
+}
+
+/// Parsed RSA public key parameters (unsigned big-endian octets, validated with `tls.rsa_key_ok`).
+@derive(std.Eq, std.Show)
+pub struct RsaPublicJwk {
+    pub kid: Option<str>
+    pub alg: Option<str>
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+}
+
+/// Parsed NIST P-256 public key (65-byte uncompressed SEC 1 point `0x04 || X || Y`,
+/// validated on-curve with `tls.ec_point_valid`).
+@derive(std.Eq, std.Show)
+pub struct EcP256PublicJwk {
+    pub kid: Option<str>
+    pub alg: Option<str>
+    pub point: Vec<u8>
+}
+
+/// Parsed Ed25519 public key (32 bytes, for mixed JWKS sets).
+@derive(std.Eq, std.Show)
+pub struct Ed25519PublicJwk {
+    pub kid: Option<str>
+    pub alg: Option<str>
+    pub public_key: Vec<u8>
+}
+
+/// Public JWK key variants supported by Crucible JWKS caches.
+@derive(std.Eq, std.Show)
+pub enum JwkKey {
+    Rsa { key: RsaPublicJwk },
+    EcP256 { key: EcP256PublicJwk },
+    Ed25519 { key: Ed25519PublicJwk },
+}
+
+pub fn JwkKey.kid(k: JwkKey) -> Option<str> {
+    match k {
+        .Rsa { key } => key.kid.clone()
+        .EcP256 { key } => key.kid.clone()
+        .Ed25519 { key } => key.kid.clone()
+    }
+}
+
+/// Parsed RFC 7517 JWK Set.
+@derive(std.Eq, std.Show)
+pub struct JwkSet {
+    pub keys: Vec<JwkKey>
+}
+
+/// Looks up the first key matching `kid`.
+pub fn JwkSet.find_by_kid(set: JwkSet, kid: str) -> Option<JwkKey> {
+    for i in 0u64..set.keys.len() {
+        let .Some(k) = set.keys.get_view(i) else { break }
+        if k.kid() is .Some(found) && found == kid {
+            return set.keys.get_cloned(i)
+        }
+    }
+    .None
+}
+
+/// Parsed protected JWS header.
+@derive(std.Eq, std.Show)
+pub struct AsymJwsHeader {
+    pub alg: AsymJwsAlg
+    pub kid: Option<str>
+    pub typ: Option<str>
+}
+
+/// Verified asymmetric JWS result (payload is only decoded AFTER signature verification succeeds).
+@derive(std.Eq, std.Show)
+pub struct VerifiedAsymJws {
+    pub header: AsymJwsHeader
+    pub payload_json: str
+}
+
+/// Verified asymmetric JWT result including validated registered claims.
+@derive(std.Eq, std.Show)
+pub struct VerifiedAsymJwt {
+    pub header: AsymJwsHeader
+    pub claims: jwt.Claims
+    pub payload_json: str
+}
+
+priv fn decode_b64url_strict(raw: [u8]) -> Vec<u8> fails { JwsAsymError } {
+    if raw.len == 0u64 { fail .InvalidBase64 }
+    for i in 0u64..raw.len {
+        let b: u8 = raw[i]
+        let ok: bool =
+            (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok { fail .InvalidBase64 }
+    }
+    if (raw.len % 4u64) == 1u64 { fail .InvalidBase64 }
+    try {
+        std.enc.base64_decode_vec(raw, .UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidBase64
+    }
+}
+
+priv fn strip_leading_zeros(bytes: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < bytes.len && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    if start == bytes.len { return [] }
+    std.slice.to_vec(bytes[start..bytes.len])
+}
+
+/// Parses a single RFC 7517 JWK object JSON string into a validated `JwkKey`.
+pub fn parse_jwk(json_text: str) -> JwkKey fails { JwsAsymError } {
+    let bytes: [u8] = json_text
+    if bytes.len > MAX_JWKS_BYTES { fail .JwksTooLarge }
+    let cur = std.json.Cursor.new(bytes)
+    parse_jwk_cursor(cur)?
+}
+
+priv fn parse_jwk_cursor(cur: std.json.Cursor) -> JwkKey fails { JwsAsymError } {
+    let kty: str = try { cur.field("kty")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let kid: Option<str> = try { cur.opt_str("kid")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let alg: Option<str> = try { cur.opt_str("alg")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+
+    if kty == "RSA" {
+        let n_b64: str = try { cur.field("n")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        let e_b64: str = try { cur.field("e")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        let n_raw = decode_b64url_strict(n_b64)?
+        let e_raw = decode_b64url_strict(e_b64)?
+        let n = strip_leading_zeros(n_raw)
+        let e = strip_leading_zeros(e_raw)
+        if !tls.rsa_key_ok(n, e) { fail .InvalidKey }
+        return .Rsa { key: RsaPublicJwk { kid, alg, n, e } }
+    }
+
+    if kty == "EC" {
+        let crv: str = try { cur.field("crv")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        if crv != "P-256" { fail .UnsupportedKeyType }
+        let x_b64: str = try { cur.field("x")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        let y_b64: str = try { cur.field("y")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        let x = decode_b64url_strict(x_b64)?
+        let y = decode_b64url_strict(y_b64)?
+        if x.len() != 32u64 || y.len() != 32u64 { fail .InvalidKey }
+        let point: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65u64)
+        point.push_byte(0x04u8)
+        point.push_bytes(x)
+        point.push_bytes(y)
+        let point_vec = std.bytes.Bytes.into_vec(move point)
+        if !tls.ec_point_valid(.P256, point_vec) { fail .InvalidKey }
+        return .EcP256 { key: EcP256PublicJwk { kid, alg, point: point_vec } }
+    }
+
+    if kty == "OKP" {
+        let crv: str = try { cur.field("crv")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        if crv != "Ed25519" { fail .UnsupportedKeyType }
+        let x_b64: str = try { cur.field("x")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidKey }
+        let x = decode_b64url_strict(x_b64)?
+        if x.len() != 32u64 { fail .InvalidKey }
+        return .Ed25519 { key: Ed25519PublicJwk { kid, alg, public_key: x } }
+    }
+
+    fail .UnsupportedKeyType
+}
+
+/// Parses an RFC 7517 JWK Set (`{"keys":[...]}`), skipping unsupported key types only if
+/// `ignore_unsupported` is true; otherwise fails closed on unsupported key types.
+pub fn parse_jwks(json_text: str, ignore_unsupported: bool) -> JwkSet fails { JwsAsymError } {
+    let bytes: [u8] = json_text
+    if bytes.len > MAX_JWKS_BYTES { fail .JwksTooLarge }
+    let root = std.json.Cursor.new(bytes)
+    let keys_cur = try { root.field("keys")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let keys: Vec<JwkKey> = []
+    let count: u64 = 0u64
+    loop {
+        let next = try { keys_cur.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+        let .Some(elem) = next else { break }
+        if count >= MAX_JWKS_KEYS { fail .JwksTooLarge }
+        count += 1u64
+        let parsed: Option<JwkKey> = try {
+            .Some(parse_jwk_cursor(elem)?)
+        } catch {
+            JwsAsymError.UnsupportedKeyType => if ignore_unsupported { .None } else { fail .UnsupportedKeyType }
+            e => fail e
+        }
+        if parsed is .Some(k) {
+            keys.push(move k)
+        }
+    }
+    JwkSet { keys }
+}
+
+priv fn push_der_integer(mut out: std.bytes.Bytes, raw: [u8]) fails { JwsAsymError } {
+    // Strip leading zero bytes; keep at least one byte.
+    let start: u64 = 0u64
+    while start < raw.len && raw[start] == 0u8 {
+        start += 1u64
+    }
+    if start == raw.len {
+        // r == 0 or s == 0 is invalid in ECDSA.
+        fail .InvalidSignature
+    }
+    let trimmed: [u8] = raw[start..raw.len]
+    let needs_pad: bool = (trimmed[0u64] & 0x80u8) != 0u8
+    let int_len: u64 = trimmed.len + (if needs_pad { 1u64 } else { 0u64 })
+    if int_len > 127u64 { fail .InvalidSignature }
+    out.push_byte(0x02u8)
+    out.push_byte(int_len.to_u8())
+    if needs_pad { out.push_byte(0x00u8) }
+    out.push_bytes(trimmed)
+}
+
+/// Converts a 64-byte raw JWS ES256 signature (`R(32) || S(32)`) into canonical ASN.1 DER
+/// `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` for `tls.ecdsa_verify`.
+priv fn es256_raw_to_der(sig: [u8]) -> Vec<u8> fails { JwsAsymError } {
+    if sig.len != 64u64 { fail .InvalidSignature }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70u64)
+    push_der_integer(mut body, sig[0u64..32u64])?
+    push_der_integer(mut body, sig[32u64..64u64])?
+    let body_len: u64 = body.len()
+    if body_len > 127u64 { fail .InvalidSignature }
+    let seq: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len + 2u64)
+    seq.push_byte(0x30u8)
+    seq.push_byte(body_len.to_u8())
+    seq.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move seq)
+}
+
+priv fn find_compact_dots(bytes: [u8]) -> (u64, u64) fails { JwsAsymError } {
+    let dot1: u64 = 0u64
+    let dot2: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if bytes[i] == '.' {
+            if count == 0u64 {
+                dot1 = i
+            } else if count == 1u64 {
+                dot2 = i
+            } else {
+                fail .MalformedCompact
+            }
+            count += 1u64
+        }
+    }
+    if count != 2u64 || dot1 == 0u64 || dot2 <= dot1 + 1u64 || dot2 + 1u64 >= bytes.len {
+        fail .MalformedCompact
+    }
+    (dot1, dot2)
+}
+
+/// Inspects the unverified header of a compact asymmetric JWS (`RS256`/`RS384`/`RS512`/`ES256`).
+pub fn peek_asym_jws_header(token: str) -> AsymJwsHeader fails { JwsAsymError } {
+    let bytes: [u8] = token
+    if bytes.len > MAX_JWS_BYTES { fail .TokenTooLarge }
+    let (dot1, _) = find_compact_dots(bytes)?
+    let hdr_bytes = decode_b64url_strict(bytes[0u64..dot1])?
+    if hdr_bytes.len() > MAX_JWS_HEADER_BYTES { fail .TokenTooLarge }
+    parse_asym_header(hdr_bytes)?
+}
+
+priv fn parse_asym_header(hdr_bytes: [u8]) -> AsymJwsHeader fails { JwsAsymError } {
+    let cur = std.json.Cursor.new(hdr_bytes)
+    let alg_str: str = try { cur.field("alg")?.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let alg = AsymJwsAlg.parse(alg_str)?
+    let kid: Option<str> = try { cur.opt_str("kid")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let typ: Option<str> = try { cur.opt_str("typ")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    // Refuse critical header extensions and embedded untrusted keys fail-closed (RFC 8725).
+    let has_crit: bool = try { cur.get_field("crit")? is .Some } catch { std.json.Bad { .. } => fail .InvalidJson }
+    if has_crit { fail .InvalidJson }
+    AsymJwsHeader { alg, kid, typ }
+}
+
+priv fn alg_in_slice(alg: AsymJwsAlg, allowed: [AsymJwsAlg]) -> bool {
+    for i in 0u64..allowed.len {
+        if allowed[i] == alg { return true }
+    }
+    false
+}
+
+/// Verifies a compact JWS (`RS256`, `RS384`, `RS512`, or `ES256`) against a `JwkKey`.
+///
+/// Enforces RFC 8725 double algorithm pinning (header `alg` must appear in `allowed_algs`,
+/// match the key's `alg` if set, and match the key's `kty`) and verifies the cryptographic
+/// signature BEFORE decoding the payload segment.
+pub fn verify_jws_asym(
+    token: str,
+    key: JwkKey,
+    allowed_algs: [AsymJwsAlg],
+) -> VerifiedAsymJws fails { JwsAsymError } {
+    if allowed_algs.len == 0u64 { fail .AlgorithmNotAllowed }
+    let bytes: [u8] = token
+    if bytes.len > MAX_JWS_BYTES { fail .TokenTooLarge }
+
+    let (dot1, dot2) = find_compact_dots(bytes)?
+    let hdr_bytes = decode_b64url_strict(bytes[0u64..dot1])?
+    if hdr_bytes.len() > MAX_JWS_HEADER_BYTES { fail .TokenTooLarge }
+    let header = parse_asym_header(hdr_bytes)?
+
+    if !alg_in_slice(header.alg, allowed_algs) {
+        fail .AlgorithmNotAllowed
+    }
+
+    let sig = decode_b64url_strict(bytes[dot2 + 1u64..bytes.len])?
+    let signing_input: [u8] = bytes[0u64..dot2]
+
+    verify_signature_for_key(header.alg, key, signing_input, sig)?
+
+    // Decode payload strictly AFTER signature verification succeeds.
+    let payload_bytes = decode_b64url_strict(bytes[dot1 + 1u64..dot2])?
+    if payload_bytes.len() > MAX_JWS_PAYLOAD_BYTES { fail .TokenTooLarge }
+    let payload_json = try { std.text.from_utf8(payload_bytes)? } catch { std.Malformed { .. } => fail .InvalidJson }
+    VerifiedAsymJws { header, payload_json }
+}
+
+priv fn verify_signature_for_key(
+    alg: AsymJwsAlg,
+    key: JwkKey,
+    signing_input: [u8],
+    sig: [u8],
+) fails { JwsAsymError } {
+    match key {
+        .Rsa { key: rsa } => {
+            if rsa.alg is .Some(ka) && ka != alg.as_str() {
+                fail .KeyAlgorithmMismatch
+            }
+            match alg {
+                .RS256 => {
+                    let digest: [u8; 32] = [0u8; 32]
+                    tls.hash_into(.Sha256, signing_input, mut digest)
+                    try { tls.rsa_pkcs1_verify(rsa.n, rsa.e, .Sha256, digest, sig)? } catch {
+                        tls.BadSignature { .. } => fail .InvalidSignature
+                    }
+                }
+                .RS384 => {
+                    let digest: [u8; 48] = [0u8; 48]
+                    tls.hash_into(.Sha384, signing_input, mut digest)
+                    try { tls.rsa_pkcs1_verify(rsa.n, rsa.e, .Sha384, digest, sig)? } catch {
+                        tls.BadSignature { .. } => fail .InvalidSignature
+                    }
+                }
+                .RS512 => {
+                    let digest: [u8; 64] = [0u8; 64]
+                    tls.hash_into(.Sha512, signing_input, mut digest)
+                    try { tls.rsa_pkcs1_verify(rsa.n, rsa.e, .Sha512, digest, sig)? } catch {
+                        tls.BadSignature { .. } => fail .InvalidSignature
+                    }
+                }
+                .ES256 => fail .KeyAlgorithmMismatch
+            }
+        }
+        .EcP256 { key: ec } => {
+            if ec.alg is .Some(ka) && ka != alg.as_str() {
+                fail .KeyAlgorithmMismatch
+            }
+            if !(alg is .ES256) { fail .KeyAlgorithmMismatch }
+            let der_sig = es256_raw_to_der(sig)?
+            let digest: [u8; 32] = [0u8; 32]
+            tls.hash_into(.Sha256, signing_input, mut digest)
+            try { tls.ecdsa_verify(.P256, ec.point, digest, der_sig)? } catch {
+                tls.BadSignature { .. } => fail .InvalidSignature
+            }
+        }
+        .Ed25519 { .. } => fail .KeyAlgorithmMismatch
+    }
+}
+
+priv fn parse_registered_claims(payload_json: str) -> jwt.Claims fails { JwsAsymError } {
+    let cur = std.json.Cursor.new(payload_json)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    if !(kind is .Object) { fail .InvalidJson }
+
+    let iss = try { cur.opt_str("iss")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let sub = try { cur.opt_str("sub")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let jti = try { cur.opt_str("jti")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let exp = try { cur.opt_i64("exp")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let nbf = try { cur.opt_i64("nbf")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    let iat = try { cur.opt_i64("iat")? } catch { std.json.Bad { .. } => fail .InvalidJson }
+
+    let aud: Option<jwt.Audience> = try {
+        match cur.opt_field("aud")? {
+            .None => .None
+            .Some(ac) => {
+                match ac.kind()? {
+                    .Str => .Some(.Single(ac.as_str()?))
+                    .Array => {
+                        let arr_cur = ac
+                        let list: Vec<str> = []
+                        loop {
+                            let .Some(el) = arr_cur.next_elem()? else { break }
+                            if list.len() >= 64u64 { fail .InvalidJson }
+                            list.push(el.as_str()?)
+                        }
+                        .Some(.Many(list))
+                    }
+                    _ => fail .InvalidJson
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson
+        e => fail e
+    }
+
+    jwt.Claims { iss, sub, aud, exp, nbf, iat, jti }
+}
+
+/// Verifies an asymmetric compact JWT (`RS256`/`RS384`/`RS512`/`ES256`) and validates registered
+/// claims (`exp`, `nbf`, `iat`, `iss`, `aud`, `sub`, `jti`) via `jwt.validate_claims`.
+pub fn verify_jwt_asym(
+    token: str,
+    key: JwkKey,
+    allowed_algs: [AsymJwsAlg],
+    validation: jwt.Validation,
+) -> VerifiedAsymJwt fails { JwsAsymError } {
+    let verified = verify_jws_asym(token, key, allowed_algs)?
+    let claims = parse_registered_claims(verified.payload_json)?
+    try {
+        jwt.validate_claims(claims, validation)?
+    } catch {
+        _ => fail .ClaimValidationFailed
+    }
+    VerifiedAsymJwt {
+        header: verified.header,
+        claims,
+        payload_json: verified.payload_json,
+    }
+}

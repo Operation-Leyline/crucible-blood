@@ -25,7 +25,8 @@ Operation-Leyline/crucible-blood/
 ├── docs/                           # mirrors/adapts crucible docs + crypto-audit-boundaries.md
 │
 ├── runtime/                        # PUBLISHED / IMPORTABLE by downstream Blood services
-│   ├── compat/                     # crucible.compat  — pre-1.0 std/pkg shim + UNAUDITED crypto/TLS seam
+│   ├── compat_pure/                # crucible.compat_pure — `caps: []` pre-1.0 shim + pure crypto/JWT seam
+│   ├── compat/                     # crucible.compat      — host/net/TLS shim + asymmetric JWS (`pkg/tls`) seam
 │   ├── wire/                       # crucible.wire    — op descriptors, codecs, validation, bigdec, MCP
 │   ├── server/                     # crucible.server  — phased pipeline, HTTP, SSE/WS, middleware, auth/roles/idempotency
 │   ├── lambda/                     # crucible.lambda  — AWS Lambda Runtime API (buffered, streaming, APIGW/ALB/FURL)
@@ -87,35 +88,21 @@ Operation-Leyline/crucible-blood/
 
 ### 1.2 Root `workspace.blood` (Exact Blood `0.0.20` Manifest)
 
-Blood `0.0.20` enforces strict capability propagation: external packages receive **zero** capabilities by default; every direct `Dep` lists its `caps`, and every transitive `.Blood` package that needs capabilities requires a workspace-level `Grant` (`via` starting at the direct dependency). Crucially, we **avoid** Blood packages that declare `ffi:` blocks (`pkg/diff`, `pkg/walk`, `pkg/watch`) in our core libraries so downstream Blood services never have to grant `allow_ffi: true`!
+Blood `0.0.20` enforces strict capability propagation: external packages receive **zero** capabilities by default; every direct `Dep` lists its `caps`, and every purely transitive `.Blood` package that needs capabilities requires a workspace-level `Grant` (`via` starting at the direct dependency). Crucially:
+1. **Verified `0.0.20` grant rule:** A transitive package may only be named once in `grants`, and packages already listed as a direct `Dep` in workspace members (e.g., `http`, `http.tls`, `tls`, `schedule`) are authorized by their `Dep.caps` rather than duplicate `Grant` entries — so in Phase 0 only `tls.io` requires a root `Grant`.
+2. **Verified `0.0.20` capability-ceiling rule:** `blood check` requires a package's declared `caps` to cover every capability declared by its workspace dependencies (rejecting `compiler/ir` with `caps: []` if it depends on `crucible.compat` with `.Net`/`.Fs`). Therefore `runtime/compat` is cleanly split into **`runtime/compat_pure` (`caps: []`)** — depended on by pure `compiler/*`, `codegen/*`, and `runtime/wire` — and **`runtime/compat` (`caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`)** for `pkg/tls`, `pkg/http`, `pkg/http.tls`, and random-seeded `SecureMap`.
+3. **Zero FFI in core libraries:** We avoid Blood packages that declare `ffi:` blocks (`pkg/diff`, `pkg/walk`, `pkg/watch`) in our core libraries so downstream Blood services never have to grant `allow_ffi: true`.
 
 ```blood
 Workspace {
     toolchain: "0.0.20"
     members: [
-        "runtime/*"
         "compiler/*"
-        "codegen/*"
-        "tools/*"
+        "runtime/*"
         "apps/*"
-        "e2e/*"
     ]
     grants: [
-        // Transitive capabilities under `http` and `http.tls`
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["http.tls", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["http.tls", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http.tls", "tls"], caps: [.Fs] }
-        Grant { via: ["http.tls", "tls.io"], caps: [.Fs, .Net] }
-        // Transitive capabilities under `tls.io` (when depended on directly)
-        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
-        // Transitive capabilities under `otel` (if enabled in runtime/server)
-        Grant { via: ["otel", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["otel", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["otel", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["otel", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -129,7 +116,8 @@ Package {
     version: "0.10.1"
     caps: []
     deps: [
-        Dep { name: "crucible.compat" }
+        Dep { name: "crucible.revision" }
+        Dep { name: "crucible.compat_pure" }
         Dep { name: "regex", source: .Blood }
         Dep { name: "md", source: .Blood }
     ]
@@ -137,23 +125,35 @@ Package {
 }
 ```
 
-**Isolated shim & crypto/TLS seam (`runtime/compat/package.blood`):**
+**Pure shim & pure crypto seam (`runtime/compat_pure/package.blood`, `caps: []`):**
+```blood
+Package {
+    name: "crucible.compat_pure"
+    version: "0.10.1"
+    caps: []
+    deps: [
+        Dep { name: "jwt", source: .Blood }
+    ]
+}
+```
+
+**Host/TLS shim & asymmetric JWS seam (`runtime/compat/package.blood`):**
 ```blood
 Package {
     name: "crucible.compat"
     version: "0.10.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
+        Dep { name: "crucible.compat_pure" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "jwt", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
-        Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
 }
 ```
-*Design rule:* Only `runtime/compat` imports `std.crypto.*`, `pkg/tls`, `pkg/http.tls`, `pkg/jwt`, and volatile `std` APIs (e.g., `std.json`, `std.time`, `std.enc`). Every other package calls `crucible.compat.crypto.*`, `crucible.compat.tls.*`, `crucible.compat.jwt.*`, and `crucible.compat.http.*`. When Blood `0.0.21+` breaks an API or when a future security audit swaps `std.crypto`/`pkg/tls` for an audited FFI library (AWS-LC / OpenSSL), **only `runtime/compat` changes**.
+*Design rule:* Only `runtime/compat_pure` (for pure `std.crypto.*` + `pkg/jwt`) and `runtime/compat` (for `pkg/tls`, `pkg/http.tls`, and `pkg/http` client defaults) import unaudited crypto/TLS primitives and volatile `std` APIs. Every other package calls `crucible.compat_pure.*` or `crucible.compat.*`. When Blood `0.0.21+` breaks an API or when a future security audit swaps `std.crypto`/`pkg/tls` for an audited FFI library (AWS-LC / OpenSSL), **only the compat layer changes**.
 
 **Downstream Blood service manifest (how e.g. a future `pigeon-blood` consumes Crucible):**
 ```blood
