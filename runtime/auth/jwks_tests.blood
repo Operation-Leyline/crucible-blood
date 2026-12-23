@@ -38,7 +38,7 @@ test "a malformed entry sharing a good key's kid makes the set ambiguous, whiche
 }
 
 priv const SECOND: u64 = 1_000_000_000
-priv const TIMING: JwksTiming = JwksTiming { ttl: 3600 * SECOND, max_age: 90_000 * SECOND, interval: 30 * SECOND }
+priv const TIMING: JwksTiming = JwksTiming { ttl: 3600 * SECOND, max_age: 90_000 * SECOND, interval: 30 * SECOND, patience: SECOND }
 
 test "an unseen kid waits only for the floor; a missing one or an outage waits the interval" {
     let s = jwks_state()?
@@ -184,12 +184,25 @@ test "tokens that could not be accepted anyway never cause a fetch" {
 test "redirects, junk and oversized documents are outages" {
     provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.seconds(1500))
-        for (status, body) in [(302u16, ""), (404u16, ""), (200u16, "<html>"), (200u16, "{\"keys\":[]}"), (200u16, std.text.repeat(" ", MAX_JWKS_DOCUMENT_BYTES + 1))] {
+        // Usable but for the status or the size, so nothing else can be what refuses it.
+        let good: str = "{\"keys\":[$RSA_1_JWK]}"
+        let padding: u64 = MAX_JWKS_DOCUMENT_BYTES - good.len()
+        let largest: str = "$good${std.text.repeat(" ", padding)}"
+        for (status, body, said) in [
+            (302u16, good.clone(), "answered 302"),
+            (404u16, good.clone(), "answered 404"),
+            (200u16, "<html>", "not JSON"),
+            (200u16, "{\"keys\":[]}", "no supported signing keys"),
+            (200u16, "$largest ", "bytes over $MAX_JWKS_DOCUMENT_BYTES"),
+            (200u16, largest, "person"),
+        ] {
             http.ClientStubCtrl.clear_routes()
             http.ClientStubCtrl.on_get("/jwks", status, body)
             let auth = remote()?
             defer JwtAuthenticator.close(move auth)
-            assert verdict(auth, RS256_VALID).contains("unavailable")
+            let answer: str = verdict(auth, RS256_VALID)
+            assert answer.contains(said)
+            assert answer == "person" || answer.starts_with("unavailable: ")
         }
     }
 }
@@ -221,5 +234,58 @@ test "requests waiting for one refresh reuse its result" {
             assert a_said == "person" && b_said == "person" && c_said == "person"
         }
         assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv shareable service HeldCtrl {
+    /// Waits until one more fetch has begun.
+    fn await_fetch();
+    /// Lets `fetches` fetches answer.
+    fn let_through(fetches: u64);
+}
+
+/// A slow provider: each fetch waits to be let through.
+priv layer HeldSource: JwksSource, HeldCtrl {
+    let begun: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn fetch(_url: str) -> Vec<u8> fails { JwksSourceError } {
+        begun.release(1)
+        if !gate.acquire_timeout(1, std.time.seconds(20)) {
+            fail JwksSourceError { message: "the held fetch was never released" }
+        }
+        std.slice.to_vec("{\"keys\":[$RSA_1_JWK]}")
+    }
+    fn await_fetch() {
+        begun.acquire(1)
+    }
+    fn let_through(fetches: u64) {
+        gate.release(fetches)
+    }
+}
+
+test "while a fetch hangs, a stale key is served at once and a request without one gives up" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HeldSource, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1200))
+        let config = fixture_config([JwtAlgorithm.RS256])
+        config.cache_ttl = std.time.seconds(100)
+        config.max_stale = std.time.seconds(200)
+        let auth = JwtAuthenticator.new(config, CacheSeed.fixed())?
+        auth.timing.patience = duration_ns(std.time.millis(50))
+        defer JwtAuthenticator.close(move auth)
+        HeldCtrl.let_through(1)
+        assert verdict(auth, RS256_VALID) == "person"
+        HeldCtrl.await_fetch()
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        scope {
+            let leader = fork { verdict(auth, RS256_VALID) }
+            HeldCtrl.await_fetch()
+            assert verdict(auth, RS256_VALID) == "person"
+            assert verdict(auth, forged("new")).contains("exceeded its deadline")
+            std.sys.Clock.Test.advance(std.time.seconds(200))
+            assert verdict(auth, RS256_VALID).contains("exceeded its deadline")
+            HeldCtrl.let_through(1)
+            let leader_said: str = std.tasks.Task.join_ok(move leader)
+            assert leader_said == "person"
+        }
     }
 }
