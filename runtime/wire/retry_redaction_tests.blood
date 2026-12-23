@@ -1,0 +1,109 @@
+namespace crucible.wire
+
+priv fn rr_json(text: str) -> std.json.Value {
+    parse_json_opt(text) ?? std.json.Value.Null
+}
+
+priv fn rr_values(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..items.len {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn reason_error(location: Location, throttling: bool) -> ErrorInfo {
+    let members: Vec<MemberInfo> = Vec.new<MemberInfo>()
+    members.push(member_info("reason", location, Scalar.Text))
+    error_info("Busy", 503u16, Fault.Server, true, true, members).with_retryable_reasons(.Some("reason"), rr_values(["SlowDown", "Overloaded"]), throttling)
+}
+
+test "retry reasons are read from a body member, a header, or a text payload" {
+    let h: Headers = Headers.new()
+    let body_rule: ErrorInfo = reason_error(Location.Body, false)
+    assert retry_reason(body_rule, h, "{\"reason\":\"SlowDown\"}") == .Some("SlowDown")
+    assert retry_reason(body_rule, h, "{\"reason\":5}") == .None
+    assert retry_reason(body_rule, h, "not json") == .None
+    assert retry_reason(body_rule, h, "{}") == .None
+
+    let header_rule: ErrorInfo = reason_error(Location.Header { name: "x-retry-reason" }, false)
+    assert retry_reason(header_rule, h, "") == .None
+    let with: Headers = Headers.new()
+    with.push("X-Retry-Reason", "Overloaded")
+    assert retry_reason(header_rule, with, "{\"reason\":\"SlowDown\"}") == .Some("Overloaded")
+
+    let text_rule: ErrorInfo = reason_error(Location.TextPayload { media_type: "text/plain" }, false)
+    assert retry_reason(text_rule, h, "SlowDown") == .Some("SlowDown")
+    let invalid: [u8] = [0xFFu8, 0xFEu8]
+    assert retry_reason(text_rule, h, invalid) == .None
+
+    let plain: ErrorInfo = error_info("Plain", 500u16, Fault.Server, true, false, Vec.new<MemberInfo>())
+    assert retry_reason(plain, h, "{\"reason\":\"SlowDown\"}") == .None
+}
+
+test "selective retry rules retry and throttle only on a matching reason" {
+    let rule: ErrorInfo = reason_error(Location.Body, true)
+    let hit: RetryClassification = classify_retry(.Some(rule.clone()), .Some("SlowDown"))
+    assert hit.retryable
+    assert hit.throttling
+    assert hit.selective
+    let miss: RetryClassification = classify_retry(.Some(rule.clone()), .Some("Other"))
+    assert !miss.retryable
+    assert !miss.throttling
+    assert miss.selective
+    let absent: RetryClassification = classify_retry(.Some(rule), .None)
+    assert !absent.retryable
+    assert absent.selective
+    // A matching reason under a non-throttling rule retries without throttling.
+    let gentle: RetryClassification = classify_retry(.Some(reason_error(Location.Body, false)), .Some("Overloaded"))
+    assert gentle.retryable
+    assert !gentle.throttling
+    // Without reasons the error's own flags decide, whatever reason is passed.
+    let flags: RetryClassification = classify_retry(.Some(error_info("E", 503u16, Fault.Server, true, true, Vec.new<MemberInfo>())), .Some("x"))
+    assert flags.retryable
+    assert flags.throttling
+    assert !flags.selective
+}
+
+test "redaction drops sensitive data, keeps declared members, and fails closed" {
+    let r: Redactions = Redactions.new()
+    let tags: u64 = r.add(RedactionNode.List { item: REDACTION_SENSITIVE })
+    let names: u64 = r.add(RedactionNode.List { item: REDACTION_PUBLIC })
+    let secrets: u64 = r.add(RedactionNode.Map { value: REDACTION_SENSITIVE })
+    let labels: u64 = r.add(RedactionNode.Map { value: REDACTION_PUBLIC })
+    let members: Vec<RedactionMember> = Vec.new<RedactionMember>()
+    members.push(RedactionMember { name: "id", node: REDACTION_PUBLIC })
+    members.push(RedactionMember { name: "password", node: REDACTION_SENSITIVE })
+    members.push(RedactionMember { name: "tags", node: tags })
+    members.push(RedactionMember { name: "names", node: names })
+    members.push(RedactionMember { name: "secrets", node: secrets })
+    members.push(RedactionMember { name: "labels", node: labels })
+    let user: u64 = r.add(RedactionNode.Structure { members })
+    let value: std.json.Value = rr_json("{\"id\":\"u1\",\"password\":\"hunter2\",\"undeclared\":\"leak\",\"tags\":[\"a\",\"b\"],\"names\":[\"x\"],\"secrets\":{\"k\":\"v\"},\"labels\":{\"env\":\"prod\"}}")
+    let .Some(out) = r.redact(value, user) else {
+        assert false
+        return
+    }
+    assert canonical_json(out) == "{\"id\":\"u1\",\"labels\":{\"env\":\"prod\"},\"names\":[\"x\"],\"secrets\":{},\"tags\":[null,null]}"
+    assert !canonical_json(out).contains("hunter2")
+    assert !canonical_json(out).contains("leak")
+    assert r.redact(rr_json("\"hunter2\""), REDACTION_SENSITIVE).is_none()
+    // An unknown policy node is sensitive.
+    assert r.redact(rr_json("{\"id\":1}"), 999u64).is_none()
+    // Past MAX_DEPTH the walk drops the value (built directly: the parser stops at 128).
+    let chain: Redactions = Redactions.new()
+    let self_list: u64 = chain.nodes.len()
+    let _l: u64 = chain.add(RedactionNode.List { item: self_list })
+    let nested: std.json.Value = std.json.Value.Null
+    for _i in 0u64..200u64 {
+        let one: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        one.push(nested)
+        nested = list_from(one)
+    }
+    let .Some(cut) = chain.redact(nested, self_list) else {
+        assert false
+        return
+    }
+    assert structural_key(cut).len() > 0u64
+    assert chain.redact(nested, self_list) != .Some(nested)
+}
