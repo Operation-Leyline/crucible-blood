@@ -1,0 +1,2094 @@
+/// A recursive-descent parser over the significant tokens, mirroring Rust
+/// `crucible-lang/src/parser.rs` production for production and diagnostic for diagnostic.
+///
+/// It never stops at the first error: each problem is a diagnostic, a missing name becomes an
+/// empty identifier, and parsing resumes at the next entry or declaration, so one run reports
+/// every problem in a file. Bracket nesting and `not` chains are bounded by `MAX_DEPTH`, so no
+/// input can exhaust the stack; every token access is bounds-checked, so none can trap.
+namespace crucible.lang
+
+/// How deeply brackets and `not`s may nest (Rust's limit; below `MAX_PARSE_DEPTH`).
+pub const MAX_DEPTH: u64 = 64
+
+/// Words that may precede a declaration or an input/output body.
+pub fn is_modifier(w: str) -> bool {
+    w == "readonly" || w == "idempotent" || w == "anonymous" || w == "public" || w == "strict"
+        || w == "internal" || w == "sensitive" || w == "clearable" || w == "sparse"
+}
+
+/// Words that may precede a resource's `id` or `property`.
+pub fn is_entry_modifier(w: str) -> bool {
+    w == "readonly" || w == "immutable" || w == "writeonly"
+}
+
+/// The scalar kinds a scalar declaration starts with.
+pub fn is_scalar(w: str) -> bool {
+    w == "string" || w == "boolean" || w == "byte" || w == "short" || w == "integer" || w == "long"
+        || w == "float" || w == "double" || w == "bigInteger" || w == "bigDecimal"
+        || w == "timestamp" || w == "blob" || w == "document"
+}
+
+/// The words that start a declaration.
+pub fn is_declaration(w: str) -> bool {
+    w == "service" || w == "protocol" || w == "resource" || w == "operation" || w == "channel"
+        || w == "template" || w == "structure" || w == "union" || w == "error" || w == "enum"
+        || w == "list" || w == "map" || w == "metadata" || w == "rule" || w == "except"
+        || w == "migration" || w == "conversion" || w == "scope" || w == "role"
+}
+
+/// Words that end an `is` operand's word list or a rule kind.
+pub fn is_rule_word(w: str) -> bool {
+    w == "where" || w == "must" || w == "every" || w == "no" || w == "and" || w == "or"
+}
+
+/// One parsed file: its syntax tree, every token, and every problem found.
+pub struct Parsed {
+    pub file: File
+    pub tokens: Vec<Token>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+/// Sort key for ordering diagnostics by span, keeping source order among equals.
+@derive(Copy, Eq, Ord)
+priv struct DiagKey {
+    start: u64
+    end: u64
+    index: u64
+}
+
+/// `diagnostics` stably sorted by `(span.start, span.end)`.
+pub fn sort_diagnostics(move diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let keys: Vec<DiagKey> = Vec.with_capacity<DiagKey>(diagnostics.len())
+    for i in 0..diagnostics.len() {
+        if diagnostics.get_view(i) is .Some(d) {
+            keys.push(DiagKey { start: d.span.start, end: d.span.end, index: i })
+        }
+    }
+    keys.sort()
+    let out: Vec<Diagnostic> = Vec.with_capacity<Diagnostic>(diagnostics.len())
+    for k in keys {
+        if diagnostics.get_view(k.index) is .Some(d) {
+            out.push(d.to_owned())
+        }
+    }
+    out
+}
+
+/// Parses one source file. Always returns a tree; check `diagnostics`.
+pub fn parse(source: str) -> Parsed {
+    if source.len() > 0xFFFF_FFFF {
+        return Parsed {
+            file: File { items: [] },
+            tokens: [],
+            diagnostics: [Diagnostic.error(Span.zero(), "a model file must be smaller than 4 GiB")],
+        }
+    }
+    let lexed = lex(source)
+    let lex_diagnostics = std.mem.take(mut lexed.diagnostics)
+    let p = Parser.new(source, move lexed.tokens)
+    let file = p.file()
+    let all: Vec<Diagnostic> = lex_diagnostics
+    for d in p.diagnostics {
+        all.push(d.clone())
+    }
+    Parsed { file, tokens: std.mem.take(mut p.tokens), diagnostics: sort_diagnostics(move all) }
+}
+
+/// The parser's state over one file's tokens.
+pub struct Parser {
+    priv source: str
+    priv tokens: Vec<Token>
+    /// Indices of the significant (non-trivia, non-unknown) tokens.
+    priv sig: Vec<u64>
+    priv pos: u64
+    /// Current bracket nesting, bounded by `MAX_DEPTH`.
+    priv depth: u64
+    priv too_deep_reported: bool
+    /// Doc comments attached to something; any other is reported.
+    priv docs_used: Vec<Span>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+/// A parser over `tokens`, the lexed tokens of `source`.
+pub fn Parser.new(source: str, move tokens: Vec<Token>) -> Parser {
+    // Unknown characters were reported by the lexer; skipping them here keeps the parser from
+    // reporting them a second time.
+    let sig: Vec<u64> = []
+    for i in 0..tokens.len() {
+        if tokens.get_cloned(i) is .Some(t) {
+            if !t.kind.is_trivia() && t.kind != .Unknown {
+                sig.push(i)
+            }
+        }
+    }
+    Parser {
+        source: source.clone(),
+        tokens,
+        sig,
+        pos: 0,
+        depth: 0,
+        too_deep_reported: false,
+        docs_used: [],
+        diagnostics: [],
+    }
+}
+
+// ---- token access ------------------------------------------------------------------------
+
+priv fn Parser.token(p: Parser, ahead: u64) -> Token {
+    let end = p.source.len()
+    let none = Token { kind: .End, span: Span.new(end, end) }
+    let .Some(i) = p.sig.get_cloned(p.pos + ahead) else { return none }
+    p.tokens.get_cloned(i) ?? none
+}
+
+priv fn Parser.kind(p: Parser, ahead: u64) -> TokenKind {
+    p.token(ahead).kind
+}
+
+/// Whether the token `ahead` (of any kind) is spelled `word`.
+priv fn Parser.text_is(p: Parser, ahead: u64, word: str) -> bool {
+    let t = p.token(ahead)
+    if t.kind == .End {
+        return word.is_empty()
+    }
+    let w: [u8] = word
+    let b: [u8] = p.source
+    if t.span.end - t.span.start != w.len || t.span.end > b.len {
+        return false
+    }
+    for i in 0..w.len {
+        if b[t.span.start + i] != w[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The text of the token `ahead`, or `""` past the end.
+priv fn Parser.text(p: Parser, ahead: u64) -> str {
+    let t = p.token(ahead)
+    if t.kind == .End { "" } else { t.span.text(p.source) }
+}
+
+priv fn Parser.at(p: Parser, kind: TokenKind) -> bool {
+    p.kind(0) == kind
+}
+
+priv fn Parser.at_word_ahead(p: Parser, ahead: u64, word: str) -> bool {
+    p.kind(ahead) == .Ident && p.text_is(ahead, word)
+}
+
+priv fn Parser.at_word(p: Parser, word: str) -> bool {
+    p.at_word_ahead(0, word)
+}
+
+priv fn Parser.at_end(p: Parser) -> bool {
+    p.pos >= p.sig.len()
+}
+
+/// Consumes the current token and returns it.
+priv fn Parser.bump(mut p: Parser) -> Token {
+    let t = p.token(0)
+    if t.kind != .End {
+        p.pos += 1
+    }
+    t
+}
+
+/// The current token's span, or an empty span at the end of the source.
+priv fn Parser.here(p: Parser) -> Span {
+    p.token(0).span
+}
+
+/// The span of the last consumed token, for closing an item's span.
+priv fn Parser.last_end(p: Parser) -> Span {
+    if p.pos == 0 {
+        return Span.zero()
+    }
+    let .Some(i) = p.sig.get_cloned(p.pos - 1) else { return Span.zero() }
+    let .Some(t) = p.tokens.get_cloned(i) else { return Span.zero() }
+    t.span
+}
+
+priv fn Parser.found(p: Parser) -> str {
+    let t = p.token(0)
+    if t.kind == .End {
+        "the end of the file"
+    } else if t.kind == .Ident {
+        "`${t.span.text(p.source)}`"
+    } else {
+        t.kind.describe()
+    }
+}
+
+priv fn Parser.error(mut p: Parser, span: Span, message: str) {
+    p.diagnostics.push(Diagnostic.error(span, message))
+}
+
+priv fn Parser.expected(mut p: Parser, what: str) {
+    let message = "expected ${what}, found ${p.found()}"
+    let here = p.here()
+    p.error(here, message)
+}
+
+priv fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p.at(kind) {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.eat_word(mut p: Parser, word: str) -> bool {
+    if p.at_word(word) {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind) -> bool {
+    if p.eat(kind) {
+        true
+    } else {
+        p.expected(kind.describe())
+        false
+    }
+}
+
+priv fn Parser.expect_word(mut p: Parser, word: str) -> bool {
+    if p.eat_word(word) {
+        true
+    } else {
+        p.expected("`${word}`")
+        false
+    }
+}
+
+priv fn Parser.skip_separators(mut p: Parser) {
+    while p.at(.Comma) || p.at(.Semi) {
+        p.pos += 1
+    }
+}
+
+/// Enters one level of nesting, or reports that the input nests too deeply (once per file) and
+/// refuses.
+priv fn Parser.enter(mut p: Parser) -> bool {
+    if p.depth >= MAX_DEPTH {
+        if !p.too_deep_reported {
+            p.too_deep_reported = true
+            let here = p.here()
+            p.error(here, "brackets nest more than ${MAX_DEPTH} levels deep here")
+        }
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+/// Whether the tokens ahead are a declaration's head, such as `structure Name {` or
+/// `list Names:`, after any annotations and modifiers. Inside a body that means its `}` is
+/// missing. It reads token shapes only: layout carries no meaning.
+priv fn Parser.declaration_ahead(p: Parser) -> bool {
+    let i: u64 = 0
+    while p.kind(i) == .At {
+        i += 1
+        if p.kind(i) == .Ident {
+            i += 1
+        }
+        if p.kind(i) == .LParen {
+            i = p.past_group(i)
+        }
+    }
+    while p.kind(i) == .Ident && is_modifier(p.text(i)) && p.kind(i + 1) == .Ident {
+        i += 1
+    }
+    if p.kind(i) != .Ident {
+        return false
+    }
+    let named = p.kind(i + 1) == .Ident
+    let next = p.kind(i + 2)
+    let w = p.text(i)
+    if w == "service" || w == "protocol" || w == "union" || w == "error" || w == "template" || w == "channel" {
+        named && next == .LBrace
+    } else if w == "resource" {
+        named && (next == .LBrace || p.at_word_ahead(i + 2, "in"))
+    } else if w == "operation" || w == "rule" {
+        named && (next == .LBrace || next == .Ident)
+    } else if w == "structure" {
+        named && (next == .LBrace || p.at_word_ahead(i + 2, "for"))
+    } else if w == "enum" {
+        named && (next == .LBrace || next == .Colon)
+    } else if w == "list" || w == "map" {
+        named && next == .Colon
+    } else if w == "metadata" {
+        named && p.at_word_ahead(i + 2, "on")
+    } else if w == "except" {
+        named && p.at_word_ahead(i + 2, "for")
+    } else if w == "conversion" {
+        named && next == .Arrow
+    } else if w == "scope" || w == "role" {
+        named && next == .Eq
+    } else if w == "migration" {
+        p.kind(i + 1) == .String
+    } else if is_scalar(w) {
+        named
+    } else {
+        false
+    }
+}
+
+/// The index just past the bracketed group that opens at `ahead`.
+priv fn Parser.past_group(p: Parser, ahead: u64) -> u64 {
+    let depth: u64 = 0
+    let i = ahead
+    while p.kind(i) != .End {
+        let k = p.kind(i)
+        i += 1
+        if k.opens() {
+            depth += 1
+        } else if k.closes() {
+            if depth > 0 {
+                depth -= 1
+            }
+            if depth == 0 {
+                break
+            }
+        }
+    }
+    i
+}
+
+/// Whether a bracketed list should stop here without consuming: at a closer that is not its
+/// own, or at a declaration, so one missing `)` or `]` cannot swallow the rest of the file.
+priv fn Parser.list_interrupted(mut p: Parser, closer: TokenKind) -> bool {
+    let stray = p.kind(0).closes() && !p.at(closer)
+    if stray || p.declaration_ahead() {
+        p.expected(closer.describe())
+        return true
+    }
+    false
+}
+
+/// The `///` lines before the current token, which document it. Plain `//` comments between
+/// them do not detach the documentation.
+priv fn Parser.doc(p: Parser) -> Option<Doc> {
+    let .Some(current) = p.sig.get_cloned(p.pos) else { return .None }
+    let lines: Vec<str> = []
+    let starts: Vec<u64> = []
+    let found = false
+    let span = Span.zero()
+    let i = current
+    while i > 0 {
+        i -= 1
+        let .Some(t) = p.tokens.get_cloned(i) else { break }
+        if t.kind == .Whitespace || t.kind == .LineComment {
+            continue
+        }
+        if t.kind != .DocComment {
+            break
+        }
+        let whole: [u8] = p.source
+        // The comment starts with `///`; drop it and one following space.
+        let from = t.span.start + 3
+        if from < t.span.end && whole[from] == ' ' {
+            from += 1
+        }
+        let to = t.span.end
+        while to > from && whole[to - 1] == '\r' {
+            to -= 1
+        }
+        lines.push(slice_text(p.source, from, to))
+        starts.push(from)
+        span = if found { span.to(t.span) } else { t.span }
+        found = true
+    }
+    if !found {
+        return .None
+    }
+    let text = std.bytes.Bytes.new()
+    let n = lines.len()
+    for k in 0..n {
+        if k > 0 {
+            text.push_byte('\n')
+        }
+        if lines.get_view(n - 1 - k) is .Some(line) {
+            text.push_str(line)
+        }
+    }
+    let ordered: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        ordered.push(starts.get_cloned(n - 1 - k) ?? 0)
+    }
+    .Some(Doc { text: text.to_str() ?? "", span, line_starts: ordered })
+}
+
+/// The documentation of what is parsed next, recorded as attached.
+priv fn Parser.take_doc(mut p: Parser) -> Option<Doc> {
+    let doc = p.doc()
+    if doc is .Some(d) {
+        p.docs_used.push(d.span)
+    }
+    doc
+}
+
+/// Doc comments attached to nothing: documentation that would be lost.
+priv fn Parser.report_orphan_docs(mut p: Parser) {
+    // A doc token is covered when some used span with `start <= token.start` ends at or after
+    // `token.end`: sweep the used spans by start, tracking the furthest end seen.
+    let used = p.docs_used.clone()
+    used.sort_by { a, b => a.start.cmp(b.start) }
+    let next: u64 = 0
+    let furthest: u64 = 0
+    let any = false
+    for t in p.tokens {
+        if t.kind != .DocComment {
+            continue
+        }
+        while next < used.len() {
+            let .Some(u) = used.get_cloned(next) else { break }
+            if u.start > t.span.start {
+                break
+            }
+            if !any || u.end > furthest {
+                furthest = u.end
+            }
+            any = true
+            next += 1
+        }
+        if !(any && furthest >= t.span.end) {
+            p.diagnostics.push(Diagnostic.warning(t.span, "this doc comment documents nothing here; use `//` for a plain comment"))
+        }
+    }
+}
+
+// ---- primitives --------------------------------------------------------------------------
+
+priv fn Parser.ident(mut p: Parser, what: str) -> Ident {
+    if p.at(.Ident) {
+        let t = p.bump()
+        Ident { name: t.span.text(p.source), span: t.span }
+    } else {
+        p.expected(what)
+        Ident.missing(p.here())
+    }
+}
+
+priv fn Parser.string(mut p: Parser, what: str) -> StrLit {
+    if !p.at(.String) {
+        p.expected(what)
+        return StrLit { value: "", span: p.here() }
+    }
+    let t = p.bump()
+    let value = match unescape(t.span.text(p.source)) {
+        .Ok(v) => v,
+        .Err(message) => {
+            p.error(t.span, message)
+            ""
+        },
+    }
+    StrLit { value, span: t.span }
+}
+
+priv fn Parser.number(mut p: Parser, what: str) -> NumLit {
+    if p.at(.Number) {
+        let t = p.bump()
+        NumLit { text: t.span.text(p.source), span: t.span }
+    } else {
+        p.expected(what)
+        NumLit { text: "", span: p.here() }
+    }
+}
+
+priv fn Parser.skip_group(mut p: Parser) {
+    let depth: u64 = 0
+    while p.kind(0) != .End {
+        let k = p.kind(0)
+        if k.opens() {
+            depth += 1
+        } else if k.closes() {
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+        p.pos += 1
+        if depth == 0 {
+            break
+        }
+    }
+}
+
+/// Opens `{ entry* }`: reports a missing `{` or too deep a nesting (skipping the group) and
+/// answers whether entries follow. When it answers `true`, close with `leave`.
+priv fn Parser.open_braced(mut p: Parser) -> bool {
+    if !p.at(.LBrace) {
+        p.expected("`{`")
+        return false
+    }
+    if !p.enter() {
+        p.skip_group()
+        return false
+    }
+    p.pos += 1
+    true
+}
+
+/// Whether another entry of a braced body follows: consumes the closing `}`, or reports a
+/// missing one at the end of the file or (when `stop_at_declarations`) before a declaration.
+priv fn Parser.braced_more(mut p: Parser, stop_at_declarations: bool) -> bool {
+    p.skip_separators()
+    let k = p.kind(0)
+    if k == .End {
+        p.expected("`}`")
+        return false
+    }
+    if k == .RBrace {
+        p.pos += 1
+        return false
+    }
+    if stop_at_declarations && p.declaration_ahead() {
+        p.expected("`}` before the next declaration")
+        return false
+    }
+    true
+}
+
+/// After an entry that started at `start`: one that consumed nothing has reported an error,
+/// and the offending token (or bracketed group) is skipped.
+priv fn Parser.entry_done(mut p: Parser, start: u64) {
+    if p.pos == start {
+        p.skip_group()
+    }
+}
+
+/// Whether another item of a bracketed list closed by `closer` follows (the opener consumed).
+priv fn Parser.list_more(mut p: Parser, closer: TokenKind) -> bool {
+    p.skip_separators()
+    let k = p.kind(0)
+    if k == .End {
+        p.expected(closer.describe())
+        return false
+    }
+    if k == closer {
+        p.pos += 1
+        return false
+    }
+    if p.list_interrupted(closer) {
+        return false
+    }
+    true
+}
+
+priv fn Parser.annotations(mut p: Parser) -> Vec<Annotation> {
+    let out: Vec<Annotation> = []
+    while p.at(.At) {
+        let start = p.bump().span
+        let name = p.ident("an annotation name")
+        let args: Vec<Arg> = if p.at(.LParen) { p.call_args() } else { [] }
+        out.push(Annotation { name, args, span: start.to(p.last_end()) })
+    }
+    out
+}
+
+priv fn Parser.call_args(mut p: Parser) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    if !p.at(.LParen) {
+        p.expected("`(`")
+        return out
+    }
+    if !p.enter() {
+        p.skip_group()
+        return out
+    }
+    p.pos += 1
+    while p.list_more(.RParen) {
+        let start = p.pos
+        let span_start = p.here()
+        let key: Option<Key> = .None
+        if p.at(.Ident) && p.kind(1) == .Colon {
+            let k = p.ident("a name")
+            p.pos += 1
+            key = .Some(.Name(k))
+        } else if p.at(.String) && p.kind(1) == .Eq {
+            let k = p.string("a string")
+            p.pos += 1
+            key = .Some(.Text(k))
+        }
+        if p.value() is .Some(value) {
+            out.push(Arg { key, value, span: span_start.to(p.last_end()) })
+        }
+        p.entry_done(start)
+    }
+    p.leave()
+    out
+}
+
+priv fn Parser.field(mut p: Parser) -> Option<Field> {
+    let field_start = p.here()
+    let k = p.kind(0)
+    let key: Key = if k == .Ident {
+        .Name(p.ident("a field name"))
+    } else if k == .String {
+        .Text(p.string("a field name"))
+    } else {
+        p.expected("a field name")
+        return .None
+    }
+    p.expect(.Colon)
+    let .Some(value) = p.value() else { return .None }
+    .Some(Field { key, value, span: field_start.to(p.last_end()) })
+}
+
+priv fn Parser.value(mut p: Parser) -> Option<Value> {
+    let k = p.kind(0)
+    if k == .String {
+        return .Some(.Str(p.string("a string")))
+    }
+    if k == .Number {
+        return .Some(.Number(p.number("a number")))
+    }
+    if k == .Ident {
+        return .Some(.Ident(p.ident("a name")))
+    }
+    if k == .LBracket {
+        let start = p.here()
+        if !p.enter() {
+            p.skip_group()
+            return .None
+        }
+        p.pos += 1
+        let items: Vec<Value> = []
+        while p.list_more(.RBracket) {
+            let before = p.pos
+            if p.value() is .Some(v) {
+                items.push(v)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+        return .Some(.List(items, start.to(p.last_end())))
+    }
+    if k == .LBrace {
+        let start = p.here()
+        let fields: Vec<Field> = []
+        if p.open_braced() {
+            while p.braced_more(true) {
+                let before = p.pos
+                if p.field() is .Some(f) {
+                    fields.push(f)
+                }
+                p.entry_done(before)
+            }
+            p.leave()
+        }
+        return .Some(.Object(fields, start.to(p.last_end())))
+    }
+    p.expected("a value")
+    .None
+}
+
+priv fn Parser.type_ref(mut p: Parser, what: str) -> TypeRef {
+    let name = p.ident(what)
+    let constraints: Vec<Constraint> = if p.at(.LBrace) { p.constraints() } else { [] }
+    let span = name.span.to(p.last_end())
+    TypeRef { name, constraints, span }
+}
+
+priv fn Parser.constraint(mut p: Parser) -> Option<Constraint> {
+    if !p.at(.Ident) {
+        p.expected("a constraint such as `length`, `range` or `pattern`")
+        return .None
+    }
+    let name = p.ident("a constraint")
+    let value: ConstraintValue = if name.name == "unique" {
+        .Flag
+    } else if name.name == "length" || name.name == "range" {
+        let min: Option<NumLit> = if p.at(.Number) { .Some(p.number("a number")) } else { .None }
+        p.expect(.DotDot)
+        let max: Option<NumLit> = if p.at(.Number) { .Some(p.number("a number")) } else { .None }
+        .Range { min, max }
+    } else {
+        match p.value() {
+            .Some(v) => .Value(v),
+            .None => .Flag,
+        }
+    }
+    let span = name.span.to(p.last_end())
+    .Some(Constraint { name, value, span })
+}
+
+priv fn Parser.constraints(mut p: Parser) -> Vec<Constraint> {
+    let out: Vec<Constraint> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.constraint() is .Some(c) {
+                out.push(c)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.optional_constraints(mut p: Parser) -> Vec<Constraint> {
+    if p.at(.LBrace) { p.constraints() } else { [] }
+}
+
+priv fn Parser.dotted(mut p: Parser, what: str) -> Dotted {
+    let first = p.ident(what)
+    let span = first.span
+    let parts: Vec<Ident> = [first]
+    while p.at(.Dot) && p.kind(1) == .Ident {
+        p.pos += 1
+        let part = p.ident("a name")
+        span = span.to(part.span)
+        parts.push(part)
+    }
+    Dotted { parts, span }
+}
+
+priv fn Parser.ident_list(mut p: Parser) -> Vec<Ident> {
+    let out: Vec<Ident> = []
+    if !p.expect(.LBracket) {
+        return out
+    }
+    while p.list_more(.RBracket) {
+        if p.at(.Ident) {
+            out.push(p.ident("a name"))
+        } else {
+            p.expected("a name")
+            p.skip_group()
+        }
+    }
+    out
+}
+
+priv fn Parser.hook(mut p: Parser) -> Hook {
+    let start = p.here()
+    p.expect_word("by")
+    let is_async = p.eat_word("async")
+    p.expect_word("hook")
+    Hook { is_async, span: start.to(p.last_end()) }
+}
+
+// ---- file and items ----------------------------------------------------------------------
+
+/// Parses the whole file.
+pub fn Parser.file(mut p: Parser) -> File {
+    let items: Vec<Item> = []
+    loop {
+        p.skip_separators()
+        if p.at_end() {
+            break
+        }
+        let start = p.pos
+        match p.item() {
+            .Some(item) => {
+                items.push(item)
+                if p.pos == start {
+                    p.recover_item()
+                }
+            },
+            // A failed item reported its problem, possibly after consuming annotations; skip
+            // past it so the same token is not reported again.
+            .None => p.recover_item(),
+        }
+    }
+    p.report_orphan_docs()
+    File { items }
+}
+
+/// Skips to the next token that can start a declaration outside brackets.
+priv fn Parser.recover_item(mut p: Parser) {
+    let depth: u64 = 0
+    let first = true
+    while p.kind(0) != .End {
+        if !first && depth == 0 && p.declaration_ahead() {
+            break
+        }
+        first = false
+        let k = p.kind(0)
+        if k.opens() {
+            depth += 1
+        } else if k.closes() {
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+        p.pos += 1
+    }
+}
+
+priv fn Parser.modifiers(mut p: Parser) -> Vec<Ident> {
+    let out: Vec<Ident> = []
+    // Look ahead so a modifier word can still be a member name; `$` starts an elided member
+    // that may carry modifiers of its own.
+    while p.at(.Ident) && is_modifier(p.text(0)) && (p.kind(1) == .Ident || p.kind(1) == .Dollar) {
+        out.push(p.ident("a modifier"))
+    }
+    out
+}
+
+priv fn Parser.item(mut p: Parser) -> Option<Item> {
+    let doc = p.take_doc()
+    let start = p.here()
+    let annotations = p.annotations()
+    let modifiers = p.modifiers()
+    if !p.at(.Ident) {
+        p.expected("a declaration")
+        return .None
+    }
+    let keyword = p.text(0)
+    // Warned here, once per word, whether or not a service reaches the operation; lowering
+    // reads `public` as `anonymous`.
+    if keyword == "operation" {
+        for m in modifiers {
+            if m.name == "public" {
+                p.diagnostics.push(deprecated_public(m.span, "on an operation"))
+            }
+        }
+    }
+    // A declaration keyword with no name after it (`error: string` at the top level) is one
+    // problem; skip it rather than parse a hollow shell.
+    let named = if keyword == "migration" {
+        p.kind(1) == .String
+    } else if is_declaration(keyword) || is_scalar(keyword) {
+        p.kind(1) == .Ident
+    } else {
+        true
+    }
+    if !named {
+        p.pos += 1
+        p.expected("a name after `${keyword}`")
+        return .None
+    }
+    let decl: Decl = if keyword == "service" {
+        p.pos += 1
+        .Service(p.block("a service name"))
+    } else if keyword == "protocol" {
+        p.pos += 1
+        .Protocol(p.block("a protocol name"))
+    } else if keyword == "resource" {
+        .Resource(p.resource())
+    } else if keyword == "operation" {
+        .Operation(p.operation())
+    } else if keyword == "channel" {
+        p.pos += 1
+        let name = p.ident("a channel name")
+        let entries = p.channel_entries()
+        .Channel(Channel { name, entries })
+    } else if keyword == "template" {
+        p.pos += 1
+        let role = p.ident("a role such as `lists` or `creates`")
+        let entries = p.op_entries()
+        .Template(Template { role, entries })
+    } else if keyword == "structure" {
+        p.pos += 1
+        let name = p.ident("a structure name")
+        let resource: Option<Ident> = if p.eat_word("for") { .Some(p.ident("a resource name")) } else { .None }
+        let also: Vec<Ident> = []
+        if resource.is_some() {
+            while p.eat(.Comma) {
+                also.push(p.ident("a resource name"))
+            }
+        }
+        let members = p.members(true)
+        .Structure(Structure { name, resource, also, members })
+    } else if keyword == "union" {
+        p.pos += 1
+        let name = p.ident("a union name")
+        let members = p.members(false)
+        .Union(Union { name, members })
+    } else if keyword == "error" {
+        p.pos += 1
+        let name = p.ident("an error name")
+        let entries = p.error_entries()
+        .Error(ErrorDecl { name, entries })
+    } else if keyword == "enum" {
+        p.pos += 1
+        let name = p.ident("an enum name")
+        let base: Option<Ident> = if p.eat(.Colon) { .Some(p.ident("`integer`")) } else { .None }
+        let values = p.enum_values()
+        .Enum(EnumDecl { name, base, values })
+    } else if keyword == "list" {
+        p.pos += 1
+        let name = p.ident("a list name")
+        p.expect(.Colon)
+        let member = p.ident("the member type")
+        let constraints = p.optional_constraints()
+        .List(ListDecl { name, member, constraints })
+    } else if keyword == "map" {
+        p.pos += 1
+        let name = p.ident("a map name")
+        p.expect(.Colon)
+        let key = p.ident("the key type")
+        p.expect(.Arrow)
+        let value = p.ident("the value type")
+        let constraints = p.optional_constraints()
+        .Map(MapDecl { name, key, value, constraints })
+    } else if keyword == "metadata" {
+        .Metadata(p.metadata())
+    } else if keyword == "rule" {
+        .Rule(p.rule())
+    } else if keyword == "except" {
+        p.pos += 1
+        let rule = p.ident("a rule name")
+        p.expect_word("for")
+        let target = p.ident("the excepted shape or operation")
+        p.expect_word("because")
+        let reason = p.string("the reason, as a string")
+        .Except(Except { rule, target, reason })
+    } else if keyword == "migration" {
+        .Migration(p.migration())
+    } else if keyword == "scope" {
+        .Scope(p.scope_decl())
+    } else if keyword == "role" {
+        .Role(p.role_decl())
+    } else if keyword == "conversion" {
+        p.pos += 1
+        let from = p.ident("the old type")
+        p.expect(.Arrow)
+        let to = p.ident("the new type")
+        let hook = p.hook()
+        .Conversion(Conversion { from, to, hook })
+    } else if is_scalar(keyword) {
+        let kind = p.ident("a scalar kind")
+        let name = p.ident("a shape name")
+        let constraints = p.optional_constraints()
+        .Scalar(Scalar { kind, name, constraints })
+    } else {
+        p.expected("a declaration such as `structure`, `operation` or `service`")
+        return .None
+    }
+    .Some(Item { doc, annotations, modifiers, decl, span: start.to(p.last_end()) })
+}
+
+// ---- service and protocol ----------------------------------------------------------------
+
+priv fn Parser.block(mut p: Parser, what: str) -> Block {
+    let name = p.ident(what)
+    let clauses = p.clauses()
+    Block { name, clauses }
+}
+
+priv fn Parser.clauses(mut p: Parser) -> Vec<Clause> {
+    let out: Vec<Clause> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.clause() is .Some(c) {
+                out.push(c)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.clause(mut p: Parser) -> Option<Clause> {
+    let doc = p.take_doc()
+    if !p.at(.Ident) {
+        p.expected("a clause such as `version` or `operations`")
+        return .None
+    }
+    let name = p.ident("a clause name")
+    let k = p.kind(0)
+    // `{ name: value }` is an object; `{ name value }` nests clauses.
+    let value: ClauseValue = if k == .LParen {
+        .Args(p.call_args())
+    } else if k == .LBrace && !(p.kind(1) == .Ident && p.kind(2) == .Colon) {
+        .Block(p.clauses())
+    } else {
+        let .Some(v) = p.value() else { return .None }
+        .Value(v)
+    }
+    // `roles [..] custom`: words that qualify the list.
+    let flags: Vec<Ident> = []
+    while name.name == "roles" && (p.at_word("custom") || p.at_word("direct")) {
+        flags.push(p.ident("`custom` or `direct`"))
+    }
+    let span = name.span.to(p.last_end())
+    .Some(Clause { doc, name, value, flags, span })
+}
+
+// ---- roles and scopes --------------------------------------------------------------------
+
+/// `scope name = "value" on R | R(*) | service`, at `scope`.
+priv fn Parser.scope_decl(mut p: Parser) -> ScopeDecl {
+    p.pos += 1
+    let name = p.ident("a scope name")
+    p.expect(.Eq)
+    let value = p.string("the scope's value in quotes, such as \"organization\"")
+    p.expect_word("on")
+    let target: ScopeTarget = if p.at_word("service") {
+        .Service(p.bump().span)
+    } else {
+        let rname = p.ident("a resource, `Resource(*)` or `service`")
+        let every = if p.at(.LParen) && p.kind(1) == .Star {
+            p.pos += 2
+            p.expect(.RParen)
+            true
+        } else {
+            false
+        }
+        .Resource { name: rname, every }
+    }
+    ScopeDecl { name, value, target }
+}
+
+/// `role name = "value" { entries }`, at `role`.
+priv fn Parser.role_decl(mut p: Parser) -> RoleDecl {
+    p.pos += 1
+    let name = p.ident("a role name")
+    p.expect(.Eq)
+    let value = p.string("the role's value in quotes, such as \"graphReader\"")
+    let entries: Vec<RoleEntry> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.role_entry() is .Some(e) {
+                entries.push(e)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    RoleDecl { name, value, entries }
+}
+
+priv fn Parser.role_entry(mut p: Parser) -> Option<RoleEntry> {
+    let start = p.here()
+    if !p.at(.Ident) {
+        p.expected("`at`, `includes`, `grants`, `holders` or `assignedBy`")
+        return .None
+    }
+    // Only a grant keeps its documentation; any other entry's `///` is reported as documenting
+    // nothing.
+    let doc: Option<Doc> = if p.at_word("grants") { p.take_doc() } else { .None }
+    let keyword = p.ident("a role entry")
+    let w = keyword.name.clone()
+    let kind: RoleEntryKind = if w == "at" {
+        .At(p.ident_list())
+    } else if w == "includes" {
+        .Includes(p.ident_list())
+    } else if w == "holders" {
+        .Holders(p.ident_list())
+    } else if w == "assignedBy" && p.at_word("holders") {
+        // `assignedBy holders` is not built: say so rather than expecting a `[`.
+        let word = p.bump().span
+        p.error(word, "`assignedBy holders` (an assigner may grant only what it holds) is not supported yet; list the roles that may assign it: `assignedBy [role, ..]`")
+        return .None
+    } else if w == "assignedBy" {
+        .AssignedBy(p.ident_list())
+    } else if w == "grants" {
+        let resource = p.ident("the resource whose permissions are granted")
+        let permissions = p.grant_list()
+        let by_service: Option<Span> = if p.at_word("by") {
+            let by = p.bump().span
+            p.expect_word("service")
+            .Some(by.to(p.last_end()))
+        } else {
+            .None
+        }
+        .Grants(RoleGrant { doc, resource, permissions, by_service })
+    } else {
+        p.error(keyword.span, "expected `at`, `includes`, `grants`, `holders` or `assignedBy`, found `${w}`")
+        return .None
+    }
+    .Some(RoleEntry { kind, keyword, span: start.to(p.last_end()) })
+}
+
+/// `[p, q]`, `[*]` or `[* except [p, q]]`.
+priv fn Parser.grant_list(mut p: Parser) -> GrantList {
+    if p.at(.LBracket) && p.kind(1) == .Star {
+        p.pos += 1
+        let star = p.bump().span
+        let except: Vec<Ident> = if p.eat_word("except") { p.ident_list() } else { [] }
+        p.expect(.RBracket)
+        .All { star, except }
+    } else {
+        .Named(p.ident_list())
+    }
+}
+
+// ---- resources and operations ------------------------------------------------------------
+
+priv fn Parser.resource(mut p: Parser) -> Resource {
+    p.pos += 1
+    let name = p.ident("a resource name")
+    let parent: Option<Ident> = if p.eat_word("in") { .Some(p.ident("the parent resource")) } else { .None }
+    let entries: Vec<ResourceEntry> = []
+    let permissions: Vec<PermissionEntry> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            p.resource_item(mut entries, mut permissions)
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    Resource { name, parent, entries, permissions }
+}
+
+/// One resource body entry: an identifier or property, or a permission.
+priv fn Parser.resource_item(mut p: Parser, mut entries: Vec<ResourceEntry>, mut permissions: Vec<PermissionEntry>) {
+    let doc = p.take_doc()
+    let start = p.here()
+    let annotations = p.annotations()
+    if p.at_word("permission") || (p.at_word("internal") && p.at_word_ahead(1, "permission")) {
+        permissions.push(p.permission_entry(doc, start, annotations))
+        return
+    }
+    let modifiers: Vec<Ident> = []
+    while p.at(.Ident) && is_entry_modifier(p.text(0)) && p.kind(1) == .Ident {
+        modifiers.push(p.ident("a modifier"))
+    }
+    let kind: ResourceEntryKind = if p.eat_word("id") {
+        .Id
+    } else if p.eat_word("property") {
+        .Property
+    } else {
+        p.expected("`id` or `property`")
+        return
+    }
+    let name = p.ident("a name")
+    let optional = p.eat(.Question)
+    p.expect(.Colon)
+    let ty = p.type_ref("a type")
+    let alias: Option<Ident> = if p.eat_word("as") { .Some(p.ident("a member name")) } else { .None }
+    entries.push(ResourceEntry { doc, annotations, modifiers, kind, name, optional, ty, alias, span: start.to(p.last_end()) })
+}
+
+/// `[internal] permission symbol = "value"`, after its documentation and annotations.
+priv fn Parser.permission_entry(mut p: Parser, move doc: Option<Doc>, start: Span, move annotations: Vec<Annotation>) -> PermissionEntry {
+    let modifiers: Vec<Ident> = []
+    if p.at_word("internal") {
+        modifiers.push(p.ident("`internal`"))
+    }
+    p.expect_word("permission")
+    let name = p.ident("the permission's symbol, such as `mailSend`")
+    p.expect(.Eq)
+    let value = p.string("the permission's value in quotes, such as \"mail:send\"")
+    PermissionEntry { doc, annotations, modifiers, name, value, span: start.to(p.last_end()) }
+}
+
+/// `requires ..` or `filters ..`, at its keyword.
+priv fn Parser.requirement(mut p: Parser, move doc: Option<Doc>, start: Span) -> Requirement {
+    let kind: RequirementKind = if p.eat_word("filters") {
+        let permission = p.ident("a permission symbol")
+        p.expect_word("on")
+        let resource = p.ident("the listed resource")
+        .Filters { permission, resource }
+    } else {
+        p.expect_word("requires")
+        // `none` and `pending` are the clauses' own words, never a permission's symbol.
+        if p.at_word("none") {
+            let span = p.bump().span
+            if p.at_word("on") || p.at_word("when") || p.at_word("by") {
+                let rest = p.here()
+                let word = p.text(0)
+                // Read the rest as a clause would, so recovery resumes after it.
+                p.pos += 1
+                if word == "on" {
+                    let _ = p.target()
+                } else if word == "when" {
+                    let _ = p.condition()
+                } else {
+                    let _ = p.eat_word("handler")
+                }
+                let at = rest.to(p.last_end())
+                p.error(at, "`requires none` stands alone: it says the operation needs no permission, on any resource")
+            }
+            .None(span)
+        } else if p.eat_word("pending") {
+            p.expect_word("because")
+            .Pending(p.string("the reason, as a string"))
+        } else {
+            let permission = p.ident("a permission symbol, `none` or `pending because \"..\"`")
+            let target: Option<Target> = if p.eat_word("on") { .Some(p.target()) } else { .None }
+            let when: Option<Condition> = .None
+            let handler: Option<Span> = .None
+            loop {
+                if p.at_word("when") && when.is_none() {
+                    p.pos += 1
+                    when = .Some(p.condition())
+                } else if p.at_word("by") && handler.is_none() {
+                    let by = p.here()
+                    p.pos += 1
+                    p.expect_word("handler")
+                    handler = .Some(by.to(p.last_end()))
+                } else {
+                    break
+                }
+            }
+            .Requires { permission, target, when, handler }
+        }
+    }
+    Requirement { doc, kind, span: start.to(p.last_end()) }
+}
+
+/// `assigns ..`, at its keyword. `none` followed by `because` and `loaded` are the clause's own
+/// words; any other first word is the member path holding the roles.
+priv fn Parser.assignment(mut p: Parser, move doc: Option<Doc>, start: Span) -> Assignment {
+    p.expect_word("assigns")
+    let kind: AssignmentKind = if p.at_word("none") && p.text_is(1, "because") {
+        let none = p.bump().span
+        p.expect_word("because")
+        .None { none, reason: p.string("the reason, as a string") }
+    } else {
+        let roles: AssignedRoles = if p.at_word("loaded") && p.text_is(1, "at") {
+            .Loaded(p.bump().span)
+        } else {
+            .Member(p.dotted("the input member holding the roles, `loaded`, or `none because \"..\"`"))
+        }
+        p.expect_word("at")
+        .Roles { roles, at: p.target() }
+    }
+    Assignment { doc, kind, span: start.to(p.last_end()) }
+}
+
+priv fn Parser.target(mut p: Parser) -> Target {
+    let resource = p.ident("a resource name")
+    let start = resource.span
+    let bindings: Option<Vec<BindingArg>> = if p.at(.LParen) {
+        let out: Vec<BindingArg> = []
+        if p.enter() {
+            p.pos += 1
+            while p.list_more(.RParen) {
+                let before = p.pos
+                if p.binding() is .Some(b) {
+                    out.push(b)
+                }
+                p.entry_done(before)
+            }
+            p.leave()
+        } else {
+            p.skip_group()
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    Target { resource, bindings, span: start.to(p.last_end()) }
+}
+
+priv fn Parser.binding(mut p: Parser) -> Option<BindingArg> {
+    let start = p.here()
+    let name: Option<Ident> = if p.at(.Ident) && p.kind(1) == .Colon {
+        let n = p.ident("an identifier")
+        p.pos += 1
+        .Some(n)
+    } else {
+        .None
+    }
+    let value: BindingValue = if p.at(.Star) {
+        .All(p.bump().span)
+    } else if p.eat(.Dollar) {
+        .Label(p.ident("the identifier the input binds"))
+    } else if p.at(.Ident) {
+        .Path(p.dotted("an input member path"))
+    } else {
+        p.expected("`*`, `$$identifier` or an input member path")
+        return .None
+    }
+    .Some(BindingArg { name, value, span: start.to(p.last_end()) })
+}
+
+/// A `when` condition: `has`, `==` and `in` over member paths, with `and`, `or`, `not` and
+/// parentheses.
+priv fn Parser.condition(mut p: Parser) -> Condition {
+    let start = p.here()
+    let parts: Vec<Condition> = [p.condition_and()]
+    while p.eat_word("or") {
+        parts.push(p.condition_and())
+    }
+    if parts.len() == 1 {
+        return parts.pop() ?? Condition { kind: .And([]), span: start }
+    }
+    Condition { kind: .Or(parts), span: start.to(p.last_end()) }
+}
+
+priv fn Parser.condition_and(mut p: Parser) -> Condition {
+    let start = p.here()
+    let parts: Vec<Condition> = [p.condition_not()]
+    while p.eat_word("and") {
+        parts.push(p.condition_not())
+    }
+    if parts.len() == 1 {
+        return parts.pop() ?? Condition { kind: .And([]), span: start }
+    }
+    Condition { kind: .And(parts), span: start.to(p.last_end()) }
+}
+
+/// Whether `word` (`has`, `not`) is the condition's keyword here rather than the first segment
+/// of a member path: a member named `has` is followed by `.`, `==` or `in [`.
+priv fn Parser.condition_keyword(p: Parser, word: str) -> bool {
+    p.at_word(word) && !(p.kind(1) == .Dot || p.kind(1) == .EqEq)
+        && !(p.at_word_ahead(1, "in") && p.kind(2) == .LBracket)
+}
+
+priv fn Parser.condition_not(mut p: Parser) -> Condition {
+    let starts: Vec<Span> = []
+    while p.condition_keyword("not") {
+        if starts.len() == MAX_DEPTH {
+            let here = p.here()
+            p.error(here, "more than ${MAX_DEPTH} `not`s in a row")
+            while p.eat_word("not") {}
+            break
+        }
+        starts.push(p.here())
+        p.pos += 1
+    }
+    let condition = p.condition_atom()
+    while (try starts.pop()).ok() is .Some(s) {
+        let span = s.to(condition.span)
+        condition = Condition { kind: .Not(Box.new(condition)), span }
+    }
+    condition
+}
+
+priv fn Parser.condition_atom(mut p: Parser) -> Condition {
+    let start = p.here()
+    if p.at(.LParen) {
+        if !p.enter() {
+            p.skip_group()
+            return Condition { kind: .And([]), span: start.to(p.last_end()) }
+        }
+        p.pos += 1
+        let inner = p.condition()
+        p.expect(.RParen)
+        p.leave()
+        return Condition { kind: inner.kind, span: start.to(p.last_end()) }
+    }
+    if p.condition_keyword("has") {
+        p.pos += 1
+        let path = p.dotted("the member that must be present")
+        return Condition { kind: .Has(path), span: start.to(p.last_end()) }
+    }
+    let path = p.dotted("a condition: `has`, `==` or `in` over input members")
+    let kind: ConditionKind = if p.eat(.EqEq) {
+        match p.value() {
+            .Some(v) => .Equals(path, v),
+            .None => .Has(path),
+        }
+    } else if p.eat_word("in") {
+        match p.value() {
+            .Some(v) => .In(path, v),
+            .None => .Has(path),
+        }
+    } else {
+        p.expected("`==` or `in` after the member path, or `has` before it")
+        .Has(path)
+    }
+    Condition { kind, span: start.to(p.last_end()) }
+}
+
+priv fn Parser.operation(mut p: Parser) -> Operation {
+    p.pos += 1
+    let name = p.ident("an operation name")
+    // Any word here is a role, so a misspelt one is reported by lowering as an unknown role
+    // rather than as a missing `{`.
+    let attachment: Option<Attachment> = if p.at(.Ident) {
+        let start = p.here()
+        let role = p.ident("a role")
+        let resource = p.ident("a resource name")
+        let collection = p.eat_word("collection")
+        .Some(Attachment { role, resource, collection, span: start.to(p.last_end()) })
+    } else {
+        .None
+    }
+    let entries = p.op_entries()
+    Operation { name, attachment, entries }
+}
+
+priv fn Parser.channel_entries(mut p: Parser) -> Vec<ChannelEntry> {
+    let out: Vec<ChannelEntry> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.channel_entry() is .Some(e) {
+                out.push(e)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.channel_entry(mut p: Parser) -> Option<ChannelEntry> {
+    let start = p.here()
+    if p.eat_word("path") {
+        return .Some(.Path(p.string("a channel path in quotes")))
+    }
+    if p.at_word("client") || p.at_word("server") {
+        let client = p.eat_word("client")
+        if !client {
+            p.expect_word("server")
+        }
+        p.expect_word("message")
+        let name = p.ident("a message union name")
+        return .Some(if client { .ClientMessage(name) } else { .ServerMessage(name) })
+    }
+    if p.at_word("requires") {
+        let doc = p.take_doc()
+        return .Some(.Requirement(p.requirement(doc, start)))
+    }
+    p.expected("`path`, `client message`, `server message` or `requires`")
+    .None
+}
+
+priv fn Parser.op_entries(mut p: Parser) -> Vec<OpEntry> {
+    let out: Vec<OpEntry> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.op_entry() is .Some(e) {
+                out.push(e)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.example_part(mut p: Parser) -> Option<ExamplePart> {
+    if p.eat_word("input") {
+        let .Some(v) = p.value() else { return .None }
+        .Some(.Input(v))
+    } else if p.eat_word("output") {
+        let .Some(v) = p.value() else { return .None }
+        .Some(.Output(v))
+    } else if p.eat_word("error") {
+        let name = p.ident("an error name")
+        let .Some(v) = p.value() else { return .None }
+        .Some(.Error(name, v))
+    } else {
+        p.expected("`input`, `output` or `error`")
+        .None
+    }
+}
+
+priv fn Parser.op_entry(mut p: Parser) -> Option<OpEntry> {
+    // Only examples and bodies keep documentation; a doc comment on any other entry is reported
+    // as documenting nothing.
+    let doc = p.doc()
+    let start = p.here()
+    if p.at_word("http") && p.kind(1) == .Ident {
+        p.pos += 1
+        let method = p.ident("an HTTP method")
+        let uri = p.string("a URI pattern in quotes")
+        let status: Option<NumLit> = if p.eat(.Arrow) { .Some(p.number("a status code")) } else { .None }
+        return .Some(.Http(Http { method, uri, status, span: start.to(p.last_end()) }))
+    }
+    if p.at_word("errors") && p.kind(1) == .LBracket {
+        p.pos += 1
+        let errors = p.ident_list()
+        return .Some(.Errors(errors, start.to(p.last_end())))
+    }
+    if p.at_word("example") && p.kind(1) == .String {
+        let edoc = p.take_doc()
+        p.pos += 1
+        let title = p.string("a title")
+        let parts: Vec<ExamplePart> = []
+        if p.open_braced() {
+            while p.braced_more(false) {
+                let before = p.pos
+                if p.example_part() is .Some(part) {
+                    parts.push(part)
+                }
+                p.entry_done(before)
+            }
+            p.leave()
+        }
+        return .Some(.Example(Example { doc: edoc, title, parts, span: start.to(p.last_end()) }))
+    }
+    if (p.at_word("requires") || p.at_word("filters")) && p.kind(1) == .Ident {
+        let rdoc = p.take_doc()
+        return .Some(.Requirement(p.requirement(rdoc, start)))
+    }
+    if p.at_word("assigns") && p.kind(1) == .Ident {
+        let adoc = p.take_doc()
+        return .Some(.Assigns(p.assignment(adoc, start)))
+    }
+    if p.at(.Ident) && p.kind(1) == .LParen {
+        let name = p.ident("a name")
+        let args = p.call_args()
+        return .Some(.Call(Call { name, args, span: start.to(p.last_end()) }))
+    }
+    let modifiers = p.modifiers()
+    let kind: BodyKind = if p.eat_word("input") {
+        .Input
+    } else if p.eat_word("output") {
+        .Output
+    } else {
+        p.expected("`http`, `input`, `output`, `errors`, `example`, `requires`, `filters`, `assigns` or a clause")
+        return .None
+    }
+    if doc is .Some(d) {
+        p.docs_used.push(d.span)
+    }
+    let stream: Option<Ident> = if p.eat_word("stream") { .Some(p.ident("a stream item type")) } else { .None }
+    let members: Vec<Member> = if stream.is_some() { [] } else { p.members(true) }
+    .Some(.Body(Body { doc, modifiers, kind, stream, members, span: start.to(p.last_end()) }))
+}
+
+// ---- members -----------------------------------------------------------------------------
+
+/// `{ members }`: typed for a structure, body or error (`name string` is a missing `:`), untyped
+/// for a union, whose arms may have no type.
+priv fn Parser.members(mut p: Parser, typed: bool) -> Vec<Member> {
+    let out: Vec<Member> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.member_in(typed) is .Some(m) {
+                out.push(m)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.member_in(mut p: Parser, typed: bool) -> Option<Member> {
+    let doc = p.take_doc()
+    let start = p.here()
+    let annotations = p.annotations()
+    let modifiers = p.modifiers()
+    let kind: MemberKind = if p.at_word("include") && p.kind(1) == .Ident {
+        p.pos += 1
+        .Include(p.ident("a structure name"))
+    } else if p.at(.Dollar) && p.kind(1) == .Star {
+        let dollar = p.bump().span
+        let star = p.bump().span
+        // `$*` takes each entry's own name and presence; a stray `as` or `?` is consumed so it
+        // is reported once, here.
+        if p.at_word("as") || p.at(.Question) {
+            let span = p.here()
+            if p.eat_word("as") {
+                let _ = p.ident("a member name")
+            }
+            let _ = p.eat(.Question)
+            let at = span.to(p.last_end())
+            p.error(at, "`$$*` takes no `as` or `?`: it includes each entry under its own name and presence; loosen one with `$$name?` after it")
+        }
+        .All(dollar.to(star))
+    } else if p.eat(.Dollar) {
+        let name = p.ident("an identifier or property name")
+        let alias: Option<Ident> = if p.eat_word("as") { .Some(p.ident("a member name")) } else { .None }
+        let optional = p.eat(.Question)
+        .Elided { name, alias, optional }
+    } else if p.at(.Ident) {
+        let name = p.ident("a member name")
+        let optional = p.eat(.Question)
+        let ty: Option<TypeRef> = if p.eat(.Colon) {
+            .Some(p.type_ref("a type"))
+        } else if typed && p.at(.Ident) && !p.declaration_ahead() {
+            p.expected("`:` between the member name and its type")
+            .Some(p.type_ref("a type"))
+        } else {
+            .None
+        }
+        let default: Option<Value> = if p.eat(.Eq) { p.value() } else { .None }
+        .Field { name, optional, ty, default }
+    } else {
+        p.expected("a member")
+        return .None
+    }
+    .Some(Member { doc, annotations, modifiers, kind, span: start.to(p.last_end()) })
+}
+
+priv fn Parser.error_entries(mut p: Parser) -> Vec<ErrorEntry> {
+    let out: Vec<ErrorEntry> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.error_entry() is .Some(e) {
+                out.push(e)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.error_entry(mut p: Parser) -> Option<ErrorEntry> {
+    if p.at_word("status") && p.kind(1) == .Number {
+        p.pos += 1
+        return .Some(.Status(p.number("a status code")))
+    }
+    if p.at_word("retryable") && !(p.kind(1) == .Colon || p.kind(1) == .Question) {
+        let start = p.bump().span
+        let throttling = p.eat_word("throttling")
+        let reasons: Option<Vec<Ident>> = if p.at_word("reasons") && p.kind(1) == .LBracket {
+            p.pos += 1
+            .Some(p.ident_list())
+        } else {
+            .None
+        }
+        return .Some(.Retryable { throttling, reasons, span: start.to(p.last_end()) })
+    }
+    let .Some(m) = p.member_in(true) else { return .None }
+    .Some(.Member(m))
+}
+
+priv fn Parser.enum_values(mut p: Parser) -> Vec<EnumValue> {
+    let out: Vec<EnumValue> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.enum_value() is .Some(v) {
+                out.push(v)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    out
+}
+
+priv fn Parser.enum_value(mut p: Parser) -> Option<EnumValue> {
+    let doc = p.take_doc()
+    let start = p.here()
+    let annotations = p.annotations()
+    let modifiers = p.modifiers()
+    if !p.at(.Ident) {
+        p.expected("an enum value")
+        return .None
+    }
+    let name = p.ident("an enum value")
+    let value: Option<Value> = if p.eat(.Eq) { p.value() } else { .None }
+    .Some(EnumValue { doc, annotations, modifiers, name, value, span: start.to(p.last_end()) })
+}
+
+// ---- metadata ----------------------------------------------------------------------------
+
+priv fn Parser.metadata(mut p: Parser) -> Metadata {
+    p.pos += 1
+    let name = p.ident("a metadata key")
+    p.expect_word("on")
+    let targets: Vec<Vec<Ident>> = []
+    loop {
+        // A declaration here means the targets are missing; leave it. Target words are also
+        // declaration keywords, so only an unambiguous head counts. `enum value` is a target,
+        // not an enum named `value`.
+        let enum_value = p.at_word("enum") && p.at_word_ahead(1, "value")
+        if !enum_value && p.declaration_ahead() && p.kind(2) != .Ident {
+            p.expected("a target such as `operation` or `member`")
+            break
+        }
+        let first = p.ident("a target such as `operation` or `member`")
+        let is_enum = first.name == "enum"
+        let target: Vec<Ident> = [first]
+        if is_enum && p.at_word("value") {
+            target.push(p.ident("`value`"))
+        }
+        targets.push(target)
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    let ty: Option<MetaType> = if p.eat(.Colon) {
+        if p.at_word("enum") && p.kind(1) == .LBrace {
+            p.pos += 1
+            .Some(.Enum(p.enum_values()))
+        } else {
+            .Some(.Type(p.type_ref("a value type")))
+        }
+    } else {
+        .None
+    }
+    let conflicts: Vec<Ident> = []
+    if p.eat_word("conflicts") {
+        loop {
+            conflicts.push(p.ident("a metadata key"))
+            if !p.eat(.Comma) {
+                break
+            }
+        }
+    }
+    let retention: Option<Ident> = if p.eat_word("retention") { .Some(p.ident("`source` or `runtime`")) } else { .None }
+    Metadata { name, targets, ty, conflicts, retention }
+}
+
+// ---- rules -------------------------------------------------------------------------------
+
+priv fn Parser.rule(mut p: Parser) -> Rule {
+    p.pos += 1
+    let name = p.ident("a rule name")
+    let flags: Vec<Ident> = []
+    // Flags end at the body, or at a declaration when the body is missing.
+    while p.at(.Ident) && !p.declaration_ahead() {
+        flags.push(p.ident("`strict`, `exceptable` or `advice`"))
+    }
+    let clauses: Vec<RuleClause> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.rule_clause() is .Some(c) {
+                clauses.push(c)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    Rule { name, flags, clauses }
+}
+
+priv fn Parser.rule_clause(mut p: Parser) -> Option<RuleClause> {
+    let start = p.here()
+    let quantifier: Quantifier = if p.eat_word("every") {
+        .Every
+    } else if p.eat_word("no") {
+        .No
+    } else {
+        p.expected("`every` or `no`")
+        return .None
+    }
+    let kind: Vec<Ident> = []
+    while p.at(.Ident) && !is_rule_word(p.text(0)) {
+        kind.push(p.ident("a kind"))
+    }
+    if kind.is_empty() {
+        p.expected("what the rule applies to, such as `operation` or `member`")
+    }
+    let condition: Option<Expr> = if p.eat_word("where") { .Some(p.expr()) } else { .None }
+    let requirements: Vec<Expr> = []
+    while p.eat_word("must") {
+        requirements.push(p.expr())
+    }
+    if quantifier == .No && !requirements.is_empty() {
+        p.error(start, "a `no` clause forbids what it matches; it takes `where`, not `must`")
+    }
+    .Some(RuleClause { quantifier, kind, condition, requirements, span: start.to(p.last_end()) })
+}
+
+priv fn Parser.expr(mut p: Parser) -> Expr {
+    let first = p.and_expr()
+    if !p.at_word("or") {
+        return first
+    }
+    let span = first.span
+    let parts: Vec<Expr> = [first]
+    while p.eat_word("or") {
+        let right = p.and_expr()
+        span = span.to(right.span)
+        parts.push(right)
+    }
+    Expr { kind: .Or(parts), span }
+}
+
+priv fn Parser.and_expr(mut p: Parser) -> Expr {
+    let first = p.not_expr()
+    if !p.at_word("and") {
+        return first
+    }
+    let span = first.span
+    let parts: Vec<Expr> = [first]
+    while p.eat_word("and") {
+        let right = p.not_expr()
+        span = span.to(right.span)
+        parts.push(right)
+    }
+    Expr { kind: .And(parts), span }
+}
+
+priv fn Parser.not_expr(mut p: Parser) -> Expr {
+    // Iterative, and bounded like brackets: thousands of `not`s would otherwise recurse.
+    let starts: Vec<Span> = []
+    while p.at_word("not") {
+        if starts.len() == MAX_DEPTH {
+            let here = p.here()
+            p.error(here, "more than ${MAX_DEPTH} `not`s in a row")
+            while p.eat_word("not") {}
+            break
+        }
+        starts.push(p.here())
+        p.pos += 1
+    }
+    let e = p.atom()
+    while (try starts.pop()).ok() is .Some(s) {
+        let span = s.to(e.span)
+        e = Expr { kind: .Not(Box.new(e)), span }
+    }
+    e
+}
+
+priv fn Parser.missing_flag(p: Parser, start: Span) -> Expr {
+    Expr {
+        kind: .Flag(Path { head: Ref { metadata: false, name: Ident.missing(start) }, rest: [], span: start }),
+        span: start.to(p.last_end()),
+    }
+}
+
+priv fn Parser.atom(mut p: Parser) -> Expr {
+    let start = p.here()
+    if p.at(.LParen) {
+        if !p.enter() {
+            p.skip_group()
+            return p.missing_flag(start)
+        }
+        p.pos += 1
+        let inner = p.expr()
+        p.expect(.RParen)
+        p.leave()
+        return Expr { kind: inner.kind, span: start.to(p.last_end()) }
+    }
+    if (p.at_word("input") || p.at_word("output")) && p.at_word_ahead(1, "has") {
+        let scope = p.ident("`input` or `output`")
+        p.pos += 1
+        let name = if p.eat_word("member") {
+            p.ident("a member name")
+        } else {
+            p.expected("`member` after `input has` or `output has`")
+            Ident.missing(p.here())
+        }
+        return Expr { kind: .HasMember { scope: .Some(scope), name }, span: start.to(p.last_end()) }
+    }
+    if p.at_word("has") && p.at_word_ahead(1, "member") && p.kind(2) == .Ident {
+        p.pos += 2
+        let name = p.ident("a member name")
+        return Expr { kind: .HasMember { scope: .None, name }, span: start.to(p.last_end()) }
+    }
+    if p.eat_word("has") {
+        let kind: ExprKind = if p.at_word("one") && p.at_word_ahead(1, "of") {
+            p.pos += 2
+            let refs: Vec<Ref> = [p.reference()]
+            while p.eat(.Comma) {
+                refs.push(p.reference())
+            }
+            .HasOneOf(refs)
+        } else {
+            .Has(p.reference())
+        }
+        return Expr { kind, span: start.to(p.last_end()) }
+    }
+    if p.eat_word("addresses") {
+        let resource = p.ident("a resource name")
+        return Expr { kind: .Addresses(resource), span: start.to(p.last_end()) }
+    }
+    let path = p.path()
+    let k = p.kind(0)
+    let op: Option<Operator> = if k == .EqEq {
+        .Some(.Eq)
+    } else if k == .NotEq {
+        .Some(.Ne)
+    } else if k == .Lt {
+        .Some(.Lt)
+    } else if k == .Le {
+        .Some(.Le)
+    } else if k == .Gt {
+        .Some(.Gt)
+    } else if k == .Ge {
+        .Some(.Ge)
+    } else if k == .Ident {
+        let w = p.text(0)
+        if w == "in" {
+            .Some(.In)
+        } else if w == "is" {
+            .Some(.Is)
+        } else if w == "startsWith" {
+            .Some(.StartsWith)
+        } else if w == "endsWith" {
+            .Some(.EndsWith)
+        } else if w == "matches" {
+            .Some(.Matches)
+        } else if w == "contains" {
+            .Some(.Contains)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(op) = op else {
+        let span = path.span
+        return Expr { kind: .Flag(path), span }
+    }
+    p.pos += 1
+    let operand: Operand = if op == .Is {
+        let words: Vec<Ident> = []
+        while p.at(.Ident) && !is_rule_word(p.text(0)) {
+            words.push(p.ident("a kind"))
+        }
+        if words.is_empty() {
+            p.expected("a kind after `is`")
+        }
+        .Words(words)
+    } else {
+        match p.value() {
+            .Some(v) => .Value(v),
+            .None => .Words([]),
+        }
+    }
+    Expr { kind: .Compare { path, op, operand }, span: start.to(p.last_end()) }
+}
+
+priv fn Parser.reference(mut p: Parser) -> Ref {
+    let metadata = p.eat(.At)
+    let name = p.ident(if metadata { "a metadata key" } else { "a name" })
+    Ref { metadata, name }
+}
+
+priv fn Parser.path(mut p: Parser) -> Path {
+    let start = p.here()
+    let head: Ref = if p.at(.Ident) || p.at(.At) {
+        p.reference()
+    } else {
+        p.expected("a condition")
+        Ref { metadata: false, name: Ident.missing(start) }
+    }
+    let rest: Vec<Ident> = []
+    while p.at(.Dot) && p.kind(1) == .Ident {
+        p.pos += 1
+        rest.push(p.ident("a name"))
+    }
+    Path { head, rest, span: start.to(p.last_end()) }
+}
+
+// ---- migrations --------------------------------------------------------------------------
+
+priv fn Parser.migration(mut p: Parser) -> Migration {
+    p.pos += 1
+    let version = p.string("the new version, in quotes")
+    p.expect_word("from")
+    let from = p.string("the previous version, in quotes")
+    let steps: Vec<Step> = []
+    if p.open_braced() {
+        while p.braced_more(true) {
+            let before = p.pos
+            if p.step() is .Some(s) {
+                steps.push(s)
+            }
+            p.entry_done(before)
+        }
+        p.leave()
+    }
+    Migration { version, from, steps }
+}
+
+priv fn Parser.field_map(mut p: Parser) -> FieldMap {
+    let to = p.ident("a field of the older shape")
+    p.expect(.LArrow)
+    let from = p.ident("a field of the new shape")
+    FieldMap { to, from }
+}
+
+priv fn Parser.step(mut p: Parser) -> Option<Step> {
+    let doc = p.take_doc()
+    let start = p.here()
+    if !p.at(.Ident) {
+        p.expected("a migration step such as `rename` or `require`")
+        return .None
+    }
+    let verb = p.text(0)
+    let kind: StepKind = if verb == "rename" {
+        p.pos += 1
+        let path = p.dotted("the renamed member")
+        p.expect(.Arrow)
+        let to = p.ident("the new name")
+        .Rename { path, to }
+    } else if verb == "require" {
+        p.pos += 1
+        let path = p.dotted("the member now required")
+        let how: RequireHow = if p.eat_word("default") {
+            let .Some(v) = p.value() else { return .None }
+            .Default(v)
+        } else {
+            .Hook(p.hook())
+        }
+        .Require { path, how }
+    } else if verb == "add" {
+        p.pos += 1
+        let path = p.dotted("where the addition is")
+        let name: Option<Ident> = if p.at(.Ident) && !p.at_word("downgrade") { .Some(p.ident("the added name")) } else { .None }
+        p.expect_word("downgrade")
+        let downgrade = p.ident("what older versions see instead")
+        let mapping: Vec<FieldMap> = []
+        if p.at(.LBrace) && p.open_braced() {
+            while p.braced_more(true) {
+                let before = p.pos
+                mapping.push(p.field_map())
+                p.entry_done(before)
+            }
+            p.leave()
+        }
+        .Add { path, name, downgrade, mapping }
+    } else if verb == "move" {
+        p.pos += 1
+        let operation = p.ident("an operation name")
+        p.expect_word("from")
+        let method = p.ident("the old HTTP method")
+        let uri = p.string("the old URI pattern")
+        .Move { operation, method, uri }
+    } else if verb == "reshape" {
+        p.pos += 1
+        let path = p.dotted("the reshaped structure")
+        let members: Vec<Ident> = []
+        if p.at(.LBrace) && p.open_braced() {
+            while p.braced_more(true) {
+                let before = p.pos
+                if p.at(.Ident) {
+                    members.push(p.ident("a member name"))
+                } else {
+                    p.expected("a member name")
+                }
+                p.entry_done(before)
+            }
+            p.leave()
+        }
+        p.expect(.Arrow)
+        let into = p.ident("the new member")
+        let hook = p.hook()
+        .Reshape { path, members, into, hook }
+    } else if verb == "remove" {
+        p.pos += 1
+        if p.eat_word("role") {
+            .RemoveRole(p.ident("a role name"))
+        } else if p.eat_word("scope") {
+            .RemoveScope(p.ident("a scope name"))
+        } else {
+            if !p.eat_word("operation") {
+                p.expected("`operation`, `role` or `scope`")
+            }
+            .RemoveOperation(p.ident("an operation name"))
+        }
+    } else if verb == "narrow" {
+        p.pos += 1
+        p.expect_word("role")
+        .NarrowRole(p.ident("a role name"))
+    } else if verb == "behavior" {
+        p.pos += 1
+        .Behavior(p.dotted("`Operation.name`"))
+    } else if verb == "sunset" {
+        p.pos += 1
+        .Sunset(p.string("a date in quotes"))
+    } else if verb == "retype" {
+        p.pos += 1
+        let path = p.dotted("the retyped member")
+        p.expect(.Arrow)
+        let to = p.ident("the new type")
+        let hook: Option<Hook> = if p.at_word("by") { .Some(p.hook()) } else { .None }
+        .Retype { path, to, hook }
+    } else {
+        p.expected("a migration step: `rename`, `require`, `add`, `move`, `reshape`, `remove`, `narrow`, `behavior`, `retype` or `sunset`")
+        return .None
+    }
+    .Some(Step { doc, kind, span: start.to(p.last_end()) })
+}
