@@ -1,0 +1,247 @@
+/// The service: one value every host drives, whatever carries its requests.
+namespace crucible.server
+
+pub service App {
+    /// Answers one request.
+    fn handle(req: ServerRequest) -> ServerResponse
+
+    /// The next frame of a stream a response opened. Keep calling until `.End`.
+    fn pull(mut session: StreamSession) -> StreamChunk
+
+    /// The client of an open stream went away.
+    fn abandon(mut session: StreamSession)
+
+    /// Runs a WebSocket handshake through the pipeline, for the host that will hold the socket.
+    fn connect(req: ServerRequest, connection_id: str) -> ChannelOpening
+
+    /// Hands an open connection's message, or its end, to the service.
+    fn channel(connection: Connection, event: ChannelEvent) -> ChannelReply
+
+    /// What a host needs to know before it reads a body.
+    fn limits() -> AppLimits
+}
+
+@derive(std.Eq, std.Show)
+pub struct AppLimits {
+    /// The largest body any operation reads.
+    pub body_limit: u64
+    /// The paths that are channels, for the host to upgrade.
+    pub channels: Vec<str>
+    /// Whether anything outlives its request, a stream or a channel, and so needs a host that
+    /// looks at it between requests.
+    pub ticks: bool = false
+}
+
+/// The service with `config`.
+pub layer App.With(move config: AppConfig): App needs { Middleware, Dispatcher, ExceptionTranslator, EndpointGuard, std.sys.Clock, std.sys.Random } fails { BuildError } {
+    let spec: ServiceSpec = build_spec(config)?
+
+    fn handle(req: ServerRequest) -> ServerResponse {
+        serve_request(spec, req).response
+    }
+
+    fn pull(mut session: StreamSession) -> StreamChunk {
+        pull_stream(spec, mut session)
+    }
+
+    fn abandon(mut session: StreamSession) {
+        abandon_stream(spec, mut session)
+    }
+
+    fn connect(req: ServerRequest, connection_id: str) -> ChannelOpening {
+        open_channel(spec, req, connection_id)
+    }
+
+    fn channel(connection: Connection, event: ChannelEvent) -> ChannelReply {
+        channel_event(spec, connection, event)
+    }
+
+    fn limits() -> AppLimits {
+        app_limits(spec)
+    }
+}
+
+/// The service over HTTP/JSON and direct invocation, with every default.
+pub layer App.JsonProtocol: App needs { Middleware, Dispatcher, ExceptionTranslator, EndpointGuard, std.sys.Clock, std.sys.Random } fails { BuildError } {
+    let spec: ServiceSpec = build_spec(AppConfig {})?
+
+    fn handle(req: ServerRequest) -> ServerResponse {
+        serve_request(spec, req).response
+    }
+
+    fn pull(mut session: StreamSession) -> StreamChunk {
+        pull_stream(spec, mut session)
+    }
+
+    fn abandon(mut session: StreamSession) {
+        abandon_stream(spec, mut session)
+    }
+
+    fn connect(req: ServerRequest, connection_id: str) -> ChannelOpening {
+        open_channel(spec, req, connection_id)
+    }
+
+    fn channel(connection: Connection, event: ChannelEvent) -> ChannelReply {
+        channel_event(spec, connection, event)
+    }
+
+    fn limits() -> AppLimits {
+        app_limits(spec)
+    }
+}
+
+priv fn app_limits(spec: ServiceSpec) -> AppLimits {
+    let body_limit: u64 = spec.config.body_limit
+    let served: Vec<ServedOperation> = spec.served()
+    let ticks: bool = !spec.channels.is_empty()
+    for op in served {
+        body_limit = std.num.max(body_limit, op.body_limit)
+        ticks = ticks || op.descriptor.info.server_stream
+    }
+    let channels: Vec<str> = []
+    for c in spec.channels {
+        channels.push(c.info.path.clone())
+    }
+    AppLimits { body_limit, channels, ticks }
+}
+
+/// A served request, with what a channel host needs beside its response.
+@derive(std.Eq)
+priv struct Served {
+    response: ServerResponse
+    /// The connect handler accepted the handshake.
+    accepted: bool
+    request_id: str
+    api_version: Option<str>
+    principal: Option<Principal>
+}
+
+priv fn serve_request(spec: ServiceSpec, req: ServerRequest) -> Served needs { Middleware, EndpointGuard, std.sys.Clock, std.sys.Random } {
+    let received: u64 = std.sys.Clock.now()
+    let request_id: str = choose_request_id(spec, req)
+    let ctx: RequestContext = make_context(spec, req, request_id, received)
+    let response: ServerResponse = match admit_endpoint(spec, ctx, req.head) {
+        .Some(own) => own,
+        .None => Middleware.handle(spec, mut ctx, req),
+    }
+    // A middleware that answered by itself skipped the pipeline's own headers.
+    settle_response(ctx, mut response)
+    if ctx.protocol == ProtocolKind.Mcp {
+        decorate_mcp(spec, mut response)
+    }
+    if req.head.method == "HEAD" && !req.meta.keeps_head_body && !req.head.is_invocation() {
+        strip_body(mut response)
+    }
+    let operation: Option<str> = ctx.operation.clone()
+    let api_version: Option<str> = ctx.api_version.clone()
+    let trace: Option<std.log.SpanContext> = ctx.trace
+    let state: ContextState = close_context(move ctx)
+    let settled: Settled = state.settled.clone()
+    let c = Completion {
+        request_id: request_id.clone(),
+        operation,
+        api_version: api_version.clone(),
+        status: response.status,
+        error: settled.error,
+        class: status_class(response.status),
+        latency_ns: std.sys.Clock.now().saturating_sub(received),
+        input: state.input.clone(),
+        output: settled.output,
+        error_fields: settled.error_fields,
+        violations: settled.violations,
+        cause: settled.cause,
+        streaming: response.is_stream(),
+        trace,
+        entered: state.entered.clone(),
+    }
+    Middleware.complete(spec, c)
+    if response.is_stream() {
+        response = attach_stream(spec, req.head, response, c)
+    }
+    Served { response, accepted: state.accepted, request_id, api_version, principal: state.principal.clone() }
+}
+
+priv fn make_context(spec: ServiceSpec, req: ServerRequest, request_id: str, received: u64) -> RequestContext {
+    let ctx: RequestContext = open_context(request_id, req.head, received, request_deadline(spec, req.meta, received))
+    ctx.service = spec.service.id.clone()
+    ctx.buffered_only = req.meta.buffered_only
+    if req.head.is_invocation() {
+        ctx.protocol = ProtocolKind.Invoke
+    } else if owned_by_mcp(spec, req.head) {
+        ctx.protocol = ProtocolKind.Mcp
+    }
+    ctx
+}
+
+/// The runtime's own endpoints answer before any middleware runs.
+priv fn admit_endpoint(spec: ServiceSpec, ctx: RequestContext, head: RequestHead) -> Option<ServerResponse> needs { EndpointGuard } {
+    if ctx.protocol == ProtocolKind.Mcp {
+        return admit_mcp(spec, head)
+    }
+    if owned_by_explorer(spec, head) {
+        return .Some(serve_explorer(spec, head))
+    }
+    .None
+}
+
+/// Gives the stream what its observers need, or ends it at once when nothing will read it: a
+/// `HEAD`, or a response a middleware turned into a refusal.
+priv fn attach_stream(spec: ServiceSpec, head: RequestHead, move response: ServerResponse, c: Completion) -> ServerResponse needs { Middleware, std.sys.Clock } {
+    let out: ServerResponse = response
+    let .Stream { session } = out.body else { return out }
+    let s: StreamSession = session.clone()
+    s.completion = .Some(c.clone())
+    let readable: bool = out.status >= 200u16 && out.status < 300u16 && out.status != 204u16 && out.status != 205u16
+    if head.method == "HEAD" || !readable {
+        s.end = .Some(if readable { StreamEnd.Completed } else { StreamEnd.Failed })
+        observe_stream(spec, mut s)
+        out.body = ResponseBody.Empty
+        return out
+    }
+    out.body = ResponseBody.Stream { session: s }
+    out
+}
+
+/// `HEAD` runs the whole pipeline but sends no body, keeping the length it would have had.
+priv fn strip_body(mut response: ServerResponse) {
+    let .Some(length) = response.body_len() else { return }
+    let has_none: bool = response.status < 200u16 || response.status == 204u16 || response.status == 304u16
+    if !response.headers.contains("content-length") && !has_none {
+        response.headers.push("content-length", "$length")
+    }
+    response.body = ResponseBody.Empty
+}
+
+/// The id a trusted edge gave the request, else the host's, else a fresh one.
+priv fn choose_request_id(spec: ServiceSpec, req: ServerRequest) -> str needs { std.sys.Random } {
+    if spec.config.request_id_header is .Some(name) {
+        if req.head.headers.get(name) is .Some(id) {
+            if request_id_is_valid(id) {
+                return id
+            }
+        }
+    }
+    if req.meta.request_id is .Some(id) {
+        if request_id_is_valid(id) {
+            return id.clone()
+        }
+    }
+    fresh_id()
+}
+
+priv fn fresh_id() -> str needs { std.sys.Random } {
+    try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => std.Uuid.nil().text() }
+}
+
+/// The host's deadline less the reserve, or the service's own budget, whichever is first.
+priv fn request_deadline(spec: ServiceSpec, meta: RequestMeta, received: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    if meta.deadline_ns is .Some(host) {
+        out = .Some(host.checked_sub(DEADLINE_RESERVE_NS) ?? host)
+    }
+    if spec.config.request_timeout_ms is .Some(ms) {
+        let budget: u64 = received.saturating_add(ms_to_ns(ms))
+        out = .Some(std.num.min(out ?? budget, budget))
+    }
+    out
+}

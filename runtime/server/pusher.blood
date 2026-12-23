@@ -1,0 +1,194 @@
+/// Pushing to a channel's open connections, from any request or handler. Delivery is at most
+/// once: a push to a connection that has gone is `Gone`, never queued for its return.
+namespace crucible.server
+
+/// Why a push did not reach a connection.
+@derive(std.Eq, std.Show)
+pub enum PushError {
+    /// The connection is closed or unknown: API Gateway's `GoneException`, or a socket this
+    /// host no longer holds. The service drops its record of it.
+    Gone,
+    Failed { reason: str },
+}
+
+pub fn PushError.text(e: PushError) -> str {
+    match e {
+        .Gone => "the connection is closed",
+        .Failed { reason } => "the push failed: $reason",
+    }
+}
+
+/// Delivers messages to connections by id.
+pub service Pusher default Pusher.Unavailable {
+    /// Sends one text message, already validated and bounded.
+    fn push(connection_id: str, text: str) fails { PushError }
+
+    fn close(connection_id: str) fails { PushError }
+}
+
+/// The pusher of a host that holds no sockets: a push fails loudly rather than disappearing.
+pub layer Pusher.Unavailable: Pusher {
+    fn push(_connection_id: str, _text: str) fails { PushError } {
+        fail PushError.Failed { reason: "this host holds no sockets: provide Pusher.Local or Pusher.Management" }
+    }
+
+    fn close(_connection_id: str) fails { PushError } {
+        fail PushError.Failed { reason: "this host holds no sockets: provide Pusher.Local or Pusher.Management" }
+    }
+}
+
+/// Pushes to the sockets this process holds. A service that runs several processes routes a
+/// push to the one holding the socket itself.
+pub layer Pusher.Local: Pusher needs { ChannelHub } {
+    fn push(connection_id: str, text: str) fails { PushError } {
+        ChannelHub.send(connection_id, Outbound.Text { text: text.clone() })?
+    }
+
+    fn close(connection_id: str) fails { PushError } {
+        ChannelHub.send(connection_id, Outbound.Close)?
+    }
+}
+
+/// API Gateway's Management API for WebSocket connections, as a service on Lambda implements
+/// it: `PostToConnection` and `DeleteConnection`, each `Gone` for a `GoneException`.
+pub service ManagementApi {
+    fn post_to_connection(connection_id: str, data: [u8]) fails { PushError }
+
+    fn delete_connection(connection_id: str) fails { PushError }
+}
+
+pub layer Pusher.Management: Pusher needs { ManagementApi } {
+    fn push(connection_id: str, text: str) fails { PushError } {
+        // The API takes 128 KB and splits it into 32 KB frames itself.
+        if text.len() > crucible.wire.MAX_MESSAGE_BYTES {
+            fail PushError.Failed { reason: "the message is over the 128 KB limit" }
+        }
+        ManagementApi.post_to_connection(connection_id, text)?
+    }
+
+    fn close(connection_id: str) fails { PushError } {
+        ManagementApi.delete_connection(connection_id)?
+    }
+}
+
+/// Why a typed send did not deliver.
+@derive(std.Eq, std.Show)
+pub enum SendError {
+    /// The connection is closed: drop the service's record of it.
+    Closed,
+    /// The message breaks the model or the 128 KB limit; nothing was sent.
+    Message { error: crucible.wire.MessageError },
+    Failed { reason: str },
+}
+
+pub fn SendError.text(e: SendError) -> str {
+    match e {
+        .Closed => "the connection is closed",
+        .Message { error } => error.text(),
+        .Failed { reason } => "the send failed: $reason",
+    }
+}
+
+/// Bounds `message` and pushes it to `connection_id`: what a generated sender calls once it
+/// has validated the message, passing what it found as `problem`.
+pub fn send_message(connection_id: str, message: std.json.Value, problem: Option<crucible.wire.Rejection>) needs { Pusher } fails { SendError } {
+    if problem is .Some(rejection) {
+        fail SendError.Message { error: crucible.wire.message_invalid(rejection) }
+    }
+    let text: str = try { crucible.wire.encode_message(message)? } catch { error => fail SendError.Message { error } }
+    try { Pusher.push(connection_id, text)? } catch {
+        PushError.Gone => fail SendError.Closed,
+        PushError.Failed { reason } => fail SendError.Failed { reason },
+    }
+}
+
+/// What a socket writes next.
+@derive(std.Eq, std.Show)
+pub enum Outbound {
+    Text { text: str },
+    Close,
+}
+
+/// The most messages and bytes one connection's outbox holds while its socket drains. A full
+/// outbox fails the push at once: one thread serves the process, so waiting would only keep
+/// the socket from draining.
+priv const OUTBOX_MESSAGES: u64 = 4096
+priv const OUTBOX_BYTES: u64 = 8388608
+
+/// The outboxes of the connections this process holds, by connection id.
+pub service ChannelHub {
+    /// Opens an outbox for `id`. It is opened before the handshake runs, so a message pushed
+    /// from the connect handler waits for the socket.
+    fn register(id: str)
+
+    fn forget(id: str)
+
+    fn send(id: str, what: Outbound) fails { PushError }
+
+    /// What waits for `id`, in order, leaving its outbox empty.
+    fn take(id: str) -> Vec<Outbound>
+
+    fn len() -> u64
+}
+
+priv struct Outbox {
+    waiting: Vec<Outbound>
+    bytes: u64
+}
+
+pub layer ChannelHub.Memory: ChannelHub needs { std.sys.Random } fails { std.os.Errno } {
+    let open: std.sync.Mutex<std.SecureMap<str, Outbox>> = open_outboxes()?
+
+    fn register(id: str) {
+        open.with { mut m => m.insert(id.clone(), Outbox { waiting: [], bytes: 0u64 }) }
+    }
+
+    fn forget(id: str) {
+        open.with { mut m => forget_outbox(mut m, id) }
+    }
+
+    fn send(id: str, what: Outbound) fails { PushError } {
+        let refused: Option<PushError> = open.with { mut m => enqueue(mut m, id, what) }
+        if refused is .Some(why) {
+            fail why.clone()
+        }
+    }
+
+    fn take(id: str) -> Vec<Outbound> {
+        open.with { mut m => take_outbox(mut m, id) }
+    }
+
+    fn len() -> u64 {
+        open.with { mut m => m.len() }
+    }
+}
+
+priv fn open_outboxes() -> std.sync.Mutex<std.SecureMap<str, Outbox>> needs { std.sys.Random } fails { std.os.Errno } {
+    let map: std.SecureMap<str, Outbox> = crucible.compat_pure.secure_map_with_key(crucible.compat.random_sip_key()?)
+    std.sync.Mutex.new(map)
+}
+
+priv fn forget_outbox(mut m: std.SecureMap<str, Outbox>, id: str) {
+    let _ = m.remove(id)
+}
+
+priv fn enqueue(mut m: std.SecureMap<str, Outbox>, id: str, what: Outbound) -> Option<PushError> {
+    let .Some(box) = m.remove(id) else { return .Some(PushError.Gone) }
+    let size: u64 = match what {
+        .Text { text } => text.len(),
+        .Close => 0u64,
+    }
+    let full: bool = box.waiting.len() >= OUTBOX_MESSAGES || box.bytes.saturating_add(size) > OUTBOX_BYTES
+    if !full {
+        box.waiting.push(what.clone())
+        box.bytes = box.bytes.saturating_add(size)
+    }
+    m.insert(id.clone(), box)
+    if full { .Some(PushError.Failed { reason: "the connection's outbox is full" }) } else { .None }
+}
+
+priv fn take_outbox(mut m: std.SecureMap<str, Outbox>, id: str) -> Vec<Outbound> {
+    let .Some(box) = m.remove(id) else { return [] }
+    m.insert(id.clone(), Outbox { waiting: [], bytes: 0u64 })
+    box.waiting
+}

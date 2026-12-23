@@ -1,0 +1,423 @@
+/// Serving older API releases from the current implementation. A request names its release in
+/// the service's version header; an older one is routed and validated as its own release,
+/// converted step by step to the current input, handled, and its outcome converted back.
+/// The conversions are data generated from the model's migrations; this file interprets them.
+namespace crucible.server
+
+/// Where a value sits in an input's, output's or error's JSON.
+@derive(std.Eq, std.Show)
+pub enum Place {
+    Field { name: str },
+    Items,
+    Values,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Swap {
+    pub from: str
+    pub to: str
+}
+
+/// One conversion of a JSON value, at every place `at` reaches.
+@derive(std.Eq, std.Show)
+pub enum Transform {
+    Rename { at: Vec<Place>, from: str, to: str },
+    /// The structure at `at` gets `member` as `value` (JSON text) when it lacks it.
+    Default { at: Vec<Place>, member: str, value: str },
+    /// The string at `at` becomes a pair's `to` where it is its `from`, looked up once.
+    Map { at: Vec<Place>, values: Vec<Swap> },
+    /// The union at `at` changes tag and keeps its payload.
+    MapVariant { at: Vec<Place>, tags: Vec<Swap> },
+    /// Every non-null value at `at` becomes what `Dispatcher.hook` makes of it.
+    Hook { at: Vec<Place>, hook: str },
+    /// The structure at `at` gets `member` from `Dispatcher.hook`, given the structure as it
+    /// arrived, when it lacks it.
+    Fill { at: Vec<Place>, member: str, hook: str },
+}
+
+/// A newer release's error, answered as one the older release knows.
+@derive(std.Eq, std.Show)
+pub struct ErrorDowngrade {
+    pub from: str
+    pub to: crucible.wire.ErrorInfo
+    /// `from` is the newer error's member, `to` the older one's.
+    pub members: Vec<Swap> = []
+}
+
+/// How one operation crosses from one release to the next.
+@derive(std.Eq, std.Show)
+pub struct Conversion {
+    pub upgrade: Vec<Transform> = []
+    pub downgrade: Vec<Transform> = []
+    pub errors: Vec<ErrorDowngrade> = []
+    /// Why the operation cannot be served at this release; it is then not routed there.
+    pub refused: Option<str> = .None
+}
+
+/// How a request that names no release is served.
+@derive(std.Eq, std.Show, Copy)
+pub enum Unversioned {
+    /// As the model says: refused when it requires a release, else the oldest served.
+    Model,
+    Oldest,
+    Required,
+    /// As `VersionResolver` says, falling back to the oldest.
+    Resolve,
+}
+
+/// Picks the release of a request that names none, such as the one its account first used.
+pub service VersionResolver default VersionResolver.None {
+    fn resolve(head: RequestHead) -> Option<str>
+}
+
+pub layer VersionResolver.None: VersionResolver {
+    fn resolve(_head: RequestHead) -> Option<str> {
+        .None
+    }
+}
+
+priv fn transform_hook(t: Transform) -> Option<str> {
+    match t {
+        .Hook { at: _, hook } => .Some(hook.clone()),
+        .Fill { at: _, member: _, hook } => .Some(hook.clone()),
+        _ => .None,
+    }
+}
+
+/// The hooks a conversion calls, in either direction.
+priv fn conversion_hooks(c: Conversion) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in c.upgrade {
+        if transform_hook(t) is .Some(name) {
+            out.push(name)
+        }
+    }
+    for t in c.downgrade {
+        if transform_hook(t) is .Some(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// An older release's input, read as the current one's: `chain` runs oldest step first.
+priv fn upgrade_input(chain: Vec<Conversion>, input: std.json.Value) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let value: std.json.Value = input.clone()
+    for step in chain {
+        value = apply_transforms(value, step.upgrade)?
+    }
+    value
+}
+
+/// The current release's output, read as an older one's.
+priv fn downgrade_output(chain: Vec<Conversion>, output: std.json.Value) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let value: std.json.Value = output.clone()
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(step) = chain.get_cloned(i) else { break }
+        value = apply_transforms(value, step.downgrade)?
+    }
+    value
+}
+
+/// The current release's error, as the older one knows it. An error no step renames is
+/// already known there.
+priv fn downgrade_error(chain: Vec<Conversion>, error: crucible.wire.ModelledErrorValue) -> crucible.wire.ModelledErrorValue {
+    let current: crucible.wire.ModelledErrorValue = error.clone()
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(step) = chain.get_cloned(i) else { break }
+        for known in step.errors {
+            if known.from != current.info.name {
+                continue
+            }
+            let b = std.json.object()
+            for m in known.members {
+                if crucible.wire.json_get(current.members, m.from) is .Some(v) {
+                    b.push(m.to.clone(), v)
+                }
+            }
+            current = crucible.wire.ModelledErrorValue { info: known.to.clone(), members: b.finish() }
+        }
+    }
+    current
+}
+
+/// Applies `transforms` in order. Fills run first, each given the value as it arrived: one
+/// fill's member is not another's input, which the older type may refuse.
+priv fn apply_transforms(value: std.json.Value, transforms: Vec<Transform>) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let out: std.json.Value = value.clone()
+    for t in transforms {
+        if t is .Fill { at, member, hook } {
+            out = fill_at(out, value, at, 0u64, member, hook)?
+        }
+    }
+    for t in transforms {
+        match t {
+            .Fill { at: _, member: _, hook: _ } => {}
+            .Rename { at, from: _, to: _ } => out = change_at(out, at, 0u64, t)?,
+            .Default { at, member: _, value: _ } => out = change_at(out, at, 0u64, t)?,
+            .Map { at, values: _ } => out = change_at(out, at, 0u64, t)?,
+            .MapVariant { at, tags: _ } => out = change_at(out, at, 0u64, t)?,
+            .Hook { at, hook: _ } => out = change_at(out, at, 0u64, t)?,
+        }
+    }
+    out
+}
+
+/// `live` with `member` filled at every structure `at` reaches that lacks it. `arrived` is the
+/// same value before any fill, so the two differ only by members fills added.
+priv fn fill_at(live: std.json.Value, arrived: std.json.Value, at: Vec<Place>, depth: u64, member: str, hook: str) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let .Some(place) = at.get_cloned(depth) else {
+        if !json_is_object(live) || crucible.wire.json_get(arrived, member).is_some() {
+            return live.clone()
+        }
+        let filled: std.json.Value = run_hook(hook, arrived)?
+        return crucible.wire.with_member(live, member, filled)
+    }
+    match place {
+        .Field { name } => {
+            let .Some(inner) = crucible.wire.json_get(live, name) else { return live.clone() }
+            let .Some(before) = crucible.wire.json_get(arrived, name) else { return live.clone() }
+            let next: std.json.Value = fill_at(inner, before, at, depth + 1u64, member, hook)?
+            crucible.wire.with_member(live, name, next)
+        }
+        .Items => {
+            let std.json.Value.List { items } = live else { return live.clone() }
+            let std.json.Value.List { items: old } = arrived else { return live.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() {
+                if i >= old.len() {
+                    break
+                }
+                out.push(fill_at(items.get(i), old.get(i), at, depth + 1u64, member, hook)?)
+            }
+            crucible.wire.list_from(move out)
+        }
+        .Values => {
+            let std.json.Value.Object { keys, values } = live else { return live.clone() }
+            let out: Vec<std.json.Value> = []
+            let names: Vec<str> = []
+            for i in 0u64..std.num.min(keys.len(), values.len()) {
+                let next: std.json.Value = match crucible.wire.json_get(arrived, keys.get(i)) {
+                    .Some(before) => fill_at(values.get(i), before, at, depth + 1u64, member, hook)?,
+                    .None => values.get(i).clone(),
+                }
+                names.push(keys.get(i).clone())
+                out.push(next)
+            }
+            crucible.wire.object_from(move names, move out)
+        }
+    }
+}
+
+priv fn change_at(value: std.json.Value, at: Vec<Place>, depth: u64, t: Transform) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let .Some(place) = at.get_cloned(depth) else { return change_here(value, t)? }
+    match place {
+        .Field { name } => {
+            let .Some(inner) = crucible.wire.json_get(value, name) else { return value.clone() }
+            let next: std.json.Value = change_at(inner, at, depth + 1u64, t)?
+            crucible.wire.with_member(value, name, next)
+        }
+        .Items => {
+            let std.json.Value.List { items } = value else { return value.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() {
+                out.push(change_at(items.get(i), at, depth + 1u64, t)?)
+            }
+            crucible.wire.list_from(move out)
+        }
+        .Values => {
+            let std.json.Value.Object { keys, values } = value else { return value.clone() }
+            let out: Vec<std.json.Value> = []
+            let names: Vec<str> = []
+            for i in 0u64..std.num.min(keys.len(), values.len()) {
+                names.push(keys.get(i).clone())
+                out.push(change_at(values.get(i), at, depth + 1u64, t)?)
+            }
+            crucible.wire.object_from(move names, move out)
+        }
+    }
+}
+
+priv fn change_here(target: std.json.Value, t: Transform) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    match t {
+        .Rename { at: _, from, to } => json_renamed(target, from, to),
+        .Default { at: _, member, value } => {
+            if !json_is_object(target) || crucible.wire.json_get(target, member).is_some() {
+                return target.clone()
+            }
+            let .Some(filled) = crucible.wire.parse_json_opt(value) else { return target.clone() }
+            crucible.wire.with_member(target, member, filled)
+        }
+        .Map { at: _, values } => {
+            let .Some(text) = crucible.wire.json_as_str(target) else { return target.clone() }
+            for swap in values {
+                if swap.from == text {
+                    return crucible.wire.json_str(swap.to)
+                }
+            }
+            target.clone()
+        }
+        .MapVariant { at: _, tags } => {
+            for swap in tags {
+                if crucible.wire.json_get(target, swap.from).is_some() {
+                    return json_renamed(target, swap.from, swap.to)
+                }
+            }
+            target.clone()
+        }
+        .Hook { at: _, hook } => {
+            if target is .Null {
+                return target.clone()
+            }
+            run_hook(hook, target)?
+        }
+        .Fill { at: _, member: _, hook: _ } => target.clone(),
+    }
+}
+
+priv fn run_hook(name: str, value: std.json.Value) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    match Dispatcher.hook(name, value) {
+        .Ok(out) => out,
+        .Err(failure) => fail OpError { failure },
+    }
+}
+
+priv fn json_is_object(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Object { keys: _, values: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn json_without(v: std.json.Value, name: str) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = v else { return v.clone() }
+    let b = std.json.object()
+    for i in 0u64..std.num.min(keys.len(), values.len()) {
+        if keys.get(i) != name {
+            b.push(keys.get(i).clone(), values.get(i).clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn json_renamed(v: std.json.Value, from: str, to: str) -> std.json.Value {
+    let .Some(moved) = crucible.wire.json_get(v, from) else { return v.clone() }
+    crucible.wire.with_member(json_without(v, from), to, moved)
+}
+
+/// The release a request is served at.
+@derive(std.Eq, Copy)
+priv struct ServedVersion {
+    /// The older release's index in `ServiceSpec.older`; `.None` for the current one.
+    older: Option<u64>
+}
+
+/// Settles the request's release and says so in the response headers. Refusals list what the
+/// service serves and never repeat the client's text.
+priv fn settle_version(spec: ServiceSpec, mut ctx: RequestContext, current_only: bool, sender_signed: bool) -> ServedVersion needs { VersionResolver } fails { OpError } {
+    let .Some(current) = spec.current else { return ServedVersion { older: .None } }
+    if ctx.head.is_handshake() {
+        ctx.api_version = .Some(current.clone())
+        return ServedVersion { older: .None }
+    }
+    if current_only {
+        ctx.api_version = .Some(current.clone())
+        ctx.set_response_header(spec.version_header, current)
+        return ServedVersion { older: .None }
+    }
+    let older: Option<u64> = match ctx.head.headers.get(spec.version_header) {
+        .Some(value) => {
+            let named: str = if crucible.wire.header_value_is_text(value) { crucible.wire.trim_text(value) } else { "" }
+            pick_version(spec, current, named)?
+        }
+        .None => {
+            if sender_signed {
+                // A third party's request names no release and is written for the current one.
+                .None
+            } else {
+                unnamed_version(spec, ctx.head, current)?
+            }
+        }
+    }
+    let name: str = current.clone()
+    if older is .Some(index) {
+        if spec.older.get_cloned(index) is .Some(release) {
+            name = release.name
+            if release.sunset is .Some(date) {
+                ctx.set_response_header("sunset", date)
+            }
+        }
+    }
+    ctx.api_version = .Some(name.clone())
+    ctx.set_response_header(spec.version_header, name)
+    ctx.add_response_header("vary", spec.version_header)
+    ServedVersion { older }
+}
+
+priv fn unnamed_version(spec: ServiceSpec, head: RequestHead, current: str) -> Option<u64> needs { VersionResolver } fails { OpError } {
+    let oldest: Option<u64> = if spec.older.is_empty() { .None } else { .Some(0u64) }
+    match spec.unversioned {
+        .Required => {
+            let message = "this service requires ${spec.service.version_header}; it serves ${served_versions(spec)}"
+            fail OpError { failure: Failure.rejected(crucible.wire.Rejection.malformed(spec.service.version_header, message)) }
+        }
+        .Resolve => {
+            let .Some(name) = VersionResolver.resolve(head) else { return oldest }
+            pick_version(spec, current, name)?
+        }
+        _ => oldest,
+    }
+}
+
+priv fn pick_version(spec: ServiceSpec, current: str, name: str) -> Option<u64> fails { OpError } {
+    if name == current {
+        return .None
+    }
+    for i in 0u64..spec.older.len() {
+        let .Some(release) = spec.older.get_view(i) else { break }
+        if release.name == name {
+            return .Some(i)
+        }
+    }
+    let message = "${spec.service.version_header} names an unsupported API version; this service serves ${served_versions(spec)}"
+    fail OpError { failure: Failure.rejected(crucible.wire.Rejection.malformed(spec.service.version_header, message)) }
+}
+
+/// Every release served, oldest first.
+priv fn served_versions(spec: ServiceSpec) -> str {
+    let names: Vec<str> = []
+    for release in spec.older {
+        names.push(release.name.clone())
+    }
+    if spec.current is .Some(name) {
+        names.push(name.clone())
+    }
+    join_names(names)
+}
+
+priv fn join_names(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0u64..names.len() {
+        let .Some(name) = names.get_view(i) else { break }
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(name)
+    }
+    out
+}
+
+/// `YYYY-MM-DD` as the `sunset` header's date; `.None` for a date that does not exist.
+priv fn sunset_date(date: str) -> Option<str> {
+    let text = "${date}T00:00:00Z"
+    let b: [u8] = date
+    if b.len != 10u64 {
+        return .None
+    }
+    let .Some(at) = crucible.wire.parse_date_time(text) else { return .None }
+    try { .Some(crucible.wire.format_http_date(at)?) } catch { crucible.wire.TimeError { .. } => .None }
+}

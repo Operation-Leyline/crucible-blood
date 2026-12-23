@@ -1,0 +1,221 @@
+/// An opt-in explorer of the service's own API, for local development: static pages over the
+/// model's description, with a panel that calls the service through its normal front door.
+namespace crucible.server
+
+/// The explorer's configuration. Only loopback clients are let in, unless `remote` or a guard
+/// says otherwise.
+@derive(std.Eq, std.Show)
+pub struct Explorer {
+    /// The model's `describe/1` document.
+    pub description_json: str
+    /// The same document as the script the page loads.
+    pub description_script: str
+    pub path: str = "/explorer"
+    pub title: Option<str> = .None
+    /// Let in clients that are not on this machine, or whose address is unknown.
+    pub remote: bool = false
+    /// Leave admission to `EndpointGuard`, which must guard `explorer`.
+    pub guarded: bool = false
+    /// Offer to call only operations marked read-only. Authorization applies either way.
+    pub read_only: bool = false
+}
+
+priv struct ExplorerEndpoint {
+    explorer: Explorer
+    /// The prefix, without a trailing slash.
+    path: str
+    config_script: str
+}
+
+priv const EXPLORER_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+
+priv fn explorer_path_is_plain(path: str) -> bool {
+    let b: [u8] = path
+    if b.len == 0u64 || b[0u64] != '/' || path.contains("//") {
+        return false
+    }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == '?' || c == '#' || c == '%' || c == '\\' || c == '"' || c == '<' || c == '>' || c == '`' || c == '{' || c == '}' || c == '^' || c == '|' {
+            return false
+        }
+    }
+    let .Some(parts) = path_segments(path) else { return false }
+    !parts.contains(".") && !parts.contains("..")
+}
+
+priv fn build_explorer(explorer: Explorer, operations: Vec<ServedOperation>, older: Vec<OlderRelease>) -> ExplorerEndpoint fails { BuildError } {
+    if !explorer_path_is_plain(explorer.path) {
+        fail BuildError.Prepare { reason: "Explorer path must be an absolute URL path without query, fragment or encoded segments" }
+    }
+    let path: str = trimmed_slashes(explorer.path)
+    let .Some(prefix) = path_segments(path) else {
+        fail BuildError.Prepare { reason: "Explorer path must not own the service root" }
+    }
+    let collisions: Vec<str> = []
+    for op in operations {
+        if route_overlaps(op.descriptor.info, prefix) {
+            collisions.push(op.descriptor.info.id.clone())
+        }
+    }
+    for release in older {
+        for op in release.operations {
+            if route_overlaps(op.descriptor.info, prefix) && !collisions.contains(op.descriptor.info.id) {
+                collisions.push(op.descriptor.info.id.clone())
+            }
+        }
+    }
+    if !collisions.is_empty() {
+        fail BuildError.Prepare { reason: "Explorer prefix $path overlaps modeled routes: ${join_names(collisions)}" }
+    }
+    let b = std.json.object()
+    match explorer.title {
+        .Some(title) => b.push("title", crucible.wire.json_str(title)),
+        .None => b.push("title", std.json.Value.Null),
+    }
+    b.push("readOnly", crucible.wire.json_bool(explorer.read_only))
+    b.push("prefixSegments", crucible.wire.json_number("${prefix.len()}"))
+    let config_script = "globalThis.CRUCIBLE_EXPLORER_CONFIG = ${crucible.wire.canonical_json(b.finish())};\n"
+    ExplorerEndpoint { explorer: explorer.clone(), path, config_script }
+}
+
+/// Whether a route could answer for the prefix or something under it, whatever its method: a
+/// label can match a prefix segment too, and a greedy label owns every descendant.
+priv fn route_overlaps(info: crucible.wire.OperationInfo, prefix: Vec<str>) -> bool {
+    for i in 0u64..prefix.len() {
+        let .Some(part) = prefix.get_view(i) else { break }
+        let .Some(segment) = info.path.get_cloned(i) else { return false }
+        match segment {
+            .GreedyLabel { name: _ } => return true,
+            .Label { name: _ } => {}
+            .Literal { text } => {
+                if text != part {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn owned_by_explorer(spec: ServiceSpec, head: RequestHead) -> bool {
+    let .Some(endpoint) = spec.explorer else { return false }
+    if head.kind != RequestKind.Http {
+        return false
+    }
+    let .Some(rest) = after_prefix(head.path, endpoint.path) else { return false }
+    rest.is_empty() || rest.starts_with("/")
+}
+
+priv fn serve_explorer(spec: ServiceSpec, head: RequestHead) -> ServerResponse needs { EndpointGuard } {
+    let .Some(endpoint) = spec.explorer else { return ServerResponse.new(404u16) }
+    let response: ServerResponse = explorer_refusal(endpoint, head) ?? explorer_asset(endpoint, head)
+    response.headers.set("cross-origin-resource-policy", "same-origin")
+    response.headers.set("content-security-policy", EXPLORER_CSP)
+    response.headers.set("x-content-type-options", "nosniff")
+    response.headers.set("referrer-policy", "no-referrer")
+    response
+}
+
+priv fn explorer_refusal(endpoint: ExplorerEndpoint, head: RequestHead) -> Option<ServerResponse> needs { EndpointGuard } {
+    if endpoint.explorer.guarded {
+        return match EndpointGuard.admit("explorer", head) {
+            .Respond { response } => .Some(response),
+            .Admit => .None,
+        }
+    }
+    if endpoint.explorer.remote {
+        return .None
+    }
+    let local: bool = match head.peer {
+        .Some(peer) => peer_is_loopback(peer),
+        .None => false,
+    }
+    if local { .None } else { .Some(ServerResponse.new(403u16)) }
+}
+
+/// Whether `peer` (`127.0.0.1`, `[::1]:8080`, `::ffff:127.0.0.1`) is this machine.
+pub fn peer_is_loopback(peer: str) -> bool {
+    let host: str = peer_host(peer)
+    if host == "::1" {
+        return true
+    }
+    let v4: str = after_prefix(host, "::ffff:") ?? host.clone()
+    if !v4.starts_with("127.") {
+        return false
+    }
+    let b: [u8] = v4
+    let dots: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == '.' {
+            dots += 1u64
+        } else if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    dots == 3u64
+}
+
+/// The address without its port or brackets.
+priv fn peer_host(peer: str) -> str {
+    let b: [u8] = peer
+    let colons: u64 = 0u64
+    let last: u64 = b.len
+    let close: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == ':' {
+            colons += 1u64
+            last = i
+        } else if b[i] == ']' {
+            close = i
+        }
+    }
+    if b.len > 0u64 && b[0u64] == '[' {
+        let inner: view str = peer[1u64..std.num.max(close, 1u64)]
+        return inner.to_owned()
+    }
+    // One colon separates a port; more are an unbracketed IPv6 address.
+    if colons == 1u64 {
+        let host: view str = peer[0u64..last]
+        return host.to_owned()
+    }
+    peer.clone()
+}
+
+priv fn explorer_asset(endpoint: ExplorerEndpoint, head: RequestHead) -> ServerResponse {
+    if head.method != "GET" && head.method != "HEAD" {
+        return method_refused("GET, HEAD")
+    }
+    let suffix: str = after_prefix(head.path, endpoint.path) ?? ""
+    // The page's asset URLs are relative, so it needs the trailing slash.
+    if suffix.is_empty() {
+        return ServerResponse.new(307u16).with_header("location", "${head.path}/")
+    }
+    let script = "text/javascript; charset=utf-8"
+    let style = "text/css; charset=utf-8"
+    match suffix {
+        "/" => explorer_file(EXPLORER_INDEX, "text/html; charset=utf-8", false),
+        "/index.html" => explorer_file(EXPLORER_INDEX, "text/html; charset=utf-8", false),
+        "/explorer.js" => explorer_file(EXPLORER_SCRIPT, script, true),
+        "/explorer.css" => explorer_file(EXPLORER_STYLE, style, true),
+        "/try-it.js" => explorer_file(EXPLORER_TRY_SCRIPT, script, true),
+        "/try-it.css" => explorer_file(EXPLORER_TRY_STYLE, style, true),
+        "/describe.json" => explorer_file(endpoint.explorer.description_json, "application/json", false),
+        "/describe.js" => explorer_file(endpoint.explorer.description_script, script, false),
+        "/config.js" => explorer_file(endpoint.config_script, script, false),
+        _ => ServerResponse.new(404u16),
+    }
+}
+
+priv fn explorer_file(text: str, media_type: str, revalidate: bool) -> ServerResponse {
+    let response = ServerResponse.text(200u16, media_type, text)
+    response.headers.push("cache-control", if revalidate { "private, no-cache" } else { "no-store" })
+    response
+}
+
+priv fn check_explorer_guard(spec: ServiceSpec) needs { EndpointGuard } fails { BuildError } {
+    let .Some(endpoint) = spec.explorer else { return }
+    if endpoint.explorer.guarded && !EndpointGuard.guards("explorer") {
+        fail BuildError.Prepare { reason: "the explorer is configured as guarded, but no EndpointGuard guards `explorer`: provide one" }
+    }
+}

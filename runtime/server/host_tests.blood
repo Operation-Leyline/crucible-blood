@@ -1,0 +1,181 @@
+/// Choosing a host, and the HTTP host over real sockets on the loopback address.
+namespace crucible.server
+
+/// What the environment chooses, in words.
+priv fn chosen() -> str needs { std.sys.Env } {
+    try {
+        match chosen_host()? {
+            .Http { address } => "http $address",
+            .Lambda { streaming } => "lambda streaming=$streaming",
+        }
+    } catch { HostError { message } => message }
+}
+
+test "the environment chooses the host" {
+    provide { std.sys.Env.Test } {
+        assert chosen() == "http 0.0.0.0:8080"
+        std.sys.Env.Test.set("PORT", "9000")
+        assert chosen() == "http 0.0.0.0:9000"
+        std.sys.Env.Test.set("CRUCIBLE_ADDR", "[::1]:7000")
+        assert chosen() == "http [::1]:7000"
+        for bad in ["localhost:80", "0.0.0.0", "0.0.0.0:99999", ""] {
+            std.sys.Env.Test.set("CRUCIBLE_ADDR", bad)
+            assert chosen() == "`$bad` is not an address to listen on; write an IP address and a port, such as 0.0.0.0:8080"
+        }
+        std.sys.Env.Test.set("AWS_LAMBDA_RUNTIME_API", "127.0.0.1:9001")
+        assert chosen() == "lambda streaming=false"
+        std.sys.Env.Test.set("CRUCIBLE_LAMBDA_RESPONSE_MODE", "streaming")
+        assert chosen() == "lambda streaming=true"
+        std.sys.Env.Test.set("CRUCIBLE_LAMBDA_RESPONSE_MODE", "both")
+        assert chosen() == "CRUCIBLE_LAMBDA_RESPONSE_MODE must be buffered or streaming"
+    }
+}
+
+priv bundle Sockets = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.Log.Null, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None }
+
+test "a service without crucible.lambda says so when Lambda starts it" {
+    provide { std.sys.Env.Test, Sockets, std.sys.Random.Live, ChannelHub.Memory, WeatherService, HttpExchange, LambdaRunner.None } {
+        std.sys.Env.Test.set("AWS_LAMBDA_RUNTIME_API", "127.0.0.1:9001")
+        let why: str = try {
+            host_from_env()?
+            "served"
+        } catch { HostError { message } => message }
+        assert why.contains("provides no LambdaRunner")
+        std.sys.Env.Test.unset("AWS_LAMBDA_RUNTIME_API")
+        // An address of another machine cannot be listened on.
+        std.sys.Env.Test.set("CRUCIBLE_ADDR", "192.0.2.1:8080")
+        let taken: str = try {
+            host_from_env()?
+            "served"
+        } catch { HostError { message } => message }
+        assert taken == "cannot listen on 192.0.2.1:8080"
+    }
+}
+
+/// Sends `bytes` to `port`, and returns all that comes back until the server closes. Once
+/// `until` has arrived, `handle` is told to stop.
+priv fn exchange_bytes(port: u16, bytes: [u8], until: str, handle: http.ServerHandle) -> Vec<u8> needs { std.sys.Net } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let sent: u64 = 0u64
+        while sent < bytes.len {
+            sent += std.sys.Net.send_vectored2(fd, tail_of(bytes, sent), b"")?
+        }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let told: bool = false
+        while std.sys.Net.recv_upto(fd, mut got, 65536u64)? > 0u64 {
+            if !told && !until.is_empty() && find_bytes(got.view_of(), until) {
+                told = true
+                handle.shutdown()
+            }
+        }
+        got.view_of().to_vec()
+    } catch { std.sys.IoError { kind, .. } => bytes_of("failed: ${kind.message()}") }
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8]) -> bool {
+    for at in 0u64..haystack.len {
+        if at + needle.len <= haystack.len && std.bytes.eq(haystack[at..at + needle.len], needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// The bytes after a response's head.
+priv fn after_head(bytes: Vec<u8>) -> Vec<u8> {
+    let all: [u8] = bytes.view_of()
+    for at in 4u64..all.len + 1u64 {
+        if std.bytes.eq(all[at - 4u64..at], "\r\n\r\n") {
+            return all[at..all.len].to_vec()
+        }
+    }
+    []
+}
+
+priv fn lossy(bytes: Vec<u8>) -> str {
+    text_of(bytes.view_of()) ?? "not text"
+}
+
+/// The client's half of a test: each request on a connection of its own, then the end.
+priv fn talk_http(port: u16, handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    for request in [
+        "GET /cities/paris HTTP/1.1\r\nhost: a\r\n\r\nGET /cities/atlantis HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+        "GET /watch HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+        "GARBAGE\r\n\r\n",
+        "HEAD /cities/paris HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+    ] {
+        out.push(lossy(exchange_bytes(port, request, "", handle)))
+    }
+    handle.shutdown()
+    out
+}
+
+test "the HTTP host answers over sockets until it is told to stop" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Sockets, std.sys.Random.Live, ChannelHub.Memory, WeatherService, HttpExchange } {
+        let (server, handle): (http.BoundServer, http.ServerHandle) = bind_http("127.0.0.1:0")?
+        defer handle.release()
+        let port: u16 = handle.port()
+        let said: Vec<str> = scope {
+            let client = fork { talk_http(port, handle) }
+            run_bound(move server) ?? ()
+            joined(std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move client))
+        }
+        assert said.len() == 4u64
+        let both: str = said.get_cloned(0u64) ?? ""
+        assert both.starts_with("HTTP/1.1 200 OK\r\n")
+        assert both.contains("{\"name\":\"Paris\"}HTTP/1.1 404 ")
+        assert both.contains("no such city")
+        let stream: str = said.get_cloned(1u64) ?? ""
+        assert stream.contains("text/event-stream")
+        assert stream.contains("data: {\"tick\":\"2\"}\n\n")
+        assert (said.get_cloned(2u64) ?? "").starts_with("HTTP/1.1 400 ")
+        let head: str = said.get_cloned(3u64) ?? ""
+        assert head.ends_with("\r\n\r\n")
+        assert head.contains("ontent-")
+    }
+}
+
+priv fn joined(done: Result<Vec<str>, std.tasks.NoError>) -> Vec<str> {
+    match done {
+        .Ok(said) => said.clone(),
+        .Err(_never) => [],
+    }
+}
+
+priv const HANDSHAKE_REST: str = " HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+/// One channel that closes itself, one refused, and one the server stops under.
+priv fn talk_chat(port: u16, handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net } {
+    let whole: Vec<u8> = bytes_of("GET /chat?user=ann$HANDSHAKE_REST")
+    whole.push_bytes(client_text("hello").view_of())
+    whole.push_bytes(client_text("bye").view_of())
+    let first: Vec<u8> = exchange_bytes(port, whole.view_of(), "", handle)
+    let refused: Vec<u8> = exchange_bytes(port, "GET /chat?user=stranger HTTP/1.1\r\nhost: a\r\nconnection: upgrade, close\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", handle)
+    let held: Vec<u8> = exchange_bytes(port, "GET /chat?user=greeted$HANDSHAKE_REST", "welcome", handle)
+    [frames_of(after_head(first)), lossy(refused), frames_of(after_head(held))]
+}
+
+test "channels live on sockets of their own, and end with a word when the host stops" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Sockets, std.sys.Random.Live, ChatService } {
+        let (server, handle): (http.BoundServer, http.ServerHandle) = bind_http("127.0.0.1:0")?
+        defer handle.release()
+        let port: u16 = handle.port()
+        let said: Vec<str> = scope {
+            let client = fork { talk_chat(port, handle) }
+            // The host's layer ends the open channels, so it ends before the client is joined.
+            provide { HttpExchange } {
+                run_bound(move server) ?? ()
+            }
+            joined(std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move client))
+        }
+        assert said.get_cloned(0u64) == .Some("text {\"text\":\"you said hello\"}; close 1000 closed by the service")
+        assert (said.get_cloned(1u64) ?? "").starts_with("HTTP/1.1 401 ")
+        assert said.get_cloned(2u64) == .Some("text {\"text\":\"welcome\"}; close 1001 the service is stopping")
+        assert ChannelHub.len() == 0u64
+    }
+}

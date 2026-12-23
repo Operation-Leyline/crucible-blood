@@ -1,0 +1,221 @@
+/// One open WebSocket without its socket: bytes in, messages to the service's handlers, bytes
+/// out. The HTTP host drives it; tests drive it directly.
+namespace crucible.server
+
+/// RFC 6455 close codes the host answers with.
+priv const CLOSE_NORMAL: u16 = 1000
+priv const CLOSE_GOING_AWAY: u16 = 1001
+priv const CLOSE_PROTOCOL: u16 = 1002
+priv const CLOSE_UNSUPPORTED: u16 = 1003
+priv const CLOSE_INVALID: u16 = 1007
+priv const CLOSE_TOO_BIG: u16 = 1009
+priv const CLOSE_INTERNAL: u16 = 1011
+
+priv const CHANNEL_TARGET: str = "crucible.server.channel"
+
+pub struct ChannelSession {
+    pub connection: Connection
+    /// Received and not yet decoded.
+    priv rx: Vec<u8> = []
+    /// A fragmented message so far.
+    priv partial: Vec<u8> = []
+    priv fragmented: bool = false
+    /// Framed and not yet sent.
+    priv tx: Vec<u8> = []
+    /// A close frame is in `tx`, or the client is gone: nothing more is read or written.
+    priv closing: bool = false
+    /// The disconnect handler ran.
+    priv ended: bool = false
+}
+
+pub fn ChannelSession.new(connection: Connection) -> ChannelSession {
+    ChannelSession { connection: connection.clone() }
+}
+
+/// Whether the session is over once its waiting bytes are sent.
+pub fn ChannelSession.is_closing(s: ChannelSession) -> bool {
+    s.closing
+}
+
+/// The bytes to send, which the caller then owns.
+pub fn ChannelSession.take_output(mut s: ChannelSession) -> Vec<u8> {
+    std.mem.take(mut s.tx)
+}
+
+/// Frames `reason` as the session's last word.
+priv fn close_with(mut s: ChannelSession, code: u16, reason: str) {
+    if s.closing {
+        return
+    }
+    s.closing = true
+    let payload: Vec<u8> = [(code >> 8u16).to_u8(), (code & 255u16).to_u8()]
+    push_ascii(mut payload, reason)
+    push_frame(mut s.tx, http.WS_OPCODE_CLOSE, payload.view_of())
+}
+
+priv fn push_frame(mut out: Vec<u8>, opcode: u8, payload: [u8]) {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, .None)
+    out.push_bytes(frame.view_of())
+}
+
+/// What the bytes received so far amount to.
+priv enum SessionStep {
+    /// More bytes are needed.
+    Idle,
+    Message { text: str },
+    /// The frame was the protocol's own, and is dealt with.
+    Handled,
+}
+
+/// Takes one frame from what was received.
+priv fn next_step(mut s: ChannelSession, mut at: u64) -> SessionStep {
+    let decoded: http.WsDecoded = http.ws_decode_frame(tail_of(s.rx.view_of(), at), crucible.wire.MAX_MESSAGE_BYTES)
+    match decoded {
+        .Incomplete => SessionStep.Idle,
+        .TooLarge { len: _, max: _ } => {
+            close_with(mut s, CLOSE_TOO_BIG, "message too big")
+            SessionStep.Handled
+        }
+        .Malformed => {
+            close_with(mut s, CLOSE_PROTOCOL, "protocol error")
+            SessionStep.Handled
+        }
+        .Frame { frame, consumed } => {
+            at = at.saturating_add(consumed)
+            take_frame(mut s, frame)
+        }
+    }
+}
+
+priv fn take_frame(mut s: ChannelSession, frame: http.WsFrame) -> SessionStep {
+    // RFC 6455 has every client mask its frames.
+    if !frame.masked {
+        close_with(mut s, CLOSE_PROTOCOL, "protocol error")
+        return SessionStep.Handled
+    }
+    if frame.opcode == http.WS_OPCODE_PING {
+        push_frame(mut s.tx, http.WS_OPCODE_PONG, frame.payload.view_of())
+        return SessionStep.Handled
+    }
+    if frame.opcode == http.WS_OPCODE_PONG {
+        return SessionStep.Handled
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        // The client's own code, echoed: the close handshake is then complete.
+        s.closing = true
+        let code: Vec<u8> = []
+        for i in 0u64..std.num.min(2u64, frame.payload.len()) {
+            code.push(frame.payload.get_cloned(i) ?? 0u8)
+        }
+        push_frame(mut s.tx, http.WS_OPCODE_CLOSE, code.view_of())
+        return SessionStep.Handled
+    }
+    if frame.opcode == http.WS_OPCODE_BINARY {
+        close_with(mut s, CLOSE_UNSUPPORTED, "text messages only")
+        return SessionStep.Handled
+    }
+    let continues: bool = frame.opcode == http.WS_OPCODE_CONTINUATION
+    if continues != s.fragmented {
+        close_with(mut s, CLOSE_PROTOCOL, "protocol error")
+        return SessionStep.Handled
+    }
+    if s.partial.len().saturating_add(frame.payload.len()) > crucible.wire.MAX_MESSAGE_BYTES {
+        close_with(mut s, CLOSE_TOO_BIG, "message too big")
+        return SessionStep.Handled
+    }
+    s.partial.push_bytes(frame.payload.view_of())
+    s.fragmented = !frame.fin
+    if s.fragmented {
+        return SessionStep.Handled
+    }
+    let whole: Option<str> = text_of(s.partial.view_of())
+    s.partial = []
+    match whole {
+        .Some(text) => SessionStep.Message { text },
+        .None => {
+            close_with(mut s, CLOSE_INVALID, "invalid message")
+            SessionStep.Handled
+        }
+    }
+}
+
+/// Runs the session over `bytes`: each whole message goes to its handler, in order, and what
+/// the service pushed meanwhile is framed after it.
+pub fn ChannelSession.receive(mut s: ChannelSession, bytes: [u8]) needs { App, ChannelHub, std.Log } {
+    if s.closing {
+        return
+    }
+    s.rx.push_bytes(bytes)
+    let at: u64 = 0u64
+    // Each turn consumes at least one byte, ends the session or finds nothing whole.
+    while !s.closing {
+        match next_step(mut s, mut at) {
+            .Idle => break,
+            .Handled => {}
+            .Message { text } => {
+                let connection: Connection = s.connection.clone()
+                let reply: ChannelReply = App.channel(connection, ChannelEvent.Message { text })
+                s.flush_outbox()
+                judge_reply(mut s, reply)
+            }
+        }
+    }
+    s.rx = tail_of(s.rx.view_of(), at).to_vec()
+}
+
+/// `bytes` from `at` on; empty past the end.
+priv fn tail_of(bytes: [u8], at: u64) -> [u8] from { bytes } {
+    if at >= bytes.len { b"" } else { bytes[at..bytes.len] }
+}
+
+priv fn judge_reply(mut s: ChannelSession, reply: ChannelReply) needs { std.Log } {
+    match reply {
+        .Handled => {}
+        .Refused { error } => {
+            let why: str = error.text()
+            std.Log.log(.Debug, CHANNEL_TARGET, "refused a channel message", [.Str("connection", s.connection.id), .Str("cause", why)])
+            if error is .TooLarge { size: _ } {
+                close_with(mut s, CLOSE_TOO_BIG, "message too big")
+            } else {
+                close_with(mut s, CLOSE_INVALID, "invalid message")
+            }
+        }
+        .Failed { failure } => {
+            let cause: str = failure_cause(failure)
+            std.Log.log(.Error, CHANNEL_TARGET, "a channel message handler failed", [.Str("connection", s.connection.id), .Str("cause", cause)])
+            close_with(mut s, CLOSE_INTERNAL, "internal error")
+        }
+    }
+}
+
+/// Frames what the service pushed to the connection.
+pub fn ChannelSession.flush_outbox(mut s: ChannelSession) needs { ChannelHub } {
+    for what in ChannelHub.take(s.connection.id) {
+        if s.closing {
+            return
+        }
+        match what {
+            .Text { text } => push_frame(mut s.tx, http.WS_OPCODE_TEXT, text),
+            .Close => close_with(mut s, CLOSE_NORMAL, "closed by the service"),
+        }
+    }
+}
+
+/// Runs the disconnect handler, once however often it is called. The connection is forgotten
+/// first, so a push the handler makes to it is `Gone`, as it is from anywhere.
+pub fn ChannelSession.end(mut s: ChannelSession) needs { App, ChannelHub, std.Log } {
+    if s.ended {
+        return
+    }
+    s.ended = true
+    s.closing = true
+    end_connection(s.connection)
+}
+
+priv fn end_connection(connection: Connection) needs { App, ChannelHub, std.Log } {
+    ChannelHub.forget(connection.id)
+    if App.channel(connection, ChannelEvent.Disconnect) is .Failed { failure } {
+        let cause: str = failure_cause(failure)
+        std.Log.log(.Error, CHANNEL_TARGET, "a channel disconnect handler failed", [.Str("connection", connection.id), .Str("cause", cause)])
+    }
+}

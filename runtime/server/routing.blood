@@ -1,0 +1,436 @@
+/// Which operation serves an HTTP request: path structure first, then literal queries, with
+/// every malformed escape reported against the operation chosen.
+namespace crucible.server
+
+/// A label's decoded value.
+@derive(std.Eq, std.Show)
+pub struct RouteLabel {
+    pub name: str
+    pub value: str
+}
+
+/// The operation chosen for a request.
+@derive(std.Eq)
+priv struct RouteMatch {
+    /// Its index in the release's table.
+    index: u64
+    labels: Vec<RouteLabel>
+    /// The path or query has escapes that do not decode.
+    rejection: Option<crucible.wire.Rejection>
+}
+
+/// The methods allowed at the path when none of its operations takes this one.
+@derive(std.Eq)
+priv enum RouteResult {
+    Found { route: RouteMatch },
+    NotAllowed { allowed: Vec<str> },
+    Unknown,
+}
+
+pub fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+/// What follows `prefix` in `text`, when it starts with it.
+priv fn after_prefix(text: str, prefix: str) -> Option<str> {
+    try {
+        let rest: str = std.text.strip_prefix(text, prefix)?
+        .Some(rest.clone())
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// The path's segments, ignoring trailing slashes; `.None` when it does not start with one.
+priv fn path_segments(path: str) -> Option<Vec<str>> {
+    let b: [u8] = path
+    if b.len == 0u64 || b[0u64] != '/' {
+        return .None
+    }
+    let end: u64 = b.len
+    while end > 1u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let out: Vec<str> = []
+    if end <= 1u64 {
+        return .Some(out)
+    }
+    let start: u64 = 1u64
+    for i in 1u64..end {
+        if b[i] == '/' {
+            let part: view str = path[start..i]
+            out.push(part.to_owned())
+            start = i + 1u64
+        }
+    }
+    let last: view str = path[start..end]
+    out.push(last.to_owned())
+    .Some(out)
+}
+
+priv fn parse_pattern(pattern: str) -> (Vec<crucible.wire.Segment>, Vec<crucible.wire.LiteralQuery>) fails { RouteConflict } {
+    let (path, query) = split_target(pattern)
+    let .Some(parts) = path_segments(path) else {
+        fail RouteConflict { message: "the route pattern `$pattern` does not start with `/`" }
+    }
+    let segments: Vec<crucible.wire.Segment> = []
+    let greedy: bool = false
+    for part in parts {
+        let b: [u8] = part
+        if b.len >= 2u64 && b[0u64] == '{' && b[b.len - 1u64] == '}' {
+            let is_greedy: bool = b.len >= 3u64 && b[b.len - 2u64] == '+'
+            let end: u64 = if is_greedy { b.len - 2u64 } else { b.len - 1u64 }
+            let name: view str = part[1u64..end]
+            if name.is_empty() || (is_greedy && greedy) {
+                fail RouteConflict { message: "the route pattern `$pattern` has a label without a name, or two greedy labels" }
+            }
+            greedy = greedy || is_greedy
+            if is_greedy {
+                segments.push(crucible.wire.Segment.GreedyLabel { name: name.to_owned() })
+            } else {
+                segments.push(crucible.wire.Segment.Label { name: name.to_owned() })
+            }
+        } else if part.contains("{") || part.contains("}") {
+            fail RouteConflict { message: "the route pattern `$pattern` has a label that is not a whole segment" }
+        } else {
+            segments.push(crucible.wire.Segment.Literal { text: part.clone() })
+        }
+    }
+    let queries: Vec<crucible.wire.LiteralQuery> = []
+    let pairs: Vec<QueryPair> = query_pairs(query)
+    for pair in pairs {
+        queries.push(crucible.wire.LiteralQuery { name: pair.name.clone(), value: if pair.has_value { .Some(pair.value.clone()) } else { .None } })
+    }
+    (segments, queries)
+}
+
+/// Whether two operations would answer exactly the same requests.
+priv fn same_route(a: crucible.wire.OperationInfo, b: crucible.wire.OperationInfo) -> bool {
+    if a.method != b.method || a.path.len() != b.path.len() || a.literal_query != b.literal_query {
+        return false
+    }
+    for i in 0u64..a.path.len() {
+        let .Some(x) = a.path.get_cloned(i) else { return false }
+        let .Some(y) = b.path.get_view(i) else { return false }
+        let same: bool = match x {
+            .Literal { text } => y == crucible.wire.Segment.Literal { text: text.clone() },
+            .Label { name: _ } => segment_rank(y) == 1u8,
+            .GreedyLabel { name: _ } => segment_rank(y) == 0u8,
+        }
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+@derive(std.Eq, std.Show)
+priv struct QueryPair {
+    name: str
+    value: str
+    has_value: bool
+}
+
+/// The query's raw `name=value` components, skipping empty ones.
+priv fn query_pairs(query: str) -> Vec<QueryPair> {
+    let out: Vec<QueryPair> = []
+    let b: [u8] = query
+    let start: u64 = 0u64
+    for i in 0u64..(b.len.saturating_add(1u64)) {
+        if i < b.len && b[i] != '&' {
+            continue
+        }
+        if i > start {
+            let eq: u64 = start
+            while eq < i && b[eq] != '=' {
+                eq += 1u64
+            }
+            let name: view str = query[start..eq]
+            if eq < i {
+                let value: view str = query[(eq + 1u64)..i]
+                out.push(QueryPair { name: name.to_owned(), value: value.to_owned(), has_value: true })
+            } else {
+                out.push(QueryPair { name: name.to_owned(), value: "", has_value: false })
+            }
+        }
+        start = i + 1u64
+    }
+    out
+}
+
+/// The most specific operation of `table` serving the request.
+priv fn find_route(table: Vec<ServedOperation>, scope: Scope, head: RequestHead) -> RouteResult {
+    let .Some(parts) = path_segments(head.path) else { return RouteResult.Unknown }
+    let query: Vec<QueryPair> = query_pairs(head.query)
+    let best: Option<Candidate> = .None
+    let allowed: Vec<str> = []
+    for i in 0u64..table.len() {
+        let .Some(op) = table.get_view(i) else { break }
+        if !scope.applies(op.descriptor.info) {
+            continue
+        }
+        let found: Option<Candidate> = match_operation(op.descriptor.info, i, parts, query, head.method)
+        let .Some(candidate) = found else { continue }
+        if candidate.query_matches {
+            allowed.push(op.descriptor.info.method.clone())
+            if op.descriptor.info.method == "GET" {
+                allowed.push("HEAD")
+            }
+        }
+        if !candidate.method_matches {
+            continue
+        }
+        let better: bool = match best {
+            .None => true,
+            .Some(current) => candidate_wins(table, candidate, current),
+        }
+        if better {
+            best = .Some(candidate)
+        }
+    }
+    let .Some(winner) = best else {
+        if allowed.is_empty() {
+            return RouteResult.Unknown
+        }
+        return RouteResult.NotAllowed { allowed: sorted_unique(allowed) }
+    }
+    let violations: crucible.wire.Violations = crucible.wire.Violations.new()
+    if table.get_view(winner.index) is .Some(op) {
+        query_violations(mut violations, query, op.descriptor.info)
+    }
+    for v in winner.violations {
+        violations.push(v.clone())
+    }
+    RouteResult.Found { route: RouteMatch { index: winner.index, labels: winner.labels, rejection: violations.into_rejection() } }
+}
+
+@derive(std.Eq)
+priv struct Candidate {
+    index: u64
+    exact_method: bool
+    method_matches: bool
+    query_matches: bool
+    labels: Vec<RouteLabel>
+    violations: Vec<crucible.wire.Violation>
+}
+
+/// `info` against the request; `.None` when its path or a readable literal query differs.
+priv fn match_operation(info: crucible.wire.OperationInfo, index: u64, parts: Vec<str>, query: Vec<QueryPair>, method: str) -> Option<Candidate> {
+    if parts.len() < info.path.len() {
+        return .None
+    }
+    let .Some(query_matches) = literal_queries_match(query, info.literal_query) else { return .None }
+    let labels: Vec<RouteLabel> = []
+    let violations: Vec<crucible.wire.Violation> = []
+    // How many segments a greedy label spans: its own, and every one the pattern lacks.
+    let span: u64 = parts.len() - info.path.len() + 1u64
+    let at: u64 = 0u64
+    for segment in info.path {
+        let .Some(part) = parts.get_cloned(at) else { return .None }
+        match segment {
+            .Literal { text } => {
+                if !literal_matches(text, part) {
+                    return .None
+                }
+                at += 1u64
+            }
+            .Label { name } => {
+                if part.is_empty() {
+                    return .None
+                }
+                take_label(mut labels, mut violations, name, part)
+                at += 1u64
+            }
+            .GreedyLabel { name } => {
+                let joined: str = part.clone()
+                for k in 1u64..span {
+                    let .Some(more) = parts.get_view(at + k) else { return .None }
+                    joined.push("/")
+                    joined.push(more)
+                }
+                if joined.is_empty() {
+                    return .None
+                }
+                take_label(mut labels, mut violations, name, joined)
+                at += span
+            }
+        }
+    }
+    if at != parts.len() {
+        return .None
+    }
+    let exact_method: bool = info.method == method
+    let method_matches: bool = exact_method || (method == "HEAD" && info.method == "GET")
+    .Some(Candidate { index, exact_method, method_matches, query_matches, labels, violations })
+}
+
+priv fn take_label(mut labels: Vec<RouteLabel>, mut violations: Vec<crucible.wire.Violation>, name: str, raw: str) {
+    match crucible.wire.percent_decode_result(raw, false) {
+        .Ok(value) => labels.push(RouteLabel { name: name.clone(), value }),
+        .Err(message) => violations.push(malformed_at(name, message)),
+    }
+}
+
+priv fn malformed_at(path: str, message: str) -> crucible.wire.Violation {
+    crucible.wire.Violation { path: path.clone(), message: message.clone(), kind: crucible.wire.ViolationKind.Malformed }
+}
+
+/// Decoded within a segment, so an encoded separator never changes the path's structure.
+priv fn literal_matches(literal: str, part: str) -> bool {
+    let .Ok(a) = crucible.wire.percent_decode_result(literal, false) else { return false }
+    let .Ok(b) = crucible.wire.percent_decode_result(part, false) else { return false }
+    a == b
+}
+
+priv fn segment_rank(s: crucible.wire.Segment) -> u8 {
+    match s {
+        .Literal { text: _ } => 2u8,
+        .Label { name: _ } => 1u8,
+        .GreedyLabel { name: _ } => 0u8,
+    }
+}
+
+priv fn candidate_wins(table: Vec<ServedOperation>, candidate: Candidate, current: Candidate) -> bool {
+    if candidate.exact_method != current.exact_method {
+        return candidate.exact_method
+    }
+    let .Some(a) = table.get_view(candidate.index) else { return false }
+    let .Some(b) = table.get_view(current.index) else { return true }
+    more_specific(a.descriptor.info, b.descriptor.info, candidate.query_matches, current.query_matches)
+}
+
+/// Path segments decide before query constraints, and an earlier segment before a later one.
+priv fn more_specific(a: crucible.wire.OperationInfo, b: crucible.wire.OperationInfo, a_query: bool, b_query: bool) -> bool {
+    let n: u64 = std.num.min(a.path.len(), b.path.len())
+    for i in 0u64..n {
+        let .Some(x) = a.path.get_view(i) else { break }
+        let .Some(y) = b.path.get_view(i) else { break }
+        let rx: u8 = segment_rank(x)
+        let ry: u8 = segment_rank(y)
+        if rx != ry {
+            return rx > ry
+        }
+    }
+    if a.path.len() != b.path.len() {
+        return a.path.len() > b.path.len()
+    }
+    if a_query != b_query {
+        return a_query
+    }
+    if a.literal_query.len() != b.literal_query.len() {
+        return a.literal_query.len() > b.literal_query.len()
+    }
+    exact_queries(a.literal_query) > exact_queries(b.literal_query)
+}
+
+priv fn exact_queries(queries: Vec<crucible.wire.LiteralQuery>) -> u64 {
+    let n: u64 = 0u64
+    for q in queries {
+        if q.value.is_some() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// `.Some(true)` when every literal query matches, `.None` for a readable mismatch, and
+/// `.Some(false)` when a component that decides it does not decode.
+priv fn literal_queries_match(query: Vec<QueryPair>, literals: Vec<crucible.wire.LiteralQuery>) -> Option<bool> {
+    let all: bool = true
+    for literal in literals {
+        let key_seen: bool = false
+        let bad_key: bool = false
+        let bad_value: bool = false
+        let matched: bool = false
+        for pair in query {
+            if matched {
+                break
+            }
+            let .Ok(name) = crucible.wire.percent_decode_result(pair.name, true) else {
+                bad_key = true
+                continue
+            }
+            if name != literal.name {
+                continue
+            }
+            key_seen = true
+            match crucible.wire.percent_decode_result(pair.value, true) {
+                .Ok(value) => {
+                    let wanted: str = literal.value ?? value.clone()
+                    matched = value == wanted
+                }
+                .Err(_) => bad_value = true,
+            }
+        }
+        if matched {
+            continue
+        }
+        if bad_value || (!key_seen && bad_key) {
+            all = false
+        } else {
+            return .None
+        }
+    }
+    .Some(all)
+}
+
+/// Every query component that does not decode. A declared parameter goes by the model's name;
+/// any other key is the client's text and is never repeated.
+priv fn query_violations(mut out: crucible.wire.Violations, query: Vec<QueryPair>, info: crucible.wire.OperationInfo) {
+    for pair in query {
+        match crucible.wire.percent_decode_result(pair.name, true) {
+            .Ok(name) => {
+                if crucible.wire.percent_decode_result(pair.value, true) is .Err(message) {
+                    out.push(malformed_at(query_path(info, name), message))
+                }
+            }
+            .Err(message) => out.push(malformed_at("query", message)),
+        }
+    }
+}
+
+priv fn query_path(info: crucible.wire.OperationInfo, name: str) -> str {
+    for q in info.literal_query {
+        if q.name == name {
+            return name.clone()
+        }
+    }
+    for m in info.input {
+        if m.location is .Query { name: declared } {
+            if declared == name {
+                return name.clone()
+            }
+        }
+    }
+    "query"
+}
+
+priv fn sorted_unique(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        if out.contains(name) {
+            continue
+        }
+        let at: u64 = 0u64
+        while at < out.len() {
+            let .Some(other) = out.get_view(at) else { break }
+            if crucible.wire.compare_bytes(name, other) == Ordering.Less {
+                break
+            }
+            at += 1u64
+        }
+        try { out.insert(at, name.clone())? } catch { std.NotFound { .. } => out.push(name.clone()) }
+    }
+    out
+}

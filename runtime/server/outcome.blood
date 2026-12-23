@@ -1,0 +1,294 @@
+/// What an operation produced, or why it did not: decided once, and read alike by the
+/// protocols, the service log and the metrics.
+namespace crucible.server
+
+/// A framework authentication or authorization refusal, independent of the modelled errors.
+/// Every protocol keeps its status and its challenge headers; it has no body.
+@derive(std.Eq, std.Show)
+pub struct AuthRefusal {
+    pub status: u16
+    pub headers: crucible.wire.Headers = crucible.wire.Headers.new()
+}
+
+pub fn AuthRefusal.unauthorized(headers: crucible.wire.Headers) -> AuthRefusal {
+    AuthRefusal { status: 401u16, headers: headers.clone() }
+}
+
+pub fn AuthRefusal.forbidden(headers: crucible.wire.Headers) -> AuthRefusal {
+    AuthRefusal { status: 403u16, headers: headers.clone() }
+}
+
+/// A failure inside the service, never shown to the caller. `opaque` failures keep their
+/// causes from `ExceptionTranslator`: their meaning is fixed whatever caused them.
+@derive(std.Eq, std.Show)
+pub struct InternalError {
+    pub error: crucible.wire.Error
+    /// What kind of failure it is, for an `ExceptionTranslator` to match on.
+    pub code: Option<str> = .None
+    pub opaque: bool = false
+}
+
+/// The `code` of a request stopped past its deadline.
+pub const DEADLINE_EXCEEDED: str = "crucible#DeadlineExceeded"
+
+/// Why a request was not served.
+@derive(std.Eq)
+pub enum Failure {
+    /// The request broke the model: answered as the service's validation error.
+    Rejected { rejection: crucible.wire.Rejection },
+    /// Answered by the framework itself.
+    Framework { error: crucible.wire.FrameworkError },
+    /// A modelled error, sent when the operation declares it.
+    Modelled { error: crucible.wire.ModelledErrorValue },
+    /// A resource the caller may not know exists, or that does not.
+    Missing { missing: crucible.wire.MissingResource },
+    /// Anything else: logged, and answered with no detail.
+    Internal { error: InternalError },
+    /// An authentication refusal, sent as it is.
+    Refused { refusal: AuthRefusal },
+}
+
+/// Carries a `Failure` through a `fails` row.
+@derive(std.Eq)
+pub struct OpError {
+    pub failure: Failure
+}
+
+pub fn Failure.internal(message: str) -> Failure {
+    Failure.Internal { error: InternalError { error: crucible.wire.Error.new(message) } }
+}
+
+/// An internal failure whose cause is logged but never translated.
+pub fn Failure.opaque(message: str, cause: str) -> Failure {
+    let error = crucible.wire.Error.new(message).caused_by(crucible.wire.Error.new(cause))
+    Failure.Internal { error: InternalError { error, opaque: true } }
+}
+
+pub fn Failure.conflict(message: str) -> Failure {
+    Failure.Framework { error: crucible.wire.FrameworkError.Conflict { message: message.clone() } }
+}
+
+pub fn Failure.rejected(rejection: crucible.wire.Rejection) -> Failure {
+    Failure.Rejected { rejection: rejection.clone() }
+}
+
+/// The modelled error `info` with `members` as its JSON object.
+pub fn Failure.modelled(info: crucible.wire.ErrorInfo, members: std.json.Value) -> Failure {
+    let error = crucible.wire.ModelledErrorValue { info: info.clone(), members: members.clone() }
+    Failure.Modelled { error }
+}
+
+/// What the service sees when a generated handler fails with `crucible.wire.ServiceError`,
+/// which no model declares: an internal failure whose cause is logged.
+pub fn Failure.service(error: crucible.wire.ServiceError) -> Failure {
+    let text: str = error.code.clone()
+    if !error.message.is_empty() {
+        text.push(": ")
+        text.push(error.message)
+    }
+    let inner = InternalError { error: crucible.wire.Error.new(text), code: .Some(error.code.clone()) }
+    Failure.Internal { error: inner }
+}
+
+priv fn deadline_exceeded(elapsed_ns: u64) -> Failure {
+    let ms: u64 = elapsed_ns / 1000000u64
+    let error = crucible.wire.Error.new("the request ran past its deadline and was stopped after ${ms} ms")
+    Failure.Internal { error: InternalError { error, code: .Some(DEADLINE_EXCEEDED) } }
+}
+
+/// The operation's validated input as JSON, already read as the current API version's.
+@derive(std.Eq)
+pub struct WireInput {
+    pub value: std.json.Value
+    /// The API version the request is served at.
+    pub version: Option<str> = .None
+}
+
+/// Where a server stream stands. The framework never reads `state`: the dispatcher keeps what
+/// it needs to produce the next item in it.
+@derive(std.Eq)
+pub struct StreamCursor {
+    pub state: std.json.Value = std.json.Value.Null
+    /// Items produced so far, counted by the framework.
+    pub position: u64 = 0u64
+}
+
+/// One step of a server stream.
+@derive(std.Eq)
+pub enum StreamPoll {
+    Item { value: std.json.Value },
+    /// Nothing yet: the host asks again, and sends heartbeats meanwhile.
+    Wait,
+    End,
+    Failed { failure: Failure },
+}
+
+/// What dispatching an operation gave.
+@derive(std.Eq)
+pub enum WireOutput {
+    Output { value: std.json.Value },
+    /// A server stream, produced by `Dispatcher.pull`.
+    Stream { cursor: StreamCursor },
+    Failed { failure: Failure },
+    /// A complete response, sent as it is: relayed from elsewhere, or cached.
+    Answered { response: ServerResponse },
+}
+
+/// The answer for a route id the dispatcher does not know.
+pub fn WireOutput.not_found() -> WireOutput {
+    WireOutput.Failed { failure: Failure.Framework { error: crucible.wire.FrameworkError.UnknownOperation } }
+}
+
+pub fn WireOutput.failed(failure: Failure) -> WireOutput {
+    WireOutput.Failed { failure: failure.clone() }
+}
+
+pub fn WireOutput.is_success(o: WireOutput) -> bool {
+    match o {
+        .Output { value: _ } => true,
+        .Stream { cursor: _ } => true,
+        _ => false,
+    }
+}
+
+/// The failure, when there is one.
+pub fn WireOutput.failure(o: WireOutput) -> Option<Failure> {
+    match o {
+        .Failed { failure } => .Some(failure.clone()),
+        _ => .None,
+    }
+}
+
+/// A resolved failure: how it is answered.
+@derive(std.Eq)
+priv enum Resolution {
+    Modelled { error: crucible.wire.ModelledErrorValue },
+    Rejected { rejection: crucible.wire.Rejection },
+    Framework { error: crucible.wire.FrameworkError },
+    Internal { error: InternalError },
+    Refused { refusal: AuthRefusal },
+}
+
+/// Decides how `failure` is answered by an operation that declares the errors in `declared`
+/// (`.None` when no operation was chosen, which declares anything).
+priv fn resolve_failure(service: crucible.wire.ServiceInfo, declared: Option<Vec<str>>, failure: Failure) -> Resolution {
+    match failure {
+        .Rejected { rejection } => Resolution.Rejected { rejection: rejection.clone() },
+        .Missing { missing } => {
+            let resource = missing.reference.resource.clone()
+            Resolution.Framework { error: crucible.wire.FrameworkError.NotFound { resource } }
+        }
+        .Framework { error } => {
+            if error == crucible.wire.FrameworkError.InternalFailure {
+                let inner = InternalError { error: crucible.wire.Error.new(error.message()) }
+                return Resolution.Internal { error: inner }
+            }
+            Resolution.Framework { error: error.clone() }
+        }
+        .Internal { error } => Resolution.Internal { error: error.clone() },
+        .Refused { refusal } => Resolution.Refused { refusal: refusal.clone() },
+        .Modelled { error } => resolve_modelled(service, declared, error),
+    }
+}
+
+priv fn resolve_modelled(service: crucible.wire.ServiceInfo, declared: Option<Vec<str>>, error: crucible.wire.ModelledErrorValue) -> Resolution {
+    let name: str = error.shape_id()
+    let is_declared: bool = match declared {
+        .Some(names) => names.contains(name),
+        .None => true,
+    }
+    let designated: bool = service.not_found == .Some(name.clone())
+    if !is_declared && !designated {
+        let message = "the operation answered `${name}`, which it does not declare"
+        return Resolution.Internal { error: InternalError { error: crucible.wire.Error.new(message), code: .Some(name.clone()) } }
+    }
+    // A handler's own not-found answers exactly as a hidden resource does, so the two cannot
+    // be told apart.
+    if name == NOT_FOUND_EXCEPTION {
+        if crucible.wire.json_get(error.members, "resourceType") is .Some(kind) {
+            if crucible.wire.json_as_str(kind) is .Some(text) {
+                if service.resource(text) is .Some(resource) {
+                    return Resolution.Framework { error: crucible.wire.FrameworkError.NotFound { resource } }
+                }
+            }
+        }
+    }
+    Resolution.Modelled { error: error.clone() }
+}
+
+/// The modelled twin of the framework's not-found answer.
+priv const NOT_FOUND_EXCEPTION: str = "NotFoundException"
+
+priv fn resolution_error_name(r: Resolution) -> Option<str> {
+    match r {
+        .Modelled { error } => .Some(error.info.name.clone()),
+        .Rejected { rejection: _ } => .Some("ValidationError"),
+        .Framework { error } => .Some(error.name()),
+        .Internal { error: _ } => .Some("InternalFailure"),
+        .Refused { refusal: _ } => .None,
+    }
+}
+
+/// The status a failure is answered with over HTTP.
+priv fn resolution_status(service: crucible.wire.ServiceInfo, r: Resolution) -> u16 {
+    match r {
+        .Modelled { error } => error.info.status,
+        .Framework { error } => error.status(),
+        .Internal { error: _ } => 500u16,
+        .Refused { refusal } => refusal.status,
+        .Rejected { rejection: _ } => {
+            let .Some(name) = service.reject else { return 400u16 }
+            let .Some(info) = service.error(name) else { return 400u16 }
+            info.status
+        }
+    }
+}
+
+/// `success`, `error` (the caller's) or `fault` (the service's).
+pub fn status_class(status: u16) -> str {
+    if status < 400u16 {
+        "success"
+    } else if status < 500u16 {
+        "error"
+    } else {
+        "fault"
+    }
+}
+
+/// Why the server stopped producing a stream. It describes production, not delivery.
+@derive(std.Eq, std.Show, Copy)
+pub enum StreamEnd {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct StreamCompletion {
+    pub end: StreamEnd
+    pub items: u64
+    pub bytes: u64
+}
+
+/// The parts of an internal failure `ExceptionTranslator` may see.
+pub service ExceptionTranslator default ExceptionTranslator.None {
+    /// The failure `error` stands for, or `.None` to leave it internal. Asked once for each
+    /// internal failure; an opaque one arrives without its causes.
+    fn translate(operation: Option<str>, error: InternalError) -> Option<Failure>
+}
+
+/// Translates nothing: every unexpected failure is an internal error.
+pub layer ExceptionTranslator.None: ExceptionTranslator {
+    fn translate(_operation: Option<str>, _error: InternalError) -> Option<Failure> {
+        .None
+    }
+}
+
+priv fn translate_failure(service: crucible.wire.ServiceInfo, declared: Option<Vec<str>>, operation: Option<str>, failure: Failure) -> Failure needs { ExceptionTranslator } {
+    let Resolution.Internal { error } = resolve_failure(service, declared, failure) else { return failure.clone() }
+    let shown: InternalError = error.clone()
+    if shown.opaque {
+        shown.error.sources = []
+    }
+    ExceptionTranslator.translate(operation, shown) ?? failure.clone()
+}

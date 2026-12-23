@@ -1,0 +1,785 @@
+/// One request's authorization: what `Permissions` decided and still expects, and the calls a
+/// handler makes into it.
+///
+/// A handler never sees how a refusal is worded. It fails with the framework's own not-found
+/// or permission error, and `Permissions` puts the service's in its place on the way out, so a
+/// hidden resource, a missing one and a refused check read alike whoever found them.
+namespace crucible.server
+
+/// A line for the service log, kept until `Permissions` writes it.
+@derive(std.Eq)
+priv struct PermissionNote {
+    level: std.log.Level
+    message: str
+    detail: str
+}
+
+/// Part of a request's context; inert until `Permissions` opens it.
+@derive(std.Eq)
+priv struct PermissionSession {
+    active: bool = false
+    facts: OperationFacts = OperationFacts { id: "", readonly: false, idempotent: false, requirements: crucible.wire.Requirements.Undeclared, assigns: .None }
+    assert_obligations: bool = true
+    record: AuthorizationRecord = AuthorizationRecord {}
+    /// The handler's allowed checks: what a replay must be allowed again.
+    handled: Vec<crucible.wire.Check> = []
+    /// The obligations were settled after the operation.
+    settled: bool = false
+    /// Obligations the Authorizer is being asked about, so no other call closes them.
+    discharging: Vec<crucible.wire.Obligation> = []
+    assigning: bool = false
+    listing_read: bool = false
+    /// Shadow mode only: the listing could not be answered, so it shows nothing.
+    listing_unanswered: bool = false
+    /// The refusal the request is being answered with.
+    refusal: Option<PermissionRefusal> = .None
+    /// The authorization a replayed success was stored with.
+    replay: Option<std.json.Value> = .None
+    notes: Vec<PermissionNote> = []
+}
+
+priv fn open_session(ctx: RequestContext, op: ServedOperation, options: PermissionOptions) {
+    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
+    let facts = OperationFacts {
+        id: info.id.clone(),
+        readonly: info.readonly,
+        idempotent: info.idempotent,
+        requirements: op.descriptor.requirements.clone(),
+        assigns: op.descriptor.assigns.clone(),
+    }
+    let assignment: Option<AssignmentRecord> = match op.descriptor.assigns {
+        .Some(assignment) => .Some(AssignmentRecord { assignment: assignment.clone() }),
+        .None => .None,
+    }
+    let record = AuthorizationRecord { operation: info.id.clone(), requirements: op.descriptor.requirements.clone(), assignment, shadow: options.shadow }
+    let session = PermissionSession { active: true, facts, assert_obligations: options.assert_obligations, record }
+    ctx.state.with { mut s => s.permissions = session.clone() }
+}
+
+/// What authorization decided for this request, for audit; `.None` when `Permissions` does not
+/// cover it.
+pub fn RequestContext.authorization(ctx: RequestContext) -> Option<AuthorizationRecord> {
+    let session: PermissionSession = session_of(ctx)
+    if session.active { .Some(session.record) } else { .None }
+}
+
+priv fn session_of(ctx: RequestContext) -> PermissionSession {
+    ctx.state.with { mut s => s.permissions.clone() }
+}
+
+/// The request's session, for a call a handler makes.
+priv fn current_session(ctx: RequestContext) -> PermissionSession fails { OpError } {
+    let session: PermissionSession = session_of(ctx)
+    if !session.active {
+        fail OpError { failure: Failure.internal("no authorization on the request: install TypedInterceptor.Permissions, and call this from an operation it covers") }
+    }
+    session
+}
+
+/// `verdict`, unless it hides a resource the request binds nothing of: a 404 would hide nothing.
+priv fn something_to_hide(resource: crucible.wire.ResourceRef, verdict: Verdict) -> Verdict {
+    if verdict == Verdict.Hidden && resource.binds_nothing() { Verdict.Denied } else { verdict }
+}
+
+/// An outage is opaque: a service's rule for its own store's errors must not answer it as a
+/// modelled 403 or 404.
+priv fn could_not_decide(message: str) -> OpError {
+    OpError { failure: Failure.opaque("the Authorizer could not decide", message) }
+}
+
+/// The Authorizer's verdicts, recorded.
+priv fn ask_checks(ctx: RequestContext, checks: Vec<crucible.wire.Check>) -> Vec<Verdict> needs { Authorizer } fails { OpError } {
+    let session: PermissionSession = session_of(ctx)
+    for check in checks {
+        if !names_one_instance(check) {
+            fail OpError { failure: Failure.internal("${session.facts.id}: a check of ${check.permission.value} on ${loggable_resource(check.resource)} does not name one instance of ${check.permission.resource.name}") }
+        }
+    }
+    if checks.is_empty() {
+        return []
+    }
+    let rulings: Vec<Ruling> = try { Authorizer.decide(ctx, session.facts, checks)? } catch { AuthorizerUnavailable { message } => fail could_not_decide(message) }
+    if rulings.len() != checks.len() {
+        fail OpError { failure: Failure.internal("${session.facts.id}: the Authorizer answered ${rulings.len()} verdicts for ${checks.len()} checks") }
+    }
+    let verdicts: Vec<Verdict> = []
+    let decisions: Vec<Decision> = []
+    for i in 0u64..checks.len() {
+        let .Some(check) = checks.get_cloned(i) else { break }
+        let .Some(ruling) = rulings.get_cloned(i) else { break }
+        let verdict: Verdict = something_to_hide(check.resource, ruling.verdict)
+        verdicts.push(verdict)
+        decisions.push(Decision { check, verdict, allowed_by: if verdict == Verdict.Allowed { ruling.allowed_by } else { .None } })
+    }
+    ctx.state.with { mut s => record_decisions(mut s, decisions) }
+    verdicts
+}
+
+priv fn record_decisions(mut s: ContextState, decisions: Vec<Decision>) {
+    for d in decisions {
+        s.permissions.record.decisions.push(d.clone())
+    }
+}
+
+/// The verdicts of checks a handler makes. The allowed ones are kept: a replay of this
+/// request's success asks for them again.
+priv fn ask_for_handler(ctx: RequestContext, checks: Vec<crucible.wire.Check>) -> Vec<Verdict> needs { Authorizer } fails { OpError } {
+    let verdicts: Vec<Verdict> = ask_checks(ctx, checks)?
+    ctx.state.with { mut s => remember_allowed(mut s, checks, verdicts) }
+    verdicts
+}
+
+priv fn remember_allowed(mut s: ContextState, checks: Vec<crucible.wire.Check>, verdicts: Vec<Verdict>) {
+    for i in 0u64..checks.len() {
+        let .Some(check) = checks.get_cloned(i) else { break }
+        if verdicts.get_cloned(i) != .Some(Verdict.Allowed) {
+            continue
+        }
+        let known: bool = false
+        for kept in s.permissions.handled {
+            known = known || kept.permission == check.permission && kept.resource == check.resource
+        }
+        if !known {
+            s.permissions.handled.push(check)
+        }
+    }
+}
+
+/// What a listing may show, recorded.
+priv fn ask_listing(ctx: RequestContext, listing: Listing) -> Visibility needs { Authorizer } fails { OpError } {
+    let session: PermissionSession = session_of(ctx)
+    let visibility: Visibility = try { Authorizer.visible(ctx, session.facts, listing)? } catch { AuthorizerUnavailable { message } => fail could_not_decide(message) }
+    let record = ListingRecord { listing: listing.clone(), visibility: visibility.clone() }
+    ctx.state.with { mut s => s.permissions.record.listing = .Some(record.clone()) }
+    visibility
+}
+
+/// Shadow mode, when the operation's listing could not be answered: a read goes on and is
+/// shown nothing; an operation that changes state fails, since on an empty listing it would do
+/// nothing, succeed, and have its claim keep that for every retry.
+priv fn listing_unanswered(ctx: RequestContext, failure: Failure) fails { OpError } {
+    let session: PermissionSession = session_of(ctx)
+    if !has_filters(session.facts.requirements) {
+        return
+    }
+    if !session.facts.readonly {
+        fail OpError { failure: failure.clone() }
+    }
+    ctx.state.with { mut s => s.permissions.listing_unanswered = true }
+}
+
+priv fn has_filters(requirements: crucible.wire.Requirements) -> bool {
+    let .Clauses { clauses } = requirements else { return false }
+    for clause in clauses {
+        if clause.mode == crucible.wire.Mode.Filter {
+            return true
+        }
+    }
+    false
+}
+
+priv fn open_obligations(ctx: RequestContext, operation: str, clauses: Vec<crucible.wire.RequirementInfo>) {
+    let obligations: Vec<ObligationRecord> = []
+    for i in 0u64..clauses.len() {
+        let .Some(clause) = clauses.get_view(i) else { break }
+        if clause.mode == crucible.wire.Mode.Handler {
+            let index: u16 = std.num.min(i, 65535u64).to_u16()
+            let obligation = crucible.wire.Obligation { operation: operation.clone(), index, permission: clause.permission.clone() }
+            obligations.push(ObligationRecord { obligation, outcome: ObligationOutcome.Open })
+        }
+    }
+    ctx.state.with { mut s => s.permissions.record.obligations = obligations.clone() }
+}
+
+/// The failure a verdict that is not `Allowed` is answered with, before it is worded.
+priv fn refuse_check(ctx: RequestContext, check: crucible.wire.Check, verdict: Verdict) -> Failure {
+    if verdict == Verdict.Hidden {
+        return Failure.Missing { missing: crucible.wire.MissingResource { reference: check.resource.clone() } }
+    }
+    let refusal = PermissionRefusal { check: check.clone() }
+    ctx.state.with { mut s => s.permissions.refusal = .Some(refusal.clone()) }
+    refusal.default_failure()
+}
+
+/// Requires `permission` on `resource` from a handler: for a check the model cannot declare,
+/// such as a permission the request chooses. Call it before any write.
+pub fn require_permission(ctx: RequestContext, permission: crucible.wire.PermissionInfo, resource: crucible.wire.ResourceRef) needs { Authorizer } fails { OpError } {
+    current_session(ctx)?
+    let check = crucible.wire.Check.handler(permission, resource)
+    let verdicts: Vec<Verdict> = ask_for_handler(ctx, [check.clone()])?
+    let verdict: Verdict = verdicts.get(0u64) ?? Verdict.Denied
+    if verdict != Verdict.Allowed {
+        fail OpError { failure: refuse_check(ctx, check, verdict) }
+    }
+}
+
+/// One verdict per `Check.handler`, in order, for a handler that answers refusals itself.
+/// Nothing is refused here: act on each verdict that is not `Allowed` before any write.
+pub fn decide_permissions(ctx: RequestContext, checks: Vec<crucible.wire.Check>) -> Vec<Verdict> needs { Authorizer } fails { OpError } {
+    current_session(ctx)?
+    for check in checks {
+        if check.origin != crucible.wire.Origin.Handler {
+            fail OpError { failure: Failure.internal("decide_permissions takes handler checks; ${check.permission.value} on ${loggable_resource(check.resource)} is not one") }
+        }
+    }
+    ask_for_handler(ctx, checks)?
+}
+
+/// Discharges a `by handler` obligation: checks its permission on `resource`, and refuses as a
+/// declared check would. An obligation is closed once, before any write.
+pub fn discharge(ctx: RequestContext, obligation: crucible.wire.Obligation, resource: crucible.wire.ResourceRef) needs { Authorizer } fails { OpError } {
+    let session: PermissionSession = current_session(ctx)?
+    if resource.resource != obligation.permission.resource {
+        fail OpError { failure: Failure.internal("${session.facts.id}: obligation ${obligation.index} (${obligation.permission.value} on ${obligation.permission.resource.name}) was discharged against ${loggable_resource(resource)}") }
+    }
+    let held: Option<str> = ctx.state.with { mut s => reserve_obligation(mut s, obligation) }
+    if held is .Some(problem) {
+        fail OpError { failure: Failure.internal(problem) }
+    }
+    let check = crucible.wire.Check.obligation(obligation, resource)
+    let asked: Result<Vec<Verdict>, Failure> = try { .Ok(ask_for_handler(ctx, [check.clone()])?) } catch { OpError { failure } => .Err(failure) }
+    let verdict: Verdict = match asked {
+        .Ok(verdicts) => verdicts.get(0u64) ?? Verdict.Denied,
+        .Err(failure) => {
+            // Left open, not stuck: the handler may ask again.
+            ctx.state.with { mut s => release_obligation(mut s, obligation) }
+            fail OpError { failure }
+        }
+    }
+    ctx.state.with { mut s => close_obligation(mut s, obligation, ObligationOutcome.Discharged { verdict }) }
+    if verdict != Verdict.Allowed {
+        fail OpError { failure: refuse_check(ctx, check, verdict) }
+    }
+}
+
+/// Closes a `by handler` obligation without a check: this request is not the case the clause
+/// covers. `reason` goes in the `AuthorizationRecord`.
+pub fn not_applicable(ctx: RequestContext, obligation: crucible.wire.Obligation, reason: str) fails { OpError } {
+    current_session(ctx)?
+    let problem: Option<str> = ctx.state.with { mut s => waive_obligation(mut s, obligation, reason) }
+    if problem is .Some(text) {
+        fail OpError { failure: Failure.internal(text) }
+    }
+}
+
+priv fn waive_obligation(mut s: ContextState, obligation: crucible.wire.Obligation, reason: str) -> Option<str> {
+    let problem: Option<str> = obligation_problem(s, obligation)
+    if problem.is_none() {
+        close_obligation(mut s, obligation, ObligationOutcome.NotApplicable { reason: reason.clone() })
+    }
+    problem
+}
+
+priv fn reserve_obligation(mut s: ContextState, obligation: crucible.wire.Obligation) -> Option<str> {
+    let problem: Option<str> = obligation_problem(s, obligation)
+    if problem.is_none() {
+        s.permissions.discharging.push(obligation.clone())
+    }
+    problem
+}
+
+priv fn release_obligation(mut s: ContextState, obligation: crucible.wire.Obligation) {
+    let kept: Vec<crucible.wire.Obligation> = []
+    for o in s.permissions.discharging {
+        if o != obligation {
+            kept.push(o.clone())
+        }
+    }
+    s.permissions.discharging = kept
+}
+
+/// Why `obligation` cannot be closed: a second close would overwrite what the record says
+/// happened.
+priv fn obligation_problem(s: ContextState, obligation: crucible.wire.Obligation) -> Option<str> {
+    let problem: str = "is not an obligation of this operation"
+    for record in s.permissions.record.obligations {
+        if record.obligation != obligation {
+            continue
+        }
+        if record.outcome != ObligationOutcome.Open {
+            problem = "is already closed (${outcome_text(record.outcome)})"
+        } else if s.permissions.discharging.contains(obligation) {
+            problem = "is being discharged by another call"
+        } else {
+            return .None
+        }
+    }
+    let p: crucible.wire.PermissionInfo = obligation.permission.clone()
+    .Some("${s.permissions.facts.id}: clause ${obligation.index} of ${obligation.operation} (${p.value} on ${p.resource.name}) $problem")
+}
+
+priv fn close_obligation(mut s: ContextState, obligation: crucible.wire.Obligation, outcome: ObligationOutcome) {
+    let out: Vec<ObligationRecord> = []
+    for record in s.permissions.record.obligations {
+        let closes: bool = record.obligation == obligation && record.outcome == ObligationOutcome.Open
+        out.push(ObligationRecord { obligation: record.obligation.clone(), outcome: if closes { outcome.clone() } else { record.outcome.clone() } })
+    }
+    s.permissions.record.obligations = out
+    release_obligation(mut s, obligation)
+}
+
+/// Gives every obligation still open, the assignment included, `outcome`.
+priv fn close_open(mut s: ContextState, outcome: ObligationOutcome) {
+    let out: Vec<ObligationRecord> = []
+    for record in s.permissions.record.obligations {
+        out.push(ObligationRecord { obligation: record.obligation.clone(), outcome: if record.outcome == ObligationOutcome.Open { outcome.clone() } else { record.outcome.clone() } })
+    }
+    s.permissions.record.obligations = out
+    if s.permissions.record.assignment is .Some(record) {
+        if record.outcome == ObligationOutcome.Open {
+            let closed: AssignmentRecord = record.clone()
+            closed.outcome = outcome.clone()
+            s.permissions.record.assignment = .Some(closed)
+        }
+    }
+}
+
+priv fn outcome_text(outcome: ObligationOutcome) -> str {
+    match outcome {
+        .Open => "open",
+        .Discharged { verdict } => "discharged: ${verdict_text(verdict)}",
+        .NotApplicable { reason } => "not applicable: ${escaped_text(reason, 128u64)}",
+        .Undischarged => "undischarged",
+        .Replayed => "replayed",
+    }
+}
+
+priv fn verdict_text(verdict: Verdict) -> str {
+    match verdict {
+        .Allowed => "allowed",
+        .Denied => "denied",
+        .Hidden => "hidden",
+    }
+}
+
+/// What the operation's `filters` listing may show, as the Authorizer answered before the
+/// handler ran. A handler of such an operation must read it and filter to it: a success whose
+/// restricted listing was never read fails.
+pub fn listing_visibility(ctx: RequestContext) -> Visibility fails { OpError } {
+    let session: PermissionSession = current_session(ctx)?
+    ctx.state.with { mut s => s.permissions.listing_read = true }
+    let .Some(visibility) = shown_listing(session) else {
+        fail OpError { failure: Failure.internal("${session.facts.id}: listing_visibility needs a `filters` clause that was answered") }
+    }
+    visibility
+}
+
+priv fn shown_listing(session: PermissionSession) -> Option<Visibility> {
+    if session.record.listing is .Some(answered) {
+        return .Some(answered.visibility.clone())
+    }
+    if session.listing_unanswered { .Some(Visibility.Only { ids: [] }) } else { .None }
+}
+
+/// Discharges the operation's `assigns` obligation: whether the caller may grant or revoke
+/// each of `roles` at `at`. Call it once, before any write; a request that changes no role
+/// passes none. For a replacement, pass `replaced_roles(before, after)`.
+pub fn assign_roles(ctx: RequestContext, assignment: crucible.wire.Assignment, roles: Vec<str>, at: ScopeRef) needs { Authorizer } fails { OpError } {
+    let session: PermissionSession = current_session(ctx)?
+    let held: Option<str> = ctx.state.with { mut s => reserve_assignment(mut s, assignment) }
+    if held is .Some(problem) {
+        fail OpError { failure: Failure.internal("${session.facts.id}: the assignment obligation of ${assignment.operation} $problem") }
+    }
+    let asked: Result<Vec<bool>, Failure> = try { .Ok(ask_assignment(ctx, session.facts, roles, at)?) } catch { OpError { failure } => .Err(failure) }
+    ctx.state.with { mut s => s.permissions.assigning = false }
+    let answers: Vec<bool> = match asked {
+        .Ok(a) => a,
+        .Err(failure) => fail OpError { failure },
+    }
+    let judged: Vec<AssignedRole> = []
+    let allowed: bool = true
+    for i in 0u64..roles.len() {
+        let may: bool = answers.get(i) ?? false
+        allowed = allowed && may
+        judged.push(AssignedRole { role: roles.get_cloned(i) ?? "", allowed: may })
+    }
+    let outcome = ObligationOutcome.Discharged { verdict: if allowed { Verdict.Allowed } else { Verdict.Denied } }
+    let record = AssignmentRecord { assignment: assignment.clone(), outcome, roles: judged, at: .Some(at.clone()) }
+    ctx.state.with { mut s => s.permissions.record.assignment = .Some(record.clone()) }
+    if !allowed {
+        fail OpError { failure: refuse_assignment(ctx, session) }
+    }
+}
+
+priv fn ask_assignment(ctx: RequestContext, facts: OperationFacts, roles: Vec<str>, at: ScopeRef) -> Vec<bool> needs { Authorizer } fails { OpError } {
+    if roles.is_empty() {
+        return []
+    }
+    let answers: Vec<bool> = try { Authorizer.may_assign(ctx, facts, roles, at)? } catch { AuthorizerUnavailable { message } => fail could_not_decide(message) }
+    if answers.len() != roles.len() {
+        fail OpError { failure: Failure.internal("${facts.id}: the Authorizer answered ${answers.len()} assignments for ${roles.len()} roles") }
+    }
+    answers
+}
+
+priv fn reserve_assignment(mut s: ContextState, assignment: crucible.wire.Assignment) -> Option<str> {
+    let .Some(record) = s.permissions.record.assignment else { return .Some("is not an obligation of this operation") }
+    if record.assignment != assignment {
+        return .Some("is not this operation's")
+    }
+    if s.permissions.assigning {
+        return .Some("is being discharged by another call")
+    }
+    if record.outcome != ObligationOutcome.Open {
+        return .Some("is already closed (${outcome_text(record.outcome)})")
+    }
+    s.permissions.assigning = true
+    .None
+}
+
+/// The operation's 403 for an assignment the caller may not make: its first declared check's.
+/// An operation that made none has no 403 of its own, and answers with the framework's.
+priv fn refuse_assignment(ctx: RequestContext, session: PermissionSession) -> Failure {
+    for d in session.record.decisions {
+        if d.check.origin is .Declared { index: _ } {
+            let check = crucible.wire.Check { permission: d.check.permission.clone(), resource: d.check.resource.clone(), origin: crucible.wire.Origin.Assignment }
+            return refuse_check(ctx, check, Verdict.Denied)
+        }
+    }
+    Failure.Framework { error: crucible.wire.FrameworkError.Forbidden }
+}
+
+/// The failure for a resource that is not there, the same one an authorization that hides it
+/// gives.
+pub fn missing_resource(resource: crucible.wire.ResourceRef) -> Failure {
+    Failure.Missing { missing: crucible.wire.MissingResource { reference: resource.clone() } }
+}
+
+/// What is not satisfied, for a log line: obligations open or refused, and a restricted
+/// listing the handler never read, so never filtered to.
+priv fn unsatisfied(session: PermissionSession) -> Option<str> {
+    let parts: Vec<str> = []
+    for record in session.record.obligations {
+        if leaves_open(record.outcome) {
+            let p: crucible.wire.PermissionInfo = record.obligation.permission.clone()
+            parts.push("${p.value} on ${p.resource.name} (clause ${record.obligation.index}, ${outcome_text(record.outcome)})")
+        }
+    }
+    if session.record.assignment is .Some(record) {
+        if leaves_open(record.outcome) {
+            parts.push("the role assignment (`assigns`, ${outcome_text(record.outcome)})")
+        }
+    }
+    if !session.listing_read {
+        if shown_listing(session) is .Some(shown) {
+            let text: str = match shown {
+                .All => "",
+                .Only { ids } => "only ${ids.len()} ids",
+                .Hidden => "hidden",
+                .Denied => "denied",
+            }
+            if !text.is_empty() {
+                parts.push("the `filters` listing ($text), never read with listing_visibility")
+            }
+        }
+    }
+    if parts.is_empty() { .None } else { .Some(join_names(parts)) }
+}
+
+priv fn leaves_open(outcome: ObligationOutcome) -> bool {
+    match outcome {
+        .Open => true,
+        .Discharged { verdict } => verdict != Verdict.Allowed,
+        _ => false,
+    }
+}
+
+priv fn note(ctx: RequestContext, level: std.log.Level, message: str, detail: str) {
+    let line = PermissionNote { level, message: message.clone(), detail: detail.clone() }
+    ctx.state.with { mut s => s.permissions.notes.push(line.clone()) }
+}
+
+priv fn flush_notes(ctx: RequestContext) needs { std.Log } {
+    let session: PermissionSession = session_of(ctx)
+    for line in session.notes {
+        std.Log.log(line.level, PERMISSIONS_TARGET, line.message, [.Str("operation", session.facts.id), .Str("detail", line.detail)])
+    }
+    ctx.state.with { mut s => s.permissions.notes = [] }
+}
+
+/// The check before a request's irreversible step: it is not taken while an obligation is
+/// unsatisfied. Shadow mode only logs it.
+priv fn before_commit(ctx: RequestContext) fails { OpError } {
+    let session: PermissionSession = session_of(ctx)
+    if !session.active {
+        return
+    }
+    let .Some(open) = unsatisfied(session) else { return }
+    if session.record.shadow {
+        note(ctx, .Error, "the idempotency claim was committed with a permission obligation unsatisfied", open)
+        return
+    }
+    fail OpError { failure: Failure.internal("${session.facts.id}: committed with a permission obligation unsatisfied: $open") }
+}
+
+/// After the operation: a success that left an obligation unsatisfied is a handler bug, and
+/// fails. Runs once, from whichever of `Permissions` and `Idempotency` unwinds first, so a
+/// claim is never completed with a success that then turns into a failure.
+priv fn settle_permissions(ctx: RequestContext, output: WireOutput) -> WireOutput {
+    let session: PermissionSession = session_of(ctx)
+    if !session.active || session.settled {
+        return output.clone()
+    }
+    ctx.state.with { mut s => s.permissions.settled = true }
+    if !output.is_success() {
+        return output.clone()
+    }
+    let .Some(open) = unsatisfied(session) else { return output.clone() }
+    ctx.state.with { mut s => close_open(mut s, ObligationOutcome.Undischarged) }
+    if session.assert_obligations && !session.record.shadow {
+        return WireOutput.Failed { failure: Failure.internal("${session.facts.id}: succeeded with a permission obligation unsatisfied: $open; its handler must discharge it (and stop when refused) or say it does not apply, and filter a listing to listing_visibility") }
+    }
+    note(ctx, .Error, "the operation succeeded with a permission obligation unsatisfied", open)
+    output.clone()
+}
+
+/// A stored success is about to be replayed: the handler does not run, and `Permissions` asks
+/// again for what it was allowed before the replay leaves.
+priv fn begin_replay(ctx: RequestContext, stored: std.json.Value) {
+    ctx.state.with { mut s => begin_replay_in(mut s, stored) }
+}
+
+priv fn begin_replay_in(mut s: ContextState, stored: std.json.Value) {
+    s.permissions.settled = true
+    s.permissions.replay = .Some(stored.clone())
+}
+
+/// A listing's ids as a digest, so a long listing does not grow the idempotency record.
+priv fn listing_digest(ids: Vec<str>) -> str {
+    let bytes: Vec<u8> = bytes_of("crucible permissions listing v1\0")
+    for id in sorted_unique(ids) {
+        let n: u64 = id.len()
+        for i in 0u64..8u64 {
+            bytes.push(((n >> (i * 8u64)) & 255u64).to_u8())
+        }
+        let text: [u8] = id
+        for b in text {
+            bytes.push(b)
+        }
+    }
+    crucible.compat_pure.sha256_hex(bytes.view_of())
+}
+
+/// What a listing showed, normalized for comparing a stored success's with a replay's.
+priv fn stored_listing(session: PermissionSession) -> std.json.Value {
+    if session.listing_unanswered {
+        return crucible.wire.json_str("unanswered")
+    }
+    let .Some(shown) = shown_listing(session) else { return std.json.Value.Null }
+    match shown {
+        .All => crucible.wire.json_str("all"),
+        .Only { ids } => if ids.is_empty() { crucible.wire.json_str("none") } else { one_member("only", crucible.wire.json_str(listing_digest(ids))) },
+        _ => crucible.wire.json_str("none"),
+    }
+}
+
+priv fn one_member(name: str, value: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push(name, value)
+    b.finish()
+}
+
+/// What a replay of this request's success must be allowed again, for its idempotency record;
+/// `.None` when `Permissions` does not cover it.
+priv fn stored_checks(ctx: RequestContext) -> Option<std.json.Value> {
+    let session: PermissionSession = session_of(ctx)
+    if !session.active {
+        return .None
+    }
+    let checks: Vec<std.json.Value> = []
+    for check in session.handled {
+        let identifiers: Vec<std.json.Value> = []
+        for target in check.resource.identifiers {
+            identifiers.push(match target {
+                .One { id } => crucible.wire.json_str(id),
+                .All => std.json.Value.Null,
+            })
+        }
+        let b = std.json.object()
+        b.push("resource", crucible.wire.json_str(check.permission.resource.name))
+        b.push("permission", crucible.wire.json_str(check.permission.value))
+        b.push("identifiers", crucible.wire.list_from(move identifiers))
+        b.push("obligation", match check.origin {
+            .Obligation { index } => crucible.wire.json_number("$index"),
+            _ => std.json.Value.Null,
+        })
+        checks.push(b.finish())
+    }
+    let out = std.json.object()
+    out.push("checks", crucible.wire.list_from(move checks))
+    out.push("listing", stored_listing(session))
+    .Some(out.finish())
+}
+
+/// A stored authorization, read back; `.None` when a check no longer reads, a permission the
+/// model dropped, say, so it cannot be asked again.
+priv struct StoredAuthorization {
+    checks: Vec<crucible.wire.Check>
+    listing: std.json.Value
+}
+
+priv fn read_stored(service: crucible.wire.ServiceInfo, op: crucible.wire.Requirements, stored: std.json.Value) -> Option<StoredAuthorization> {
+    if stored == std.json.Value.Null {
+        return .Some(StoredAuthorization { checks: [], listing: std.json.Value.Null })
+    }
+    let .Some(listed) = crucible.wire.json_get(stored, "checks") else { return .None }
+    let .List(items) = listed else { return .None }
+    let checks: Vec<crucible.wire.Check> = []
+    for i in 0u64..items.len() {
+        let item: std.json.Value = items.get(i)
+        let .Some(check) = read_check(service, op, item) else { return .None }
+        checks.push(check)
+    }
+    .Some(StoredAuthorization { checks, listing: crucible.wire.json_get(stored, "listing") ?? std.json.Value.Null })
+}
+
+priv fn read_check(service: crucible.wire.ServiceInfo, requirements: crucible.wire.Requirements, item: std.json.Value) -> Option<crucible.wire.Check> {
+    let resource: str = json_text_member(item, "resource") ?? ""
+    let value: str = json_text_member(item, "permission") ?? ""
+    let .Some(permission) = known_permission(service, requirements, resource, value) else { return .None }
+    let .Some(listed) = crucible.wire.json_get(item, "identifiers") else { return .None }
+    let .List(items) = listed else { return .None }
+    let identifiers: Vec<crucible.wire.Target> = []
+    for i in 0u64..items.len() {
+        let target: std.json.Value = items.get(i)
+        match target {
+            .Null => identifiers.push(crucible.wire.Target.All),
+            other => {
+                let .Some(id) = crucible.wire.json_as_str(other) else { return .None }
+                identifiers.push(crucible.wire.Target.One { id })
+            }
+        }
+    }
+    let reference = crucible.wire.ResourceRef { resource: permission.resource.clone(), identifiers }
+    let origin: crucible.wire.Origin = crucible.wire.Origin.Handler
+    if crucible.wire.json_get(item, "obligation") is .Some(index) {
+        if crucible.wire.json_number_text(index) is .Some(text) {
+            let .Some(n) = parse_index(text) else { return .None }
+            origin = crucible.wire.Origin.Obligation { index: n }
+        }
+    }
+    .Some(crucible.wire.Check { permission, resource: reference, origin })
+}
+
+priv fn parse_index(text: str) -> Option<u16> {
+    try { .Some(std.num.parse_u16(text)?) } catch {
+        std.Malformed { at: _ } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Every permission a stored authorization may name: the service's, and those the operation
+/// requires.
+priv fn known_permission(service: crucible.wire.ServiceInfo, requirements: crucible.wire.Requirements, resource: str, value: str) -> Option<crucible.wire.PermissionInfo> {
+    for permission in service.permissions {
+        if permission.resource.name == resource && permission.accepts(value) {
+            return .Some(permission.clone())
+        }
+    }
+    if requirements is .Clauses { clauses } {
+        for clause in clauses {
+            if clause.permission.resource.name == resource && clause.permission.accepts(value) {
+                return .Some(clause.permission.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The answer to a retry whose first response is not kept, or may no longer be shown.
+priv const UNREPLAYABLE: str = "a request with this idempotency token succeeded, but its response cannot be replayed (it was not kept, or the operation's response has changed since); send a new token for a new request"
+
+/// Before a stored success is replayed: asks again for the checks its handler was allowed, and
+/// requires the listing to show everything, or exactly what the stored success showed.
+priv fn authorize_replay(spec: ServiceSpec, ctx: RequestContext, output: WireOutput) -> WireOutput needs { Authorizer } {
+    let session: PermissionSession = session_of(ctx)
+    let .Some(stored) = session.replay else { return output.clone() }
+    if !output.is_success() {
+        return output.clone()
+    }
+    // Shadow mode served it on an empty listing for want of an answer: never replayed.
+    if json_text_member(stored, "listing") == .Some("unanswered") {
+        note(ctx, .Warn, "a stored success was served on a listing that could not be answered, so it is not replayed", "")
+        return WireOutput.Failed { failure: Failure.conflict(UNREPLAYABLE) }
+    }
+    let judged: Result<bool, Failure> = try { .Ok(reauthorize(spec, ctx, session, stored)?) } catch { OpError { failure } => .Err(failure) }
+    if !session.record.shadow {
+        match judged {
+            .Ok(true) => {}
+            .Ok(false) => return WireOutput.Failed { failure: Failure.conflict(UNREPLAYABLE) },
+            .Err(failure) => return WireOutput.Failed { failure: failure.clone() },
+        }
+    } else if judged is .Err(failure) {
+        note(ctx, .Warn, "a replay's handler checks would fail", failure_cause(failure))
+    }
+    ctx.state.with { mut s => close_open(mut s, ObligationOutcome.Replayed) }
+    output.clone()
+}
+
+/// `false` when the replay cannot be authorized, so the caller is told to send a new token.
+priv fn reauthorize(spec: ServiceSpec, ctx: RequestContext, session: PermissionSession, stored: std.json.Value) -> bool needs { Authorizer } fails { OpError } {
+    let .Some(kept) = read_stored(spec.service, session.facts.requirements, stored) else {
+        note(ctx, .Warn, "a stored success names a permission the service no longer declares, so its replay cannot be authorized", "")
+        return false
+    }
+    let verdicts: Vec<Verdict> = ask_checks(ctx, kept.checks)?
+    if first_refusal(kept.checks, verdicts) is .Some(refusal) {
+        fail OpError { failure: refuse_check(ctx, refusal.check, refusal.verdict) }
+    }
+    if !covers_listing(stored_listing(session), kept.listing) {
+        note(ctx, .Warn, "the caller's listing no longer covers what the stored success shows, so it is not replayed", "")
+        return false
+    }
+    true
+}
+
+/// Whether a replay that shows `now` may be served a success that showed `stored`. A record
+/// that does not say showed the most it could have. Without a listing now, what the caller may
+/// see is unknown, so a restricted one is not served.
+priv fn covers_listing(now: std.json.Value, stored: std.json.Value) -> bool {
+    if now == std.json.Value.Null {
+        return crucible.wire.json_get(stored, "only").is_none()
+    }
+    let shown: std.json.Value = if stored == std.json.Value.Null { crucible.wire.json_str("all") } else { stored.clone() }
+    now == crucible.wire.json_str("all") || shown == crucible.wire.json_str("none") || now == shown
+}
+
+/// Puts the service's own words on a refusal: its designated not-found error for a missing or
+/// hidden resource, and its own 403.
+priv fn worded(spec: ServiceSpec, ctx: RequestContext, output: WireOutput) -> WireOutput needs { Refusals } {
+    let .Failed { failure } = output else { return output.clone() }
+    if failure is .Missing { missing } {
+        let .Some(shape) = spec.service.not_found else { return output.clone() }
+        if Refusals.not_found(missing.reference) is .Some(error) {
+            if error.shape_id() == shape {
+                return WireOutput.Failed { failure: Failure.Modelled { error } }
+            }
+        }
+        return WireOutput.Failed { failure: Failure.internal("a wiring error: Refusals.not_found did not build `$shape`, the model's not-found error, so a hidden resource would read unlike a missing one") }
+    }
+    if failure is .Framework { error } {
+        if error is .PermissionDenied { permission } {
+            if session_of(ctx).refusal is .Some(refusal) {
+                if refusal.check.permission == permission {
+                    return WireOutput.Failed { failure: Refusals.denied(refusal) }
+                }
+            }
+        }
+    }
+    output.clone()
+}
+
+/// On a service that designates its own not-found error, a 404 `Permissions` did not word is a
+/// wiring error: the internal error, never a 404 of another shape that would tell a missing
+/// resource from a hidden one.
+priv fn answer_not_found(spec: ServiceSpec, failure: Failure) -> Failure {
+    let .Some(shape) = spec.service.not_found else { return failure.clone() }
+    match failure {
+        .Missing { missing } => Failure.internal("a wiring error: ${loggable_resource(missing.reference)} is missing, but the request is not one Permissions covers, so `$shape` cannot be built for it"),
+        .Framework { error } => {
+            let .NotFound { resource } = error else { return failure.clone() }
+            Failure.internal("a wiring error: the framework's not-found error for `${resource.name}` names no instance, so `$shape` cannot be built from it; answer with missing_resource")
+        }
+        _ => failure.clone(),
+    }
+}
