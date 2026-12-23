@@ -1,0 +1,301 @@
+/// The checks Rust Crucible's snapshot migrations make before the typed read: a snapshot of
+/// an older format that used something Crucible no longer implements is refused, in the
+/// order the Rust migrations run (format 1, formats up to 2, OAuth scopes, formats up to 4).
+/// What the migrations only drop, the typed reader skips.
+namespace crucible.ir
+
+priv fn removed_service_fields() -> Vec<str> { ["cors", "endpoint_discovery", "endpoint_rules"] }
+priv fn removed_operation_fields() -> Vec<str> { ["unsigned_payload", "discovered_endpoint", "checksum", "optional_auth", "endpoint", "endpoint_parameters", "waiters"] }
+priv fn removed_binding_fields() -> Vec<str> { ["query_params", "prefix_headers", "response_code", "event_stream"] }
+priv fn removed_error_fields() -> Vec<str> { ["prefix_headers", "response_code"] }
+priv fn removed_payload_fields() -> Vec<str> { ["streaming", "requires_length"] }
+
+priv fn unsupported(what: str) -> str {
+    "the release snapshot uses $what, which Crucible no longer supports (see the Migration entries in the changelog)"
+}
+
+/// Whether `v`, with format 1's `initial_message` removed when it is an object, is zero.
+priv fn zero_after_format_1(v: std.json.Value, format: u64, field: str) -> bool {
+    if format != 1 || field != "event_stream" { return json_is_zero(v) }
+    match v {
+        .Object { keys, .. } => {
+            let rest: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i] != "initial_message" { rest += 1 }
+            }
+            rest == 0
+        }
+        _ => json_is_zero(v)
+    }
+}
+
+/// The first of `fields` that `object` holds at a non-zero value (Rust `drop_unused`).
+priv fn check_unused(object: std.json.Value, fields: Vec<str>, owner: str, format: u64) -> Option<str> {
+    for f in 0..fields.len() {
+        match object.get_view(fields[f]) {
+            .Some(v) => if !zero_after_format_1(v.to_owned(), format, fields[f]) { return .Some(unsupported("`${fields[f]}` on $owner")) }
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn check_payload(payload: std.json.Value, owner: str, format: u64) -> Option<str> {
+    match payload.get_view("kind") {
+        .Some(k) => match k.to_owned() {
+            .Str { value } => if value == "eventStream" { return .Some(unsupported("an event stream on $owner")) }
+            _ => ()
+        }
+        .None => ()
+    }
+    check_unused(payload, removed_payload_fields(), owner, format)
+}
+
+/// The members of a serialized shape: a structure's or union's, a list's one, a map's key
+/// and value (Rust `members_mut`), in document order.
+priv fn shape_members(kind: str, body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Object { keys, values } = body else { return out }
+    if kind == "Structure" || kind == "Union" {
+        match body.get_view("members") {
+            .Some(m) => match m.to_owned() {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Object { .. } => out.push(items[i].clone())
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+            .None => ()
+        }
+    } else if kind == "List" {
+        match body.get_view("member") {
+            .Some(m) => match m.to_owned() {
+                .Object { .. } => out.push(m.to_owned())
+                _ => ()
+            }
+            .None => ()
+        }
+    } else if kind == "Map" {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            if keys[i] == "key" || keys[i] == "value" {
+                match values[i] {
+                    .Object { .. } => out.push(values[i].clone())
+                    _ => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn operation_owner(op: std.json.Value) -> str {
+    match op.get_view("id") {
+        .Some(v) => match v.to_owned() {
+            .Str { value } => value.clone()
+            _ => "an operation"
+        }
+        .None => "an operation"
+    }
+}
+
+priv fn check_format_1(service: std.json.Value) -> Option<str> {
+    match service.get_view("protocol") {
+        .Some(p) => match p.to_owned() {
+            .Str { value } => if value != "crucibleJson" { return .Some("the release snapshot was frozen with protocol `$value`, which Crucible no longer supports; only `crucibleJson` is supported") }
+            _ => ()
+        }
+        .None => ()
+    }
+    .None
+}
+
+priv fn check_format_2(service: std.json.Value, format: u64) -> Option<str> {
+    let e = check_unused(service, removed_service_fields(), "the service", format)
+    if e.is_some() { return e }
+    match service.get_view("auth_schemes") {
+        .Some(s) => match s.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min(keys.len(), values.len()) {
+                    let bearer = match values[i].get_view("kind") {
+                        .Some(k) => match k.to_owned() {
+                            .Str { value } => value == "bearer"
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    if !bearer { return .Some(unsupported("the auth scheme ${keys[i]}")) }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    match service.get_view("operations") {
+        .Some(o) => match o.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let op = items[i].clone()
+                    let .Object { .. } = op else { continue }
+                    let name = operation_owner(op)
+                    let e1 = check_unused(op, removed_operation_fields(), name, format)
+                    if e1.is_some() { return e1 }
+                    for side in ["request", "response"] {
+                        match op.get_view(side) {
+                            .Some(b) => {
+                                let bindings = b.to_owned()
+                                match bindings {
+                                    .Object { .. } => {
+                                        let e2 = check_unused(bindings, removed_binding_fields(), name, format)
+                                        if e2.is_some() { return e2 }
+                                        match bindings.get_view("payload") {
+                                            .Some(p) => match p.to_owned() {
+                                                .Object { .. } => {
+                                                    let e3 = check_payload(p.to_owned(), name, format)
+                                                    if e3.is_some() { return e3 }
+                                                }
+                                                _ => ()
+                                            }
+                                            .None => ()
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    match service.get_view("shapes") {
+        .Some(s) => match s.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min(keys.len(), values.len()) {
+                    let e = check_shape_format_2(keys[i], values[i], format)
+                    if e.is_some() { return e }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    .None
+}
+
+priv fn check_shape_format_2(id: str, shape: std.json.Value, format: u64) -> Option<str> {
+    let .Object { keys, values } = shape else { return .None }
+    if keys.len() == 0 || values.len() == 0 { return .None }
+    let kind = keys[0].clone()
+    let body = values[0].clone()
+    let .Object { .. } = body else { return .None }
+    if kind == "Simple" {
+        let e = check_unused(body, ["streaming", "requires_length"], id, format)
+        if e.is_some() { return e }
+    } else if kind == "List" {
+        let e = check_unused(body, ["is_set"], id, format)
+        if e.is_some() { return e }
+    } else if kind == "Structure" || kind == "Union" {
+        let e = check_unused(body, ["streaming"], id, format)
+        if e.is_some() { return e }
+        match body.get_view("error") {
+            .Some(er) => match er.to_owned() {
+                .Object { .. } => {
+                    let error = er.to_owned()
+                    let e2 = check_unused(error, removed_error_fields(), id, format)
+                    if e2.is_some() { return e2 }
+                    match error.get_view("payload") {
+                        .Some(p) => match p.to_owned() {
+                            .Object { .. } => {
+                                let e3 = check_payload(p.to_owned(), id, format)
+                                if e3.is_some() { return e3 }
+                            }
+                            _ => ()
+                        }
+                        .None => ()
+                    }
+                }
+                _ => ()
+            }
+            .None => ()
+        }
+    }
+    let members = shape_members(kind, body)
+    for m in 0..members.len() {
+        let member = members[m].clone()
+        let e = check_unused(member, ["event_binding"], id, format)
+        if e.is_some() { return e }
+        match member.get_view("wire_name") {
+            .Some(w) => {
+                let same = match member.get_view("name") {
+                    .Some(n) => n.to_owned() == w.to_owned()
+                    .None => false
+                }
+                if !same { return .Some(unsupported("a JSON name on a member of $id")) }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn check_scopes_of(object: std.json.Value, owner: str) -> Option<str> {
+    match object.get_view("scopes") {
+        .Some(v) => if !json_is_zero(v.to_owned()) { return .Some("the release snapshot declares OAuth scopes on $owner, and Crucible no longer supports scopes") }
+        .None => ()
+    }
+    .None
+}
+
+priv fn check_scopes(service: std.json.Value) -> Option<str> {
+    let e = check_scopes_of(service, "the service")
+    if e.is_some() { return e }
+    match service.get_view("operations") {
+        .Some(o) => match o.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Object { .. } => {
+                            let e2 = check_scopes_of(items[i], operation_owner(items[i]))
+                            if e2.is_some() { return e2 }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    .None
+}
+
+/// The error the Rust migrations of a `format` snapshot raise on `snapshot`, if any.
+pub fn snapshot_migration_error(snapshot: std.json.Value, format: u64) -> Option<str> {
+    let .Some(sv) = snapshot.get_view("service") else { return .None }
+    let service = sv.to_owned()
+    let .Object { .. } = service else { return .None }
+    if format == 1 {
+        let e = check_format_1(service)
+        if e.is_some() { return e }
+    }
+    if format <= 2 {
+        let e = check_format_2(service, format)
+        if e.is_some() { return e }
+    }
+    let e = check_scopes(service)
+    if e.is_some() { return e }
+    if format <= 4 {
+        match service.get_view("renames") {
+            .Some(r) => if !json_is_zero(r.to_owned()) { return .Some(unsupported("shape renames")) }
+            .None => ()
+        }
+    }
+    .None
+}

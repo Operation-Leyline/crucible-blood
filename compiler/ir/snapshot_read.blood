@@ -1,0 +1,2515 @@
+/// Reads the serde form of the IR back into IR values, the way Rust `serde` reads a
+/// snapshot: required fields, `#[serde(default)]` fields, externally tagged enums, the
+/// retired fields older formats carried, the `smithy.api` prelude of formats 1 to 4, and the
+/// first field this compiler does not know.
+namespace crucible.ir
+
+/// A snapshot that cannot be read, with the message Rust Crucible gives.
+@derive(Eq, Show)
+pub struct SnapshotError {
+    pub message: str
+}
+
+/// Decoding state: the snapshot's format, the path to the value being read, and the first
+/// unknown field and merged prelude id found along the way.
+pub struct SnapshotReader {
+    priv format: u64
+    priv segs: Vec<str>
+    priv unknown: Option<str>
+    priv merged: Option<str>
+}
+
+priv fn rd_new(format: u64) -> SnapshotReader {
+    SnapshotReader { format, segs: [], unknown: .None, merged: .None }
+}
+
+priv fn rd_path(d: SnapshotReader) -> str {
+    let out: str = ""
+    for s in d.segs {
+        if !s.starts_with("[") && !out.is_empty() { out.push(".") }
+        out.push(s)
+    }
+    out
+}
+
+priv fn rd_enter(mut d: SnapshotReader, key: str) {
+    d.segs.push(key.clone())
+}
+
+priv fn rd_enter_index(mut d: SnapshotReader, i: u64) {
+    d.segs.push("[$i]")
+}
+
+priv fn rd_leave(mut d: SnapshotReader) {
+    d.segs.truncate(if d.segs.is_empty() { 0 } else { d.segs.len() - 1 })
+}
+
+/// Records the current path as unknown when `raw` holds anything: a field this compiler does
+/// not know, or one whose value reads as what it skips writing.
+priv fn rd_unknown(mut d: SnapshotReader, raw: std.json.Value) {
+    if d.unknown.is_none() && !json_is_zero(raw) { d.unknown = .Some(rd_path(d)) }
+}
+
+priv fn rd_error(d: SnapshotReader, message: str) -> SnapshotError {
+    SnapshotError { message: "release snapshot format ${d.format}: $message" }
+}
+
+priv fn json_kind_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { .. } => "number"
+        .Str { value } => "string \"$value\""
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+priv fn rd_type(d: SnapshotReader, v: std.json.Value, expected: str) -> SnapshotError {
+    rd_error(d, "invalid type: ${json_kind_text(v)}, expected $expected")
+}
+
+priv fn rd_missing(d: SnapshotReader, field: str) -> SnapshotError {
+    rd_error(d, "missing field `$field`")
+}
+
+priv fn rd_variant(d: SnapshotReader, name: str, expected: Vec<str>) -> SnapshotError {
+    let quoted: Vec<str> = ["`$x`" for x in expected]
+    if quoted.len() == 1 {
+        rd_error(d, "unknown variant `$name`, expected ${quoted[0]}")
+    } else {
+        rd_error(d, "unknown variant `$name`, expected one of ${std.text.join(quoted, ", ")}")
+    }
+}
+
+// --- primitives -------------------------------------------------------------------------
+
+priv fn r_bool(d: SnapshotReader, v: std.json.Value) -> bool fails { SnapshotError } {
+    match v {
+        .Bool { value } => value
+        _ => fail rd_type(d, v, "a boolean")
+    }
+}
+
+priv fn r_string(d: SnapshotReader, v: std.json.Value) -> str fails { SnapshotError } {
+    match v {
+        .Str { value } => value.clone()
+        _ => fail rd_type(d, v, "a string")
+    }
+}
+
+priv fn r_opt_string(d: SnapshotReader, v: std.json.Value) -> Option<str> fails { SnapshotError } {
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail rd_type(d, v, "a string")
+    }
+}
+
+priv fn r_uint(d: SnapshotReader, v: std.json.Value, max: u64, what: str) -> u64 fails { SnapshotError } {
+    match v {
+        .Number { value } => {
+            let n: u64 = std.num.parse_u64(value.text) catch { _ => fail rd_type(d, v, what) }
+            if n > max { fail rd_error(d, "invalid value: integer `$n`, expected $what") }
+            n
+        }
+        _ => fail rd_type(d, v, what)
+    }
+}
+
+priv fn r_i32(d: SnapshotReader, v: std.json.Value) -> i32 fails { SnapshotError } {
+    match v {
+        .Number { value } => {
+            let n: i64 = std.num.parse_i64(value.text) catch { _ => fail rd_type(d, v, "i32") }
+            if n < -2147483648 || n > 2147483647 { fail rd_error(d, "invalid value: integer `$n`, expected i32") }
+            n.to_i32()
+        }
+        _ => fail rd_type(d, v, "i32")
+    }
+}
+
+priv fn r_number(d: SnapshotReader, v: std.json.Value) -> std.json.Number fails { SnapshotError } {
+    match v {
+        .Number { value } => value.clone()
+        _ => fail rd_type(d, v, "a JSON number")
+    }
+}
+
+priv fn r_opt_value(v: std.json.Value) -> Option<std.json.Value> {
+    match v {
+        .Null => .None
+        _ => .Some(v.clone())
+    }
+}
+
+/// Reads an id, mapping a `smithy.api` id to the current prelude for formats 1 to 4.
+priv fn r_id_text(d: SnapshotReader, text: str) -> ShapeId fails { SnapshotError } {
+    let id = ShapeId.parse(text) catch { ShapeIdError { .. } => fail rd_error(d, "`$text` is not an absolute shape id (namespace#Name)") }
+    if d.format <= 4 { id.with_current_prelude() } else { id }
+}
+
+priv fn r_id(d: SnapshotReader, v: std.json.Value) -> ShapeId fails { SnapshotError } {
+    match v {
+        .Str { value } => r_id_text(d, value)?
+        _ => fail rd_type(d, v, "a string")
+    }
+}
+
+priv fn r_opt_id(d: SnapshotReader, v: std.json.Value) -> Option<ShapeId> fails { SnapshotError } {
+    match v {
+        .Null => .None
+        _ => .Some(r_id(d, v)?)
+    }
+}
+
+priv fn r_strings(mut d: SnapshotReader, v: std.json.Value) -> Vec<str> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(r_string(d, items[i])?) }
+    out
+}
+
+priv fn r_ids(mut d: SnapshotReader, v: std.json.Value) -> Vec<ShapeId> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<ShapeId> = []
+    for i in 0..items.len() { out.push(r_id(d, items[i])?) }
+    out
+}
+
+priv fn r_id_set(mut d: SnapshotReader, v: std.json.Value) -> IdSet fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out = IdSet.new()
+    for i in 0..items.len() { out.insert(r_id(d, items[i])?) }
+    out
+}
+
+priv fn r_str_set(mut d: SnapshotReader, v: std.json.Value) -> StrSet fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out = StrSet.new()
+    for i in 0..items.len() { out.insert(r_string(d, items[i])?) }
+    out
+}
+
+/// Records a key of an id-keyed map that an older prelude spelling merged into another.
+priv fn rd_note_merge(mut d: SnapshotReader, id: ShapeId, existed: bool) {
+    if existed && d.merged.is_none() { d.merged = .Some(id.text()) }
+}
+
+priv fn r_str_map(mut d: SnapshotReader, v: std.json.Value) -> StrMap<str> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: StrMap<str> = StrMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        out.insert(keys[i].clone(), r_string(d, values[i])?)
+    }
+    out
+}
+
+priv fn r_str_id_map(mut d: SnapshotReader, v: std.json.Value) -> StrMap<ShapeId> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: StrMap<ShapeId> = StrMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        out.insert(keys[i].clone(), r_id(d, values[i])?)
+    }
+    out
+}
+
+priv fn r_str_path_map(mut d: SnapshotReader, v: std.json.Value) -> StrMap<Vec<str>> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: StrMap<Vec<str>> = StrMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        out.insert(keys[i].clone(), r_strings(mut d, values[i])?)
+    }
+    out
+}
+
+priv fn r_traits(mut d: SnapshotReader, v: std.json.Value) -> IdMap<std.json.Value> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: IdMap<std.json.Value> = IdMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let id = r_id_text(d, keys[i])?
+        let fresh = out.insert(id.clone(), values[i].clone())
+        rd_note_merge(mut d, id, !fresh)
+    }
+    out
+}
+
+priv fn r_timestamp_format(d: SnapshotReader, v: std.json.Value) -> TimestampFormat fails { SnapshotError } {
+    let .Str { value } = v else { fail rd_type(d, v, "a timestamp format") }
+    match TimestampFormat.from_wire_name(value) {
+        .Some(f) => f
+        .None => fail rd_variant(d, value, ["date-time", "http-date", "epoch-seconds"])
+    }
+}
+
+priv fn r_opt_timestamp_format(d: SnapshotReader, v: std.json.Value) -> Option<TimestampFormat> fails { SnapshotError } {
+    match v {
+        .Null => .None
+        _ => .Some(r_timestamp_format(d, v)?)
+    }
+}
+
+priv fn r_timestamp_formats(mut d: SnapshotReader, v: std.json.Value) -> StrMap<TimestampFormat> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: StrMap<TimestampFormat> = StrMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        out.insert(keys[i].clone(), r_timestamp_format(d, values[i])?)
+    }
+    out
+}
+
+priv fn r_header_encodings(mut d: SnapshotReader, v: std.json.Value) -> StrMap<HeaderEncoding> fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "a map") }
+    let out: StrMap<HeaderEncoding> = StrMap.new()
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let name = r_string(d, values[i])?
+        if name != "base64" { fail rd_variant(d, name, ["base64"]) }
+        out.insert(keys[i].clone(), .Base64)
+    }
+    out
+}
+
+/// The single `(variant, payload)` of an externally tagged enum value, or `.None` for a unit
+/// variant written as a bare string.
+priv fn enum_parts(d: SnapshotReader, v: std.json.Value, what: str) -> (str, Option<std.json.Value>) fails { SnapshotError } {
+    match v {
+        .Str { value } => (value.clone(), .None)
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { fail rd_error(d, "invalid value: map, expected map with a single key") }
+            (keys[0].clone(), .Some(values[0].clone()))
+        }
+        _ => fail rd_type(d, v, what)
+    }
+}
+
+/// Whether a format that carried field `key` on this kind of object drops it on reading.
+priv fn rd_retired(d: SnapshotReader, key: str, format1: Vec<str>, format2: Vec<str>, format4: Vec<str>) -> bool {
+    (d.format == 1 && format1.contains(key)) || (d.format <= 2 && format2.contains(key)) || (d.format <= 4 && format4.contains(key))
+}
+
+// --- notes, constraints, members ---------------------------------------------------------
+
+priv fn r_deprecation(mut d: SnapshotReader, v: std.json.Value) -> Deprecation fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Deprecation") }
+    let out = Deprecation {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "message" { out.message = r_opt_string(d, values[i])? }
+        else if k == "since" { out.since = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_notes(mut d: SnapshotReader, v: std.json.Value) -> DocNotes fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct DocNotes") }
+    let out = DocNotes {}
+    let unstable: Option<bool> = .None
+    let external: Option<StrMap<str>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "deprecated" {
+            out.deprecated = match values[i] {
+                .Null => .None
+                _ => .Some(r_deprecation(mut d, values[i])?)
+            }
+        }
+        else if k == "since" { out.since = r_opt_string(d, values[i])? }
+        else if k == "unstable" { unstable = .Some(r_bool(d, values[i])?) }
+        else if k == "external_docs" { external = .Some(r_str_map(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(u) = unstable else { fail rd_missing(d, "unstable") }
+    let .Some(e) = external else { fail rd_missing(d, "external_docs") }
+    out.unstable = u
+    out.external_docs = e
+    out
+}
+
+priv fn r_length(mut d: SnapshotReader, v: std.json.Value) -> LengthBounds fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Bounds") }
+    let out = LengthBounds {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "min" || k == "max" {
+            let n: Option<u64> = match values[i] {
+                .Null => .None
+                _ => .Some(r_uint(d, values[i], std.u64.MAX, "u64")?)
+            }
+            if k == "min" { out.min = n } else { out.max = n }
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_range(mut d: SnapshotReader, v: std.json.Value) -> RangeBounds fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Bounds") }
+    let out = RangeBounds {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "min" || k == "max" {
+            let n: Option<std.json.Number> = match values[i] {
+                .Null => .None
+                _ => .Some(r_number(d, values[i])?)
+            }
+            if k == "min" { out.min = n } else { out.max = n }
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_constraints(mut d: SnapshotReader, v: std.json.Value) -> Constraints fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Constraints") }
+    let out = Constraints {}
+    let unique: Option<bool> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "length" {
+            out.length = match values[i] {
+                .Null => .None
+                _ => .Some(r_length(mut d, values[i])?)
+            }
+        }
+        else if k == "range" {
+            out.range = match values[i] {
+                .Null => .None
+                _ => .Some(r_range(mut d, values[i])?)
+            }
+        }
+        else if k == "pattern" { out.pattern = r_opt_string(d, values[i])? }
+        else if k == "unique_items" { unique = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(u) = unique else { fail rd_missing(d, "unique_items") }
+    out.unique_items = u
+    out
+}
+
+priv fn r_mutability(d: SnapshotReader, v: std.json.Value) -> Option<Mutability> fails { SnapshotError } {
+    let .Str { value } = v else {
+        if v is .Null { return .None }
+        fail rd_type(d, v, "enum Mutability")
+    }
+    if value == "Full" { .Some(.Full) }
+    else if value == "Create" { .Some(.Create) }
+    else if value == "CreateAndRead" { .Some(.CreateAndRead) }
+    else if value == "Read" { .Some(.Read) }
+    else if value == "Write" { .Some(.Write) }
+    else { fail rd_variant(d, value, ["Full", "Create", "CreateAndRead", "Read", "Write"]) }
+}
+
+priv fn r_member(mut d: SnapshotReader, v: std.json.Value) -> Member fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Member") }
+    let sensitive: Option<bool> = .None
+    let name: Option<str> = .None
+    let target: Option<ShapeId> = .None
+    let required: Option<bool> = .None
+    let token: Option<bool> = .None
+    let constraints: Option<Constraints> = .None
+    let wire_tf: Option<TimestampFormat> = .None
+    let notes: Option<DocNotes> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let out = Member { name: "", target: ShapeId.prelude("Unit") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "clearable" { out.clearable = r_bool(d, values[i])? }
+        else if k == "internal" { out.internal = r_bool(d, values[i])? }
+        else if k == "sensitive" { sensitive = .Some(r_bool(d, values[i])?) }
+        else if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else if k == "target" { target = .Some(r_id(d, values[i])?) }
+        else if k == "required" { required = .Some(r_bool(d, values[i])?) }
+        else if k == "default" { out.default = r_opt_value(values[i]) }
+        else if k == "wire_default" { out.wire_default = r_opt_value(values[i]) }
+        else if k == "idempotency_token" { token = .Some(r_bool(d, values[i])?) }
+        else if k == "mutability" { out.mutability = r_mutability(d, values[i])? }
+        else if k == "constraints" { constraints = .Some(r_constraints(mut d, values[i])?) }
+        else if k == "timestamp_format" { out.timestamp_format = r_opt_timestamp_format(d, values[i])? }
+        else if k == "wire_timestamp_format" { wire_tf = .Some(r_timestamp_format(d, values[i])?) }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else if rd_retired(d, k, [], ["event_binding", "wire_name"], ["client_optional"]) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(x_sensitive) = sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(x_name) = name else { fail rd_missing(d, "name") }
+    let .Some(x_target) = target else { fail rd_missing(d, "target") }
+    let .Some(x_required) = required else { fail rd_missing(d, "required") }
+    let .Some(x_token) = token else { fail rd_missing(d, "idempotency_token") }
+    let .Some(x_constraints) = constraints else { fail rd_missing(d, "constraints") }
+    let .Some(x_wire_tf) = wire_tf else { fail rd_missing(d, "wire_timestamp_format") }
+    let .Some(x_notes) = notes else { fail rd_missing(d, "notes") }
+    let .Some(x_traits) = traits else { fail rd_missing(d, "traits") }
+    out.sensitive = x_sensitive
+    out.name = x_name
+    out.target = x_target
+    out.required = x_required
+    out.idempotency_token = x_token
+    out.constraints = x_constraints
+    out.wire_timestamp_format = x_wire_tf
+    out.notes = x_notes
+    out.traits = x_traits
+    out
+}
+
+priv fn r_members(mut d: SnapshotReader, v: std.json.Value) -> Vec<Member> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<Member> = []
+    for i in 0..items.len() {
+        rd_enter_index(mut d, i)
+        out.push(r_member(mut d, items[i])?)
+        rd_leave(mut d)
+    }
+    out
+}
+
+// --- shapes ------------------------------------------------------------------------------
+
+priv fn r_simple_kind(d: SnapshotReader, v: std.json.Value) -> SimpleKind fails { SnapshotError } {
+    let .Str { value } = v else { fail rd_type(d, v, "enum SimpleKind") }
+    let all: Vec<SimpleKind> = [.Boolean, .String, .Byte, .Short, .Integer, .Long, .Float, .Double, .BigInteger, .BigDecimal, .Timestamp, .Document, .Blob]
+    for k in all {
+        if simple_kind_variant(k) == value { return k }
+    }
+    fail rd_variant(d, value, [simple_kind_variant(k) for k in all])
+}
+
+priv fn r_simple(mut d: SnapshotReader, v: std.json.Value) -> SimpleShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Simple") }
+    let internal: Option<bool> = .None
+    let sensitive: Option<bool> = .None
+    let kind: Option<SimpleKind> = .None
+    let constraints: Option<Constraints> = .None
+    let notes: Option<DocNotes> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let out = SimpleShape { kind: .String }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else if k == "sensitive" { sensitive = .Some(r_bool(d, values[i])?) }
+        else if k == "kind" { kind = .Some(r_simple_kind(d, values[i])?) }
+        else if k == "constraints" { constraints = .Some(r_constraints(mut d, values[i])?) }
+        else if k == "timestamp_format" { out.timestamp_format = r_opt_timestamp_format(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else if rd_retired(d, k, [], ["streaming", "requires_length"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(c) = kind else { fail rd_missing(d, "kind") }
+    let .Some(e) = constraints else { fail rd_missing(d, "constraints") }
+    let .Some(n) = notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = traits else { fail rd_missing(d, "traits") }
+    out.internal = a
+    out.sensitive = b
+    out.kind = c
+    out.constraints = e
+    out.notes = n
+    out.traits = t
+    out
+}
+
+priv fn r_enum_value(mut d: SnapshotReader, v: std.json.Value) -> EnumValue fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct EnumValue") }
+    let internal: Option<bool> = .None
+    let name: Option<str> = .None
+    let value: Option<str> = .None
+    let notes: Option<DocNotes> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let docs: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else if k == "value" { value = .Some(r_string(d, values[i])?) }
+        else if k == "docs" { docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = name else { fail rd_missing(d, "name") }
+    let .Some(c) = value else { fail rd_missing(d, "value") }
+    let .Some(n) = notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = traits else { fail rd_missing(d, "traits") }
+    EnumValue { internal: a, name: b, value: c, docs, notes: n, traits: t }
+}
+
+priv fn r_int_enum_value(mut d: SnapshotReader, v: std.json.Value) -> IntEnumValue fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct IntEnumValue") }
+    let internal: Option<bool> = .None
+    let name: Option<str> = .None
+    let value: Option<i32> = .None
+    let notes: Option<DocNotes> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let docs: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else if k == "value" { value = .Some(r_i32(d, values[i])?) }
+        else if k == "docs" { docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = name else { fail rd_missing(d, "name") }
+    let .Some(c) = value else { fail rd_missing(d, "value") }
+    let .Some(n) = notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = traits else { fail rd_missing(d, "traits") }
+    IntEnumValue { internal: a, name: b, value: c, docs, notes: n, traits: t }
+}
+
+/// The fields every shape body shares, read field by field.
+priv struct ShapeCommon {
+    internal: Option<bool> = .None
+    sensitive: Option<bool> = .None
+    docs: Option<str> = .None
+    notes: Option<DocNotes> = .None
+    traits: Option<IdMap<std.json.Value>> = .None
+}
+
+/// Reads `k` into `c` when it is a common shape field. Returns whether it was one.
+priv fn r_common_field(mut d: SnapshotReader, mut c: ShapeCommon, k: str, v: std.json.Value) -> bool fails { SnapshotError } {
+    if k == "internal" { c.internal = .Some(r_bool(d, v)?) }
+    else if k == "sensitive" { c.sensitive = .Some(r_bool(d, v)?) }
+    else if k == "docs" { c.docs = r_opt_string(d, v)? }
+    else if k == "notes" { c.notes = .Some(r_notes(mut d, v)?) }
+    else if k == "traits" { c.traits = .Some(r_traits(mut d, v)?) }
+    else { return false }
+    true
+}
+
+priv fn r_enum(mut d: SnapshotReader, v: std.json.Value) -> EnumShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Enum") }
+    let c = ShapeCommon {}
+    let vals: Option<Vec<EnumValue>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if r_common_field(mut d, mut c, k, values[i])? { () }
+        else if k == "values" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let out: Vec<EnumValue> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                out.push(r_enum_value(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            vals = .Some(out)
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = c.internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = c.sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(x) = vals else { fail rd_missing(d, "values") }
+    let .Some(n) = c.notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = c.traits else { fail rd_missing(d, "traits") }
+    EnumShape { internal: a, sensitive: b, values: x, docs: c.docs, notes: n, traits: t }
+}
+
+priv fn r_int_enum(mut d: SnapshotReader, v: std.json.Value) -> IntEnumShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct IntEnum") }
+    let c = ShapeCommon {}
+    let vals: Option<Vec<IntEnumValue>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if r_common_field(mut d, mut c, k, values[i])? { () }
+        else if k == "values" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let out: Vec<IntEnumValue> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                out.push(r_int_enum_value(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            vals = .Some(out)
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = c.internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = c.sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(x) = vals else { fail rd_missing(d, "values") }
+    let .Some(n) = c.notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = c.traits else { fail rd_missing(d, "traits") }
+    IntEnumShape { internal: a, sensitive: b, values: x, docs: c.docs, notes: n, traits: t }
+}
+
+priv fn r_list(mut d: SnapshotReader, v: std.json.Value) -> ListShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct List") }
+    let c = ShapeCommon {}
+    let sparse: Option<bool> = .None
+    let member: Option<Member> = .None
+    let constraints: Option<Constraints> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if r_common_field(mut d, mut c, k, values[i])? { () }
+        else if k == "sparse" { sparse = .Some(r_bool(d, values[i])?) }
+        else if k == "member" { member = .Some(r_member(mut d, values[i])?) }
+        else if k == "constraints" { constraints = .Some(r_constraints(mut d, values[i])?) }
+        else if rd_retired(d, k, [], ["is_set"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = c.internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = c.sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(s) = sparse else { fail rd_missing(d, "sparse") }
+    let .Some(m) = member else { fail rd_missing(d, "member") }
+    let .Some(x) = constraints else { fail rd_missing(d, "constraints") }
+    let .Some(n) = c.notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = c.traits else { fail rd_missing(d, "traits") }
+    ListShape { internal: a, sensitive: b, sparse: s, member: m, constraints: x, docs: c.docs, notes: n, traits: t }
+}
+
+priv fn r_map(mut d: SnapshotReader, v: std.json.Value) -> MapShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Map") }
+    let c = ShapeCommon {}
+    let sparse: Option<bool> = .None
+    let key: Option<Member> = .None
+    let value: Option<Member> = .None
+    let constraints: Option<Constraints> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if r_common_field(mut d, mut c, k, values[i])? { () }
+        else if k == "sparse" { sparse = .Some(r_bool(d, values[i])?) }
+        else if k == "key" { key = .Some(r_member(mut d, values[i])?) }
+        else if k == "value" { value = .Some(r_member(mut d, values[i])?) }
+        else if k == "constraints" { constraints = .Some(r_constraints(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = c.internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = c.sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(s) = sparse else { fail rd_missing(d, "sparse") }
+    let .Some(km) = key else { fail rd_missing(d, "key") }
+    let .Some(vm) = value else { fail rd_missing(d, "value") }
+    let .Some(x) = constraints else { fail rd_missing(d, "constraints") }
+    let .Some(n) = c.notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = c.traits else { fail rd_missing(d, "traits") }
+    MapShape { internal: a, sensitive: b, sparse: s, key: km, value: vm, constraints: x, docs: c.docs, notes: n, traits: t }
+}
+
+priv fn r_payload(mut d: SnapshotReader, v: std.json.Value) -> Payload fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Payload") }
+    let kind: Option<PayloadKind> = .None
+    let member: Option<str> = .None
+    let media: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "kind" {
+            let name = r_string(d, values[i])?
+            kind = .Some(if name == "blob" { .Blob } else if name == "string" { .String } else if name == "document" { .Document } else { fail rd_variant(d, name, ["blob", "string", "document"]) })
+        }
+        else if k == "member" { member = .Some(r_string(d, values[i])?) }
+        else if k == "media_type" { media = .Some(r_string(d, values[i])?) }
+        else if rd_retired(d, k, [], ["streaming", "requires_length"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = kind else { fail rd_missing(d, "kind") }
+    let .Some(b) = member else { fail rd_missing(d, "member") }
+    let .Some(c) = media else { fail rd_missing(d, "media_type") }
+    Payload { kind: a, member: b, media_type: c }
+}
+
+priv fn r_opt_payload(mut d: SnapshotReader, v: std.json.Value) -> Option<Payload> fails { SnapshotError } {
+    match v {
+        .Null => .None
+        _ => .Some(r_payload(mut d, v)?)
+    }
+}
+
+priv fn r_binding(mut d: SnapshotReader, v: std.json.Value) -> Binding fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Binding") }
+    let member: Option<str> = .None
+    let name: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "member" { member = .Some(r_string(d, values[i])?) }
+        else if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = member else { fail rd_missing(d, "member") }
+    let .Some(b) = name else { fail rd_missing(d, "name") }
+    Binding { member: a, name: b }
+}
+
+priv fn r_binding_list(mut d: SnapshotReader, v: std.json.Value) -> Vec<Binding> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<Binding> = []
+    for i in 0..items.len() {
+        rd_enter_index(mut d, i)
+        out.push(r_binding(mut d, items[i])?)
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_error_info(mut d: SnapshotReader, v: std.json.Value) -> ErrorInfo fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ErrorInfo") }
+    let out = ErrorInfo { wire_code: "", fault: .Client, status: 0 }
+    let protocol_headers: Option<StrMap<str>> = .None
+    let tfs: Option<StrMap<TimestampFormat>> = .None
+    let wire_code: Option<str> = .None
+    let hes: Option<StrMap<HeaderEncoding>> = .None
+    let fault: Option<Fault> = .None
+    let status: Option<u16> = .None
+    let headers: Option<Vec<Binding>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "reason_member" { out.reason_member = r_opt_string(d, values[i])? }
+        else if k == "protocol_headers" { protocol_headers = .Some(r_str_map(mut d, values[i])?) }
+        else if k == "body_discriminator" { out.body_discriminator = r_opt_string(d, values[i])? }
+        else if k == "discriminator_header" { out.discriminator_header = r_opt_string(d, values[i])? }
+        else if k == "timestamp_formats" { tfs = .Some(r_timestamp_formats(mut d, values[i])?) }
+        else if k == "wire_code" { wire_code = .Some(r_string(d, values[i])?) }
+        else if k == "payload" { out.payload = r_opt_payload(mut d, values[i])? }
+        else if k == "header_encodings" { hes = .Some(r_header_encodings(mut d, values[i])?) }
+        else if k == "fault" {
+            let name = r_string(d, values[i])?
+            fault = .Some(if name == "Client" { .Client } else if name == "Server" { .Server } else { fail rd_variant(d, name, ["Client", "Server"]) })
+        }
+        else if k == "status" { status = .Some(r_uint(d, values[i], 65535, "u16")?.to_u16()) }
+        else if k == "retryable" {
+            out.retryable = match values[i] {
+                .Null => .None
+                _ => .Some(r_retryable(mut d, values[i])?)
+            }
+        }
+        else if k == "retryable_reasons" {
+            out.retryable_reasons = match values[i] {
+                .Null => .None
+                _ => .Some(r_retryable_reasons(mut d, values[i])?)
+            }
+        }
+        else if k == "headers" { headers = .Some(r_binding_list(mut d, values[i])?) }
+        else if rd_retired(d, k, [], ["prefix_headers", "response_code"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = protocol_headers else { fail rd_missing(d, "protocol_headers") }
+    let .Some(b) = tfs else { fail rd_missing(d, "timestamp_formats") }
+    let .Some(c) = wire_code else { fail rd_missing(d, "wire_code") }
+    let .Some(e) = hes else { fail rd_missing(d, "header_encodings") }
+    let .Some(f) = fault else { fail rd_missing(d, "fault") }
+    let .Some(s) = status else { fail rd_missing(d, "status") }
+    let .Some(h) = headers else { fail rd_missing(d, "headers") }
+    out.protocol_headers = a
+    out.timestamp_formats = b
+    out.wire_code = c
+    out.header_encodings = e
+    out.fault = f
+    out.status = s
+    out.headers = h
+    out
+}
+
+priv fn r_retryable(mut d: SnapshotReader, v: std.json.Value) -> Retryable fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Retryable") }
+    let throttling: Option<bool> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "throttling" { throttling = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(t) = throttling else { fail rd_missing(d, "throttling") }
+    Retryable { throttling: t }
+}
+
+priv fn r_retryable_reasons(mut d: SnapshotReader, v: std.json.Value) -> RetryableReasons fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct RetryableReasons") }
+    let vals: Option<StrSet> = .None
+    let throttling: Option<bool> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "values" { vals = .Some(r_str_set(mut d, values[i])?) }
+        else if k == "throttling" { throttling = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = vals else { fail rd_missing(d, "values") }
+    let .Some(t) = throttling else { fail rd_missing(d, "throttling") }
+    RetryableReasons { values: a, throttling: t }
+}
+
+priv fn r_structure(mut d: SnapshotReader, v: std.json.Value) -> StructureShape fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Structure") }
+    let c = ShapeCommon {}
+    let strict: Option<bool> = .None
+    let input: Option<bool> = .None
+    let members: Option<Vec<Member>> = .None
+    let error: Option<ErrorInfo> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if r_common_field(mut d, mut c, k, values[i])? { () }
+        else if k == "strict" { strict = .Some(r_bool(d, values[i])?) }
+        else if k == "input" { input = .Some(r_bool(d, values[i])?) }
+        else if k == "members" { members = .Some(r_members(mut d, values[i])?) }
+        else if k == "error" {
+            error = match values[i] {
+                .Null => .None
+                _ => .Some(r_error_info(mut d, values[i])?)
+            }
+        }
+        else if rd_retired(d, k, [], ["streaming"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = c.internal else { fail rd_missing(d, "internal") }
+    let .Some(b) = c.sensitive else { fail rd_missing(d, "sensitive") }
+    let .Some(s) = strict else { fail rd_missing(d, "strict") }
+    let .Some(inp) = input else { fail rd_missing(d, "input") }
+    let .Some(m) = members else { fail rd_missing(d, "members") }
+    let .Some(n) = c.notes else { fail rd_missing(d, "notes") }
+    let .Some(t) = c.traits else { fail rd_missing(d, "traits") }
+    StructureShape { internal: a, sensitive: b, strict: s, input: inp, members: m, error, docs: c.docs, notes: n, traits: t }
+}
+
+priv fn r_unit(mut d: SnapshotReader, v: std.json.Value) -> bool fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct variant Shape::Unit") }
+    let internal: Option<bool> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = internal else { fail rd_missing(d, "internal") }
+    a
+}
+
+priv fn r_shape(mut d: SnapshotReader, v: std.json.Value) -> Shape fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "enum Shape")?
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected struct variant") }
+    rd_enter(mut d, name)
+    let shape: Shape = if name == "Unit" { .Unit { internal: r_unit(mut d, b)? } }
+        else if name == "Simple" { .Simple(r_simple(mut d, b)?) }
+        else if name == "Enum" { .Enum(r_enum(mut d, b)?) }
+        else if name == "IntEnum" { .IntEnum(r_int_enum(mut d, b)?) }
+        else if name == "List" { .List(r_list(mut d, b)?) }
+        else if name == "Map" { .Map(r_map(mut d, b)?) }
+        else if name == "Structure" { .Structure(r_structure(mut d, b)?) }
+        else if name == "Union" { .Union(r_structure(mut d, b)?) }
+        else { fail rd_variant(d, name, ["Unit", "Simple", "Enum", "IntEnum", "List", "Map", "Structure", "Union"]) }
+    rd_leave(mut d)
+    shape
+}
+
+// --- operations --------------------------------------------------------------------------
+
+priv fn r_uri(mut d: SnapshotReader, v: std.json.Value) -> Uri fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Uri") }
+    let segments: Option<Vec<Segment>> = .None
+    let query: Option<Vec<QueryLiteral>> = .None
+    let greedy: Option<Vec<str>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "segments" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let out: Vec<Segment> = []
+            for j in 0..items.len() {
+                let (name, body) = enum_parts(d, items[j], "enum Segment")?
+                let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+                let text = r_string(d, b)?
+                if name == "Literal" { out.push(.Literal(text)) }
+                else if name == "Label" { out.push(.Label(text)) }
+                else { fail rd_variant(d, name, ["Literal", "Label"]) }
+            }
+            segments = .Some(out)
+        }
+        else if k == "query" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let out: Vec<QueryLiteral> = []
+            for j in 0..items.len() {
+                let .List { items: pair } = items[j] else { fail rd_type(d, items[j], "a tuple of size 2") }
+                if pair.len() != 2 { fail rd_error(d, "invalid length ${pair.len()}, expected a tuple of size 2") }
+                out.push(QueryLiteral { key: r_string(d, pair[0])?, value: r_opt_string(d, pair[1])? })
+            }
+            query = .Some(out)
+        }
+        else if k == "greedy_labels" { greedy = .Some(r_strings(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = segments else { fail rd_missing(d, "segments") }
+    let .Some(b) = query else { fail rd_missing(d, "query") }
+    let .Some(c) = greedy else { fail rd_missing(d, "greedy_labels") }
+    Uri { segments: a, query: b, greedy_labels: c }
+}
+
+priv fn r_bindings(mut d: SnapshotReader, v: std.json.Value) -> Bindings fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Bindings") }
+    let tfs: Option<StrMap<TimestampFormat>> = .None
+    let hes: Option<StrMap<HeaderEncoding>> = .None
+    let labels: Option<Vec<str>> = .None
+    let query: Option<Vec<Binding>> = .None
+    let headers: Option<Vec<Binding>> = .None
+    let body: Option<Vec<str>> = .None
+    let payload: Option<Payload> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "timestamp_formats" { tfs = .Some(r_timestamp_formats(mut d, values[i])?) }
+        else if k == "header_encodings" { hes = .Some(r_header_encodings(mut d, values[i])?) }
+        else if k == "labels" { labels = .Some(r_strings(mut d, values[i])?) }
+        else if k == "query" { query = .Some(r_binding_list(mut d, values[i])?) }
+        else if k == "headers" { headers = .Some(r_binding_list(mut d, values[i])?) }
+        else if k == "body" { body = .Some(r_strings(mut d, values[i])?) }
+        else if k == "payload" { payload = r_opt_payload(mut d, values[i])? }
+        else if rd_retired(d, k, [], ["query_params", "prefix_headers", "response_code", "event_stream"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = tfs else { fail rd_missing(d, "timestamp_formats") }
+    let .Some(b) = hes else { fail rd_missing(d, "header_encodings") }
+    let .Some(c) = labels else { fail rd_missing(d, "labels") }
+    let .Some(q) = query else { fail rd_missing(d, "query") }
+    let .Some(h) = headers else { fail rd_missing(d, "headers") }
+    let .Some(bd) = body else { fail rd_missing(d, "body") }
+    Bindings { timestamp_formats: a, header_encodings: b, labels: c, query: q, headers: h, body: bd, payload }
+}
+
+priv fn r_example(mut d: SnapshotReader, v: std.json.Value) -> Example fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Example") }
+    let title: Option<str> = .None
+    let allow: Option<bool> = .None
+    let out = Example { title: "" }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "title" { title = .Some(r_string(d, values[i])?) }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "input" { out.input = r_opt_value(values[i]) }
+        else if k == "output" { out.output = r_opt_value(values[i]) }
+        else if k == "error" {
+            out.error = match values[i] {
+                .Null => .None
+                _ => .Some(r_example_error(mut d, values[i])?)
+            }
+        }
+        else if k == "allow_constraint_errors" { allow = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(t) = title else { fail rd_missing(d, "title") }
+    let .Some(a) = allow else { fail rd_missing(d, "allow_constraint_errors") }
+    out.title = t
+    out.allow_constraint_errors = a
+    out
+}
+
+priv fn r_example_error(mut d: SnapshotReader, v: std.json.Value) -> ExampleError fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ExampleError") }
+    let shape: Option<ShapeId> = .None
+    let content: Option<std.json.Value> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "shape" { shape = .Some(r_id(d, values[i])?) }
+        else if k == "content" { content = .Some(values[i].clone()) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(s) = shape else { fail rd_missing(d, "shape") }
+    let .Some(c) = content else { fail rd_missing(d, "content") }
+    ExampleError { shape: s, content: c }
+}
+
+priv fn r_permission_binding(mut d: SnapshotReader, v: std.json.Value) -> PermissionBinding fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "enum Binding")?
+    if name == "All" {
+        if body is .Some(b) {
+            if !(b is .Null) { fail rd_type(d, b, "unit variant") }
+        }
+        return .All
+    }
+    if name != "Member" { fail rd_variant(d, name, ["Member", "All"]) }
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+    .Member(r_strings(mut d, b)?)
+}
+
+priv fn r_permission_bindings(mut d: SnapshotReader, v: std.json.Value) -> Vec<PermissionBinding> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<PermissionBinding> = []
+    for i in 0..items.len() { out.push(r_permission_binding(mut d, items[i])?) }
+    out
+}
+
+priv fn r_condition_at(mut d: SnapshotReader, v: std.json.Value, depth: u64) -> Condition fails { SnapshotError } {
+    if depth > MAX_CONDITION_DEPTH { fail rd_error(d, "a `when` condition nests deeper than $MAX_CONDITION_DEPTH") }
+    let (name, body) = enum_parts(d, v, "enum Condition")?
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected tuple variant") }
+    if name == "Has" { return .Has(r_strings(mut d, b)?) }
+    if name == "Equals" || name == "In" {
+        let .List { items } = b else { fail rd_type(d, b, "a tuple of size 2") }
+        if items.len() != 2 { fail rd_error(d, "invalid length ${items.len()}, expected tuple variant Condition::$name with 2 elements") }
+        let path = r_strings(mut d, items[0])?
+        if name == "Equals" { return .Equals(path, items[1].clone()) }
+        let .List { items: vs } = items[1] else { fail rd_type(d, items[1], "a sequence") }
+        let out: Vec<std.json.Value> = []
+        for i in 0..vs.len() { out.push(vs[i].clone()) }
+        return .In(path, out)
+    }
+    if name == "And" || name == "Or" {
+        let .List { items } = b else { fail rd_type(d, b, "a sequence") }
+        let out: Vec<Condition> = []
+        for i in 0..items.len() { out.push(r_condition_at(mut d, items[i], depth + 1)?) }
+        return if name == "And" { .And(out) } else { .Or(out) }
+    }
+    if name == "Not" { return .Not(Box.new(r_condition_at(mut d, b, depth + 1)?)) }
+    fail rd_variant(d, name, ["Has", "Equals", "In", "And", "Or", "Not"])
+}
+
+priv fn r_mode(d: SnapshotReader, v: std.json.Value) -> Mode fails { SnapshotError } {
+    let name = r_string(d, v)?
+    if name == "Check" { .Check }
+    else if name == "Filter" { .Filter }
+    else if name == "Handler" { .Handler }
+    else { fail rd_variant(d, name, ["Check", "Filter", "Handler"]) }
+}
+
+priv fn r_requirement(mut d: SnapshotReader, v: std.json.Value) -> Requirement fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Requirement") }
+    let resource: Option<ShapeId> = .None
+    let out = Requirement { resource: ShapeId.prelude("Unit") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "mode" { out.mode = r_mode(d, values[i])? }
+        else if k == "resource" { resource = .Some(r_id(d, values[i])?) }
+        else if k == "permission" { out.permission = r_string(d, values[i])? }
+        else if k == "bindings" { out.bindings = r_permission_bindings(mut d, values[i])? }
+        else if k == "when" {
+            out.when = match values[i] {
+                .Null => .None
+                _ => .Some(r_condition_at(mut d, values[i], 0)?)
+            }
+        }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(r) = resource else { fail rd_missing(d, "resource") }
+    out.resource = r
+    out
+}
+
+priv fn r_clause_list(mut d: SnapshotReader, v: std.json.Value) -> (Vec<Requirement>, bool) fails { SnapshotError } {
+    match v {
+        .List { items } => {
+            let out: Vec<Requirement> = []
+            for i in 0..items.len() { out.push(r_requirement(mut d, items[i])?) }
+            (out, false)
+        }
+        .Object { keys, values } => {
+            let clauses: Option<Vec<Requirement>> = .None
+            let filtered = false
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                let k = keys[i].clone()
+                rd_enter(mut d, k)
+                if k == "clauses" {
+                    let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+                    let out: Vec<Requirement> = []
+                    for j in 0..items.len() { out.push(r_requirement(mut d, items[j])?) }
+                    clauses = .Some(out)
+                }
+                else if k == "filtered" { filtered = r_bool(d, values[i])? }
+                else { rd_unknown(mut d, values[i]) }
+                rd_leave(mut d)
+            }
+            let .Some(c) = clauses else { fail rd_error(d, "data did not match any variant of untagged enum ListRead") }
+            (c, filtered)
+        }
+        _ => fail rd_error(d, "data did not match any variant of untagged enum ListRead")
+    }
+}
+
+priv fn r_requirements(mut d: SnapshotReader, v: std.json.Value) -> Requirements fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "an operation's requirements")?
+    let unit = body.is_none() || (body is .Some(b) && b is .Null)
+    if name == "Undeclared" && unit { return .Undeclared }
+    if name == "Internal" && unit { return .Internal }
+    if name == "None" {
+        let .Some(b) = body else { return .None { docs: .None, filtered: false } }
+        if b is .Null { return .None { docs: .None, filtered: false } }
+        let .Object { keys, values } = b else { fail rd_type(d, b, "struct variant Requirements::None") }
+        let docs: Option<str> = .None
+        let filtered = false
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k = keys[i].clone()
+            rd_enter(mut d, k)
+            if k == "docs" { docs = r_opt_string(d, values[i])? }
+            else if k == "filtered" { filtered = r_bool(d, values[i])? }
+            else { rd_unknown(mut d, values[i]) }
+            rd_leave(mut d)
+        }
+        return .None { docs, filtered }
+    }
+    if name == "Pending" {
+        let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected struct variant") }
+        let .Object { keys, values } = b else { fail rd_type(d, b, "struct variant Requirements::Pending") }
+        let reason: Option<str> = .None
+        let docs: Option<str> = .None
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k = keys[i].clone()
+            rd_enter(mut d, k)
+            if k == "reason" { reason = .Some(r_string(d, values[i])?) }
+            else if k == "docs" { docs = r_opt_string(d, values[i])? }
+            else { rd_unknown(mut d, values[i]) }
+            rd_leave(mut d)
+        }
+        let .Some(r) = reason else { fail rd_missing(d, "reason") }
+        return .Pending { reason: r, docs }
+    }
+    if name == "List" || name == "Partial" {
+        let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+        rd_enter(mut d, name)
+        let (clauses, filtered) = r_clause_list(mut d, b)?
+        rd_leave(mut d)
+        return if name == "List" { .List { clauses, filtered } } else { .Partial { clauses, filtered } }
+    }
+    fail rd_variant(d, name, ["Undeclared", "None", "Pending", "List", "Internal", "Partial"])
+}
+
+/// Reads a `requirements` field that the writer skips when undeclared.
+priv fn r_requirements_field(mut d: SnapshotReader, v: std.json.Value) -> Requirements fails { SnapshotError } {
+    let r = r_requirements(mut d, v)?
+    if r is .Undeclared { rd_unknown(mut d, v) }
+    r
+}
+
+priv fn r_role_grant(mut d: SnapshotReader, v: std.json.Value) -> RoleGrant fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct RoleGrant") }
+    let role: Option<str> = .None
+    let out = RoleGrant { role: "" }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "role" { role = .Some(r_string(d, values[i])?) }
+        else if k == "scopes" { out.scopes = r_strings(mut d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(r) = role else { fail rd_missing(d, "role") }
+    out.role = r
+    out
+}
+
+priv fn r_role_grants(mut d: SnapshotReader, v: std.json.Value) -> Vec<RoleGrant> fails { SnapshotError } {
+    let .List { items } = v else { fail rd_type(d, v, "a sequence") }
+    let out: Vec<RoleGrant> = []
+    for i in 0..items.len() {
+        rd_enter_index(mut d, i)
+        out.push(r_role_grant(mut d, items[i])?)
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_clause_grants(mut d: SnapshotReader, v: std.json.Value) -> ClauseGrants fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ClauseGrants") }
+    let out = ClauseGrants {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "clause" {
+            out.clause = match values[i] {
+                .Null => .None
+                _ => .Some(r_uint(d, values[i], std.u64.MAX, "usize")?)
+            }
+        }
+        else if k == "mode" { out.mode = r_mode(d, values[i])? }
+        else if k == "conditional" { out.conditional = r_bool(d, values[i])? }
+        else if k == "roles" { out.roles = r_role_grants(mut d, values[i])? }
+        else if k == "by_service" { out.by_service = r_role_grants(mut d, values[i])? }
+        else if k == "custom" { out.custom = r_bool(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_assigned_at(mut d: SnapshotReader, v: std.json.Value) -> AssignedAt fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct AssignedAt") }
+    let resource: Option<ShapeId> = .None
+    let bindings: Vec<PermissionBinding> = []
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "resource" { resource = .Some(r_id(d, values[i])?) }
+        else if k == "bindings" { bindings = r_permission_bindings(mut d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(r) = resource else { fail rd_missing(d, "resource") }
+    AssignedAt { resource: r, bindings }
+}
+
+priv fn r_assigns(mut d: SnapshotReader, v: std.json.Value) -> Assigns fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "enum Assigns")?
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected struct variant") }
+    let .Object { keys, values } = b else { fail rd_type(d, b, "struct variant") }
+    rd_enter(mut d, name)
+    if name == "Roles" {
+        let roles: Option<AssignedRoles> = .None
+        let at: Option<AssignedAt> = .None
+        let docs: Option<str> = .None
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k = keys[i].clone()
+            rd_enter(mut d, k)
+            if k == "roles" {
+                let (rn, rb) = enum_parts(d, values[i], "enum AssignedRoles")?
+                if rn == "Loaded" { roles = .Some(.Loaded) }
+                else if rn == "Member" {
+                    let .Some(path) = rb else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+                    roles = .Some(.Member(r_strings(mut d, path)?))
+                }
+                else { fail rd_variant(d, rn, ["Member", "Loaded"]) }
+            }
+            else if k == "at" { at = .Some(r_assigned_at(mut d, values[i])?) }
+            else if k == "docs" { docs = r_opt_string(d, values[i])? }
+            else { rd_unknown(mut d, values[i]) }
+            rd_leave(mut d)
+        }
+        let .Some(r) = roles else { fail rd_missing(d, "roles") }
+        let .Some(a) = at else { fail rd_missing(d, "at") }
+        rd_leave(mut d)
+        return .Roles { roles: r, at: a, docs }
+    }
+    if name == "None" {
+        let reason: str = ""
+        let docs: Option<str> = .None
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let k = keys[i].clone()
+            rd_enter(mut d, k)
+            if k == "reason" { reason = r_string(d, values[i])? }
+            else if k == "docs" { docs = r_opt_string(d, values[i])? }
+            else { rd_unknown(mut d, values[i]) }
+            rd_leave(mut d)
+        }
+        rd_leave(mut d)
+        return .None { reason, docs }
+    }
+    fail rd_variant(d, name, ["Roles", "None"])
+}
+
+priv fn r_sender(mut d: SnapshotReader, v: std.json.Value) -> Sender fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Sender") }
+    let name: Option<str> = .None
+    let signature: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else if k == "signature" { signature = .Some(r_string(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = name else { fail rd_missing(d, "name") }
+    let .Some(b) = signature else { fail rd_missing(d, "signature") }
+    Sender { name: a, signature: b }
+}
+
+priv fn r_intent(mut d: SnapshotReader, v: std.json.Value) -> OperationIntent fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct OperationIntent") }
+    let out = OperationIntent {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "use_when" { out.use_when = r_opt_string(d, values[i])? }
+        else if k == "dont_use_when" { out.dont_use_when = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_paginated(mut d: SnapshotReader, v: std.json.Value) -> Paginated fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Paginated") }
+    let input_token: Option<str> = .None
+    let output_token: Option<str> = .None
+    let out = Paginated { input_token: "", output_token: "" }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "input_token" { input_token = .Some(r_string(d, values[i])?) }
+        else if k == "output_token" { output_token = .Some(r_string(d, values[i])?) }
+        else if k == "items" { out.items = r_opt_string(d, values[i])? }
+        else if k == "page_size" { out.page_size = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = input_token else { fail rd_missing(d, "input_token") }
+    let .Some(b) = output_token else { fail rd_missing(d, "output_token") }
+    out.input_token = a
+    out.output_token = b
+    out
+}
+
+priv fn r_operation(mut d: SnapshotReader, v: std.json.Value) -> Operation fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Operation") }
+    let out = Operation { id: ShapeId.prelude("Unit"), method: "", uri: Uri {} }
+    let protocol_headers: Option<StrMap<str>> = .None
+    let response_headers: Option<StrMap<str>> = .None
+    let internal: Option<bool> = .None
+    let id: Option<ShapeId> = .None
+    let auth: Option<Vec<ShapeId>> = .None
+    let notes: Option<DocNotes> = .None
+    let method: Option<str> = .None
+    let uri: Option<Uri> = .None
+    let status: Option<u16> = .None
+    let errors: Option<Vec<ShapeId>> = .None
+    let readonly: Option<bool> = .None
+    let idempotent: Option<bool> = .None
+    let examples: Option<Vec<Example>> = .None
+    let request: Option<Bindings> = .None
+    let response: Option<Bindings> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "protocol_headers" { protocol_headers = .Some(r_str_map(mut d, values[i])?) }
+        else if k == "response_protocol_headers" { response_headers = .Some(r_str_map(mut d, values[i])?) }
+        else if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else if k == "id" { id = .Some(r_id(d, values[i])?) }
+        else if k == "auth" { auth = .Some(r_ids(mut d, values[i])?) }
+        else if k == "public" { out.anonymous = r_bool(d, values[i])? }
+        else if k == "resource" { out.resource = r_opt_id(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "intent" {
+            out.intent = match values[i] {
+                .Null => .None
+                _ => .Some(r_intent(mut d, values[i])?)
+            }
+        }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "method" { method = .Some(r_string(d, values[i])?) }
+        else if k == "uri" { uri = .Some(r_uri(mut d, values[i])?) }
+        else if k == "status" { status = .Some(r_uint(d, values[i], 65535, "u16")?.to_u16()) }
+        else if k == "input" { out.input = r_opt_id(d, values[i])? }
+        else if k == "output" { out.output = r_opt_id(d, values[i])? }
+        else if k == "response_mode" {
+            let name = r_string(d, values[i])?
+            if name == "Unary" {
+                out.response_mode = .Unary
+                rd_unknown(mut d, values[i])
+            }
+            else if name == "ServerStream" { out.response_mode = .ServerStream }
+            else { fail rd_variant(d, name, ["Unary", "ServerStream"]) }
+        }
+        else if k == "errors" { errors = .Some(r_ids(mut d, values[i])?) }
+        else if k == "readonly" { readonly = .Some(r_bool(d, values[i])?) }
+        else if k == "idempotent" { idempotent = .Some(r_bool(d, values[i])?) }
+        else if k == "idempotency_token" { out.idempotency_token = r_opt_string(d, values[i])? }
+        else if k == "paginated" {
+            out.paginated = match values[i] {
+                .Null => .None
+                _ => .Some(r_paginated(mut d, values[i])?)
+            }
+        }
+        else if k == "examples" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let ex: Vec<Example> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                ex.push(r_example(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            examples = .Some(ex)
+        }
+        else if k == "request" { request = .Some(r_bindings(mut d, values[i])?) }
+        else if k == "response" { response = .Some(r_bindings(mut d, values[i])?) }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else if k == "requirements" { out.requirements = r_requirements_field(mut d, values[i])? }
+        else if k == "sender" {
+            out.sender = match values[i] {
+                .Null => .None
+                _ => .Some(r_sender(mut d, values[i])?)
+            }
+        }
+        else if k == "granted_by" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let gs: Vec<ClauseGrants> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                gs.push(r_clause_grants(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.granted_by = gs
+        }
+        else if k == "assigns" {
+            out.assigns = match values[i] {
+                .Null => .None
+                _ => .Some(r_assigns(mut d, values[i])?)
+            }
+        }
+        else if k == "assignment_roles" { out.assignment_roles = r_strings(mut d, values[i])? }
+        else if k == "scopes" { () }
+        else if rd_retired(d, k, ["unwrapped_xml_output"], ["unsigned_payload", "discovered_endpoint", "checksum", "optional_auth", "endpoint", "endpoint_parameters", "waiters"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(x1) = protocol_headers else { fail rd_missing(d, "protocol_headers") }
+    let .Some(x2) = response_headers else { fail rd_missing(d, "response_protocol_headers") }
+    let .Some(x3) = internal else { fail rd_missing(d, "internal") }
+    let .Some(x4) = id else { fail rd_missing(d, "id") }
+    let .Some(x5) = auth else { fail rd_missing(d, "auth") }
+    let .Some(x6) = notes else { fail rd_missing(d, "notes") }
+    let .Some(x7) = method else { fail rd_missing(d, "method") }
+    let .Some(x8) = uri else { fail rd_missing(d, "uri") }
+    let .Some(x9) = status else { fail rd_missing(d, "status") }
+    let .Some(x10) = errors else { fail rd_missing(d, "errors") }
+    let .Some(x11) = readonly else { fail rd_missing(d, "readonly") }
+    let .Some(x12) = idempotent else { fail rd_missing(d, "idempotent") }
+    let .Some(x13) = examples else { fail rd_missing(d, "examples") }
+    let .Some(x14) = request else { fail rd_missing(d, "request") }
+    let .Some(x15) = response else { fail rd_missing(d, "response") }
+    let .Some(x16) = traits else { fail rd_missing(d, "traits") }
+    out.protocol_headers = x1
+    out.response_protocol_headers = x2
+    out.internal = x3
+    out.id = x4
+    out.auth = x5
+    out.notes = x6
+    out.method = x7
+    out.uri = x8
+    out.status = x9
+    out.errors = x10
+    out.readonly = x11
+    out.idempotent = x12
+    out.examples = x13
+    out.request = x14
+    out.response = x15
+    out.traits = x16
+    out
+}
+
+// --- resources, channels, permissions, roles ---------------------------------------------
+
+priv fn r_member_bindings_at(mut d: SnapshotReader, v: std.json.Value, depth: u64) -> ResourceMemberBindings fails { SnapshotError } {
+    if depth > MAX_DEPTH { fail rd_error(d, "resource bindings nest deeper than $MAX_DEPTH") }
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ResourceMemberBindings") }
+    let identifiers: Option<StrMap<Vec<str>>> = .None
+    let properties: Option<StrMap<Vec<str>>> = .None
+    let collections: Option<StrMap<ResourceMemberBindings>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "identifiers" { identifiers = .Some(r_str_path_map(mut d, values[i])?) }
+        else if k == "properties" { properties = .Some(r_str_path_map(mut d, values[i])?) }
+        else if k == "collections" {
+            let .Object { keys: ck, values: cv } = values[i] else { fail rd_type(d, values[i], "a map") }
+            let out: StrMap<ResourceMemberBindings> = StrMap.new()
+            for j in 0..std.num.min(ck.len(), cv.len()) {
+                rd_enter(mut d, ck[j])
+                out.insert(ck[j].clone(), r_member_bindings_at(mut d, cv[j], depth + 1)?)
+                rd_leave(mut d)
+            }
+            collections = .Some(out)
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = identifiers else { fail rd_missing(d, "identifiers") }
+    let .Some(b) = properties else { fail rd_missing(d, "properties") }
+    let .Some(c) = collections else { fail rd_missing(d, "collections") }
+    ResourceMemberBindings { identifiers: a, properties: b, collections: c }
+}
+
+priv fn r_operation_bindings(mut d: SnapshotReader, v: std.json.Value) -> ResourceOperationBindings fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ResourceOperationBindings") }
+    let input: Option<ResourceMemberBindings> = .None
+    let output: Option<ResourceMemberBindings> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "input" { input = .Some(r_member_bindings_at(mut d, values[i], 0)?) }
+        else if k == "output" { output = .Some(r_member_bindings_at(mut d, values[i], 0)?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = input else { fail rd_missing(d, "input") }
+    let .Some(b) = output else { fail rd_missing(d, "output") }
+    ResourceOperationBindings { input: a, output: b }
+}
+
+priv fn r_lifecycle(mut d: SnapshotReader, v: std.json.Value) -> ResourceLifecycle fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ResourceLifecycle") }
+    let out = ResourceLifecycle {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "create" { out.create = r_opt_id(d, values[i])? }
+        else if k == "put" { out.put = r_opt_id(d, values[i])? }
+        else if k == "read" { out.read = r_opt_id(d, values[i])? }
+        else if k == "update" { out.update = r_opt_id(d, values[i])? }
+        else if k == "delete" { out.delete = r_opt_id(d, values[i])? }
+        else if k == "list" { out.list = r_opt_id(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_resource(mut d: SnapshotReader, v: std.json.Value) -> Resource fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Resource") }
+    let out = Resource { id: ShapeId.prelude("Unit") }
+    let id: Option<ShapeId> = .None
+    let identifiers: Option<StrMap<ShapeId>> = .None
+    let properties: Option<StrMap<ShapeId>> = .None
+    let resources: Option<Vec<ShapeId>> = .None
+    let lifecycle: Option<ResourceLifecycle> = .None
+    let operations: Option<Vec<ShapeId>> = .None
+    let collection_operations: Option<Vec<ShapeId>> = .None
+    let bindings: Option<IdMap<ResourceOperationBindings>> = .None
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let notes: Option<DocNotes> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { out.internal = r_bool(d, values[i])? }
+        else if k == "id" { id = .Some(r_id(d, values[i])?) }
+        else if k == "identifiers" { identifiers = .Some(r_str_id_map(mut d, values[i])?) }
+        else if k == "identifier_order" { out.identifier_order = r_strings(mut d, values[i])? }
+        else if k == "properties" { properties = .Some(r_str_id_map(mut d, values[i])?) }
+        else if k == "resources" { resources = .Some(r_ids(mut d, values[i])?) }
+        else if k == "lifecycle" { lifecycle = .Some(r_lifecycle(mut d, values[i])?) }
+        else if k == "operations" { operations = .Some(r_ids(mut d, values[i])?) }
+        else if k == "collection_operations" { collection_operations = .Some(r_ids(mut d, values[i])?) }
+        else if k == "bindings" {
+            let .Object { keys: bk, values: bv } = values[i] else { fail rd_type(d, values[i], "a map") }
+            let m: IdMap<ResourceOperationBindings> = IdMap.new()
+            for j in 0..std.num.min(bk.len(), bv.len()) {
+                rd_enter(mut d, bk[j])
+                let key = r_id_text(d, bk[j])?
+                let fresh = m.insert(key.clone(), r_operation_bindings(mut d, bv[j])?)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+            bindings = .Some(m)
+        }
+        else if k == "traits" { traits = .Some(r_traits(mut d, values[i])?) }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(x1) = id else { fail rd_missing(d, "id") }
+    let .Some(x2) = identifiers else { fail rd_missing(d, "identifiers") }
+    let .Some(x3) = properties else { fail rd_missing(d, "properties") }
+    let .Some(x4) = resources else { fail rd_missing(d, "resources") }
+    let .Some(x5) = lifecycle else { fail rd_missing(d, "lifecycle") }
+    let .Some(x6) = operations else { fail rd_missing(d, "operations") }
+    let .Some(x7) = collection_operations else { fail rd_missing(d, "collection_operations") }
+    let .Some(x8) = bindings else { fail rd_missing(d, "bindings") }
+    let .Some(x9) = traits else { fail rd_missing(d, "traits") }
+    let .Some(x10) = notes else { fail rd_missing(d, "notes") }
+    out.id = x1
+    out.identifiers = x2
+    out.properties = x3
+    out.resources = x4
+    out.lifecycle = x5
+    out.operations = x6
+    out.collection_operations = x7
+    out.bindings = x8
+    out.traits = x9
+    out.notes = x10
+    out
+}
+
+priv fn r_reference(mut d: SnapshotReader, v: std.json.Value) -> ResourceReference fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ResourceReference") }
+    let resource: Option<ShapeId> = .None
+    let identifiers: Option<StrMap<Vec<str>>> = .None
+    let resolved: Option<bool> = .None
+    let out = ResourceReference { resource: ShapeId.prelude("Unit") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "resource" { resource = .Some(r_id(d, values[i])?) }
+        else if k == "service" { out.service = r_opt_id(d, values[i])? }
+        else if k == "identifiers" { identifiers = .Some(r_str_path_map(mut d, values[i])?) }
+        else if k == "rel" { out.rel = r_opt_string(d, values[i])? }
+        else if k == "resolved" { resolved = .Some(r_bool(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = resource else { fail rd_missing(d, "resource") }
+    let .Some(b) = identifiers else { fail rd_missing(d, "identifiers") }
+    let .Some(c) = resolved else { fail rd_missing(d, "resolved") }
+    out.resource = a
+    out.identifiers = b
+    out.resolved = c
+    out
+}
+
+priv fn r_channel(mut d: SnapshotReader, v: std.json.Value) -> Channel fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Channel") }
+    let out = Channel { id: ShapeId.prelude("Unit"), path: "", client_message: ShapeId.prelude("Unit"), server_message: ShapeId.prelude("Unit") }
+    let id: Option<ShapeId> = .None
+    let internal: Option<bool> = .None
+    let path: Option<str> = .None
+    let notes: Option<DocNotes> = .None
+    let auth: Option<Vec<ShapeId>> = .None
+    let client: Option<ShapeId> = .None
+    let server: Option<ShapeId> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "id" { id = .Some(r_id(d, values[i])?) }
+        else if k == "internal" { internal = .Some(r_bool(d, values[i])?) }
+        else if k == "path" { path = .Some(r_string(d, values[i])?) }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, values[i])?) }
+        else if k == "auth" { auth = .Some(r_ids(mut d, values[i])?) }
+        else if k == "anonymous" { out.anonymous = r_bool(d, values[i])? }
+        else if k == "requirements" { out.requirements = r_requirements_field(mut d, values[i])? }
+        else if k == "client_message" { client = .Some(r_id(d, values[i])?) }
+        else if k == "server_message" { server = .Some(r_id(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(x1) = id else { fail rd_missing(d, "id") }
+    let .Some(x2) = internal else { fail rd_missing(d, "internal") }
+    let .Some(x3) = path else { fail rd_missing(d, "path") }
+    let .Some(x4) = notes else { fail rd_missing(d, "notes") }
+    let .Some(x5) = auth else { fail rd_missing(d, "auth") }
+    let .Some(x6) = client else { fail rd_missing(d, "client_message") }
+    let .Some(x7) = server else { fail rd_missing(d, "server_message") }
+    out.id = x1
+    out.internal = x2
+    out.path = x3
+    out.notes = x4
+    out.auth = x5
+    out.client_message = x6
+    out.server_message = x7
+    out
+}
+
+priv fn r_tier(d: SnapshotReader, v: std.json.Value) -> Tier fails { SnapshotError } {
+    let name = r_string(d, v)?
+    if name == "Public" { .Public }
+    else if name == "PermissionOnly" { .PermissionOnly }
+    else if name == "NotGrantable" { .NotGrantable }
+    else if name == "Internal" { .Internal }
+    else { fail rd_variant(d, name, ["Public", "PermissionOnly", "NotGrantable", "Internal"]) }
+}
+
+priv fn r_permission(mut d: SnapshotReader, v: std.json.Value) -> Permission fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Permission") }
+    let out = Permission {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "symbol" { out.symbol = r_string(d, values[i])? }
+        else if k == "value" { out.value = r_string(d, values[i])? }
+        else if k == "tier" { out.tier = r_tier(d, values[i])? }
+        else if k == "alias_of" { out.alias_of = r_opt_string(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { out.notes = r_notes(mut d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_resource_permissions(mut d: SnapshotReader, v: std.json.Value) -> ResourcePermissions fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ResourcePermissions") }
+    let out = ResourcePermissions {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "name" { out.name = r_string(d, values[i])? }
+        else if k == "name_declared" { out.name_declared = r_bool(d, values[i])? }
+        else if k == "identifiers" { out.identifiers = r_strings(mut d, values[i])? }
+        else if k == "parents" {
+            out.parents = match values[i] {
+                .Null => .None
+                _ => .Some(r_strings(mut d, values[i])?)
+            }
+        }
+        else if k == "permissions" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let ps: Vec<Permission> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                ps.push(r_permission(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.permissions = ps
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_scope(mut d: SnapshotReader, v: std.json.Value) -> Scope fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Scope") }
+    let out = Scope {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "symbol" { out.symbol = r_string(d, values[i])? }
+        else if k == "value" { out.value = r_string(d, values[i])? }
+        else if k == "on" {
+            let (name, body) = enum_parts(d, values[i], "enum ScopeTarget")?
+            if name == "Service" { out.on = .Service }
+            else if name == "Instance" || name == "Every" {
+                let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+                let id = r_id(d, b)?
+                out.on = if name == "Instance" { .Instance(id) } else { .Every(id) }
+            }
+            else { fail rd_variant(d, name, ["Service", "Instance", "Every"]) }
+        }
+        else if k == "internal" { out.internal = r_bool(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { out.notes = r_notes(mut d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_grant(mut d: SnapshotReader, v: std.json.Value) -> Grant fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Grant") }
+    let resource: Option<ShapeId> = .None
+    let out = Grant { resource: ShapeId.prelude("Unit") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "resource" { resource = .Some(r_id(d, values[i])?) }
+        else if k == "permissions" {
+            let (name, body) = enum_parts(d, values[i], "enum GrantedSet")?
+            let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected newtype variant") }
+            if name == "Named" { out.permissions = .Named(r_strings(mut d, b)?) }
+            else if name == "All" {
+                let .Object { keys: ak, values: av } = b else { fail rd_type(d, b, "struct variant GrantedSet::All") }
+                let except: Option<Vec<str>> = .None
+                for j in 0..std.num.min(ak.len(), av.len()) {
+                    if ak[j] == "except" { except = .Some(r_strings(mut d, av[j])?) }
+                }
+                let .Some(x) = except else { fail rd_missing(d, "except") }
+                out.permissions = .All { except: x }
+            }
+            else { fail rd_variant(d, name, ["Named", "All"]) }
+        }
+        else if k == "by_service" { out.by_service = r_bool(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(r) = resource else { fail rd_missing(d, "resource") }
+    out.resource = r
+    out
+}
+
+priv fn r_granted_permission(mut d: SnapshotReader, v: std.json.Value, with_docs: bool) -> ServiceGrant fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct GrantedPermission") }
+    let resource: Option<ShapeId> = .None
+    let out = ServiceGrant { resource: ShapeId.prelude("Unit") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "resource" { resource = .Some(r_id(d, values[i])?) }
+        else if k == "permission" { out.permission = r_string(d, values[i])? }
+        else if with_docs && k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(r) = resource else { fail rd_missing(d, "resource") }
+    out.resource = r
+    out
+}
+
+priv fn r_role(mut d: SnapshotReader, v: std.json.Value) -> Role fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Role") }
+    let out = Role {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "symbol" { out.symbol = r_string(d, values[i])? }
+        else if k == "value" { out.value = r_string(d, values[i])? }
+        else if k == "internal" { out.internal = r_bool(d, values[i])? }
+        else if k == "docs" { out.docs = r_opt_string(d, values[i])? }
+        else if k == "notes" { out.notes = r_notes(mut d, values[i])? }
+        else if k == "scopes" { out.scopes = r_strings(mut d, values[i])? }
+        else if k == "includes" { out.includes = r_strings(mut d, values[i])? }
+        else if k == "grants" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let gs: Vec<Grant> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                gs.push(r_grant(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.grants = gs
+        }
+        else if k == "holders" { out.holders = r_strings(mut d, values[i])? }
+        else if k == "assigned_by" { out.assigned_by = r_strings(mut d, values[i])? }
+        else if k == "effective" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let gs: Vec<GrantedPermission> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                let g = r_granted_permission(mut d, items[j], false)?
+                gs.push(GrantedPermission { resource: g.resource, permission: g.permission })
+                rd_leave(mut d)
+            }
+            out.effective = gs
+        }
+        else if k == "by_service" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let gs: Vec<ServiceGrant> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                gs.push(r_granted_permission(mut d, items[j], true)?)
+                rd_leave(mut d)
+            }
+            out.by_service = gs
+        }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_role_settings(mut d: SnapshotReader, v: std.json.Value) -> RoleSettings fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct RoleSettings") }
+    let out = RoleSettings {}
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "custom" { out.custom = r_bool(d, values[i])? }
+        else if k == "direct" { out.direct = r_bool(d, values[i])? }
+        else if k == "principals" { out.principals = r_opt_id(d, values[i])? }
+        else if k == "role_types" { out.role_types = r_opt_id(d, values[i])? }
+        else if k == "scope_types" { out.scope_types = r_opt_id(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    out
+}
+
+priv fn r_permission_types(mut d: SnapshotReader, v: std.json.Value) -> PermissionTypes fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct PermissionTypes") }
+    let shape: Option<ShapeId> = .None
+    let excluded: Vec<ShapeId> = []
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "shape" { shape = .Some(r_id(d, values[i])?) }
+        else if k == "excluded" { excluded = r_ids(mut d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(s) = shape else { fail rd_missing(d, "shape") }
+    PermissionTypes { shape: s, excluded }
+}
+
+priv fn r_exception(mut d: SnapshotReader, v: std.json.Value) -> PolicyException fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct PolicyException") }
+    let rule: Option<str> = .None
+    let rule_package: Option<str> = .None
+    let target: Option<str> = .None
+    let reason: Option<str> = .None
+    let package: Option<str> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "rule" { rule = .Some(r_string(d, values[i])?) }
+        else if k == "rule_package" { rule_package = .Some(r_string(d, values[i])?) }
+        else if k == "target" { target = .Some(r_string(d, values[i])?) }
+        else if k == "reason" { reason = .Some(r_string(d, values[i])?) }
+        else if k == "package" { package = .Some(r_string(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = rule else { fail rd_missing(d, "rule") }
+    let .Some(b) = rule_package else { fail rd_missing(d, "rule_package") }
+    let .Some(c) = target else { fail rd_missing(d, "target") }
+    let .Some(e) = reason else { fail rd_missing(d, "reason") }
+    let .Some(f) = package else { fail rd_missing(d, "package") }
+    PolicyException { rule: a, rule_package: b, target: c, reason: e, package: f }
+}
+
+priv fn r_feature_use(mut d: SnapshotReader, v: std.json.Value) -> FeatureUse fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct FeatureUse") }
+    let feature: Option<Feature> = .None
+    let shape: Option<ShapeId> = .None
+    let source: Option<ShapeId> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "feature" {
+            let name = r_string(d, values[i])?
+            for f in Feature.all() {
+                if f.variant_name() == name { feature = .Some(f) }
+            }
+            if feature.is_none() { fail rd_variant(d, name, [f.variant_name() for f in Feature.all()]) }
+        }
+        else if k == "shape" { shape = .Some(r_id(d, values[i])?) }
+        else if k == "source" { source = .Some(r_id(d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = feature else { fail rd_missing(d, "feature") }
+    let .Some(b) = shape else { fail rd_missing(d, "shape") }
+    let .Some(c) = source else { fail rd_missing(d, "source") }
+    FeatureUse { feature: a, shape: b, source: c }
+}
+
+priv fn r_recursive_group(mut d: SnapshotReader, v: std.json.Value) -> RecursiveGroup fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct RecursiveGroup") }
+    let shapes: Option<Vec<ShapeId>> = .None
+    let members: Option<Vec<ShapeId>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "shapes" { shapes = .Some(r_ids(mut d, values[i])?) }
+        else if k == "members" { members = .Some(r_ids(mut d, values[i])?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = shapes else { fail rd_missing(d, "shapes") }
+    let .Some(b) = members else { fail rd_missing(d, "members") }
+    RecursiveGroup { shapes: a, members: b }
+}
+
+// --- versions ----------------------------------------------------------------------------
+
+/// The named fields of one struct variant, read as raw values.
+priv fn variant_fields(d: SnapshotReader, b: std.json.Value) -> std.json.ObjectBuilder fails { SnapshotError } {
+    let .Object { keys, values } = b else { fail rd_type(d, b, "struct variant") }
+    let o = std.json.object()
+    for i in 0..std.num.min(keys.len(), values.len()) { o.push(keys[i], values[i]) }
+    o
+}
+
+priv fn field_of(o: std.json.ObjectBuilder, key: str) -> Option<std.json.Value> {
+    for i in 0..std.num.min(o.keys.len(), o.values.len()) {
+        if o.keys[i] == key { return .Some(o.values[i].clone()) }
+    }
+    .None
+}
+
+priv fn need_field(d: SnapshotReader, o: std.json.ObjectBuilder, key: str) -> std.json.Value fails { SnapshotError } {
+    match field_of(o, key) {
+        .Some(v) => v
+        .None => fail rd_missing(d, key)
+    }
+}
+
+priv fn opt_string_field(d: SnapshotReader, o: std.json.ObjectBuilder, key: str) -> Option<str> fails { SnapshotError } {
+    match field_of(o, key) {
+        .Some(v) => r_opt_string(d, v)?
+        .None => .None
+    }
+}
+
+priv fn string_field_or_empty(d: SnapshotReader, o: std.json.ObjectBuilder, key: str) -> str fails { SnapshotError } {
+    match field_of(o, key) {
+        .Some(v) => r_string(d, v)?
+        .None => ""
+    }
+}
+
+/// Records unknown fields of a struct variant: those not in `known`.
+priv fn variant_unknown(mut d: SnapshotReader, o: std.json.ObjectBuilder, known: Vec<str>) {
+    for i in 0..std.num.min(o.keys.len(), o.values.len()) {
+        if !known.contains(o.keys[i]) {
+            rd_enter(mut d, o.keys[i])
+            rd_unknown(mut d, o.values[i])
+            rd_leave(mut d)
+        }
+    }
+}
+
+priv fn r_hook(mut d: SnapshotReader, v: std.json.Value) -> Hook fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "enum Hook")?
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected struct variant") }
+    let o = variant_fields(d, b)?
+    rd_enter(mut d, name)
+    let hook: Hook = if name == "Reshape" {
+        variant_unknown(mut d, o, ["old", "new", "members", "into"])
+        let members: Vec<str> = match field_of(o, "members") {
+            .Some(m) => r_strings(mut d, m)?
+            .None => []
+        }
+        .Reshape { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, members, into: string_field_or_empty(d, o, "into")? }
+    } else if name == "Retype" {
+        variant_unknown(mut d, o, ["old", "new", "member", "from", "by"])
+        let by: RetypeBy = match field_of(o, "by") {
+            .Some(x) => {
+                let t = r_string(d, x)?
+                if t == "Hook" {
+                    rd_enter(mut d, "by")
+                    rd_unknown(mut d, x)
+                    rd_leave(mut d)
+                    .Hook
+                } else if t == "Conversion" { .Conversion } else { fail rd_variant(d, t, ["Hook", "Conversion"]) }
+            }
+            .None => .Hook
+        }
+        .Retype { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, member: r_string(d, need_field(d, o, "member")?)?, from: string_field_or_empty(d, o, "from")?, by }
+    } else if name == "Require" {
+        variant_unknown(mut d, o, ["old", "new", "member", "from"])
+        .Require { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, member: r_string(d, need_field(d, o, "member")?)?, from: string_field_or_empty(d, o, "from")? }
+    } else if name == "RemoveOperation" {
+        variant_unknown(mut d, o, ["operation"])
+        .RemoveOperation { operation: r_id(d, need_field(d, o, "operation")?)? }
+    } else {
+        fail rd_variant(d, name, ["Reshape", "Retype", "Require", "RemoveOperation"])
+    }
+    rd_leave(mut d)
+    hook
+}
+
+priv fn r_step(mut d: SnapshotReader, v: std.json.Value) -> VersionStep fails { SnapshotError } {
+    let (name, body) = enum_parts(d, v, "enum VersionStep")?
+    let .Some(b) = body else { fail rd_error(d, "invalid type: unit variant, expected struct variant") }
+    let o = variant_fields(d, b)?
+    rd_enter(mut d, name)
+    let docs = opt_string_field(d, o, "docs")?
+    let step: VersionStep = if name == "Rename" {
+        variant_unknown(mut d, o, ["old", "new", "from", "to", "docs"])
+        .Rename { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, from: r_string(d, need_field(d, o, "from")?)?, to: r_string(d, need_field(d, o, "to")?)?, docs }
+    } else if name == "Require" {
+        variant_unknown(mut d, o, ["old", "new", "member", "from", "default", "docs"])
+        .Require { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, member: r_string(d, need_field(d, o, "member")?)?, from: string_field_or_empty(d, o, "from")?, default: need_field(d, o, "default")?, docs }
+    } else if name == "AddEnumValue" {
+        variant_unknown(mut d, o, ["old", "new", "value", "downgrade", "docs"])
+        .AddEnumValue { old: r_id(d, need_field(d, o, "old")?)?, new: r_id(d, need_field(d, o, "new")?)?, value: r_string(d, need_field(d, o, "value")?)?, downgrade: r_string(d, need_field(d, o, "downgrade")?)?, docs }
+    } else if name == "AddError" {
+        variant_unknown(mut d, o, ["operation", "error", "downgrade", "members", "docs"])
+        let raw = need_field(d, o, "members")?
+        let .List { items } = raw else { fail rd_type(d, raw, "a sequence") }
+        let members: Vec<MemberPair> = []
+        for i in 0..items.len() {
+            let .List { items: pair } = items[i] else { fail rd_type(d, items[i], "a tuple of size 2") }
+            if pair.len() != 2 { fail rd_error(d, "invalid length ${pair.len()}, expected a tuple of size 2") }
+            members.push(MemberPair { downgrade: r_string(d, pair[0])?, new: r_string(d, pair[1])? })
+        }
+        .AddError { operation: r_id(d, need_field(d, o, "operation")?)?, error: r_id(d, need_field(d, o, "error")?)?, downgrade: r_id(d, need_field(d, o, "downgrade")?)?, members, docs }
+    } else if name == "Move" {
+        variant_unknown(mut d, o, ["operation", "old_method", "old_uri", "docs"])
+        .Move { operation: r_id(d, need_field(d, o, "operation")?)?, old_method: r_string(d, need_field(d, o, "old_method")?)?, old_uri: r_uri(mut d, need_field(d, o, "old_uri")?)?, docs }
+    } else if name == "Behavior" {
+        variant_unknown(mut d, o, ["operation", "name", "docs"])
+        .Behavior { operation: r_id(d, need_field(d, o, "operation")?)?, name: r_string(d, need_field(d, o, "name")?)?, docs }
+    } else if name == "Hooked" {
+        variant_unknown(mut d, o, ["kind", "operations", "hook", "is_async", "docs"])
+        .Hooked { kind: r_string(d, need_field(d, o, "kind")?)?, operations: r_ids(mut d, need_field(d, o, "operations")?)?, hook: r_hook(mut d, need_field(d, o, "hook")?)?, is_async: r_bool(d, need_field(d, o, "is_async")?)?, docs }
+    } else {
+        fail rd_variant(d, name, ["Rename", "Require", "AddEnumValue", "AddError", "Move", "Behavior", "Hooked"])
+    }
+    rd_leave(mut d)
+    step
+}
+
+priv fn r_api_version(mut d: SnapshotReader, v: std.json.Value, depth: u64) -> ApiVersion fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ApiVersion") }
+    let name: Option<str> = .None
+    let service: Option<Service> = .None
+    let release: Option<Service> = .None
+    let steps: Option<Vec<VersionStep>> = .None
+    let sunset: Option<str> = .None
+    let sunset_docs: Option<str> = .None
+    let docs: Option<str> = .None
+    let retired: Vec<ShapeId> = []
+    let restored: Vec<ShapeId> = []
+    let external = false
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "name" { name = .Some(r_string(d, values[i])?) }
+        else if k == "service" { service = .Some(r_service_at(mut d, values[i], depth + 1)?) }
+        else if k == "release" { release = .Some(r_service_at(mut d, values[i], depth + 1)?) }
+        else if k == "steps" {
+            let .List { items } = values[i] else { fail rd_type(d, values[i], "a sequence") }
+            let out: Vec<VersionStep> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                out.push(r_step(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            steps = .Some(out)
+        }
+        else if k == "sunset" { sunset = r_opt_string(d, values[i])? }
+        else if k == "sunset_docs" { sunset_docs = r_opt_string(d, values[i])? }
+        else if k == "docs" { docs = r_opt_string(d, values[i])? }
+        else if k == "retired" { retired = r_ids(mut d, values[i])? }
+        else if k == "restored" { restored = r_ids(mut d, values[i])? }
+        else if k == "external" { external = r_bool(d, values[i])? }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(a) = name else { fail rd_missing(d, "name") }
+    let .Some(b) = service else { fail rd_missing(d, "service") }
+    let .Some(c) = release else { fail rd_missing(d, "release") }
+    let .Some(s) = steps else { fail rd_missing(d, "steps") }
+    ApiVersion { name: a, service: Box.new(b), release: Box.new(c), steps: s, sunset, sunset_docs, docs, retired, restored, external }
+}
+
+// --- the service -------------------------------------------------------------------------
+
+priv fn r_protocol_settings(mut d: SnapshotReader, v: std.json.Value) -> ProtocolSettings fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct ProtocolSettings") }
+    let http: Option<Vec<str>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "http" { http = .Some(r_strings(mut d, values[i])?) }
+        else if rd_retired(d, k, ["noErrorWrapping", "omitNullStructureMembers", "ignoreUnknownUnionType", "nonFiniteFloatStrings", "arbitraryPrecisionStrings"], ["eventStreamHttp"], []) { () }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    let .Some(h) = http else { fail rd_missing(d, "http") }
+    ProtocolSettings { http: h }
+}
+
+/// Reads an id-keyed map of `V`, noting prelude spellings that merged.
+priv fn r_id_keys(mut d: SnapshotReader, v: std.json.Value) -> Vec<(str, ShapeId)> fails { SnapshotError } {
+    let .Object { keys, .. } = v else { fail rd_type(d, v, "a map") }
+    let out: Vec<(str, ShapeId)> = []
+    for i in 0..keys.len() { out.push((keys[i].clone(), r_id_text(d, keys[i])?)) }
+    out
+}
+
+priv fn r_service_at(mut d: SnapshotReader, v: std.json.Value, depth: u64) -> Service fails { SnapshotError } {
+    if depth > 8 { fail rd_error(d, "API versions nest deeper than 8") }
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Service") }
+    let out = Service.new(ShapeId.prelude("Unit"))
+    let internal: Option<bool> = .None
+    let groups: Option<Vec<RecursiveGroup>> = .None
+    let protocol_seen = false
+    let errors: Option<Vec<ShapeId>> = .None
+    let settings: Option<ProtocolSettings> = .None
+    let requirements: Option<Vec<FeatureUse>> = .None
+    let id: Option<ShapeId> = .None
+    let version: Option<str> = .None
+    let notes: Option<DocNotes> = .None
+    let auth: Option<Vec<ShapeId>> = .None
+    let schemes_seen = false
+    let operations: Option<Vec<Operation>> = .None
+    let resources_seen = false
+    let roots: Option<Vec<ShapeId>> = .None
+    let references_seen = false
+    let shapes_seen = false
+    let traits: Option<IdMap<std.json.Value>> = .None
+    let versions: Option<Vec<ApiVersion>> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        let x = values[i].clone()
+        rd_enter(mut d, k)
+        if k == "internal" { internal = .Some(r_bool(d, x)?) }
+        else if k == "recursive_groups" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let gs: Vec<RecursiveGroup> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                gs.push(r_recursive_group(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            groups = .Some(gs)
+        }
+        else if k == "protocol" {
+            let name = r_string(d, x)?
+            if name != "crucibleJson" { fail rd_variant(d, name, ["crucibleJson"]) }
+            protocol_seen = true
+        }
+        else if k == "errors" { errors = .Some(r_ids(mut d, x)?) }
+        else if k == "protocol_settings" { settings = .Some(r_protocol_settings(mut d, x)?) }
+        else if k == "requirements" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let us: Vec<FeatureUse> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                us.push(r_feature_use(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            requirements = .Some(us)
+        }
+        else if k == "id" { id = .Some(r_id(d, x)?) }
+        else if k == "version" { version = .Some(r_string(d, x)?) }
+        else if k == "version_header" { out.version_header = r_opt_string(d, x)? }
+        else if k == "unversioned" {
+            let name = r_string(d, x)?
+            if name == "oldest" {
+                out.unversioned = .Oldest
+                rd_unknown(mut d, x)
+            }
+            else if name == "required" { out.unversioned = .Required }
+            else { fail rd_variant(d, name, ["oldest", "required"]) }
+        }
+        else if k == "title" { out.title = r_opt_string(d, x)? }
+        else if k == "error_docs_base" { out.error_docs_base = r_opt_string(d, x)? }
+        else if k == "docs" { out.docs = r_opt_string(d, x)? }
+        else if k == "notes" { notes = .Some(r_notes(mut d, x)?) }
+        else if k == "auth" { auth = .Some(r_ids(mut d, x)?) }
+        else if k == "auth_schemes" {
+            let .Object { keys: sk, values: sv } = x else { fail rd_type(d, x, "a map") }
+            for j in 0..std.num.min(sk.len(), sv.len()) {
+                rd_enter(mut d, sk[j])
+                let key = r_id_text(d, sk[j])?
+                let (tag_ok, tag) = auth_scheme_kind(sv[j])
+                if !tag_ok { fail rd_error(d, "missing field `kind`") }
+                if tag != "bearer" { fail rd_variant(d, tag, ["bearer"]) }
+                let .Object { keys: fk, values: fv } = sv[j] else { fail rd_type(d, sv[j], "internally tagged enum AuthScheme") }
+                for f in 0..std.num.min(fk.len(), fv.len()) {
+                    if fk[f] != "kind" {
+                        rd_enter(mut d, fk[f])
+                        rd_unknown(mut d, fv[f])
+                        rd_leave(mut d)
+                    }
+                }
+                let fresh = out.auth_schemes.insert(key.clone(), .Bearer)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+            schemes_seen = true
+        }
+        else if k == "operations" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let ops: Vec<Operation> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                ops.push(r_operation(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            operations = .Some(ops)
+        }
+        else if k == "channels" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let cs: Vec<Channel> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                cs.push(r_channel(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.channels = cs
+        }
+        else if k == "resources" {
+            let .Object { keys: rk, values: rv } = x else { fail rd_type(d, x, "a map") }
+            for j in 0..std.num.min(rk.len(), rv.len()) {
+                rd_enter(mut d, rk[j])
+                let key = r_id_text(d, rk[j])?
+                let fresh = out.resources.insert(key.clone(), r_resource(mut d, rv[j])?)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+            resources_seen = true
+        }
+        else if k == "resource_roots" { roots = .Some(r_ids(mut d, x)?) }
+        else if k == "export_roots" { out.export_roots = r_ids(mut d, x)? }
+        else if k == "resource_references" {
+            let .Object { keys: rk, values: rv } = x else { fail rd_type(d, x, "a map") }
+            for j in 0..std.num.min(rk.len(), rv.len()) {
+                rd_enter(mut d, rk[j])
+                let key = r_id_text(d, rk[j])?
+                let .List { items } = rv[j] else { fail rd_type(d, rv[j], "a sequence") }
+                let refs: Vec<ResourceReference> = []
+                for n in 0..items.len() {
+                    rd_enter_index(mut d, n)
+                    refs.push(r_reference(mut d, items[n])?)
+                    rd_leave(mut d)
+                }
+                let fresh = out.resource_references.insert(key.clone(), refs)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+            references_seen = true
+        }
+        else if k == "shapes" {
+            let .Object { keys: sk, values: sv } = x else { fail rd_type(d, x, "a map") }
+            for j in 0..std.num.min(sk.len(), sv.len()) {
+                rd_enter(mut d, sk[j])
+                let key = r_id_text(d, sk[j])?
+                let fresh = out.shapes.insert(key.clone(), r_shape(mut d, sv[j])?)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+            shapes_seen = true
+        }
+        else if k == "traits" { traits = .Some(r_traits(mut d, x)?) }
+        else if k == "versions" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let vs: Vec<ApiVersion> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                vs.push(r_api_version(mut d, items[j], depth)?)
+                rd_leave(mut d)
+            }
+            versions = .Some(vs)
+        }
+        else if k == "api_version" { out.api_version = r_opt_string(d, x)? }
+        else if k == "internal_traits" { out.internal_traits = r_id_set(mut d, x)? }
+        else if k == "permissions" {
+            let .Object { keys: pk, values: pv } = x else { fail rd_type(d, x, "a map") }
+            for j in 0..std.num.min(pk.len(), pv.len()) {
+                rd_enter(mut d, pk[j])
+                let key = r_id_text(d, pk[j])?
+                let fresh = out.permissions.insert(key.clone(), r_resource_permissions(mut d, pv[j])?)
+                rd_note_merge(mut d, key, !fresh)
+                rd_leave(mut d)
+            }
+        }
+        else if k == "permission_types" {
+            out.permission_types = match x {
+                .Null => .None
+                _ => .Some(r_permission_types(mut d, x)?)
+            }
+        }
+        else if k == "roles" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let rs: Vec<Role> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                rs.push(r_role(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.roles = rs
+        }
+        else if k == "role_scopes" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let ss: Vec<Scope> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                ss.push(r_scope(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.role_scopes = ss
+        }
+        else if k == "role_settings" {
+            out.role_settings = r_role_settings(mut d, x)?
+            if out.role_settings.is_default() { rd_unknown(mut d, x) }
+        }
+        else if k == "not_found" { out.not_found = r_opt_id(d, x)? }
+        else if k == "exceptions" {
+            let .List { items } = x else { fail rd_type(d, x, "a sequence") }
+            let es: Vec<PolicyException> = []
+            for j in 0..items.len() {
+                rd_enter_index(mut d, j)
+                es.push(r_exception(mut d, items[j])?)
+                rd_leave(mut d)
+            }
+            out.exceptions = es
+        }
+        else if k == "doc_links" { out.doc_links = r_str_id_map(mut d, x)? }
+        else if k == "doc_link_operations" { out.doc_link_operations = r_str_id_map(mut d, x)? }
+        else if k == "scopes" { () }
+        else if rd_retired(d, k, ["protocols", "xml_namespace", "xml_shapes", "protocol_tests"], ["cors", "endpoint_discovery", "endpoint_rules"], ["renames"]) { () }
+        else { rd_unknown(mut d, x) }
+        rd_leave(mut d)
+    }
+    let .Some(x1) = internal else { fail rd_missing(d, "internal") }
+    let .Some(x2) = groups else { fail rd_missing(d, "recursive_groups") }
+    if !protocol_seen { fail rd_missing(d, "protocol") }
+    let .Some(x3) = errors else { fail rd_missing(d, "errors") }
+    let .Some(x4) = settings else { fail rd_missing(d, "protocol_settings") }
+    let .Some(x5) = requirements else { fail rd_missing(d, "requirements") }
+    let .Some(x6) = id else { fail rd_missing(d, "id") }
+    let .Some(x7) = version else { fail rd_missing(d, "version") }
+    let .Some(x8) = notes else { fail rd_missing(d, "notes") }
+    let .Some(x9) = auth else { fail rd_missing(d, "auth") }
+    if !schemes_seen { fail rd_missing(d, "auth_schemes") }
+    let .Some(x10) = operations else { fail rd_missing(d, "operations") }
+    if !resources_seen { fail rd_missing(d, "resources") }
+    let .Some(x11) = roots else { fail rd_missing(d, "resource_roots") }
+    if !references_seen { fail rd_missing(d, "resource_references") }
+    if !shapes_seen { fail rd_missing(d, "shapes") }
+    let .Some(x12) = traits else { fail rd_missing(d, "traits") }
+    let .Some(x13) = versions else { fail rd_missing(d, "versions") }
+    out.internal = x1
+    out.recursive_groups = x2
+    out.errors = x3
+    out.protocol_settings = x4
+    out.requirements = x5
+    out.id = x6
+    out.version = x7
+    out.notes = x8
+    out.auth = x9
+    out.operations = x10
+    out.resource_roots = x11
+    out.traits = x12
+    out.versions = x13
+    out
+}
+
+/// The `kind` tag of an internally tagged auth scheme: `(present, text)`.
+priv fn auth_scheme_kind(v: std.json.Value) -> (bool, str) {
+    match v.get_view("kind") {
+        .Some(k) => match k {
+            .Str { value } => (true, value.clone())
+            _ => (true, "")
+        }
+        .None => (false, "")
+    }
+}
+
+// --- the snapshot ------------------------------------------------------------------------
+
+/// Reads `{format, compiler, service}`; `format` was checked by the caller.
+priv fn r_snapshot(mut d: SnapshotReader, v: std.json.Value) -> Service fails { SnapshotError } {
+    let .Object { keys, values } = v else { fail rd_type(d, v, "struct Snapshot") }
+    let format_seen = false
+    let compiler_seen = false
+    let service: Option<Service> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let k = keys[i].clone()
+        rd_enter(mut d, k)
+        if k == "format" {
+            let _ = r_uint(d, values[i], 4294967295, "u32")?
+            format_seen = true
+        }
+        else if k == "compiler" {
+            let _ = r_string(d, values[i])?
+            compiler_seen = true
+        }
+        else if k == "service" { service = .Some(r_service_at(mut d, values[i], 0)?) }
+        else { rd_unknown(mut d, values[i]) }
+        rd_leave(mut d)
+    }
+    if !format_seen { fail rd_missing(d, "format") }
+    if !compiler_seen { fail rd_missing(d, "compiler") }
+    let .Some(s) = service else { fail rd_missing(d, "service") }
+    s
+}

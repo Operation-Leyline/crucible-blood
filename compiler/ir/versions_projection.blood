@@ -1,0 +1,1895 @@
+/// Each older release as the current model sees it (Rust `crucible_ir::versions::projection`;
+/// decisions 68-75):
+///
+///     projected(current) = current
+///     projected(r_i)     = undo(migration r_i -> r_i+1, projected(r_i+1), frozen r_i)
+///
+/// `undo` turns the newer projection into the older one and takes from the frozen release only
+/// what a step says the older release had, so additive changes reach every release (decision
+/// 51) except inside a structure a later step reshapes or an operation it removes (decision
+/// 74). What lowering derived from shapes and operations is computed again on the result
+/// (decision 73).
+namespace crucible.ir
+
+/// One older release, projected.
+@derive(Eq)
+pub struct Projection {
+    /// The release's name, which is its projection's `version`.
+    pub name: str
+    /// The current model as seen at the release.
+    pub service: Service
+    /// The examples the projection left out because they do not hold at the release, each
+    /// against its operation.
+    pub warnings: Diagnostics
+    /// What undo restored from the frozen release, as `ApiVersion.restored` records it.
+    pub restored: Vec<ShapeId>
+}
+
+/// Every older release of `service`, oldest first, as `undo` builds them newest first. Every
+/// projection passes `validate_service`; a refusal holds every problem of every release.
+pub fn projections(service: Service) -> Vec<Projection> fails { VersionsRefused } {
+    project_chain(service, service.versions)?
+}
+
+/// Reconciles reason designations on the served projections of a checked chain: each
+/// matching error definition takes the reason member the canonical projection settles.
+pub fn reconcile_error_reason_projections(current: Service, mut versions: Vec<ApiVersion>) fails { VersionsRefused } {
+    let canonical = project_chain(current, versions)?
+    for i in 0..std.num.min(versions.len(), canonical.len()) {
+        let stored = versions[i].service.get()
+        for e in canonical[i].service.shapes.entries {
+            if e.value is .Structure(shape) {
+                if shape.error is .Some(reason) {
+                    reconcile_stored_reason(mut stored, e.key, reason.reason_member)
+                }
+            }
+        }
+        versions[i].service = Box.new(stored)
+    }
+}
+
+priv fn reconcile_stored_reason(mut stored: Service, id: ShapeId, reason: Option<str>) {
+    let .Some(at) = stored.shapes.index_of(id) else { return }
+    let shape = std.mem.replace(mut stored.shapes.entries[at].value, .Unit { internal: false })
+    stored.shapes.entries[at].value = match move shape {
+        .Structure(s) => {
+            if s.error is .Some(e) {
+                let error = e.clone()
+                error.reason_member = reason.clone()
+                s.error = .Some(error)
+            }
+            .Structure(s)
+        }
+        other => other
+    }
+}
+
+priv fn project_chain(service: Service, versions: Vec<ApiVersion>) -> Vec<Projection> fails { VersionsRefused } {
+    let errors = Diagnostics.new()
+    let out: Vec<Projection> = []
+    // A scalar intermediate release hides its role in public IR, but must not erase the
+    // current designation before an older enum is restored.
+    let newer: Service = service.clone()
+    let index = versions.len()
+    loop {
+        if index == 0 { break }
+        index -= 1
+        let version = versions[index]
+        let warnings = Diagnostics.new()
+        let (projected, restored) = undo_retaining_reason_roles(newer, version, mut errors, mut warnings)
+        newer = projected.clone()
+        reconcile_reason_roles(mut projected)
+        let problems = Diagnostics.new()
+        validate_service(projected, mut problems)
+        for p in problems.items {
+            errors.push(p.shape, "release \"${version.name}\" as the current model sees it: ${p.message}")
+        }
+        out.push(Projection { name: version.name.clone(), service: projected, warnings, restored })
+    }
+    out.reverse()
+    if !errors.is_empty() { fail VersionsRefused { diagnostics: errors } }
+    out
+}
+
+/// The release `version` as `newer` sees it: `newer` with the steps of the migration from
+/// `version` to it undone, taking from `version.release` only what each step says the release
+/// had. A problem goes to `errors` and the step is skipped; an example that does not hold at
+/// the release is left out and goes to `warnings`.
+pub fn undo(newer: Service, version: ApiVersion, mut errors: Diagnostics, mut warnings: Diagnostics) -> Service {
+    let (projected, _) = undo_restoring(newer, version, mut errors, mut warnings)
+    projected
+}
+
+/// `undo`, with what it restored from the frozen release: the ids `ApiVersion.restored`
+/// records, sorted.
+pub fn undo_restoring(newer: Service, version: ApiVersion, mut errors: Diagnostics, mut warnings: Diagnostics) -> (Service, Vec<ShapeId>) {
+    let (projected, restored) = undo_retaining_reason_roles(newer, version, mut errors, mut warnings)
+    reconcile_reason_roles(mut projected)
+    (projected, restored)
+}
+
+/// Clears each error's reason member that no longer names an enum member, then reconciles
+/// retryable reasons.
+priv fn reconcile_reason_roles(mut service: Service) {
+    let invalid: Vec<ShapeId> = []
+    for e in service.shapes.entries {
+        if e.value is .Structure(shape) {
+            if shape.error is .Some(error) {
+                if error.reason_member is .Some(member) {
+                    let valid = match shape.member(member) {
+                        .Some(m) => service.shape(m.target) is .Some(.Enum(_))
+                        .None => false
+                    }
+                    if !valid { invalid.push(e.key.clone()) }
+                }
+            }
+        }
+    }
+    for id in invalid {
+        reconcile_stored_reason(mut service, id, .None)
+    }
+    reconcile_retryable_reasons(mut service)
+}
+
+/// What undo builds: the projection, and what it took from the frozen release.
+priv struct Undo {
+    priv frozen: Service
+    priv release: str
+    /// The projection being built: a copy of the newer model, then undone.
+    priv out: Service
+    /// Shapes and operations whose definition is the frozen release's.
+    priv restored: IdSet = IdSet { items: [] }
+    /// Members a `retype` restored whole, as the projection names them.
+    priv restored_members: IdSet = IdSet { items: [] }
+    /// Shapes whose definition undo changed.
+    priv changed: IdSet = IdSet { items: [] }
+    /// Operations whose own facts undo changed: their errors or route.
+    priv changed_operations: IdSet = IdSet { items: [] }
+    /// The operations `remove operation` restored.
+    priv operations: IdSet = IdSet { items: [] }
+    /// The newer ids of definitions a reshape restored under another id.
+    priv reshaped: IdSet = IdSet { items: [] }
+    priv errors: Diagnostics = Diagnostics { items: [] }
+}
+
+priv fn undo_retaining_reason_roles(newer: Service, version: ApiVersion, mut errors: Diagnostics, mut warnings: Diagnostics) -> (Service, Vec<ShapeId>) {
+    let frozen = version.release.get()
+    let base = newer.clone()
+    base.versions = []
+    let u = Undo { frozen: frozen.clone(), release: version.name.clone(), out: base }
+    // Explicit exports are part of the release's public model even after the current manifest
+    // drops them.
+    for root in frozen.export_roots {
+        u.out.export_roots.push(root.clone())
+        u.resolve(root)
+    }
+    u.out.export_roots.sort_by(|a, b| a.cmp(b))
+    u.out.export_roots.dedup()
+    let steps = version.steps
+    // Whole definitions first: what the other steps name inside them is the frozen definition's
+    // already.
+    for step in steps {
+        if step is .Hooked { hook, .. } {
+            match hook {
+                .RemoveOperation { operation } => u.restore_operation(operation)
+                .Reshape { old, new, .. } => u.restore_shape(old, new)
+                _ => {}
+            }
+        }
+    }
+    for step in steps {
+        match step {
+            .AddEnumValue { new, value, downgrade, .. } => u.remove_value(new, value, downgrade)
+            .AddError { operation, error, .. } => u.remove_error(operation, error)
+            .Move { operation, old_method, old_uri, .. } => u.restore_route(operation, old_method, old_uri)
+            _ => {}
+        }
+    }
+    for step in steps {
+        if step is .Hooked { hook, .. } {
+            if hook is .Retype { old, new, member, from, .. } { u.restore_member(old, new, member, older_name(member, from)) }
+        }
+    }
+    for step in steps {
+        match step {
+            .Require { old, new, member, from, .. } => u.restore_requiredness(old, new, member, older_name(member, from))
+            .Hooked { hook, .. } => {
+                if hook is .Require { old, new, member, from } { u.restore_requiredness(old, new, member, older_name(member, from)) }
+            }
+            _ => {}
+        }
+    }
+    for step in steps {
+        if step is .Rename { old, new, from, to, .. } { u.rename(old, new, from, to) }
+    }
+    restore_retry_classification(mut u.out, frozen)
+    let result = u.finish(newer, mut warnings)
+    for d in u.errors.items {
+        errors.push(d.shape, d.message)
+    }
+    result
+}
+
+/// Retry classification affects SDK behavior on a release: a newer selective rule must not
+/// replace an older blanket rule or make a previously permanent failure retry.
+priv fn restore_retry_classification(mut projected: Service, frozen: Service) {
+    for e in mut projected.shapes.entries {
+        let old: Option<ErrorInfo> = match frozen.shape(e.key) {
+            .Some(.Structure(s)) => s.error.clone()
+            _ => .None
+        }
+        if old is .Some(then) {
+            let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+            e.value = match move shape {
+                .Structure(s) => {
+                    if s.error is .Some(info) {
+                        if info.retryable_reasons.is_some() || then.retryable_reasons.is_some() {
+                            let x = info.clone()
+                            x.retryable = then.retryable
+                            x.retryable_reasons = then.retryable_reasons.clone()
+                            if then.retryable_reasons.is_some() { x.reason_member = then.reason_member.clone() }
+                            s.error = .Some(x)
+                        }
+                    }
+                    .Structure(s)
+                }
+                other => other
+            }
+        }
+    }
+}
+
+/// A member's name in the older release: `from` when the migration renamed it, else the name
+/// it has now.
+priv fn older_name(member: str, from: str) -> str {
+    if from.is_empty() { member.clone() } else { from.clone() }
+}
+
+priv fn Undo.problem(mut u: Undo, id: ShapeId, message: str) {
+    u.errors.push(id, "release \"${u.release}\" cannot be projected: $message")
+}
+
+priv fn Undo.frozen_operation(u: Undo, id: ShapeId) -> Option<Operation> {
+    for op in u.frozen.operations {
+        if op.id == id { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// Whether a step on `shape` is part of a definition restored whole.
+priv fn Undo.whole(u: Undo, shape: ShapeId) -> bool {
+    u.restored.contains(shape) || u.reshaped.contains(shape)
+}
+
+/// `remove operation Op`: the release's operation, with its own input and output as the
+/// release has them, the errors only it used, and its requirements mapped to today's
+/// permissions.
+priv fn Undo.restore_operation(mut u: Undo, id: ShapeId) {
+    let .Some(older) = u.frozen_operation(id) else {
+        u.problem(id, "`remove operation ${id.name}` names an operation the release does not have")
+        return
+    }
+    for op in u.out.operations {
+        if op.id == id {
+            u.problem(id, "`remove operation ${id.name}` restores an operation the newer model has again; the projection would hold two")
+            return
+        }
+    }
+    let operation = older.clone()
+    u.map_requirements(mut operation)
+    if older.input is .Some(i) { u.copy_shape(i) }
+    if older.output is .Some(o) { u.copy_shape(o) }
+    for error in older.errors {
+        if !u.out.shapes.contains(error) { u.copy_shape(error) }
+    }
+    u.restored.insert(id.clone())
+    u.operations.insert(id.clone())
+    u.out.operations.push(operation)
+}
+
+/// A restored operation's requirements name the current permissions.
+priv fn Undo.map_requirements(mut u: Undo, mut operation: Operation) {
+    let id = operation.id.clone()
+    let (clauses, filtered, partial) = match operation.requirements {
+        .List { clauses, filtered } => (clauses.clone(), filtered, false)
+        .Partial { clauses, filtered } => (clauses.clone(), filtered, true)
+        _ => return
+    }
+    let problems: Vec<str> = []
+    let mapped: Vec<Requirement> = []
+    for clause in clauses {
+        let c = clause.clone()
+        try {
+            let (resource, symbol) = current_permission(u.out.permissions, u.frozen.permissions, clause)?
+            c.resource = resource
+            c.permission = symbol
+        } catch {
+            CurrentPermissionError { message } => problems.push(message)
+        }
+        mapped.push(c)
+    }
+    operation.requirements = if partial { .Partial { clauses: mapped, filtered } } else { .List { clauses: mapped, filtered } }
+    for p in problems {
+        u.problem(id, "`remove operation ${id.name}` restores an operation that requires $p")
+    }
+}
+
+/// `reshape S`: the release's definition of `S`.
+priv fn Undo.restore_shape(mut u: Undo, old: ShapeId, new: ShapeId) {
+    if !u.frozen.shapes.contains(old) {
+        u.problem(old, "`reshape ${old.name}` names a shape the release does not have")
+        return
+    }
+    if !u.out.shapes.contains(new) {
+        u.problem(new, "`reshape ${new.name}` names a shape the newer model no longer has")
+        return
+    }
+    if old != new {
+        u.redirect(new, old)
+        u.reshaped.insert(new.clone())
+    }
+    u.copy_shape(old)
+}
+
+/// Points what names `from` at `to` instead: a reshaped definition the two releases give
+/// different ids.
+priv fn Undo.redirect(mut u: Undo, from: ShapeId, to: ShapeId) {
+    for root in mut u.out.export_roots {
+        if root == from { root = to.clone() }
+    }
+    u.out.export_roots.sort_by(|a, b| a.cmp(b))
+    u.out.export_roots.dedup()
+    for op in mut u.out.operations {
+        if op.input is .Some(i) {
+            if i == from { op.input = .Some(to.clone()) }
+        }
+        if op.output is .Some(o) {
+            if o == from { op.output = .Some(to.clone()) }
+        }
+    }
+    for c in mut u.out.channels {
+        if c.client_message == from { c.client_message = to.clone() }
+        if c.server_message == from { c.server_message = to.clone() }
+    }
+    for e in mut u.out.shapes.entries {
+        let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+        e.value = retarget_members(move shape, from, to)
+    }
+    for e in mut u.out.doc_links.entries {
+        if e.value.root() == from {
+            e.value = match e.value.member {
+                .Some(m) => to.with_member(m)
+                .None => to.clone()
+            }
+        }
+    }
+}
+
+priv fn retarget_member(move m: Member, from: ShapeId, to: ShapeId) -> Member {
+    if m.target == from { m.target = to.clone() }
+    m
+}
+
+/// `shape` with every member that targets `from` targeting `to`.
+priv fn retarget_members(move shape: Shape, from: ShapeId, to: ShapeId) -> Shape {
+    match move shape {
+        .Structure(s) => {
+            for m in mut s.members {
+                if m.target == from { m.target = to.clone() }
+            }
+            .Structure(s)
+        }
+        .Union(s) => {
+            for m in mut s.members {
+                if m.target == from { m.target = to.clone() }
+            }
+            .Union(s)
+        }
+        .List(l) => {
+            l.member = retarget_member(move l.member, from, to)
+            .List(l)
+        }
+        .Map(x) => {
+            x.key = retarget_member(move x.key, from, to)
+            x.value = retarget_member(move x.value, from, to)
+            .Map(x)
+        }
+        other => other
+    }
+}
+
+/// Copies the release's `id` into the projection, over what the newer model has there, then
+/// each target it reaches that the projection lacks, depth first as the release lists them.
+priv fn Undo.copy_shape(mut u: Undo, id: ShapeId) {
+    let pending: Vec<(ShapeId, bool)> = [(id.clone(), true)]
+    loop {
+        let .Some(next) = pending.try_pop() else { break }
+        let (x, force) = next
+        if !force && u.out.shapes.contains(x) { continue }
+        let found: Option<Shape> = match u.frozen.shapes.get(x) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        let .Some(shape) = found else {
+            u.problem(x, "the release does not define ${x.text()}, which a restored definition names")
+            continue
+        }
+        u.out.shapes.insert(x.clone(), shape.clone())
+        u.restored.insert(x.clone())
+        u.changed.insert(x.clone())
+        let targets: Vec<ShapeId> = [m.target.clone() for m in shape.members()]
+        let k = targets.len()
+        loop {
+            if k == 0 { break }
+            k -= 1
+            pending.push((targets[k].clone(), false))
+        }
+    }
+}
+
+/// A target of a restored definition: the projection's when it has the id, else the
+/// release's, copied with what it reaches.
+priv fn Undo.resolve(mut u: Undo, target: ShapeId) {
+    if !u.out.shapes.contains(target) { u.copy_shape(target) }
+}
+
+/// The wire value of the enum value `name`, as a default holds it.
+priv fn enum_wire(shape: Shape, name: str) -> Option<std.json.Value> {
+    match shape {
+        .Enum(e) => {
+            for v in e.values {
+                if v.name == name { return .Some(.Str { value: v.value.clone() }) }
+            }
+            .None
+        }
+        .IntEnum(e) => {
+            for v in e.values {
+                if v.name == name { return .Some(.Number { value: std.json.Number { text: "${v.value.to_i64()}" } }) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// `shape` with each default and wire default of a member targeting `target` that equals
+/// `from` set to `to`; and whether one equalled `from` with no `to` to take.
+priv fn replace_defaults(move shape: Shape, target: ShapeId, from: std.json.Value, to: Option<std.json.Value>) -> (Shape, bool) {
+    let stranded = false
+    let out: Shape = match move shape {
+        .Structure(s) => {
+            for m in mut s.members {
+                if m.target == target { stranded = replace_member_defaults(mut m, from, to) || stranded }
+            }
+            .Structure(s)
+        }
+        .Union(s) => {
+            for m in mut s.members {
+                if m.target == target { stranded = replace_member_defaults(mut m, from, to) || stranded }
+            }
+            .Union(s)
+        }
+        .List(l) => {
+            if l.member.target == target { stranded = replace_member_defaults(mut l.member, from, to) || stranded }
+            .List(l)
+        }
+        .Map(x) => {
+            if x.key.target == target { stranded = replace_member_defaults(mut x.key, from, to) || stranded }
+            if x.value.target == target { stranded = replace_member_defaults(mut x.value, from, to) || stranded }
+            .Map(x)
+        }
+        other => other
+    }
+    (out, stranded)
+}
+
+priv fn replace_member_defaults(mut m: Member, from: std.json.Value, to: Option<std.json.Value>) -> bool {
+    let stranded = false
+    if m.default is .Some(d) {
+        if d == from {
+            match to {
+                .Some(w) => { m.default = .Some(w.clone()) }
+                .None => { stranded = true }
+            }
+        }
+    }
+    if m.wire_default is .Some(d) {
+        if d == from {
+            match to {
+                .Some(w) => { m.wire_default = .Some(w.clone()) }
+                .None => { stranded = true }
+            }
+        }
+    }
+    stranded
+}
+
+/// `add Enum.V downgrade W`: `V` is not in the release. A default that names `V`, on a member
+/// added since, names `W`, as the release's clients receive it.
+priv fn Undo.remove_value(mut u: Undo, enumeration: ShapeId, value: str, downgrade: str) {
+    let .Some(at) = u.out.shapes.index_of(enumeration) else {
+        u.problem(enumeration.with_member(value), "`add ${enumeration.name}.$value` names a value the newer model no longer has")
+        return
+    }
+    let current = u.out.shapes.entries[at].value.clone()
+    let added = enum_wire(current, value)
+    let downgraded = enum_wire(current, downgrade)
+    let union_arm = match current {
+        .Union(x) => x.member(value).is_some()
+        _ => false
+    }
+    let shape = std.mem.replace(mut u.out.shapes.entries[at].value, .Unit { internal: false })
+    u.out.shapes.entries[at].value = match move shape {
+        .Enum(e) => {
+            e.values.retain(|v| v.name != value)
+            .Enum(e)
+        }
+        .IntEnum(e) => {
+            e.values.retain(|v| v.name != value)
+            .IntEnum(e)
+        }
+        .Union(x) => {
+            if union_arm { x.members.retain(|m| m.name != value) }
+            .Union(x)
+        }
+        other => other
+    }
+    if union_arm {
+        u.changed.insert(enumeration.clone())
+        return
+    }
+    let .Some(added_wire) = added else {
+        u.problem(enumeration.with_member(value), "`add ${enumeration.name}.$value` names a value the newer model no longer has")
+        return
+    }
+    u.changed.insert(enumeration.clone())
+    let stranded = false
+    for e in mut u.out.shapes.entries {
+        let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+        let (s, hit) = replace_defaults(move shape, enumeration, added_wire, downgraded)
+        e.value = s
+        stranded = stranded || hit
+    }
+    if stranded {
+        u.problem(enumeration.with_member(downgrade), "`add ${enumeration.name}.$value downgrade $downgrade`: a default names `$value`, and the newer model no longer has `$downgrade`")
+    }
+}
+
+/// `add Op.errors E downgrade F`: `E` is not among the release's errors of `Op`.
+priv fn Undo.remove_error(mut u: Undo, operation: ShapeId, error: ShapeId) {
+    let found: Option<u64> = .None
+    for i in 0..u.out.operations.len() {
+        if found.is_none() && u.out.operations[i].id == operation { found = .Some(i) }
+    }
+    let .Some(at) = found else {
+        u.problem(operation, "`add ${operation.name}.errors ${error.name}` names an operation the newer model no longer has")
+        return
+    }
+    let before = u.out.operations[at].errors.len()
+    let kept = std.mem.take(mut u.out.operations[at].errors)
+    kept.retain(|id| id != error)
+    let removed = kept.len() != before
+    u.out.operations[at].errors = kept
+    if !removed {
+        u.problem(operation, "`add ${operation.name}.errors ${error.name}` names an error the operation no longer has")
+        return
+    }
+    let _ = u.changed_operations.insert(operation.clone())
+}
+
+/// `move Op from M "/old"`: the release's route.
+priv fn Undo.restore_route(mut u: Undo, operation: ShapeId, method: str, uri: Uri) {
+    let found = false
+    for op in mut u.out.operations {
+        if !found && op.id == operation {
+            op.method = method.clone()
+            op.uri = uri.clone()
+            found = true
+        }
+    }
+    if !found {
+        u.problem(operation, "`move ${operation.name}` names an operation the newer model no longer has")
+        return
+    }
+    let _ = u.changed_operations.insert(operation.clone())
+}
+
+/// The member `name` of the structure or union `shape` in `service`.
+priv fn structure_member_of(service: Service, shape: ShapeId, name: str) -> Option<Member> {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) => match s.member(name) {
+            .Some(m) => .Some(m.to_owned())
+            .None => .None
+        }
+        .Some(.Union(s)) => match s.member(name) {
+            .Some(m) => .Some(m.to_owned())
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// `shape` with its member `name` replaced by `member`; whether it had one.
+priv fn replace_structure_member(mut service: Service, shape: ShapeId, name: str, member: Member) -> bool {
+    let .Some(at) = service.shapes.index_of(shape) else { return false }
+    let found = false
+    let s = std.mem.replace(mut service.shapes.entries[at].value, .Unit { internal: false })
+    service.shapes.entries[at].value = match move s {
+        .Structure(x) => {
+            for m in mut x.members {
+                if !found && m.name == name {
+                    m = member.clone()
+                    found = true
+                }
+            }
+            .Structure(x)
+        }
+        .Union(x) => {
+            for m in mut x.members {
+                if !found && m.name == name {
+                    m = member.clone()
+                    found = true
+                }
+            }
+            .Union(x)
+        }
+        other => other
+    }
+    found
+}
+
+priv fn error_info_of(service: Service, shape: ShapeId) -> Option<ErrorInfo> {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) => s.error.clone()
+        _ => .None
+    }
+}
+
+priv fn member_order(service: Service, shape: ShapeId) -> Vec<str> {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) => [m.name.clone() for m in s.members]
+        .Some(.Union(s)) => [m.name.clone() for m in s.members]
+        _ => []
+    }
+}
+
+/// `retype S.m -> T`: the release's member whole, at its current name and position, with the
+/// release's bindings, timestamp formats and header encodings for it.
+priv fn Undo.restore_member(mut u: Undo, old: ShapeId, new: ShapeId, member: str, older: str) {
+    if u.whole(new) { return }
+    let .Some(frozen) = structure_member_of(u.frozen, old, older) else {
+        u.problem(old.with_member(older), "`retype ${new.name}.$member` names a member the release does not have")
+        return
+    }
+    if structure_member_of(u.out, new, member).is_none() {
+        u.problem(new.with_member(member), "`retype ${new.name}.$member` names a member the newer model no longer has")
+        return
+    }
+    let target = frozen.target.clone()
+    let restored = frozen.clone()
+    restored.name = member.clone()
+    replace_structure_member(mut u.out, new, member, restored)
+    u.changed.insert(new.clone())
+    u.restored_members.insert(new.with_member(member))
+    u.resolve(target)
+    let order = member_order(u.out, new)
+    let frozen_ops = u.frozen.operations.clone()
+    for op in mut u.out.operations {
+        let then: Option<Operation> = .None
+        for f in frozen_ops {
+            if then.is_none() && f.id == op.id { then = .Some(f.clone()) }
+        }
+        if then is .Some(older_op) {
+            if op.input is .Some(i) {
+                if i == new { restore_location(mut op.request, older_op.request, member, older, order) }
+            }
+            if op.output is .Some(o) {
+                if o == new { restore_location(mut op.response, older_op.response, member, older, order) }
+            }
+        }
+    }
+    let older_error = error_info_of(u.frozen, old)
+    let .Some(then) = older_error else { return }
+    let .Some(at) = u.out.shapes.index_of(new) else { return }
+    let shape = std.mem.replace(mut u.out.shapes.entries[at].value, .Unit { internal: false })
+    u.out.shapes.entries[at].value = match move shape {
+        .Structure(s) => {
+            if s.error is .Some(e) {
+                let error = e.clone()
+                let entry: Option<Binding> = .None
+                for b in then.headers {
+                    if entry.is_none() && b.member == older { entry = .Some(Binding { member: member.clone(), name: b.name.clone() }) }
+                }
+                place_binding(mut error.headers, entry, member, order)
+                let now_payload = match error.payload {
+                    .Some(p) => p.member == member
+                    .None => false
+                }
+                let then_payload = match then.payload {
+                    .Some(p) => p.member == older
+                    .None => false
+                }
+                if now_payload || then_payload { error.payload = renamed_payload(then.payload, member, older) }
+                restore_entry_ts(mut error.timestamp_formats, then.timestamp_formats, member, older)
+                restore_entry_he(mut error.header_encodings, then.header_encodings, member, older)
+                s.error = .Some(error)
+            }
+            .Structure(s)
+        }
+        other => other
+    }
+}
+
+/// `require S.m`: the release's requiredness and default for the member.
+priv fn Undo.restore_requiredness(mut u: Undo, old: ShapeId, new: ShapeId, member: str, older: str) {
+    if u.whole(new) { return }
+    let .Some(frozen) = structure_member_of(u.frozen, old, older) else {
+        u.problem(old.with_member(older), "`require ${new.name}.$member` names a member the release does not have")
+        return
+    }
+    let .Some(slot) = structure_member_of(u.out, new, member) else {
+        u.problem(new.with_member(member), "`require ${new.name}.$member` names a member the newer model no longer has")
+        return
+    }
+    let m = slot.clone()
+    m.required = frozen.required
+    m.default = frozen.default.clone()
+    m.wire_default = frozen.wire_default.clone()
+    replace_structure_member(mut u.out, new, member, m)
+    let _ = u.changed.insert(new.clone())
+}
+
+/// `rename S.a -> b`: the member, or enum value, is `a` again, with the release's bindings for
+/// it, and every path through it says `a`.
+priv fn Undo.rename(mut u: Undo, old: ShapeId, new: ShapeId, from: str, to: str) {
+    if u.whole(new) { return }
+    let (present, taken, is_enum) = match u.out.shapes.get(new) {
+        .Some(.Structure(s)) => (s.member(to).is_some(), s.member(from).is_some(), false)
+        .Some(.Union(s)) => (s.member(to).is_some(), s.member(from).is_some(), false)
+        .Some(.Enum(e)) => (enum_has_name(e.values, to), enum_has_name(e.values, from), true)
+        .Some(.IntEnum(e)) => (int_enum_has_name(e.values, to), int_enum_has_name(e.values, from), true)
+        _ => (false, false, false)
+    }
+    if taken {
+        u.problem(new.with_member(from), "`rename ${new.name}.$from -> $to` restores `$from`, which the newer model has again")
+        return
+    }
+    if !present {
+        u.problem(new.with_member(to), "`rename ${new.name}.$from -> $to` names a member the newer model no longer has")
+        return
+    }
+    if !version_has(u.frozen, old.with_member(from)) {
+        u.problem(old.with_member(from), "`rename ${new.name}.$from -> $to` names a member the release does not have")
+        return
+    }
+    if is_enum { u.rename_value(old, new, from, to) } else { u.rename_member(old, new, from, to) }
+    u.changed.insert(new.clone())
+    let renamed = new.with_member(to)
+    let restored = new.with_member(from)
+    if u.restored_members.contains(renamed) {
+        u.restored_members.remove(renamed)
+        u.restored_members.insert(restored.clone())
+    }
+    for usage in mut u.out.requirements {
+        if usage.shape == renamed { usage.shape = restored.clone() }
+    }
+    for e in mut u.out.doc_links.entries {
+        if e.value == renamed { e.value = restored.clone() }
+    }
+}
+
+priv fn enum_has_name(values: Vec<EnumValue>, name: str) -> bool {
+    for v in values {
+        if v.name == name { return true }
+    }
+    false
+}
+
+priv fn int_enum_has_name(values: Vec<IntEnumValue>, name: str) -> bool {
+    for v in values {
+        if v.name == name { return true }
+    }
+    false
+}
+
+/// An enum value renamed back, with the release's wire value; a default that names its newer
+/// value names the older one.
+priv fn Undo.rename_value(mut u: Undo, old: ShapeId, new: ShapeId, from: str, to: str) {
+    let older_wire: Option<str> = match u.frozen.shapes.get(old) {
+        .Some(.Enum(e)) => {
+            let w: Option<str> = .None
+            for v in e.values {
+                if w.is_none() && v.name == from { w = .Some(v.value.clone()) }
+            }
+            w
+        }
+        _ => .None
+    }
+    let newer_wire: Option<str> = .None
+    let .Some(at) = u.out.shapes.index_of(new) else { return }
+    let shape = std.mem.replace(mut u.out.shapes.entries[at].value, .Unit { internal: false })
+    u.out.shapes.entries[at].value = match move shape {
+        .Enum(e) => {
+            let done = false
+            for v in mut e.values {
+                if !done && v.name == to {
+                    done = true
+                    v.name = from.clone()
+                    if older_wire is .Some(w) {
+                        newer_wire = .Some(v.value.clone())
+                        v.value = w.clone()
+                    }
+                }
+            }
+            .Enum(e)
+        }
+        .IntEnum(e) => {
+            let done = false
+            for v in mut e.values {
+                if !done && v.name == to {
+                    done = true
+                    v.name = from.clone()
+                }
+            }
+            .IntEnum(e)
+        }
+        other => other
+    }
+    let .Some(nw) = newer_wire else { return }
+    let .Some(ow) = older_wire else { return }
+    if nw == ow { return }
+    let from_value: std.json.Value = .Str { value: nw }
+    let to_value: std.json.Value = .Str { value: ow }
+    for e in mut u.out.shapes.entries {
+        let s = std.mem.replace(mut e.value, .Unit { internal: false })
+        let (x, _) = replace_defaults(move s, new, from_value, .Some(to_value.clone()))
+        e.value = x
+    }
+}
+
+/// A structure or union member renamed back: its bindings, its route label, and the
+/// pagination, idempotency, signature, permission and resource paths through it.
+priv fn Undo.rename_member(mut u: Undo, old: ShapeId, new: ShapeId, from: str, to: str) {
+    // Paths are walked before the member is renamed, so each segment still resolves.
+    let operations = std.mem.take(mut u.out.operations)
+    let resources = std.mem.replace(mut u.out.resources, IdMap.new())
+    let shapes = u.out.shapes.clone()
+    let frozen_ops = u.frozen.operations.clone()
+    for op in mut operations {
+        let input = op.input.clone()
+        let output = op.output.clone()
+        let paginated = op.paginated.clone()
+        if paginated is .Some(p) {
+            let x = p.clone()
+            x.input_token = renamed_path(shapes, input, p.input_token, new, to, from)
+            x.output_token = renamed_path(shapes, output, p.output_token, new, to, from)
+            if p.items is .Some(items) { x.items = .Some(renamed_path(shapes, output, items, new, to, from)) }
+            if p.page_size is .Some(size) { x.page_size = .Some(renamed_path(shapes, input, size, new, to, from)) }
+            op.paginated = .Some(x)
+        }
+        op.requirements = renamed_requirements(shapes, input, op.requirements, new, to, from)
+        for r in mut resources.entries {
+            if r.value.bindings.index_of(op.id) is .Some(at) {
+                let b = r.value.bindings.entries[at].value.clone()
+                rename_resource_paths(shapes, input, mut b.input, new, to, from, 0)
+                rename_resource_paths(shapes, output, mut b.output, new, to, from, 0)
+                r.value.bindings.entries[at].value = b
+            }
+        }
+        let older: Option<Operation> = .None
+        for f in frozen_ops {
+            if older.is_none() && f.id == op.id { older = .Some(f.clone()) }
+        }
+        let older_request: Option<Bindings> = match older {
+            .Some(o) => .Some(o.request.clone())
+            .None => .None
+        }
+        let older_response: Option<Bindings> = match older {
+            .Some(o) => .Some(o.response.clone())
+            .None => .None
+        }
+        if input is .Some(i) {
+            if i == new {
+                rename_bindings(mut op.request, older_request, to, from)
+                rename_labels(mut op.uri, to, from)
+                if op.idempotency_token is .Some(t) {
+                    if t == to { op.idempotency_token = .Some(from.clone()) }
+                }
+                if op.sender is .Some(s) {
+                    if s.signature == to { op.sender = .Some(Sender { name: s.name.clone(), signature: from.clone() }) }
+                }
+            }
+        }
+        if output is .Some(o) {
+            if o == new { rename_bindings(mut op.response, older_response, to, from) }
+        }
+    }
+    u.out.operations = operations
+    u.out.resources = resources
+    let older_error = error_info_of(u.frozen, old)
+    let .Some(at) = u.out.shapes.index_of(new) else { return }
+    let shape = std.mem.replace(mut u.out.shapes.entries[at].value, .Unit { internal: false })
+    u.out.shapes.entries[at].value = match move shape {
+        .Structure(s) => .Structure(rename_structure_member(move s, older_error, to, from))
+        .Union(s) => .Union(rename_structure_member(move s, older_error, to, from))
+        other => other
+    }
+}
+
+priv fn rename_structure_member(move s: StructureShape, older_error: Option<ErrorInfo>, to: str, from: str) -> StructureShape {
+    let done = false
+    for m in mut s.members {
+        if !done && m.name == to {
+            m.name = from.clone()
+            done = true
+        }
+    }
+    if s.error is .Some(e) {
+        let error = e.clone()
+        rename_error(mut error, older_error, to, from)
+        s.error = .Some(error)
+    }
+    s
+}
+
+priv fn renamed_requirements(shapes: IdMap<Shape>, input: Option<ShapeId>, requirements: Requirements, shape: ShapeId, to: str, from: str) -> Requirements {
+    let (clauses, filtered, partial) = match requirements {
+        .List { clauses, filtered } => (clauses.clone(), filtered, false)
+        .Partial { clauses, filtered } => (clauses.clone(), filtered, true)
+        other => return other.clone()
+    }
+    let out: Vec<Requirement> = []
+    for clause in clauses {
+        let c = clause.clone()
+        for b in mut c.bindings {
+            if b is .Member(path) {
+                let p = path.clone()
+                rename_segments(shapes, input, mut p, shape, to, from)
+                b = .Member(p)
+            }
+        }
+        if clause.when is .Some(w) { c.when = .Some(renamed_condition(shapes, input, w, shape, to, from, 0)) }
+        out.push(c)
+    }
+    if partial { .Partial { clauses: out, filtered } } else { .List { clauses: out, filtered } }
+}
+
+priv fn renamed_condition(shapes: IdMap<Shape>, root: Option<ShapeId>, c: Condition, shape: ShapeId, to: str, from: str, depth: u64) -> Condition {
+    if depth > MAX_DEPTH { return c.clone() }
+    match c {
+        .Has(p) => {
+            let x = p.clone()
+            rename_segments(shapes, root, mut x, shape, to, from)
+            .Has(x)
+        }
+        .Equals(p, v) => {
+            let x = p.clone()
+            rename_segments(shapes, root, mut x, shape, to, from)
+            .Equals(x, v.clone())
+        }
+        .In(p, vs) => {
+            let x = p.clone()
+            rename_segments(shapes, root, mut x, shape, to, from)
+            .In(x, vs.clone())
+        }
+        .And(cs) => .And([renamed_condition(shapes, root, x, shape, to, from, depth + 1) for x in cs])
+        .Or(cs) => .Or([renamed_condition(shapes, root, x, shape, to, from, depth + 1) for x in cs])
+        .Not(inner) => .Not(Box.new(renamed_condition(shapes, root, inner.view(), shape, to, from, depth + 1)))
+    }
+}
+
+/// What lowering derived, computed again for the projection, and what the projection holds
+/// that undo restored.
+priv fn Undo.finish(mut u: Undo, newer: Service, mut warnings: Diagnostics) -> (Service, Vec<ShapeId>) {
+    let frozen = u.frozen.clone()
+    u.authentication(newer)
+    // Where restored input and output structures travel is the release's.
+    let restored = u.restored.clone()
+    let restored_ops = u.operations.clone()
+    for op in mut u.out.operations {
+        if !restored_ops.contains(op.id) {
+            let then: Option<Operation> = .None
+            for f in frozen.operations {
+                if then.is_none() && f.id == op.id { then = .Some(f.clone()) }
+            }
+            if then is .Some(older) {
+                op.response_mode = older.response_mode
+                let input = match op.input {
+                    .Some(i) => restored.contains(i)
+                    .None => false
+                }
+                let output = match op.output {
+                    .Some(o) => restored.contains(o)
+                    .None => false
+                }
+                if input {
+                    op.request = older.request.clone()
+                    op.uri = older.uri.clone()
+                    op.idempotency_token = older.idempotency_token.clone()
+                    op.sender = older.sender.clone()
+                }
+                if output { op.response = older.response.clone() }
+                if input || output {
+                    op.paginated = match op.paginated {
+                        .Some(now) => match older.paginated {
+                            .Some(then_p) => {
+                                let inputs = if input { then_p.clone() } else { now.clone() }
+                                let outputs = if output { then_p.clone() } else { now.clone() }
+                                .Some(Paginated { input_token: inputs.input_token.clone(), page_size: inputs.page_size.clone(), output_token: outputs.output_token.clone(), items: outputs.items.clone() })
+                            }
+                            .None => .None
+                        }
+                        .None => older.paginated.clone()
+                    }
+                }
+            }
+        }
+    }
+    u.drop_unsent_members()
+    // The protocol's fixed headers follow from the bindings, which undo may have restored.
+    let protocol = u.out.protocol
+    for op in mut u.out.operations {
+        op.protocol_headers = protocol.request_headers(op.request)
+        let has_value = protocol.response_has_value(op.output, op.response)
+        op.response_protocol_headers = protocol.operation_response_headers(op.response, has_value, op.response_mode)
+    }
+    u.restore_resources()
+    u.restore_examples(mut warnings)
+    // Shapes: what the operations and errors reach, restored shapes included, and whatever the
+    // newer model holds that nothing reaches, as lowering left it.
+    let newer_reached = projection_reached(newer)
+    let extras = IdSet.new()
+    for e in newer.shapes.entries {
+        if !newer_reached.contains(e.key) { extras.insert(e.key.clone()) }
+    }
+    let reached = projection_reached(u.out)
+    u.out.shapes.entries.retain(|e| reached.contains(e.key) || extras.contains(e.key))
+    u.out.recursive_groups = recursive_groups(u.out.shapes)
+    u.restore_feature_uses()
+    let present = IdSet.from_vec(u.out.shapes.keys())
+    u.out.resource_references.entries.retain(|e| present.contains(e.key))
+    // A restored definition's documentation links to what the release linked it to, where the
+    // newer model has no label of its own or its label's target is gone from the projection.
+    for e in frozen.doc_links.entries {
+        if u.out.doc_link(e.key).is_none() {
+            u.out.doc_links.insert(e.key.clone(), e.value.clone())
+            match frozen.doc_link_operations.get(e.key) {
+                .Some(op) => u.out.doc_link_operations.insert(e.key.clone(), op.to_owned())
+                .None => str_id_map_remove(mut u.out.doc_link_operations, e.key)
+            }
+        }
+    }
+    u.out.retain_doc_links()
+    u.out.operations.sort_by(|a, b| a.id.name.cmp(b.id.name))
+    u.out.version = u.release.clone()
+    u.out.api_version = if newer.api_version.is_some() { .Some(u.release.clone()) } else { .None }
+    // What undo took from the release and the projection still holds.
+    let kept = IdSet.new()
+    for id in u.restored.items {
+        if version_has(u.out, id) { kept.insert(id.clone()) }
+    }
+    for id in u.restored_members.items {
+        if version_has(u.out, id) { kept.insert(id.clone()) }
+    }
+    (u.out.clone(), kept.items.clone())
+}
+
+priv fn str_id_map_remove(mut m: StrMap<ShapeId>, key: str) {
+    m.entries.retain(|e| e.key != key)
+}
+
+/// The release's operation `id`, if it has one.
+priv fn frozen_op(frozen: Service, id: ShapeId) -> Option<Operation> {
+    for f in frozen.operations {
+        if f.id == id { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Decision 74, for a payload: where the release sent a message's payload and the projection
+/// sends that payload again, the message has no body, so a member added since that would travel
+/// in it does not reach the release.
+priv fn Undo.drop_unsent_members(mut u: Undo) {
+    let frozen = u.frozen.clone()
+    let restored_ops = u.operations.clone()
+    let messages: Vec<(ShapeId, ShapeId)> = []
+    for op in mut u.out.operations {
+        if !restored_ops.contains(op.id) {
+            if frozen_op(frozen, op.id) is .Some(older) {
+                if op.input is .Some(shape) {
+                    if older.input is .Some(older_shape) {
+                        if drop_unsent_body(frozen, mut op.request, older.request, older_shape) { messages.push((shape.clone(), older_shape.clone())) }
+                    }
+                }
+                if op.output is .Some(shape) {
+                    if older.output is .Some(older_shape) {
+                        if drop_unsent_body(frozen, mut op.response, older.response, older_shape) { messages.push((shape.clone(), older_shape.clone())) }
+                    }
+                }
+            }
+        }
+    }
+    // An error's body is every member it binds to no header.
+    for e in mut u.out.shapes.entries {
+        let release: Option<StructureShape> = match frozen.shapes.get(e.key) {
+            .Some(.Structure(r)) => .Some(r.clone())
+            _ => .None
+        }
+        if release is .Some(r) {
+            let sent = match r.error {
+                .Some(then) => then.payload.is_some()
+                .None => false
+            }
+            if sent {
+                let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+                let (s, changed) = drop_unsent_error_members(move shape, r)
+                e.value = s
+                if changed { u.changed.insert(e.key.clone()) }
+            }
+        }
+    }
+    for m in messages {
+        let (shape, older_shape) = m
+        let bound = StrSet.new()
+        for op in u.out.operations {
+            if op.input is .Some(i) {
+                if i == shape { add_bound(mut bound, op.request) }
+            }
+            if op.output is .Some(o) {
+                if o == shape { add_bound(mut bound, op.response) }
+            }
+        }
+        let release: Option<StructureShape> = match frozen.shapes.get(older_shape) {
+            .Some(.Structure(r)) => .Some(r.clone())
+            _ => .None
+        }
+        if release is .Some(r) {
+            if u.out.shapes.index_of(shape) is .Some(at) {
+                let s = std.mem.replace(mut u.out.shapes.entries[at].value, .Unit { internal: false })
+                let changed = false
+                u.out.shapes.entries[at].value = match move s {
+                    .Structure(x) => {
+                        let before = x.members.len()
+                        x.members.retain(|mm| r.member(mm.name).is_some() || bound.contains(mm.name))
+                        changed = x.members.len() != before
+                        .Structure(x)
+                    }
+                    other => other
+                }
+                if changed { u.changed.insert(shape.clone()) }
+            }
+        }
+    }
+}
+
+/// Leaves out of `now`'s body the members the release's `older_shape` lacks, when both sides
+/// send a payload; whether it did that check.
+priv fn drop_unsent_body(frozen: Service, mut now: Bindings, then: Bindings, older_shape: ShapeId) -> bool {
+    if now.payload.is_none() || then.payload.is_none() || now.body.is_empty() { return false }
+    let .Some(.Structure(release)) = frozen.shapes.get(older_shape) else { return false }
+    let dropped: Vec<str> = []
+    for m in now.body {
+        if release.member(m).is_none() { dropped.push(m.clone()) }
+    }
+    now.body.retain(|m| !strs_contain(dropped, m))
+    now.timestamp_formats.entries.retain(|e| !strs_contain(dropped, e.key))
+    now.header_encodings.entries.retain(|e| !strs_contain(dropped, e.key))
+    true
+}
+
+priv fn drop_unsent_error_members(move shape: Shape, release: StructureShape) -> (Shape, bool) {
+    match move shape {
+        .Structure(s) => {
+            let .Some(error) = s.error.clone() else { return (.Structure(s), false) }
+            if error.payload.is_none() { return (.Structure(s), false) }
+            let headers: Vec<str> = [b.member.clone() for b in error.headers]
+            let payload: Option<str> = match error.payload {
+                .Some(p) => .Some(p.member.clone())
+                .None => .None
+            }
+            let before = s.members.len()
+            s.members.retain(|m| release.member(m.name).is_some() || strs_contain(headers, m.name) || payload == .Some(m.name.clone()))
+            let changed = s.members.len() != before
+            if changed {
+                let kept: Vec<str> = [m.name.clone() for m in s.members]
+                let e = error.clone()
+                e.timestamp_formats.entries.retain(|x| strs_contain(kept, x.key))
+                e.header_encodings.entries.retain(|x| strs_contain(kept, x.key))
+                s.error = .Some(e)
+            }
+            (.Structure(s), changed)
+        }
+        other => (other, false)
+    }
+}
+
+priv fn add_bound(mut bound: StrSet, b: Bindings) {
+    for l in b.labels {
+        bound.insert(l.clone())
+    }
+    for x in b.body {
+        bound.insert(x.clone())
+    }
+    for q in b.query {
+        bound.insert(q.member.clone())
+    }
+    for h in b.headers {
+        bound.insert(h.member.clone())
+    }
+    if b.payload is .Some(p) {
+        let _ = bound.insert(p.member.clone())
+    }
+}
+
+/// An operation the release has authenticates as the release declared it; one added since as
+/// the newer model does. The service declares every scheme an operation names.
+priv fn Undo.authentication(mut u: Undo, newer: Service) {
+    let frozen = u.frozen.clone()
+    let released = IdSet.new()
+    for op in mut u.out.operations {
+        if frozen_op(frozen, op.id) is .Some(older) {
+            op.auth = older.auth.clone()
+            op.anonymous = older.anonymous
+            for a in older.auth {
+                released.insert(a.clone())
+            }
+        }
+    }
+    let named: Vec<ShapeId> = newer.auth.clone()
+    for op in u.out.operations {
+        for scheme in op.auth {
+            if !ids_contain(named, scheme) { named.push(scheme.clone()) }
+        }
+    }
+    let all: Vec<ShapeId> = named.clone()
+    for c in u.out.channels {
+        for a in c.auth {
+            all.push(a.clone())
+        }
+    }
+    let schemes: IdMap<AuthScheme> = IdMap.new()
+    for scheme in all {
+        let found = if released.contains(scheme) { scheme_definition(frozen.auth_schemes, newer.auth_schemes, scheme) } else { scheme_definition(newer.auth_schemes, frozen.auth_schemes, scheme) }
+        if found is .Some(d) { schemes.insert(scheme.clone(), d) }
+    }
+    u.out.auth = named
+    u.out.auth_schemes = schemes
+}
+
+priv fn scheme_definition(first: IdMap<AuthScheme>, second: IdMap<AuthScheme>, id: ShapeId) -> Option<AuthScheme> {
+    match first.get(id) {
+        .Some(d) => .Some(d.to_owned())
+        .None => match second.get(id) {
+            .Some(d) => .Some(d.to_owned())
+            .None => .None
+        }
+    }
+}
+
+priv fn keep_slot(slot: Option<ShapeId>, operations: IdSet) -> Option<ShapeId> {
+    match slot {
+        .Some(id) => if operations.contains(id) { .Some(id.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+/// The lifecycle slot `slot` takes when it is empty and the release's names `op` there.
+priv fn rejoin_slot(slot: Option<ShapeId>, then: Option<ShapeId>, op: ShapeId) -> Option<ShapeId> {
+    if slot.is_some() { return slot.clone() }
+    match then {
+        .Some(t) => if t == op { .Some(t.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Resources keep the operations that remain; a restored operation rejoins its resource as the
+/// release bound it; an operation whose input or output undo changed binds as the release did.
+priv fn Undo.restore_resources(mut u: Undo) {
+    let frozen = u.frozen.clone()
+    let operations = IdSet.new()
+    for op in u.out.operations {
+        operations.insert(op.id.clone())
+    }
+    for r in mut u.out.resources.entries {
+        let l = r.value.lifecycle.clone()
+        r.value.lifecycle = ResourceLifecycle { create: keep_slot(l.create, operations), put: keep_slot(l.put, operations), read: keep_slot(l.read, operations), update: keep_slot(l.update, operations), delete: keep_slot(l.delete, operations), list: keep_slot(l.list, operations) }
+        retain_ids_in(mut r.value.operations, operations)
+        retain_ids_in(mut r.value.collection_operations, operations)
+        retain_binding_ops(mut r.value.bindings, operations)
+    }
+    let restored_ops = u.operations.clone()
+    let changed = u.changed.clone()
+    for op in mut u.out.operations {
+        let restored = restored_ops.contains(op.id)
+        let touched = match op.input {
+            .Some(i) => changed.contains(i)
+            .None => false
+        } || match op.output {
+            .Some(o) => changed.contains(o)
+            .None => false
+        }
+        if restored || touched {
+            if restored {
+                let bound = match op.resource {
+                    .Some(id) => u.out.resources.contains(id)
+                    .None => false
+                }
+                if !bound { op.resource = .None }
+            }
+            for r in mut u.out.resources.entries {
+                if frozen.resources.get(r.key) is .Some(older) {
+                    if restored {
+                        insert_in_order(mut r.value.operations, older.operations, op.id)
+                        insert_in_order(mut r.value.collection_operations, older.collection_operations, op.id)
+                        let l = r.value.lifecycle.clone()
+                        let t = older.lifecycle
+                        r.value.lifecycle = ResourceLifecycle { create: rejoin_slot(l.create, t.create, op.id), put: rejoin_slot(l.put, t.put, op.id), read: rejoin_slot(l.read, t.read, op.id), update: rejoin_slot(l.update, t.update, op.id), delete: rejoin_slot(l.delete, t.delete, op.id), list: rejoin_slot(l.list, t.list, op.id) }
+                    }
+                    // A converted operation keeps the resources it binds now, through the
+                    // release's paths.
+                    if older.bindings.get(op.id) is .Some(b) {
+                        if restored || r.value.bindings.contains(op.id) { r.value.bindings.insert(op.id.clone(), b.to_owned()) }
+                    }
+                }
+            }
+        }
+    }
+    let shapes = u.out.shapes.clone()
+    let roots: IdMap<(Option<ShapeId>, Option<ShapeId>)> = IdMap.new()
+    for op in u.out.operations {
+        roots.insert(op.id.clone(), (op.input.clone(), op.output.clone()))
+    }
+    for r in mut u.out.resources.entries {
+        for b in mut r.value.bindings.entries {
+            if roots.get(b.key) is .Some(io) {
+                let (input, output) = io.to_owned()
+                retain_resource_bindings(shapes, input, mut b.value.input)
+                retain_resource_bindings(shapes, output, mut b.value.output)
+            }
+        }
+    }
+}
+
+priv fn retain_ids_in(mut ids: Vec<ShapeId>, keep: IdSet) {
+    ids.retain(|id| keep.contains(id))
+}
+
+priv fn retain_binding_ops(mut bindings: IdMap<ResourceOperationBindings>, keep: IdSet) {
+    bindings.entries.retain(|e| keep.contains(e.key))
+}
+
+/// An operation's examples: the release's when undo changed what it reaches, its own
+/// otherwise. One that does not hold at the release is left out, with a warning.
+priv fn Undo.restore_examples(mut u: Undo, mut warnings: Diagnostics) {
+    let frozen = u.frozen.clone()
+    let shapes = u.out.shapes.clone()
+    let changed = u.changed.clone()
+    let restored_ops = u.operations.clone()
+    let changed_ops = u.changed_operations.clone()
+    for op in mut u.out.operations {
+        if !restored_ops.contains(op.id) {
+            if frozen_op(frozen, op.id) is .Some(older) {
+                if changed_ops.contains(op.id) || operation_reaches(shapes, op, changed) { op.examples = older.examples.clone() }
+            }
+        }
+    }
+    for index in 0..u.out.operations.len() {
+        let op = u.out.operations[index].clone()
+        let kept: Vec<Example> = []
+        for example in op.examples {
+            let problems = example_problems(u.out, op, example)
+            if problems.is_empty() {
+                kept.push(example.clone())
+            } else {
+                let joined = ""
+                for p in problems {
+                    joined = if joined == "" { p.clone() } else { "$joined; $p" }
+                }
+                warnings.push(op.id, "example ${rust_debug_str(example.title)} does not hold at release \"${u.release}\" and is left out of it: $joined")
+            }
+        }
+        u.out.operations[index].examples = kept
+    }
+}
+
+priv fn feature_use_cmp(a: FeatureUse, b: FeatureUse) -> std.Ordering {
+    let ra = a.feature.rank()
+    let rb = b.feature.rank()
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let s = a.shape.cmp(b.shape)
+    if s != .Equal { return s }
+    a.source.cmp(b.source)
+}
+
+priv fn Undo.use_exists(u: Undo, shape: ShapeId) -> bool {
+    let root = shape.root()
+    if root == u.out.id { return true }
+    for op in u.out.operations {
+        if op.id == root { return true }
+    }
+    match u.out.shapes.get(root) {
+        .None => false
+        .Some(found) => match shape.member {
+            .None => true
+            .Some(name) => {
+                for m in found.members() {
+                    if m.name == name { return true }
+                }
+                false
+            }
+        }
+    }
+}
+
+priv fn Undo.use_restored(u: Undo, shape: ShapeId) -> bool {
+    u.restored.contains(shape.root()) || u.restored_members.contains(shape)
+}
+
+/// Feature uses: the newer model's for what it kept, the release's for what undo restored.
+priv fn Undo.restore_feature_uses(mut u: Undo) {
+    let uses: Vec<FeatureUse> = []
+    for usage in u.out.requirements {
+        if !u.use_restored(usage.shape) && u.use_exists(usage.shape) { uses.push(usage.clone()) }
+    }
+    for usage in u.frozen.requirements {
+        if u.use_restored(usage.shape) && u.use_exists(usage.shape) { uses.push(usage.clone()) }
+    }
+    let operations = IdSet.new()
+    for op in u.out.operations {
+        operations.insert(op.id.clone())
+    }
+    uses.retain(|x| !(x.feature == .GreedyLabels || x.feature == .ServerStreaming) || !operations.contains(x.shape))
+    for op in u.out.operations {
+        if !op.uri.greedy_labels.is_empty() { uses.push(FeatureUse { feature: .GreedyLabels, shape: op.id.clone(), source: ShapeId.prelude("http") }) }
+    }
+    uses.sort_by(|a, b| feature_use_cmp(a, b))
+    uses.dedup()
+    for op in u.out.operations {
+        if op.response_mode == .ServerStream { uses.push(FeatureUse { feature: .ServerStreaming, shape: op.id.clone(), source: ShapeId.prelude("serverStream") }) }
+    }
+    uses.sort_by(|a, b| feature_use_cmp(a, b))
+    u.out.requirements = uses
+}
+
+/// Shapes reached from HTTP operations, channel messages, service errors and explicit exports.
+priv fn projection_reached(service: Service) -> IdSet {
+    let roots: Vec<ShapeId> = []
+    for op in service.operations {
+        if op.input is .Some(i) { roots.push(i.clone()) }
+        if op.output is .Some(o) { roots.push(o.clone()) }
+        for e in op.errors {
+            roots.push(e.clone())
+        }
+    }
+    for e in service.errors {
+        roots.push(e.clone())
+    }
+    for e in service.export_roots {
+        roots.push(e.clone())
+    }
+    for c in service.channels {
+        for m in c.message_roots() {
+            roots.push(m.clone())
+        }
+    }
+    reached_shapes(service.shapes, roots)
+}
+
+/// Whether `op` reaches a shape in `hit`.
+priv fn operation_reaches(shapes: IdMap<Shape>, op: Operation, hit: IdSet) -> bool {
+    let seen = IdSet.new()
+    let pending: Vec<ShapeId> = []
+    if op.input is .Some(i) { pending.push(i.clone()) }
+    if op.output is .Some(o) { pending.push(o.clone()) }
+    for e in op.errors {
+        pending.push(e.clone())
+    }
+    // Visited in the order Rust pops them; only whether one is hit matters.
+    loop {
+        let .Some(id) = pending.try_pop() else { break }
+        if hit.contains(id) { return true }
+        if seen.insert(id.clone()) {
+            if shapes.get(id) is .Some(shape) {
+                for m in shape.members() {
+                    pending.push(m.target.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Puts `id` into `list` where the release's `order` has it: before the first operation the
+/// release lists after it. Nothing when it is there, or the release does not list it.
+priv fn insert_in_order(mut list: Vec<ShapeId>, order: Vec<ShapeId>, id: ShapeId) {
+    let at: Option<u64> = .None
+    for i in 0..order.len() {
+        if at.is_none() && order[i] == id { at = .Some(i) }
+    }
+    let .Some(a) = at else { return }
+    if ids_contain(list, id) { return }
+    let later: Vec<ShapeId> = [order[i].clone() for i in a + 1..order.len()]
+    let index = list.len()
+    for i in 0..list.len() {
+        if index == list.len() && ids_contain(later, list[i]) { index = i }
+    }
+    vec_insert_at(mut list, index, id.clone())
+}
+
+/// The entry for `name` in `map` becomes the release's entry for the member it called `older`,
+/// or goes when the release has none.
+priv fn restore_entry_ts(mut map: StrMap<TimestampFormat>, then: StrMap<TimestampFormat>, name: str, older: str) {
+    map.entries.retain(|e| e.key != name)
+    if then.get(older) is .Some(v) {
+        let _ = map.insert(name.clone(), v.to_owned())
+    }
+}
+
+/// The entry for `name` in `map` becomes the release's entry for the member it called `older`,
+/// or goes when the release has none.
+priv fn restore_entry_he(mut map: StrMap<HeaderEncoding>, then: StrMap<HeaderEncoding>, name: str, older: str) {
+    map.entries.retain(|e| e.key != name)
+    if then.get(older) is .Some(v) {
+        let _ = map.insert(name.clone(), v.to_owned())
+    }
+}
+
+/// Where a retyped member travels, as the release's operation bound it: a label, a query
+/// parameter, a header, a body member or the payload, and its encodings.
+priv fn restore_location(mut bindings: Bindings, then: Bindings, member: str, older: str, order: Vec<str>) {
+    place_name(mut bindings.labels, if strs_contain(then.labels, older) { .Some(member.clone()) } else { .None }, member, order)
+    place_name(mut bindings.body, if strs_contain(then.body, older) { .Some(member.clone()) } else { .None }, member, order)
+    place_binding(mut bindings.query, binding_for(then.query, older, member), member, order)
+    place_binding(mut bindings.headers, binding_for(then.headers, older, member), member, order)
+    let now_payload = match bindings.payload {
+        .Some(p) => p.member == member
+        .None => false
+    }
+    let then_payload = match then.payload {
+        .Some(p) => p.member == older
+        .None => false
+    }
+    if now_payload || then_payload { bindings.payload = renamed_payload(then.payload, member, older) }
+    restore_entry_ts(mut bindings.timestamp_formats, then.timestamp_formats, member, older)
+    restore_entry_he(mut bindings.header_encodings, then.header_encodings, member, older)
+}
+
+priv fn binding_for(list: Vec<Binding>, older: str, member: str) -> Option<Binding> {
+    for b in list {
+        if b.member == older { return .Some(Binding { member: member.clone(), name: b.name.clone() }) }
+    }
+    .None
+}
+
+/// The release's payload binding when it is the member's, under the member's current name;
+/// none when the release sent the member otherwise.
+priv fn renamed_payload(then: Option<Payload>, member: str, older: str) -> Option<Payload> {
+    match then {
+        .Some(p) => if p.member == older {
+            let x = p.clone()
+            x.member = member.clone()
+            .Some(x)
+        } else { .None }
+        .None => .None
+    }
+}
+
+priv fn rank_in(order: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..order.len() {
+        if order[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Where an entry for `member` goes in a list kept in member order: before the first entry for
+/// a member `order` lists after it.
+priv fn place_index(names: Vec<str>, member: str, order: Vec<str>) -> u64 {
+    let at = rank_in(order, member)
+    for i in 0..names.len() {
+        if at is .Some(a) {
+            if rank_in(order, names[i]) is .Some(other) {
+                if other > a { return i }
+            }
+        }
+    }
+    names.len()
+}
+
+/// `list` without its entry for `member`, then with `entry`, if any, in member order.
+priv fn place_name(mut list: Vec<str>, entry: Option<str>, member: str, order: Vec<str>) {
+    list.retain(|x| x != member)
+    let .Some(e) = entry else { return }
+    let index = place_index(list, member, order)
+    vec_insert_at(mut list, index, e.clone())
+}
+
+priv fn place_binding(mut list: Vec<Binding>, entry: Option<Binding>, member: str, order: Vec<str>) {
+    list.retain(|x| x.member != member)
+    let .Some(e) = entry else { return }
+    let names: Vec<str> = [b.member.clone() for b in list]
+    let index = place_index(names, member, order)
+    vec_insert_at(mut list, index, e.clone())
+}
+
+/// The release's binding for `from` in `older`, else `binding` under the name `from`.
+priv fn renamed_binding(binding: Binding, older: Option<Vec<Binding>>, from: str) -> Binding {
+    if older is .Some(list) {
+        for b in list {
+            if b.member == from { return b.clone() }
+        }
+    }
+    Binding { member: from.clone(), name: binding.name.clone() }
+}
+
+/// A member renamed from `to` back to `from` in an operation's bindings, each binding the
+/// release's own where it has one for `from`.
+priv fn rename_bindings(mut bindings: Bindings, older: Option<Bindings>, to: str, from: str) {
+    for l in mut bindings.labels {
+        if l == to { l = from.clone() }
+    }
+    for b in mut bindings.body {
+        if b == to { b = from.clone() }
+    }
+    let older_query: Option<Vec<Binding>> = match older {
+        .Some(o) => .Some(o.query.clone())
+        .None => .None
+    }
+    let older_headers: Option<Vec<Binding>> = match older {
+        .Some(o) => .Some(o.headers.clone())
+        .None => .None
+    }
+    for q in mut bindings.query {
+        if q.member == to { q = renamed_binding(q, older_query, from) }
+    }
+    for h in mut bindings.headers {
+        if h.member == to { h = renamed_binding(h, older_headers, from) }
+    }
+    if bindings.payload is .Some(p) {
+        if p.member == to {
+            let then: Option<Payload> = match older {
+                .Some(o) => match o.payload {
+                    .Some(op) => if op.member == from { .Some(op.clone()) } else { .None }
+                    .None => .None
+                }
+                .None => .None
+            }
+            bindings.payload = match then {
+                .Some(x) => .Some(x)
+                .None => {
+                    let x = p.clone()
+                    x.member = from.clone()
+                    .Some(x)
+                }
+            }
+        }
+    }
+    match older {
+        .Some(o) => {
+            rekey_ts(mut bindings.timestamp_formats, .Some(o.timestamp_formats.clone()), to, from)
+            rekey_he(mut bindings.header_encodings, .Some(o.header_encodings.clone()), to, from)
+        }
+        .None => {
+            rekey_ts(mut bindings.timestamp_formats, .None, to, from)
+            rekey_he(mut bindings.header_encodings, .None, to, from)
+        }
+    }
+}
+
+/// A member renamed back in an error's own bindings.
+priv fn rename_error(mut error: ErrorInfo, older: Option<ErrorInfo>, to: str, from: str) {
+    if error.reason_member is .Some(r) {
+        if r == to { error.reason_member = .Some(from.clone()) }
+    }
+    let older_headers: Option<Vec<Binding>> = match older {
+        .Some(o) => .Some(o.headers.clone())
+        .None => .None
+    }
+    for h in mut error.headers {
+        if h.member == to { h = renamed_binding(h, older_headers, from) }
+    }
+    if error.payload is .Some(p) {
+        if p.member == to {
+            let x = p.clone()
+            x.member = from.clone()
+            error.payload = .Some(x)
+        }
+    }
+    match older {
+        .Some(o) => {
+            rekey_ts(mut error.timestamp_formats, .Some(o.timestamp_formats.clone()), to, from)
+            rekey_he(mut error.header_encodings, .Some(o.header_encodings.clone()), to, from)
+        }
+        .None => {
+            rekey_ts(mut error.timestamp_formats, .None, to, from)
+            rekey_he(mut error.header_encodings, .None, to, from)
+        }
+    }
+}
+
+/// The entry for `to` becomes the entry for `from`: the release's when it has one, else the
+/// newer one renamed.
+priv fn rekey_ts(mut map: StrMap<TimestampFormat>, older: Option<StrMap<TimestampFormat>>, to: str, from: str) {
+    let v: TimestampFormat = match map.get(to) {
+        .Some(value) => value.to_owned()
+        .None => return
+    }
+    map.entries.retain(|e| e.key != to)
+    let chosen = match older {
+        .Some(o) => match o.get(from) {
+            .Some(x) => x.to_owned()
+            .None => v
+        }
+        .None => v
+    }
+    let _ = map.insert(from.clone(), chosen)
+}
+
+/// The entry for `to` becomes the entry for `from`: the release's when it has one, else the
+/// newer one renamed.
+priv fn rekey_he(mut map: StrMap<HeaderEncoding>, older: Option<StrMap<HeaderEncoding>>, to: str, from: str) {
+    let v: HeaderEncoding = match map.get(to) {
+        .Some(value) => value.to_owned()
+        .None => return
+    }
+    map.entries.retain(|e| e.key != to)
+    let chosen = match older {
+        .Some(o) => match o.get(from) {
+            .Some(x) => x.to_owned()
+            .None => v
+        }
+        .None => v
+    }
+    let _ = map.insert(from.clone(), chosen)
+}
+
+/// A route label renamed back.
+priv fn rename_labels(mut uri: Uri, to: str, from: str) {
+    for s in mut uri.segments {
+        if s is .Label(name) {
+            if name == to { s = .Label(from.clone()) }
+        }
+    }
+    for n in mut uri.greedy_labels {
+        if n == to { n = from.clone() }
+    }
+}
+
+/// `path`, from `root`, with each segment that names member `to` of `shape` naming `from`.
+priv fn renamed_path(shapes: IdMap<Shape>, root: Option<ShapeId>, path: str, shape: ShapeId, to: str, from: str) -> str {
+    let segments: Vec<str> = [x.clone() for x in path.split(".")]
+    rename_segments(shapes, root, mut segments, shape, to, from)
+    let out = ""
+    for i in 0..segments.len() {
+        out = if i == 0 { segments[i].clone() } else { "$out.${segments[i]}" }
+    }
+    out
+}
+
+priv fn rename_segments(shapes: IdMap<Shape>, root: Option<ShapeId>, mut segments: Vec<str>, shape: ShapeId, to: str, from: str) {
+    rename_path(shapes, root, mut segments, |id, segment| if id == shape && segment == to { .Some(from.clone()) } else { .None })
+}
+
+/// `segments`, a member path from `root` through `shapes`, with each segment `rename` gives
+/// another name for renamed: `rename` is asked for the structure that holds the member and the
+/// member's name in `shapes`. Each segment is resolved before it is renamed. A path may cross a
+/// list to its element; it stops where a segment does not resolve.
+pub fn rename_path(shapes: IdMap<Shape>, root: Option<ShapeId>, mut segments: Vec<str>, rename: (ShapeId, str) -> Option<str>) {
+    let current: Option<ShapeId> = root.clone()
+    for i in 0..segments.len() {
+        let .Some(start) = current else { return }
+        let id = match shapes.get(start) {
+            .Some(.List(list)) => list.member.target.clone()
+            _ => start.clone()
+        }
+        let target: Option<ShapeId> = match shapes.get(id) {
+            .Some(s) => {
+                let t: Option<ShapeId> = .None
+                for m in s.members() {
+                    if t.is_none() && m.name == segments[i] { t = .Some(m.target.clone()) }
+                }
+                t
+            }
+            .None => .None
+        }
+        let .Some(next) = target else { return }
+        current = .Some(next)
+        if rename(id, segments[i]) is .Some(name) { segments[i] = name }
+    }
+}
+
+priv fn rename_resource_paths(shapes: IdMap<Shape>, root: Option<ShapeId>, mut bindings: ResourceMemberBindings, shape: ShapeId, to: str, from: str, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    for e in mut bindings.identifiers.entries {
+        rename_segments(shapes, root, mut e.value, shape, to, from)
+    }
+    for e in mut bindings.properties.entries {
+        rename_segments(shapes, root, mut e.value, shape, to, from)
+    }
+    let collections = std.mem.replace(mut bindings.collections, StrMap.new())
+    for e in collections.entries {
+        // A collection's bindings are relative to each element.
+        let element: Option<ShapeId> = match projected_member_target(shapes, root, e.key) {
+            .Some(t) => match shapes.get(t) {
+                .Some(.List(list)) => .Some(list.member.target.clone())
+                .Some(.Map(map)) => .Some(map.value.target.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+        let inner = e.value.clone()
+        rename_resource_paths(shapes, element, mut inner, shape, to, from, depth + 1)
+        let renamed = match root {
+            .Some(r) => r == shape && e.key == to
+            .None => false
+        }
+        bindings.collections.insert(if renamed { from.clone() } else { e.key.clone() }, inner)
+    }
+}
+
+/// Why an older requirement names no current permission.
+@derive(Eq, Show)
+pub struct CurrentPermissionError {
+    pub message: str
+}
+
+priv fn identifier_list(identifiers: Vec<str>) -> str {
+    let out = ""
+    for i in 0..identifiers.len() {
+        out = if i == 0 { identifiers[i].clone() } else { "$out, ${identifiers[i]}" }
+    }
+    "`($out)`"
+}
+
+/// The current permission an older requirement names: the primary of the permission the
+/// release's `clause` requires, found in the current model by its resource's authorization
+/// name and its value. Unless the handler discharges the clause, the resource's identifiers
+/// (and parents, when the release recorded them) must not have changed.
+pub fn current_permission(current: IdMap<ResourcePermissions>, older: IdMap<ResourcePermissions>, clause: Requirement) -> (ShapeId, str) fails { CurrentPermissionError } {
+    let .Some(resource) = older.get(clause.resource) else {
+        fail CurrentPermissionError { message: "permissions of `${clause.resource.text()}`, which declares none" }
+    }
+    let .Some(p) = resource.permission(clause.permission) else {
+        fail CurrentPermissionError { message: "`${clause.permission}` on `${resource.name}`" }
+    }
+    let permission = resource.primary(p)
+    let gone = "`${permission.value}` on `${resource.name}`, which the current model no longer declares"
+    let found: Option<(ShapeId, ResourcePermissions)> = .None
+    for e in current.entries {
+        if found.is_none() && e.value.name == resource.name { found = .Some((e.key.clone(), e.value.clone())) }
+    }
+    let .Some(hit) = found else { fail CurrentPermissionError { message: gone } }
+    let (id, now) = hit
+    let symbol: Option<str> = .None
+    for x in now.permissions {
+        if symbol.is_none() && x.value == permission.value { symbol = .Some(now.primary(x).symbol.clone()) }
+    }
+    let .Some(sym) = symbol else { fail CurrentPermissionError { message: gone } }
+    if clause.mode != .Handler && now.identifiers != resource.identifiers {
+        fail CurrentPermissionError { message: "`${permission.value}` on `${resource.name}`, whose identifiers have changed since (${identifier_list(resource.identifiers)} then, ${identifier_list(now.identifiers)} now)" }
+    }
+    if clause.mode != .Handler {
+        if resource.parents is .Some(then) {
+            if now.parents != .Some(then.clone()) {
+                let now_parents: Vec<str> = now.parents ?? []
+                fail CurrentPermissionError { message: "`${permission.value}` on `${resource.name}`, whose parent resources have changed since (${identifier_list(then)} then, ${identifier_list(now_parents)} now)" }
+            }
+        }
+    }
+    (id, sym)
+}
+
+/// `list` with `item` at `index`, or at its end when `index` is past it.
+priv fn vec_insert_at<T: std.Clone>(mut list: Vec<T>, index: u64, move item: T) {
+    let out: Vec<T> = []
+    let placed = false
+    for i in 0..list.len() {
+        if !placed && i == index {
+            out.push(item.clone())
+            placed = true
+        }
+        out.push(list[i].clone())
+    }
+    if !placed { out.push(item) }
+    list = out
+}

@@ -1,0 +1,1106 @@
+/// Audience semantics (Rust `crucible_ir::audience`): what each audience of a lowered service
+/// sees, independently of an emitter.
+namespace crucible.ir
+
+/// Public packages omit internal API unless their producer explicitly opts in.
+@derive(Copy, Eq, Show)
+pub enum Audience {
+    External
+    Internal
+}
+
+/// Why an external projection was refused: every refusal, collected before returning.
+@derive(Eq, Show)
+pub struct AudienceRefused {
+    pub diagnostics: Diagnostics
+}
+
+/// Projects a contract without mutating the full model used by servers and policy. Callers
+/// must not publish partial output, so a refusal returns none.
+pub fn project(service: Service, audience: Audience) -> Service fails { AudienceRefused } {
+    if audience == .Internal { return service.clone() }
+    let (result, diagnostics) = external_projection(service, false, 0)
+    if !diagnostics.is_empty() { fail AudienceRefused { diagnostics } }
+    result
+}
+
+/// An older release as the external audience sees it, never refused: what `project` would
+/// refuse is left out instead, with what then reaches nothing.
+pub fn lenient_external(service: Service) -> Service {
+    let (result, _) = external_projection(service, true, 0)
+    result
+}
+
+/// Every shape in `shapes` that `roots` reach through member targets, the roots included; an
+/// id `shapes` lacks reaches nothing.
+pub fn reached_shapes(shapes: IdMap<Shape>, roots: Vec<ShapeId>) -> IdSet {
+    let reached = IdSet.new()
+    let pending: Vec<ShapeId> = roots.clone()
+    loop {
+        let .Some(id) = pending.try_pop() else { break }
+        if shapes.get(id) is .Some(shape) {
+            if reached.insert(id.clone()) {
+                for t in shape.member_targets() {
+                    pending.push(t.clone())
+                }
+            }
+        }
+    }
+    reached
+}
+
+/// The enums a role catalogue names, which no operation need use: `principals`, `@roleTypes`
+/// and `@scopeTypes`. `audience` is the catalogue the view keeps.
+priv fn catalogue_roots(service: Service, audience: Audience) -> Vec<ShapeId> {
+    let roles = false
+    for r in service.roles {
+        if audience == .Internal || (!r.internal && !service.internal) { roles = true }
+    }
+    let scopes = false
+    for s in service.role_scopes {
+        if audience == .Internal || (!s.internal && !service.internal) { scopes = true }
+    }
+    let out: Vec<ShapeId> = []
+    let settings = service.role_settings
+    if roles {
+        if settings.principals is .Some(id) { out.push(id.clone()) }
+        if settings.role_types is .Some(id) { out.push(id.clone()) }
+    }
+    if scopes {
+        if settings.scope_types is .Some(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// The roots an SDK view starts from: the operations' (all, or those not `removed`) inputs,
+/// outputs and errors, the service's errors and exports, the resources' entry types when
+/// `entries`, channel messages when `channels`, and the catalogue's enums.
+priv fn sdk_roots(service: Service, removed: IdSet, entries: bool, channels: bool) -> Vec<ShapeId> {
+    let roots: Vec<ShapeId> = []
+    for op in service.operations {
+        if !removed.contains(op.id) {
+            if op.input is .Some(i) { roots.push(i.clone()) }
+            if op.output is .Some(o) { roots.push(o.clone()) }
+            for e in op.errors {
+                roots.push(e.clone())
+            }
+        }
+    }
+    for e in service.errors {
+        roots.push(e.clone())
+    }
+    for e in service.export_roots {
+        roots.push(e.clone())
+    }
+    if entries {
+        for r in service.resources.entries {
+            for x in r.value.identifiers.entries {
+                roots.push(x.value.clone())
+            }
+            for x in r.value.properties.entries {
+                roots.push(x.value.clone())
+            }
+        }
+    }
+    if channels {
+        for c in service.channels {
+            for m in c.message_roots() {
+                roots.push(m.clone())
+            }
+        }
+    }
+    for c in catalogue_roots(service, .Internal) {
+        roots.push(c.clone())
+    }
+    roots
+}
+
+priv fn clear_removed_slot(slot: Option<ShapeId>, removed: IdSet) -> Option<ShapeId> {
+    match slot {
+        .Some(id) => if removed.contains(id) { .None } else { .Some(id.clone()) }
+        .None => .None
+    }
+}
+
+/// What a client calls (decision 81): `service` without its sender-signed operations, and
+/// without what only they reached.
+pub fn client_view(service: Service) -> Service {
+    let removed = IdSet.new()
+    for op in service.operations {
+        if op.sender.is_some() { removed.insert(op.id.clone()) }
+    }
+    if removed.is_empty() { return service.clone() }
+    let before = reached_shapes(service.shapes, sdk_roots(service, IdSet.new(), true, true))
+    let after = reached_shapes(service.shapes, sdk_roots(service, removed, true, true))
+    let result = service.clone()
+    result.operations.retain(|op| !removed.contains(op.id))
+    // A shape no operation reached before stays; one only the removed operations reached goes.
+    result.shapes.entries.retain(|e| !before.contains(e.key) || after.contains(e.key))
+    for e in mut result.resources.entries {
+        let lifecycle = e.value.lifecycle.clone()
+        e.value.lifecycle = ResourceLifecycle {
+            create: clear_removed_slot(lifecycle.create, removed),
+            put: clear_removed_slot(lifecycle.put, removed),
+            read: clear_removed_slot(lifecycle.read, removed),
+            update: clear_removed_slot(lifecycle.update, removed),
+            delete: clear_removed_slot(lifecycle.delete, removed),
+            list: clear_removed_slot(lifecycle.list, removed),
+        }
+        let kept_1 = std.mem.take(mut e.value.operations)
+        kept_1.retain(|id| !removed.contains(id))
+        e.value.operations = kept_1
+        let kept_2 = std.mem.take(mut e.value.collection_operations)
+        kept_2.retain(|id| !removed.contains(id))
+        e.value.collection_operations = kept_2
+        let kept_3 = std.mem.take(mut e.value.bindings.entries)
+        kept_3.retain(|b| !removed.contains(b.key))
+        e.value.bindings.entries = kept_3
+    }
+    let present = IdSet.from_vec(result.shapes.keys())
+    result.resource_references.entries.retain(|r| present.contains(r.key))
+    for g in mut result.recursive_groups {
+        let kept_4 = std.mem.take(mut g.shapes)
+        kept_4.retain(|id| present.contains(id))
+        g.shapes = kept_4
+        let kept_5 = std.mem.take(mut g.members)
+        kept_5.retain(|id| present.contains(id.root()))
+        g.members = kept_5
+    }
+    result.recursive_groups.retain(|g| !g.shapes.is_empty())
+    // A capability a removed operation, or a shape only it reached, used.
+    result.requirements.retain(|usage| !removed.contains(usage.shape.root()) && (!service.shapes.contains(usage.shape.root()) || present.contains(usage.shape.root())))
+    // A doc link to a removed operation is its text.
+    result.retain_doc_links()
+    result
+}
+
+/// Shapes reached exclusively through channels: they have a wire contract, but no generated
+/// SDK source contract.
+pub fn channel_only_shapes(service: Service) -> IdSet {
+    if service.channels.is_empty() { return IdSet.new() }
+    let channel_roots: Vec<ShapeId> = []
+    for c in service.channels {
+        for m in c.message_roots() {
+            channel_roots.push(m.clone())
+        }
+    }
+    let channel_shapes = reached_shapes(service.shapes, channel_roots)
+    let sdk = reached_shapes(service.shapes, sdk_roots(service, IdSet.new(), false, false))
+    let out = IdSet.new()
+    for id in channel_shapes.items {
+        if !sdk.contains(id) { out.insert(id.clone()) }
+    }
+    out
+}
+
+priv fn shape_is_internal(service: Service, id: ShapeId) -> bool {
+    match service.shape(id) {
+        .Some(s) => s.internal()
+        .None => false
+    }
+}
+
+priv fn check_target(service: Service, owner: ShapeId, target: ShapeId, mut diagnostics: Diagnostics) {
+    if shape_is_internal(service, target) {
+        diagnostics.push(owner, "audience.internal_target: external contract targets internal shape ${target.text()}")
+    }
+}
+
+/// The target of `id`'s member `name`, in `shapes`.
+priv fn projected_member_target(shapes: IdMap<Shape>, id: Option<ShapeId>, name: str) -> Option<ShapeId> {
+    let .Some(owner) = id else { return .None }
+    let .Some(shape) = shapes.get(owner) else { return .None }
+    for m in shape.members() {
+        if m.name == name { return .Some(m.target.clone()) }
+    }
+    .None
+}
+
+priv fn projected_member_exists(shapes: IdMap<Shape>, id: Option<ShapeId>, name: str) -> bool {
+    projected_member_target(shapes, id, name).is_some()
+}
+
+priv fn check_path(service: Service, op: Operation, root: Option<ShapeId>, path: str, kind: str, mut diagnostics: Diagnostics) {
+    let current: Option<ShapeId> = root.clone()
+    for name in path.split(".") {
+        let .Some(start) = current else { break }
+        // A path may cross a list: resolve the element type.
+        let id = match service.shape(start) {
+            .Some(.List(list)) => list.member.target.clone()
+            _ => start.clone()
+        }
+        let found: Option<Member> = .None
+        if service.shape(id) is .Some(shape) {
+            for m in shape.members() {
+                if found.is_none() && m.name == name { found = .Some(m.clone()) }
+            }
+        }
+        let .Some(member) = found else { break }
+        if member.internal {
+            diagnostics.push(op.id, "audience.${kind}_reference: ${kind} references removed member ${id.with_member(name).text()}")
+        }
+        current = .Some(member.target.clone())
+    }
+}
+
+priv fn check_references(service: Service, op: Operation, mut diagnostics: Diagnostics) {
+    let .Some(p) = op.paginated else { return }
+    check_path(service, op, op.input, p.input_token, "paginator", mut diagnostics)
+    if p.page_size is .Some(x) { check_path(service, op, op.input, x, "paginator", mut diagnostics) }
+    check_path(service, op, op.output, p.output_token, "paginator", mut diagnostics)
+    if p.items is .Some(x) { check_path(service, op, op.output, x, "paginator", mut diagnostics) }
+}
+
+/// Whether the member's default names an internal enum value the projection removes.
+priv fn removed_enum_default(service: Service, member: Member) -> bool {
+    let .Some(default) = member.default else { return false }
+    match service.shape(member.target) {
+        .Some(.Enum(shape)) => {
+            let hit = false
+            for v in shape.values {
+                if v.internal && json_str_is(default, v.value) { hit = true }
+            }
+            hit
+        }
+        .Some(.IntEnum(shape)) => {
+            if !(default is .Number { .. }) { return false }
+            let hit = false
+            for v in shape.values {
+                if v.internal && json_as_i64(default) == .Some(v.value.to_i64()) { hit = true }
+            }
+            hit
+        }
+        _ => false
+    }
+}
+
+/// `value` with what the projected `shapes` removed left out, and whether it still names only
+/// what they have. A list or map stops at its first element that does not (Rust `all`).
+priv fn project_example_value(shapes: IdMap<Shape>, id: Option<ShapeId>, value: std.json.Value, depth: u64) -> (std.json.Value, bool) {
+    if depth > MAX_DEPTH { return (value.clone(), true) }
+    let shape: Option<Shape> = match id {
+        .Some(x) => match shapes.get(x) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some(shape) = shape else { return (value.clone(), true) }
+    match shape {
+        .Structure(s) => project_example_object(shapes, s, false, value, depth)
+        .Union(s) => project_example_object(shapes, s, true, value, depth)
+        .List(s) => match value {
+            .List { items } => {
+                let out = std.buf.new<std.json.Value>()
+                let ok = true
+                for i in 0..items.len() {
+                    if ok {
+                        let (v, fine) = project_example_value(shapes, .Some(s.member.target.clone()), items[i], depth + 1)
+                        out.push(v)
+                        ok = fine
+                    } else {
+                        out.push(items[i].clone())
+                    }
+                }
+                (.List { items: out }, ok)
+            }
+            _ => (value.clone(), true)
+        }
+        .Map(s) => match value {
+            .Object { keys, values } => {
+                let o = std.json.object()
+                let ok = true
+                for i in 0..std.num.min(keys.len(), values.len()) {
+                    if ok {
+                        let (v, fine) = project_example_value(shapes, .Some(s.value.target.clone()), values[i], depth + 1)
+                        o.push(keys[i], v)
+                        ok = fine
+                    } else {
+                        o.push(keys[i], values[i].clone())
+                    }
+                }
+                (o.finish(), ok)
+            }
+            _ => (value.clone(), true)
+        }
+        .Enum(s) => match value {
+            .Str { value: text } => {
+                let known = false
+                for v in s.values {
+                    if v.value == text { known = true }
+                }
+                (value.clone(), known)
+            }
+            _ => (value.clone(), true)
+        }
+        .IntEnum(s) => match value {
+            .Number { .. } => {
+                let known = false
+                for v in s.values {
+                    if json_as_i64(value) == .Some(v.value.to_i64()) { known = true }
+                }
+                (value.clone(), known)
+            }
+            _ => (value.clone(), true)
+        }
+        _ => (value.clone(), true)
+    }
+}
+
+priv fn project_example_object(shapes: IdMap<Shape>, s: StructureShape, union: bool, value: std.json.Value, depth: u64) -> (std.json.Value, bool) {
+    match value {
+        .Object { keys, values } => {
+            let kept_keys: Vec<str> = []
+            let kept_values: Vec<std.json.Value> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                if s.member(keys[i]).is_some() {
+                    kept_keys.push(keys[i].clone())
+                    kept_values.push(values[i].clone())
+                }
+            }
+            let valid = !union || !kept_keys.is_empty()
+            let o = std.json.object()
+            for i in 0..kept_keys.len() {
+                let target: Option<ShapeId> = match s.member(kept_keys[i]) {
+                    .Some(m) => .Some(m.target.clone())
+                    .None => .None
+                }
+                let (v, fine) = project_example_value(shapes, target, kept_values[i], depth + 1)
+                o.push(kept_keys[i], v)
+                valid = valid && fine
+            }
+            (o.finish(), valid)
+        }
+        _ => (value.clone(), true)
+    }
+}
+
+/// Keeps the resource bindings whose paths still resolve from `root`, and the collections
+/// whose members do, each relative to its elements.
+pub fn retain_resource_bindings(shapes: IdMap<Shape>, root: Option<ShapeId>, mut bindings: ResourceMemberBindings) {
+    retain_resource_bindings_at(shapes, root, mut bindings, 0)
+}
+
+priv fn path_resolves(shapes: IdMap<Shape>, root: Option<ShapeId>, path: Vec<str>) -> bool {
+    let target: Option<ShapeId> = root.clone()
+    for name in path {
+        let .Some(next) = projected_member_target(shapes, target, name) else { return false }
+        target = .Some(next)
+    }
+    true
+}
+
+priv fn retain_resource_bindings_at(shapes: IdMap<Shape>, root: Option<ShapeId>, mut bindings: ResourceMemberBindings, depth: u64) {
+    bindings.identifiers.entries.retain(|e| path_resolves(shapes, root, e.value))
+    bindings.properties.entries.retain(|e| path_resolves(shapes, root, e.value))
+    let kept: Vec<StrEntry<ResourceMemberBindings>> = []
+    for e in bindings.collections.entries {
+        let element: Option<ShapeId> = match projected_member_target(shapes, root, e.key) {
+            .Some(target) => match shapes.get(target) {
+                .Some(.List(list)) => .Some(list.member.target.clone())
+                .Some(.Map(map)) => .Some(map.value.target.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+        if element is .Some(el) {
+            if depth < MAX_DEPTH {
+                let inner = e.value.clone()
+                retain_resource_bindings_at(shapes, .Some(el.clone()), mut inner, depth + 1)
+                if !(inner.identifiers.is_empty() && inner.properties.is_empty()) {
+                    kept.push(StrEntry { key: e.key.clone(), value: inner })
+                }
+            }
+        }
+    }
+    bindings.collections.entries = kept
+}
+
+priv fn retain_bindings(shapes: IdMap<Shape>, id: Option<ShapeId>, mut bindings: Bindings) {
+    bindings.labels.retain(|n| projected_member_exists(shapes, id, n))
+    bindings.body.retain(|n| projected_member_exists(shapes, id, n))
+    bindings.query.retain(|b| projected_member_exists(shapes, id, b.member))
+    bindings.headers.retain(|b| projected_member_exists(shapes, id, b.member))
+    bindings.timestamp_formats.entries.retain(|e| projected_member_exists(shapes, id, e.key))
+    bindings.header_encodings.entries.retain(|e| projected_member_exists(shapes, id, e.key))
+    let keep_payload = match bindings.payload {
+        .Some(p) => projected_member_exists(shapes, id, p.member)
+        .None => true
+    }
+    if !keep_payload { bindings.payload = .None }
+}
+
+/// The external projection; `lenient` keeps going past every refusal and drops what the
+/// refused construct would have left dangling.
+priv fn external_projection(service: Service, lenient: bool, round: u64) -> (Service, Diagnostics) {
+    let diagnostics = Diagnostics.new()
+    let result = service.clone()
+    result.export_roots.retain(|id| !service.internal && service.shape(id).is_some() && !shape_is_internal(service, id))
+    result.errors.retain(|id| !service.internal && !shape_is_internal(service, id))
+    result.operations.retain(|op| !service.internal && !op.internal)
+    result.channels.retain(|c| !service.internal && !c.internal)
+    for op in mut result.operations {
+        let kept_6 = std.mem.take(mut op.errors)
+        kept_6.retain(|id| !shape_is_internal(service, id))
+        op.errors = kept_6
+    }
+    let operations = IdSet.new()
+    for op in result.operations {
+        operations.insert(op.id.clone())
+    }
+    result.resources.entries.retain(|e| !service.internal && !e.value.internal)
+    // Only resources bound through surviving roots are part of this audience.
+    let resources = IdSet.new()
+    let pending: Vec<ShapeId> = service.resource_roots.clone()
+    loop {
+        let .Some(id) = pending.try_pop() else { break }
+        if result.resources.get(id) is .Some(r) {
+            if resources.insert(id.clone()) {
+                for child in r.resources {
+                    pending.push(child.clone())
+                }
+            }
+        }
+    }
+    result.resources.entries.retain(|e| resources.contains(e.key))
+    result.resource_roots.retain(|id| resources.contains(id))
+    for e in mut result.resources.entries {
+        let kept_7 = std.mem.take(mut e.value.resources)
+        kept_7.retain(|id| resources.contains(id))
+        e.value.resources = kept_7
+        let lifecycle = e.value.lifecycle.clone()
+        let rid = e.value.id.clone()
+        let slots: Vec<(str, Option<ShapeId>)> = [("create", lifecycle.create), ("put", lifecycle.put), ("read", lifecycle.read), ("update", lifecycle.update), ("delete", lifecycle.delete), ("list", lifecycle.list)]
+        let kept: Vec<Option<ShapeId>> = []
+        for s in slots {
+            let (name, slot) = s
+            match slot {
+                .Some(id) => if operations.contains(id) {
+                    kept.push(.Some(id.clone()))
+                } else {
+                    diagnostics.push(rid, "audience.resource_lifecycle: external resource ${name} lifecycle requires removed internal operation ${id.text()}")
+                    kept.push(.None)
+                }
+                .None => kept.push(.None)
+            }
+        }
+        e.value.lifecycle = ResourceLifecycle { create: kept[0].clone(), put: kept[1].clone(), read: kept[2].clone(), update: kept[3].clone(), delete: kept[4].clone(), list: kept[5].clone() }
+        let kept_8 = std.mem.take(mut e.value.operations)
+        kept_8.retain(|id| operations.contains(id))
+        e.value.operations = kept_8
+        let kept_9 = std.mem.take(mut e.value.collection_operations)
+        kept_9.retain(|id| operations.contains(id))
+        e.value.collection_operations = kept_9
+        let kept_10 = std.mem.take(mut e.value.bindings.entries)
+        kept_10.retain(|b| operations.contains(b.key))
+        e.value.bindings.entries = kept_10
+    }
+    let pending: Vec<ShapeId> = []
+    for op in result.operations {
+        if op.input is .Some(i) { pending.push(i.clone()) }
+        if op.output is .Some(o) { pending.push(o.clone()) }
+        for x in op.errors {
+            pending.push(x.clone())
+        }
+    }
+    for x in result.errors {
+        pending.push(x.clone())
+    }
+    for x in result.export_roots {
+        pending.push(x.clone())
+    }
+    for c in result.channels {
+        for m in c.message_roots() {
+            pending.push(m.clone())
+        }
+    }
+    for x in catalogue_roots(service, .External) {
+        pending.push(x.clone())
+    }
+    // A resource names its entries' types without reaching them: the audience's shapes are
+    // what its operations and explicit exports reach.
+    for op in result.operations {
+        if op.input is .Some(i) { check_target(service, op.id, i, mut diagnostics) }
+        if op.output is .Some(o) { check_target(service, op.id, o, mut diagnostics) }
+        check_references(service, op, mut diagnostics)
+    }
+    for channel in result.channels {
+        for target in channel.message_roots() {
+            check_target(service, channel.id, target, mut diagnostics)
+            if service.shape(target) is .Some(.Union(u)) {
+                let all_internal = true
+                for m in u.members {
+                    if !m.internal { all_internal = false }
+                }
+                if all_internal {
+                    diagnostics.push(channel.id, "audience.channel_message: message union ${target.text()} must have at least one public variant")
+                }
+            }
+        }
+    }
+    let reached = IdSet.new()
+    loop {
+        let .Some(id) = pending.try_pop() else { break }
+        if !reached.insert(id.clone()) { continue }
+        let .Some(shape) = service.shape(id) else { continue }
+        if shape.internal() { continue }
+        let collection = match shape {
+            .List(_) => true
+            .Map(_) => true
+            _ => false
+        }
+        for member in shape.members() {
+            let member_id = id.with_member(member.name)
+            if member.internal {
+                if member.required {
+                    diagnostics.push(member_id, "audience.required_member: external contract requires an internal member that cannot be omitted")
+                }
+                if collection {
+                    diagnostics.push(member_id, "audience.collection_member: external collection cannot omit its internal member")
+                }
+            } else {
+                check_target(service, member_id, member.target, mut diagnostics)
+                if removed_enum_default(service, member) {
+                    diagnostics.push(member_id, "audience.default_reference: external default names a removed internal enum value")
+                }
+                pending.push(member.target.clone())
+            }
+        }
+    }
+    if !lenient && !diagnostics.is_empty() { return (result, diagnostics) }
+    result.shapes.entries.retain(|e| reached.contains(e.key) && !e.value.internal())
+    for e in mut result.shapes.entries {
+        let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+        e.value = project_shape_members(move shape)
+    }
+    // A resource the audience does not have takes its permissions with it. A service frozen
+    // before resources were lowered has permissions and no resources, and keeps them.
+    result.permissions.entries.retain(|e| !service.resources.contains(e.key) || resources.contains(e.key))
+    reconcile_retryable_reasons(mut result)
+    project_granted_by(mut result)
+    // `assigns` is the server's obligation, and its paths may name members this view removed.
+    let assignments: Vec<Option<Vec<str>>> = []
+    for op in result.operations {
+        assignments.push(if op.assigns.is_some() { .Some(assignment_roles(service, op)) } else { .None })
+    }
+    for i in 0..std.num.min(assignments.len(), result.operations.len()) {
+        if assignments[i] is .Some(roles) { result.operations[i].assignment_roles = roles.clone() }
+        result.operations[i].assigns = .None
+    }
+    project_permissions(mut result)
+    project_roles(mut result)
+    // A binding whose path ran through a removed internal member goes with it.
+    let roots: IdMap<(Option<ShapeId>, Option<ShapeId>)> = IdMap.new()
+    for op in result.operations {
+        roots.insert(op.id.clone(), (op.input.clone(), op.output.clone()))
+    }
+    let shapes = result.shapes.clone()
+    for e in mut result.resources.entries {
+        for b in mut e.value.bindings.entries {
+            if roots.get(b.key) is .Some(io) {
+                let (input, output) = io.to_owned()
+                retain_resource_bindings(shapes, input, mut b.value.input)
+                retain_resource_bindings(shapes, output, mut b.value.output)
+            }
+        }
+    }
+    let example_problems: Vec<(ShapeId, str)> = []
+    for op in mut result.operations {
+        let op_input = op.input.clone()
+        let op_output = op.output.clone()
+        retain_bindings(shapes, op_input, mut op.request)
+        retain_bindings(shapes, op_output, mut op.response)
+        let keep_token = match op.idempotency_token {
+            .Some(n) => projected_member_exists(shapes, op.input, n)
+            .None => true
+        }
+        if !keep_token { op.idempotency_token = .None }
+        let keep_resource = match op.resource {
+            .Some(id) => resources.contains(id) || service.resources.is_empty()
+            .None => true
+        }
+        if !keep_resource { op.resource = .None }
+        let errors = op.errors.clone()
+        let input = op.input.clone()
+        let output = op.output.clone()
+        let op_id = op.id.clone()
+        let examples: Vec<Example> = []
+        let examples_in = std.mem.take(mut op.examples)
+        for example in move examples_in {
+            let (projected, valid) = project_example(shapes, input, output, errors, move example)
+            if !valid { example_problems.push((op_id.clone(), "audience.example_reference: example ${rust_debug_str(projected.title)} uses a removed internal union arm or enum value")) }
+            examples.push(projected)
+        }
+        op.examples = examples
+    }
+    for p in example_problems {
+        let (id, message) = p
+        diagnostics.push(id, message)
+    }
+    result.resource_references.entries.retain(|e| reached.contains(e.key))
+    for e in mut result.resource_references.entries {
+        let kept_11 = std.mem.take(mut e.value)
+        kept_11.retain(|r| !r.resolved || resources.contains(r.resource))
+        e.value = kept_11
+    }
+    for g in mut result.recursive_groups {
+        let kept_12 = std.mem.take(mut g.shapes)
+        kept_12.retain(|id| reached.contains(id))
+        g.shapes = kept_12
+        let kept_13 = std.mem.take(mut g.members)
+        kept_13.retain(|id| recursive_member_kept(shapes, id))
+        g.members = kept_13
+    }
+    result.recursive_groups.retain(|g| !g.shapes.is_empty())
+    result.requirements.retain(|usage| requirement_kept(service, shapes, operations, resources, reached, usage))
+    // A doc link to what the projection removed is plain text (decision 80).
+    result.retain_doc_links()
+    strip_raw_traits(mut result)
+    // The older releases are projected only where they are read (decision 78): mark them.
+    for v in mut result.versions {
+        v.external = true
+    }
+    if lenient {
+        // Project what remains again, until nothing more goes, so every member-name list is
+        // filtered against the final shapes.
+        if drop_dangling(mut result) && round < MAX_DEPTH {
+            return external_projection(result, true, round + 1)
+        }
+        return (result, Diagnostics.new())
+    }
+    (result, diagnostics)
+}
+
+priv fn requirement_kept(service: Service, shapes: IdMap<Shape>, operations: IdSet, resources: IdSet, reached: IdSet, usage: FeatureUse) -> bool {
+    let root = usage.shape.root()
+    if root == service.id { return true }
+    if operations.contains(root) || resources.contains(root) { return true }
+    if !reached.contains(root) { return false }
+    match usage.shape.member {
+        .Some(name) => projected_member_exists(shapes, .Some(root), name)
+        .None => true
+    }
+}
+
+/// A structure, union or error without its internal members, an enum without its internal
+/// values; an error's member-name lists filtered to what remains.
+priv fn project_shape_members(move shape: Shape) -> Shape {
+    match move shape {
+        .Structure(s) => .Structure(project_structure_members(move s))
+        .Union(s) => .Union(project_structure_members(move s))
+        .Enum(e) => {
+            e.values.retain(|v| !v.internal)
+            .Enum(e)
+        }
+        .IntEnum(e) => {
+            e.values.retain(|v| !v.internal)
+            .IntEnum(e)
+        }
+        other => other
+    }
+}
+
+priv fn project_structure_members(move s: StructureShape) -> StructureShape {
+    s.members.retain(|m| !m.internal)
+    let names = StrSet.from_vec([m.name.clone() for m in s.members])
+    if s.error is .Some(error) {
+        let e = error.clone()
+        let keep_reason = match e.reason_member {
+            .Some(n) => names.contains(n)
+            .None => true
+        }
+        if !keep_reason { e.reason_member = .None }
+        e.headers.retain(|b| names.contains(b.member))
+        e.timestamp_formats.entries.retain(|x| names.contains(x.key))
+        e.header_encodings.entries.retain(|x| names.contains(x.key))
+        let keep_payload = match e.payload {
+            .Some(p) => names.contains(p.member)
+            .None => true
+        }
+        if !keep_payload { e.payload = .None }
+        s.error = .Some(e)
+    }
+    s
+}
+
+/// After a lenient projection, what names a shape it removed goes too: a member whose target
+/// is gone, then a collection whose element is, and an operation whose input or output is,
+/// until nothing dangles. Whether it removed anything.
+priv fn drop_dangling(mut service: Service) -> bool {
+    let removed = false
+    for _ in 0..MAX_DEPTH * 64 {
+        let present = IdSet.from_vec(service.shapes.keys())
+        let changed = false
+        service.shapes.entries.retain(|e| collection_present(present, e.value))
+        if service.shapes.len() != present.len() { changed = true }
+        for e in mut service.shapes.entries {
+            let before = e.value.members().len()
+            let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+            e.value = drop_missing_members(move shape, present)
+            if e.value.members().len() != before { changed = true }
+        }
+        let before = service.operations.len()
+        service.operations.retain(|op| op_roots_present(present, op))
+        if service.operations.len() != before { changed = true }
+        let before_channels = service.channels.len()
+        let shapes = service.shapes.clone()
+        service.channels.retain(|c| channel_messages_present(shapes, c))
+        if service.channels.len() != before_channels { changed = true }
+        for op in mut service.operations {
+            let n = op.errors.len()
+            let kept_14 = std.mem.take(mut op.errors)
+            kept_14.retain(|id| present.contains(id))
+            op.errors = kept_14
+            if op.errors.len() != n { changed = true }
+        }
+        let n = service.errors.len()
+        service.errors.retain(|id| present.contains(id))
+        if service.errors.len() != n { changed = true }
+        if !changed { return removed }
+        removed = true
+    }
+    removed
+}
+
+priv fn collection_present(present: IdSet, shape: Shape) -> bool {
+    match shape {
+        .List(l) => present.contains(l.member.target)
+        .Map(m) => present.contains(m.key.target) && present.contains(m.value.target)
+        _ => true
+    }
+}
+
+priv fn drop_missing_members(move shape: Shape, present: IdSet) -> Shape {
+    match move shape {
+        .Structure(s) => {
+            s.members.retain(|m| present.contains(m.target))
+            .Structure(s)
+        }
+        .Union(s) => {
+            s.members.retain(|m| present.contains(m.target))
+            .Union(s)
+        }
+        other => other
+    }
+}
+
+priv fn op_roots_present(present: IdSet, op: Operation) -> bool {
+    let input_ok = match op.input {
+        .Some(i) => present.contains(i)
+        .None => true
+    }
+    let output_ok = match op.output {
+        .Some(o) => present.contains(o)
+        .None => true
+    }
+    input_ok && output_ok
+}
+
+priv fn channel_messages_present(shapes: IdMap<Shape>, c: Channel) -> bool {
+    for id in c.message_roots() {
+        let ok = match shapes.get(id) {
+            .Some(.Union(u)) => !u.members.is_empty()
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Every IR node keeps a raw map of its traits: an external view keeps only a project's own
+/// traits whose definition is not `@internal`.
+priv fn strip_raw_traits(mut service: Service) {
+    let internal = service.internal_traits.clone()
+    service.internal_traits = IdSet.new()
+    service.retain_traits({ id => !is_standard_trait(id) && !internal.contains(id) })
+}
+
+/// Whether the clause's permission, always a primary, is in this view and not internal.
+priv fn clause_visible(permissions: IdMap<ResourcePermissions>, clause: Requirement) -> bool {
+    match permissions.get(clause.resource) {
+        .Some(r) => match r.permission(clause.permission) {
+            .Some(p) => p.tier != .Internal
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Granted-by as the client view numbers its clauses: the entries of the clauses that stay are
+/// renumbered, the others keep no clause.
+priv fn project_granted_by(mut result: Service) {
+    let permissions = result.permissions.clone()
+    for op in mut result.operations {
+        if !op.granted_by.is_empty() {
+            let kept: Vec<bool> = [clause_visible(permissions, c) for c in op.requirements.clauses()]
+            for g in mut op.granted_by {
+                g.clause = match g.clause {
+                    .Some(index) => {
+                        let visible = match kept.get_view(index) {
+                            .Some(k) => k.to_owned()
+                            .None => false
+                        }
+                        if visible {
+                            let n: u64 = 0
+                            for k in 0..index {
+                                if kept[k] { n += 1 }
+                            }
+                            .Some(n)
+                        } else { .None }
+                    }
+                    .None => .None
+                }
+            }
+        }
+    }
+}
+
+priv fn permission_visible(permissions: IdMap<ResourcePermissions>, resource: ShapeId, symbol: str) -> bool {
+    match permissions.get(resource) {
+        .Some(r) => r.permission(symbol).is_some()
+        .None => false
+    }
+}
+
+/// Requirements as a client sees them: internal permissions leave, and what they leave says
+/// so (`Partial`, `Internal`, `filtered`).
+priv fn project_requirements(permissions: IdMap<ResourcePermissions>, requirements: Requirements) -> Requirements {
+    match requirements {
+        // A pending reason is the server's migration note.
+        .Pending { .. } => .Undeclared
+        .List { clauses, filtered } => {
+            let refusing = false
+            let narrowed = filtered
+            let kept: Vec<Requirement> = []
+            for c in clauses {
+                let visible = permission_visible(permissions, c.resource, c.permission)
+                if !visible && c.mode != .Filter { refusing = true }
+                if !visible && c.mode == .Filter { narrowed = true }
+                if visible { kept.push(c.clone()) }
+            }
+            if refusing {
+                if kept.is_empty() { .Internal } else { .Partial { clauses: kept, filtered: narrowed } }
+            } else if kept.is_empty() {
+                .None { docs: .None, filtered: true }
+            } else {
+                .List { clauses: kept, filtered: narrowed }
+            }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn project_permissions(mut result: Service) {
+    for e in mut result.permissions.entries {
+        let internal = internal_symbols(e.value.permissions)
+        let kept_15 = std.mem.take(mut e.value.permissions)
+        kept_15.retain(|p| p.tier != .Internal && !alias_of_any(p, internal))
+        e.value.permissions = kept_15
+    }
+    let permissions = result.permissions.clone()
+    for op in mut result.operations {
+        op.requirements = project_requirements(permissions, op.requirements)
+    }
+    for c in mut result.channels {
+        c.requirements = project_requirements(permissions, c.requirements)
+    }
+    result.permissions.entries.retain(|e| !e.value.permissions.is_empty())
+    // `@permissionTypes` is this view's only if both halves of check 6 still hold.
+    let present = IdSet.from_vec(result.permissions.keys())
+    if result.permission_types is .Some(types) {
+        let t = types.clone()
+        t.excluded.retain(|id| present.contains(id))
+        result.permission_types = .Some(t)
+    }
+    let consistent = match result.permission_types {
+        .Some(types) => permission_types_consistent(result, types)
+        .None => false
+    }
+    if !consistent { result.permission_types = .None }
+}
+
+priv fn alias_of_any(p: Permission, symbols: Vec<str>) -> bool {
+    match p.alias_of {
+        .Some(primary) => strs_contain(symbols, primary)
+        .None => false
+    }
+}
+
+priv fn permission_types_consistent(result: Service, types: PermissionTypes) -> bool {
+    let .Some(.Enum(e)) = result.shapes.get(types.shape) else { return false }
+    let names: Vec<str> = [r.value.name.clone() for r in result.permissions.entries]
+    let values: Vec<str> = [v.value.clone() for v in e.values]
+    for v in values {
+        if !strs_contain(names, v) { return false }
+    }
+    for entry in result.permissions.entries {
+        let grantable = false
+        for p in entry.value.permissions {
+            if p.alias_of.is_none() && (p.tier == .Public || p.tier == .PermissionOnly) { grantable = true }
+        }
+        if grantable && !ids_contain(types.excluded, entry.key) && !strs_contain(values, entry.value.name) { return false }
+    }
+    true
+}
+
+/// Roles and scopes as clients see them: internal ones go, and a public role keeps only what
+/// this view has. An internal service's whole catalogue goes.
+priv fn project_roles(mut result: Service) {
+    if result.internal {
+        result.roles = []
+        result.role_scopes = []
+        result.role_settings = RoleSettings {}
+        return
+    }
+    result.roles.retain(|r| !r.internal)
+    result.role_scopes.retain(|s| !s.internal)
+    let roles = StrSet.from_vec([r.symbol.clone() for r in result.roles])
+    let scopes = StrSet.from_vec([s.symbol.clone() for s in result.role_scopes])
+    let permissions = result.permissions.clone()
+    let principals: Option<StrSet> = match result.role_settings.principals {
+        .Some(id) => match result.shapes.get(id) {
+            .Some(.Enum(e)) => .Some(StrSet.from_vec([v.name.clone() for v in e.values]))
+            .Some(.IntEnum(e)) => .Some(StrSet.from_vec([v.name.clone() for v in e.values]))
+            _ => .None
+        }
+        .None => .None
+    }
+    if principals.is_none() { result.role_settings.principals = .None }
+    for role in mut result.roles {
+        let kept_16 = std.mem.take(mut role.scopes)
+        kept_16.retain(|s| scopes.contains(s))
+        role.scopes = kept_16
+        let kept_17 = std.mem.take(mut role.includes)
+        kept_17.retain(|r| roles.contains(r))
+        role.includes = kept_17
+        let kept_18 = std.mem.take(mut role.assigned_by)
+        kept_18.retain(|r| roles.contains(r))
+        role.assigned_by = kept_18
+        let kept_19 = std.mem.take(mut role.holders)
+        kept_19.retain(|h| holder_kept(principals, h))
+        role.holders = kept_19
+        role.grants = projected_grants(permissions, role.grants)
+        let kept_20 = std.mem.take(mut role.effective)
+        kept_20.retain(|g| permission_visible(permissions, g.resource, g.permission))
+        role.effective = kept_20
+        let kept_21 = std.mem.take(mut role.by_service)
+        kept_21.retain(|g| permission_visible(permissions, g.resource, g.permission))
+        role.by_service = kept_21
+    }
+    // Granted-by names roles and scopes, which this view keeps when they are public.
+    for op in mut result.operations {
+        let kept_22 = std.mem.take(mut op.assignment_roles)
+        kept_22.retain(|r| roles.contains(r))
+        op.assignment_roles = kept_22
+        for g in mut op.granted_by {
+            let kept_23 = std.mem.take(mut g.roles)
+            kept_23.retain(|x| roles.contains(x.role))
+            g.roles = kept_23
+            for x in mut g.roles {
+                let kept_24 = std.mem.take(mut x.scopes)
+                kept_24.retain(|s| scopes.contains(s))
+                x.scopes = kept_24
+            }
+            let kept_25 = std.mem.take(mut g.roles)
+            kept_25.retain(|x| !x.scopes.is_empty())
+            g.roles = kept_25
+            let kept_26 = std.mem.take(mut g.by_service)
+            kept_26.retain(|x| roles.contains(x.role))
+            g.by_service = kept_26
+            for x in mut g.by_service {
+                let kept_27 = std.mem.take(mut x.scopes)
+                kept_27.retain(|s| scopes.contains(s))
+                x.scopes = kept_27
+            }
+            let kept_28 = std.mem.take(mut g.by_service)
+            kept_28.retain(|x| !x.scopes.is_empty())
+            g.by_service = kept_28
+        }
+    }
+    let role_types_gone = match result.role_settings.role_types {
+        .Some(id) => !result.shapes.contains(id)
+        .None => false
+    }
+    if role_types_gone { result.role_settings.role_types = .None }
+    let scope_types_gone = match result.role_settings.scope_types {
+        .Some(id) => !result.shapes.contains(id)
+        .None => false
+    }
+    if scope_types_gone { result.role_settings.scope_types = .None }
+}
+
+priv fn recursive_member_kept(shapes: IdMap<Shape>, id: ShapeId) -> bool {
+    match id.member {
+        .Some(name) => projected_member_exists(shapes, .Some(id.root()), name)
+        .None => false
+    }
+}
+
+priv fn holder_kept(principals: Option<StrSet>, holder: str) -> bool {
+    match principals {
+        .Some(p) => p.contains(holder)
+        .None => false
+    }
+}
+
+/// An example as the projected `shapes` have it, and whether it still names only what they
+/// have; an error the operation no longer declares goes.
+priv fn project_example(shapes: IdMap<Shape>, input: Option<ShapeId>, output: Option<ShapeId>, errors: Vec<ShapeId>, move example: Example) -> (Example, bool) {
+    let valid = true
+    if example.input is .Some(v) {
+        let (pv, fine) = project_example_value(shapes, input, v, 0)
+        example.input = .Some(pv)
+        valid = valid && fine
+    }
+    if example.output is .Some(v) {
+        let (pv, fine) = project_example_value(shapes, output, v, 0)
+        example.output = .Some(pv)
+        valid = valid && fine
+    }
+    let error: Option<ExampleError> = match example.error {
+        .Some(e) => if ids_contain(errors, e.shape) { .Some(e.clone()) } else { .None }
+        .None => .None
+    }
+    example.error = .None
+    if error is .Some(err) {
+        let (pv, fine) = project_example_value(shapes, .Some(err.shape.clone()), err.content, 0)
+        example.error = .Some(ExampleError { shape: err.shape.clone(), content: pv })
+        valid = valid && fine
+    }
+    (example, valid)
+}
+
+priv fn internal_symbols(permissions: Vec<Permission>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in permissions {
+        if p.tier == .Internal { out.push(p.symbol.clone()) }
+    }
+    out
+}
+
+/// A role's grants as this view has them: a grant of a resource the view lacks goes, and a
+/// named grant keeps only the visible permissions it names.
+priv fn projected_grants(permissions: IdMap<ResourcePermissions>, grants_in: Vec<Grant>) -> Vec<Grant> {
+    let grants: Vec<Grant> = []
+    for g in grants_in {
+        if permissions.contains(g.resource) {
+            match g.permissions {
+                .Named(names) => {
+                    let kept: Vec<str> = []
+                    for n in names {
+                        if permission_visible(permissions, g.resource, n) { kept.push(n.clone()) }
+                    }
+                    if !kept.is_empty() { grants.push(Grant { resource: g.resource.clone(), permissions: .Named(kept), by_service: g.by_service, docs: g.docs.clone() }) }
+                }
+                .All { except } => {
+                    let kept: Vec<str> = []
+                    for n in except {
+                        if permission_visible(permissions, g.resource, n) { kept.push(n.clone()) }
+                    }
+                    grants.push(Grant { resource: g.resource.clone(), permissions: .All { except: kept }, by_service: g.by_service, docs: g.docs.clone() })
+                }
+            }
+        }
+    }
+    grants
+}

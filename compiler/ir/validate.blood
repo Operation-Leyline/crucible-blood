@@ -1,0 +1,889 @@
+/// Rules that hold of every lowered service, whichever front end built it (Rust
+/// `crucible_ir::validate`): routes are unique, bindings carry text, pagination members have
+/// the right types, examples fit their shapes, names do not collide. Every problem is reported
+/// against a shape, operation or member id, which the front end maps back to its sources.
+namespace crucible.ir
+
+/// Headers the HTTP layer owns: framing and hop-by-hop headers (decision 35c).
+priv fn reserved_headers() -> Vec<str> {
+    ["connection", "content-length", "expect", "host", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+}
+
+priv fn runtime_headers() -> Vec<str> {
+    ["authorization", "www-authenticate", "content-type", "accept", "vary", "sunset", "retry-after", "location", "cache-control", "x-request-id", "x-crucible-error"]
+}
+
+/// Headers built-ins write independently of modelled member bindings, with why.
+priv fn builtin_version_header_conflict(lower: str) -> Option<str> {
+    if lower == "x-amz-content-sha256" { .Some("versionHeader.runtime: the contentSha256 client middleware owns this header") }
+    else if lower == "allow" { .Some("versionHeader.runtime: the JSON protocol method refusal owns this header") }
+    else if lower == "crucible-stream" { .Some("versionHeader.runtime: the JSON response streaming protocol owns this header") }
+    else if lower == "cross-origin-resource-policy" || lower == "content-security-policy" || lower == "x-content-type-options" || lower == "referrer-policy" {
+        .Some("versionHeader.runtime: the explorer security policy owns this header")
+    }
+    else { .None }
+}
+
+/// Fetch Standard §2.2.2, the forbidden request-header names.
+priv fn fetch_forbidden_request_headers() -> Vec<str> {
+    ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via"]
+}
+
+/// Every rule below, against `service`.
+pub fn validate_service(service: Service, mut diagnostics: Diagnostics) {
+    for root in service.export_roots {
+        if root.member.is_some() || !service.shapes.contains(root) {
+            diagnostics.push(root, "exports.root: explicit export must name a lowered shape")
+        }
+    }
+    validate_version_header(service, mut diagnostics)
+    validate_recursion(service, mut diagnostics)
+    validate_operation_ids(service, mut diagnostics)
+    validate_names(service, mut diagnostics)
+    validate_error_codes(service, mut diagnostics)
+    validate_error_documentation(service, mut diagnostics)
+    for op in service.operations {
+        validate_operation(service, op, mut diagnostics)
+    }
+    validate_routes(service.operations, mut diagnostics)
+    validate_channels(service, mut diagnostics)
+    validate_sender_lifecycle(service, mut diagnostics)
+}
+
+/// RFC 9110 token characters.
+pub fn is_http_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn validate_version_header(service: Service, mut diagnostics: Diagnostics) {
+    let name = service.version_header_name()
+    let lower = ascii_lower(name)
+    let problem: Option<str> = if !is_http_token(name) {
+        .Some("versionHeader.token: the release header must be an RFC 9110 token")
+    } else if name.len() > 64 {
+        .Some("versionHeader.length: the release header must be at most 64 bytes")
+    } else if reserved_headers().contains(lower) {
+        .Some("versionHeader.reserved: the HTTP layer owns this header")
+    } else if runtime_headers().contains(lower) {
+        .Some("versionHeader.runtime: the runtime owns this header")
+    } else if builtin_version_header_conflict(lower).is_some() {
+        builtin_version_header_conflict(lower)
+    } else if fetch_forbidden_request_headers().contains(lower) || lower.starts_with("sec-") || lower.starts_with("proxy-") || lower.starts_with("access-control-") {
+        .Some("versionHeader.browser: browsers forbid this header")
+    } else {
+        .None
+    }
+    match problem {
+        .Some(p) => diagnostics.push(service.id, p)
+        .None => ()
+    }
+}
+
+priv fn validate_error_documentation(service: Service, mut diagnostics: Diagnostics) {
+    match service.error_docs_base {
+        .Some(b) => {
+            let _ = error_docs_base(b) catch { ErrorDocsBaseError { message } => {
+                diagnostics.push(service.id, message)
+                ""
+            } }
+        }
+        .None => ()
+    }
+    for e in service.shapes.entries {
+        let id = e.key.clone()
+        let .Structure(shape) = e.value else { continue }
+        let .Some(info) = shape.error else { continue }
+        if service.error_docs_base.is_some() && (info.wire_code == "" || info.wire_code == "." || info.wire_code == "..") {
+            diagnostics.push(id, "errorDocs requires an error wire code that is neither empty nor a URL dot segment")
+        }
+        let target: Option<Shape> = match info.reason_member {
+            .Some(name) => match shape.member(name) {
+                .Some(m) => match service.shapes.get(m.target) {
+                    .Some(t) => .Some(t.to_owned())
+                    .None => .None
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        match info.retryable_reasons {
+            .Some(retry) => {
+                if info.retryable.is_some() {
+                    diagnostics.push(id, "selective and blanket retry classifications are mutually exclusive")
+                }
+                match target {
+                    .Some(.Enum(en)) => for value in retry.values.items {
+                        let known = false
+                        for v in en.values {
+                            if v.value == value { known = true }
+                        }
+                        if !known { diagnostics.push(id, "unknown retryable reason wire value `$value`") }
+                    }
+                    _ => if !retry.values.is_empty() { diagnostics.push(id, "retryable reasons require a designated string-enum member") }
+                }
+            }
+            .None => ()
+        }
+        match info.reason_member {
+            .Some(name) => {
+                let is_enum = match target {
+                    .Some(.Enum(_)) => true
+                    _ => false
+                }
+                if !is_enum { diagnostics.push(id.with_member(name), "error reason metadata must designate a string-enum member of this error") }
+            }
+            .None => ()
+        }
+    }
+}
+
+/// A projected enum may have fewer variants than the current model: keeps each error's
+/// retryable reasons to the values its reason enum still has.
+pub fn reconcile_retryable_reasons(mut service: Service) {
+    let enums: IdMap<Shape> = service.shapes.clone()
+    for e in mut service.shapes.entries {
+        let shape = std.mem.replace(mut e.value, .Unit { internal: false })
+        e.value = reconcile_shape_reasons(move shape, enums)
+    }
+}
+
+priv fn reconcile_shape_reasons(move shape: Shape, shapes: IdMap<Shape>) -> Shape {
+    match move shape {
+        .Structure(x) => {
+            match x.error {
+                .Some(info) => match info.retryable_reasons {
+                    .Some(retry) => {
+                        let target: Option<Shape> = match info.reason_member {
+                            .Some(name) => match x.member(name) {
+                                .Some(m) => match shapes.get(m.target) {
+                                    .Some(t) => .Some(t.to_owned())
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        let kept = StrSet.new()
+                        match target {
+                            .Some(.Enum(en)) => for value in retry.values.items {
+                                for v in en.values {
+                                    if v.value == value { kept.insert(value.clone()) }
+                                }
+                            }
+                            _ => ()
+                        }
+                        let new_info = info.clone()
+                        new_info.retryable_reasons = .Some(RetryableReasons { values: kept, throttling: retry.throttling })
+                        x.error = .Some(new_info)
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            .Structure(x)
+        }
+        other => other
+    }
+}
+
+/// A resource's lifecycle is what clients and infrastructure call to manage it, so no
+/// sender-signed operation (decision 81) holds a slot.
+priv fn validate_sender_lifecycle(service: Service, mut diagnostics: Diagnostics) {
+    for e in service.resources.entries {
+        let resource = e.value.clone()
+        let l = resource.lifecycle
+        let slots: Vec<(str, Option<ShapeId>)> = [("creates", l.create), ("puts", l.put), ("reads", l.read), ("updates", l.update), ("deletes", l.delete), ("lists", l.list)]
+        for slot in slots {
+            let (role, sid) = slot
+            let .Some(op_id) = sid else { continue }
+            let .Some(found) = service.operation(op_id) else { continue }
+            let op = found.to_owned()
+            match op.sender {
+                .Some(sender) => diagnostics.push(op.id, "sender.lifecycle: ${op.name()} $role ${resource.id.name}, so clients and infrastructure call it to manage the resource, but ${sender.name} calls it: bind it to no lifecycle role (`on ${resource.id.name}`, or no resource)")
+                .None => ()
+            }
+        }
+    }
+}
+
+/// The rules of one operation, in the context of `service`, apart from those that compare
+/// operations.
+pub fn validate_operation(service: Service, op: Operation, mut diagnostics: Diagnostics) {
+    validate_errors(op, mut diagnostics)
+    validate_sender(op, mut diagnostics)
+    validate_http(service, op, mut diagnostics)
+    match op.paginated {
+        .Some(p) => validate_pagination(service, op, p, mut diagnostics)
+        .None => ()
+    }
+    for i in 0..op.examples.len() {
+        let ex = op.examples[i].clone()
+        for problem in example_problems(service, op, ex) {
+            diagnostics.push(op.id, "example ${i + 1} ${rust_debug_str(ex.title)}: $problem")
+        }
+    }
+}
+
+/// Why generated validators could not run `pattern`, an ECMA-262 regular expression, if they
+/// could not.
+pub fn pattern_problem(pattern: str) -> Option<str> {
+    try {
+        let translated = ecma_to_rust_pattern(pattern)?
+        let _ = regex.Matcher.compile(translated, regex.CompileOptions {})?
+        .None
+    } catch {
+        PatternError { message } => .Some(message.clone())
+        regex.Refused { why, .. } => .Some(why.clone())
+    }
+}
+
+priv fn shape_is_collection(service: Service, id: ShapeId) -> bool {
+    match service.shapes.get(id) {
+        .Some(s) => match s.to_owned() {
+            .List(_) => true
+            .Map(_) => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+/// The limits on recursive shapes, so every shape has a finite value and every target
+/// language can spell its types.
+priv fn validate_recursion(service: Service, mut diagnostics: Diagnostics) {
+    for group in service.recursive_groups {
+        let all = true
+        for id in group.shapes {
+            if !shape_is_collection(service, id) { all = false }
+        }
+        if all {
+            for id in group.shapes {
+                diagnostics.push(id, "recursive collections must pass through a structure or union; a collection-only cycle is invalid")
+            }
+        }
+    }
+    for group in service.recursive_groups {
+        for id in group.shapes {
+            match service.shapes.get(id) {
+                .Some(s) => match s.to_owned() {
+                    .Structure(_) => if required_cycle(service, id) {
+                        diagnostics.push(id, "this structure reaches itself through required members alone, so no finite value of it exists; make one of them optional")
+                    }
+                    .Union(_) => if !union_terminates(service, id) {
+                        diagnostics.push(id, "no finite value of this union exists: every member leads back to it; add a member that does not, or one that goes through a list, map or optional member")
+                    }
+                    _ => ()
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn required_structure_targets(service: Service, id: ShapeId) -> Vec<ShapeId> {
+    let out: Vec<ShapeId> = []
+    match service.shapes.get(id) {
+        .Some(s) => match s.to_owned() {
+            .Structure(st) => for m in st.members {
+                if m.required {
+                    match service.shapes.get(m.target) {
+                        .Some(t) => match t.to_owned() {
+                            .Structure(_) => out.push(m.target.clone())
+                            _ => ()
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Whether `start` reaches itself along required members that target structures.
+priv fn required_cycle(service: Service, start: ShapeId) -> bool {
+    let seen = IdSet.new()
+    let stack = required_structure_targets(service, start)
+    loop {
+        let .Some(id) = stack.try_pop() else { break }
+        if id == start { return true }
+        if seen.insert(id.clone()) {
+            for t in required_structure_targets(service, id) {
+                stack.push(t.clone())
+            }
+        }
+    }
+    false
+}
+
+/// One frame of the union-termination search: a shape and the next member to try.
+priv struct TerminateFrame {
+    priv id: ShapeId
+    priv members: Vec<Member>
+    priv required_only: bool
+    priv next: u64
+}
+
+/// Whether a value of union `start` can be built without following a member twice (Rust
+/// `terminates`), searched iteratively with the visited set shared across the whole search as
+/// Rust shares it.
+priv fn union_terminates(service: Service, start: ShapeId) -> bool {
+    let visited = IdSet.new()
+    // `.Some(result)` when `id` decides immediately, else a frame to search.
+    let first = terminate_frame(service, start)
+    let .Some(frame0) = first else { return terminate_immediate(service, start) }
+    let stack: Vec<TerminateFrame> = [frame0]
+    // The result of the most recently finished child, consumed by its parent.
+    let child: Option<bool> = .None
+    loop {
+        if stack.is_empty() { break }
+        let top = stack.len() - 1
+        match child {
+            .Some(r) => {
+                child = .None
+                if r {
+                    stack.truncate(top)
+                    child = .Some(true)
+                    continue
+                }
+            }
+            .None => ()
+        }
+        let f = stack[top].clone_frame()
+        if f.next >= f.members.len() {
+            stack.truncate(top)
+            child = .Some(false)
+            continue
+        }
+        let m = f.members[f.next].clone()
+        stack[top].next = f.next + 1
+        if f.required_only && !m.required { continue }
+        if !visited.insert(f.id.with_member(m.name)) {
+            child = .Some(false)
+            continue
+        }
+        if stack.len() > MAX_DEPTH * 64 {
+            child = .Some(false)
+            continue
+        }
+        match terminate_frame(service, m.target) {
+            .Some(next) => stack.push(next)
+            .None => child = .Some(terminate_immediate(service, m.target))
+        }
+    }
+    child ?? false
+}
+
+priv fn TerminateFrame.clone_frame(f: TerminateFrame) -> TerminateFrame {
+    TerminateFrame { id: f.id.clone(), members: f.members.clone(), required_only: f.required_only, next: f.next }
+}
+
+/// What `id` decides without searching members: a non-structure, non-union terminates; so
+/// does an empty structure or one with an optional member.
+priv fn terminate_immediate(service: Service, id: ShapeId) -> bool {
+    match service.shapes.get(id) {
+        .Some(s) => match s.to_owned() {
+            .Structure(st) => {
+                if st.members.is_empty() { return true }
+                for m in st.members {
+                    if !m.required { return true }
+                }
+                false
+            }
+            .Union(_) => false
+            _ => true
+        }
+        .None => true
+    }
+}
+
+/// The search frame for `id`, or `.None` when `terminate_immediate` decides it.
+priv fn terminate_frame(service: Service, id: ShapeId) -> Option<TerminateFrame> {
+    match service.shapes.get(id) {
+        .Some(s) => match s.to_owned() {
+            .Structure(st) => {
+                if st.members.is_empty() { return .None }
+                for m in st.members {
+                    if !m.required { return .None }
+                }
+                .Some(TerminateFrame { id: id.clone(), members: st.members.clone(), required_only: true, next: 0 })
+            }
+            .Union(st) => .Some(TerminateFrame { id: id.clone(), members: st.members.clone(), required_only: false, next: 0 })
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn validate_operation_ids(service: Service, mut diagnostics: Diagnostics) {
+    let seen = IdSet.new()
+    for op in service.operations {
+        if !seen.insert(op.id.clone()) {
+            diagnostics.push(op.id, "${op.name()} is part of the service twice")
+        }
+    }
+}
+
+/// A sender-signed operation (decision 81) is `anonymous`, and its signature is a modelled
+/// request header.
+priv fn validate_sender(op: Operation, mut diagnostics: Diagnostics) {
+    let .Some(sender) = op.sender else { return }
+    if sender.name.trim().is_empty() {
+        diagnostics.push(op.id, "sender.name: `@sender` on ${op.name()} names no sender; name who calls it, such as `@sender(\"Stripe\", signature: signature)`")
+    }
+    if !op.anonymous || !op.auth.is_empty() {
+        diagnostics.push(op.id, "sender.anonymous: ${op.name()} is called by ${sender.name}, which holds no credential of this service: declare it `anonymous`, and let its signature authenticate it")
+    }
+    if op.signature_header().is_none() {
+        diagnostics.push(op.id, "sender.signature: `signature: ${sender.signature}` on ${op.name()} names no input member bound with `@header`; the signature travels in a request header the model declares")
+    }
+}
+
+priv fn validate_errors(op: Operation, mut diagnostics: Diagnostics) {
+    let seen = IdSet.new()
+    for e in op.errors {
+        if !seen.insert(e.clone()) {
+            diagnostics.push(op.id, "${op.name()} returns `${e.name}` twice; list each error once")
+        }
+    }
+}
+
+priv fn validate_names(service: Service, mut diagnostics: Diagnostics) {
+    let names: Vec<NamedShape> = []
+    for e in service.shapes.entries {
+        if !e.key.is_prelude() { names.push(NamedShape { id: e.key.clone(), name: service.name_of(e.key) }) }
+    }
+    check_unique_names(names, mut diagnostics)
+}
+
+/// Client error tables are service-wide and decode by the protocol's wire code.
+priv fn validate_error_codes(service: Service, mut diagnostics: Diagnostics) {
+    let codes: StrMap<ShapeId> = StrMap.new()
+    for e in service.shapes.entries {
+        let .Structure(st) = e.value else { continue }
+        let .Some(info) = st.error else { continue }
+        match codes.get(info.wire_code) {
+            .Some(previous) => {
+                let p = previous.to_owned()
+                codes.insert(info.wire_code.clone(), e.key.clone())
+                diagnostics.push(e.key, "error wire code ${rust_debug_str(info.wire_code)} collides with ${p.text()}; client error decoding requires service-wide unique wire codes")
+            }
+            .None => {
+                codes.insert(info.wire_code.clone(), e.key.clone())
+            }
+        }
+    }
+}
+
+/// What tells a route apart from another: its method, its path with label names left out but
+/// greediness kept, and its literal query values.
+priv fn route_key(method: str, uri: Uri) -> str {
+    let out = method.clone()
+    out.push("\u{0}")
+    for seg in uri.segments {
+        match seg {
+            .Literal(v) => out.push("literal:$v")
+            .Label(name) => out.push(if uri.greedy_labels.contains(name) { "greedy" } else { "label" })
+        }
+        out.push("\u{1}")
+    }
+    out.push("\u{0}")
+    let query: Vec<str> = []
+    for q in uri.query {
+        query.push(match q.value {
+            .Some(v) => "${q.key}\u{2}1$v"
+            .None => "${q.key}\u{2}0"
+        })
+    }
+    query.sort()
+    for q in query {
+        out.push(q)
+        out.push("\u{1}")
+    }
+    out
+}
+
+/// Whether two routes answer the same requests: `GET "/items/{id}"` and
+/// `GET "/items/{name}"` do.
+pub fn same_route(method: str, uri: Uri, other_method: str, other: Uri) -> bool {
+    route_key(method, uri) == route_key(other_method, other)
+}
+
+/// Label names do not distinguish routes; greediness and literal query values do.
+pub fn validate_routes(operations: Vec<Operation>, mut diagnostics: Diagnostics) {
+    let seen: StrMap<ShapeId> = StrMap.new()
+    for op in operations {
+        let key = route_key(op.method, op.uri)
+        match seen.get(key) {
+            .Some(previous) => {
+                let p = previous.to_owned()
+                seen.insert(key, op.id.clone())
+                diagnostics.push(op.id, "HTTP route conflicts with ${p.text()}")
+            }
+            .None => {
+                seen.insert(key, op.id.clone())
+            }
+        }
+    }
+}
+
+priv fn structure_of(service: Service, id: Option<ShapeId>) -> Option<StructureShape> {
+    let .Some(x) = id else { return .None }
+    match service.shapes.get(x) {
+        .Some(s) => match s.to_owned() {
+            .Structure(st) => .Some(st)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Whether a binding of `target` can carry text.
+priv fn binds_scalar(service: Service, target: ShapeId) -> bool {
+    match service.shapes.get(target) {
+        .Some(s) => match s.to_owned() {
+            .Simple(x) => !(x.kind is .Document) && !(x.kind is .Blob)
+            .Enum(_) => true
+            .IntEnum(_) => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn binds_scalar_or_list(service: Service, target: ShapeId) -> bool {
+    match service.shapes.get(target) {
+        .Some(s) => match s.to_owned() {
+            .List(l) => binds_scalar(service, l.member.target)
+            _ => binds_scalar(service, target)
+        }
+        .None => false
+    }
+}
+
+priv fn is_string_or_enum(service: Service, target: ShapeId) -> bool {
+    match service.shapes.get(target) {
+        .Some(s) => match s.to_owned() {
+            .Enum(_) => true
+            .Simple(x) => x.kind is .String
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn validate_http(service: Service, op: Operation, mut diagnostics: Diagnostics) {
+    let bearer = false
+    for scheme in op.auth {
+        if service.is_bearer(scheme) { bearer = true }
+    }
+    match structure_of(service, op.input) {
+        .Some(input) => {
+            let owner = op.input ?? op.id
+            validate_bindings(service, owner, input, op.request, bearer, mut diagnostics)
+            for label in op.request.labels {
+                let .Some(found) = input.member(label) else { continue }
+                let member = found.to_owned()
+                let id = owner.with_member(label)
+                if !member.required { diagnostics.push(id, "a URI label member must be required") }
+                if !binds_scalar(service, member.target) {
+                    diagnostics.push(id, "a URI label carries text: `${member.name}` cannot be a list, structure, map, blob or document")
+                } else if op.uri.greedy_labels.contains(label) && !is_string_or_enum(service, member.target) {
+                    diagnostics.push(id, "a greedy URI label must target a string")
+                }
+            }
+            for b in op.request.query {
+                match input.member(b.member) {
+                    .Some(found) => {
+                        let member = found.to_owned()
+                        if !binds_scalar_or_list(service, member.target) {
+                            diagnostics.push(owner.with_member(b.member), "a query parameter carries text: `${member.name}` must be a scalar, an enum or a list of them")
+                        }
+                    }
+                    .None => ()
+                }
+                let literal = false
+                for q in op.uri.query {
+                    if q.key == b.name { literal = true }
+                }
+                if literal {
+                    diagnostics.push(owner.with_member(b.member), "the query parameter ${rust_debug_str(b.name)} is also a literal in the URI")
+                }
+            }
+        }
+        .None => ()
+    }
+    match structure_of(service, op.output) {
+        .Some(output) => {
+            let owner = op.output ?? op.id
+            validate_bindings(service, owner, output, op.response, bearer, mut diagnostics)
+            // Decision 35c: these responses have no body on the wire.
+            let bodyless: Option<str> = if op.method == "HEAD" { .Some("a HEAD response") }
+                else if op.status == 204 { .Some("a 204 response") }
+                else if op.status == 304 { .Some("a 304 response") }
+                else { .None }
+            match bodyless {
+                .Some(what) => {
+                    let members: Vec<str> = op.response.body.clone()
+                    match op.response.payload {
+                        .Some(p) => members.push(p.member.clone())
+                        .None => ()
+                    }
+                    for m in members {
+                        diagnostics.push(owner.with_member(m), "$what carries no body: bind `$m` to a header or remove it")
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    for err in op.errors {
+        let .Some(st) = structure_of(service, .Some(err.clone())) else { continue }
+        let .Some(info) = st.error else { continue }
+        let b = Bindings { headers: info.headers.clone() }
+        validate_headers(service, err, st, b, bearer, mut diagnostics)
+        match info.payload {
+            .Some(payload) => for m in st.members {
+                let bound = m.name == payload.member
+                let in_header = false
+                for h in info.headers {
+                    if h.member == m.name { in_header = true }
+                }
+                if !bound && !in_header {
+                    diagnostics.push(err.with_member(m.name), "the body is the payload `${payload.member}`; bind `${m.name}` to a header")
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+/// Rules every input and output binding set obeys.
+priv fn validate_bindings(service: Service, owner: ShapeId, shape: StructureShape, bindings: Bindings, bearer: bool, mut diagnostics: Diagnostics) {
+    validate_headers(service, owner, shape, bindings, bearer, mut diagnostics)
+    let query = StrSet.new()
+    for b in bindings.query {
+        if !query.insert(b.name.clone()) {
+            diagnostics.push(owner.with_member(b.member), "the query parameter ${rust_debug_str(b.name)} is bound twice")
+        }
+    }
+    match bindings.payload {
+        .Some(p) => for m in bindings.body {
+            diagnostics.push(owner.with_member(m), "the body is the payload `${p.member}`; bind `$m` to a label, query parameter or header")
+        }
+        .None => ()
+    }
+}
+
+priv fn validate_headers(service: Service, owner: ShapeId, shape: StructureShape, bindings: Bindings, bearer: bool, mut diagnostics: Diagnostics) {
+    let seen = StrSet.new()
+    for b in bindings.headers {
+        let id = owner.with_member(b.member)
+        let lower = ascii_lower(b.name)
+        if !seen.insert(lower.clone()) {
+            diagnostics.push(id, "the header ${rust_debug_str(b.name)} is bound twice")
+        }
+        validate_header_name(id, b.name, lower, bearer, mut diagnostics)
+        if ascii_eq_ignore_case(b.name, service.version_header_name()) {
+            diagnostics.push(id, "versionHeader.binding: `${service.version_header_name()}` carries the API release a client was generated for; bind the member to another header")
+        }
+        match shape.member(b.member) {
+            .Some(found) => {
+                let target = found.to_owned()
+                if !binds_scalar_or_list(service, target.target) {
+                    diagnostics.push(id, "a header carries text: `${b.member}` must be a scalar, an enum, a timestamp or a list of them")
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn validate_header_name(id: ShapeId, name: str, lower: str, bearer: bool, mut diagnostics: Diagnostics) {
+    if !is_http_token(name) {
+        diagnostics.push(id, "${rust_debug_str(name)} is not a valid header name")
+    } else if reserved_headers().contains(lower) {
+        diagnostics.push(id, "the HTTP layer owns the $name header; it cannot be a modelled member")
+    } else if bearer && lower == "authorization" {
+        diagnostics.push(id, "the service authenticates with a bearer token in the Authorization header; it cannot be a modelled member")
+    }
+}
+
+priv fn is_path_identifier(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+/// A member a pagination path names, resolved through structures. Inputs name a top-level
+/// member; outputs may name a nested one (`a.b`).
+priv fn path_member(service: Service, root: Option<ShapeId>, path: str, nested: bool) -> Option<Member> {
+    if !nested && path.contains(".") { return .None }
+    let parts = path.split(".")
+    for p in parts {
+        if !is_path_identifier(p) { return .None }
+    }
+    let .Some(start) = structure_of(service, root) else { return .None }
+    let current = start
+    for i in 0..parts.len() {
+        let .Some(found) = current.member(parts[i]) else { return .None }
+        let member = found.to_owned()
+        if i + 1 == parts.len() { return .Some(member) }
+        let .Some(next) = structure_of(service, .Some(member.target.clone())) else { return .None }
+        current = next
+    }
+    .None
+}
+
+priv fn validate_pagination(service: Service, op: Operation, p: Paginated, mut diagnostics: Diagnostics) {
+    let fields: Vec<(str, Option<str>, Option<ShapeId>, bool)> = [
+        ("inputToken", .Some(p.input_token.clone()), op.input.clone(), false),
+        ("outputToken", .Some(p.output_token.clone()), op.output.clone(), true),
+        ("items", p.items.clone(), op.output.clone(), true),
+        ("pageSize", p.page_size.clone(), op.input.clone(), false)
+    ]
+    for f in fields {
+        let (key, path_opt, root, nested) = f
+        let .Some(path) = path_opt else { continue }
+        let .Some(member) = path_member(service, root, path, nested) else {
+            diagnostics.push(op.id, "pagination $key `$path` does not name a member")
+            continue
+        }
+        let target: Option<Shape> = match service.shapes.get(member.target) {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        let valid = match target {
+            .Some(.List(_)) => key == "items"
+            .Some(.Map(_)) => key == "items" || key == "inputToken" || key == "outputToken"
+            .Some(.Simple(x)) => if key == "items" { false } else if key == "pageSize" { (x.kind is .Byte) || (x.kind is .Short) || (x.kind is .Integer) || (x.kind is .Long) } else { x.kind is .String }
+            _ => false
+        }
+        if !valid {
+            let wanted = if key == "items" { "a list or map" } else if key == "pageSize" { "an integer" } else { "a string" }
+            diagnostics.push(op.id, "pagination $key `$path` must be $wanted")
+        }
+        if key == "inputToken" && member.required {
+            diagnostics.push(op.id, "pagination inputToken `$path` must be optional: the first page has none")
+        }
+    }
+}
+
+/// Why `example` does not hold for `op` in `service`, if it does not: what
+/// `validate_operation` reports about it, without its position.
+pub fn example_problems(service: Service, op: Operation, example: Example) -> Vec<str> {
+    let c = ValueCheck.new(service.shapes, example.allow_constraint_errors)
+    // An omitted input is an empty one, so required members are still demanded of it.
+    let input: std.json.Value = example.input ?? std.json.object().finish()
+    c.io("input", op.input, input, true)
+    match example.output {
+        .Some(o) => c.io("output", op.output, o, false)
+        .None => ()
+    }
+    match example.error {
+        .Some(e) => {
+            if example.output.is_some() { c.problems.push("an example cannot have both an output and an error") }
+            if op.errors.contains(e.shape) {
+                c.io("error", .Some(e.shape.clone()), e.content, false)
+            } else {
+                c.problems.push("`${e.shape.name}` is not one of this operation's errors")
+            }
+        }
+        .None => ()
+    }
+    c.problems
+}
+
+// --- channels ----------------------------------------------------------------------------
+
+priv fn validate_channels(service: Service, mut diagnostics: Diagnostics) {
+    let ids = IdSet.new()
+    let paths: StrMap<ShapeId> = StrMap.new()
+    for ch in service.channels {
+        if !ids.insert(ch.id.clone()) { diagnostics.push(ch.id, "channel is declared twice") }
+        let path_site = ch.id.with_member("path")
+        validate_channel(service, ch, mut diagnostics)
+        match paths.get(ch.path) {
+            .Some(previous) => {
+                let p = previous.to_owned()
+                paths.insert(ch.path.clone(), ch.id.clone())
+                diagnostics.push(path_site, "channel path conflicts with ${p.text()}")
+            }
+            .None => {
+                paths.insert(ch.path.clone(), ch.id.clone())
+            }
+        }
+        let segments: Vec<str> = []
+        for s in ch.path.split("/") {
+            if !s.is_empty() { segments.push(s.clone()) }
+        }
+        for op in service.operations {
+            if op.method != "GET" { continue }
+            if op.uri.segments.len() != segments.len() { continue }
+            let same = true
+            for i in 0..segments.len() {
+                match op.uri.segments[i] {
+                    .Literal(v) => if v != segments[i] { same = false }
+                    .Label(_) => same = false
+                }
+            }
+            if same { diagnostics.push(path_site, "channel path conflicts with HTTP GET route ${op.id.text()}") }
+        }
+    }
+}
+
+/// Checks one channel declaration independently of the service's routing table.
+pub fn validate_channel(service: Service, ch: Channel, mut diagnostics: Diagnostics) {
+    if !static_channel_path(ch.path) {
+        diagnostics.push(ch.id.with_member("path"), "a channel path must be an absolute literal URI path with no empty or dot segments, percent escapes, query, fragment or labels")
+    }
+    let directions: Vec<(str, ShapeId)> = [("client", ch.client_message.clone()), ("server", ch.server_message.clone())]
+    for d in directions {
+        let (direction, id) = d
+        let union_members: Option<u64> = match service.shapes.get(id) {
+            .Some(s) => match s.to_owned() {
+                .Union(u) => .Some(u.members.len())
+                _ => .None
+            }
+            .None => .None
+        }
+        match union_members {
+            .Some(n) => if n == 0 { diagnostics.push(ch.id, "channel $direction message union ${id.text()} must have at least one variant") }
+            .None => diagnostics.push(ch.id, "channel $direction message must name a union: ${id.text()}")
+        }
+    }
+    for scheme in ch.auth {
+        if !service.auth_schemes.contains(scheme) {
+            diagnostics.push(ch.id, "channel names unknown authentication scheme ${scheme.text()}")
+        }
+    }
+}
+
+priv fn static_channel_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let rest: str = path[1..path.len()].clone()
+    if rest.is_empty() { return true }
+    for part in rest.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == ';' || b == '=' || b == ':' || b == '@'
+            if !ok { return false }
+        }
+    }
+    true
+}

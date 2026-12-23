@@ -1,0 +1,613 @@
+/// The release chain as the reference reads it (Rust `crucible_ir::versions`; decisions 77 and
+/// 78): when each element first appeared, which migrations changed it, and which releases
+/// cannot see it. Settled here, once, so every renderer dates an element the same way.
+///
+/// The chain is `Service.versions`, oldest first, then the service itself. An element is an
+/// operation, a shape, a member (`Shape$member`) or an enum value (`Enum$NAME`), followed back
+/// through `rename` steps: a shape keeps its id in every release (decision 71), and a member or
+/// enum value renamed in a migration is the same element under its older name before it.
+namespace crucible.ir
+
+/// When an element arrived and changed, by release name.
+@derive(Eq, Show)
+pub struct History {
+    /// The first release that has the element, `.None` when the oldest supported release has
+    /// it.
+    pub added: Option<str> = .None
+    /// Each release whose migration has a step naming the element among its `subjects`,
+    /// oldest first, without repeats.
+    pub changed: Vec<str> = []
+    /// The supported releases that cannot see the element although it appeared before them or
+    /// since. Oldest first; empty for nearly everything.
+    pub missing: Vec<str> = []
+}
+
+/// The `History` of every element of one release of a chain.
+@derive(Eq)
+pub struct Histories {
+    pub elements: IdMap<History> = IdMap { entries: [] }
+}
+
+/// The element's history; an id the release does not have is dated before every supported
+/// release, as an element with no history is.
+pub fn Histories.get(h: Histories, id: ShapeId) -> History {
+    match h.elements.get(id) {
+        .Some(x) => x.to_owned()
+        .None => History {}
+    }
+}
+
+/// What one run computes once and reads many times: the histories of one current model's
+/// older releases (`history_at`) and the current model's own as its lines read it. It must
+/// only ever hold the histories of one current model at one audience.
+pub struct HistoryCache {
+    priv current: Option<Histories> = .None
+    priv at: Vec<(u64, Histories)> = []
+}
+
+/// The default release header. Read `Service.version_header_name` for a service's effective
+/// carrier name.
+/// The history of every element of `service`, the current release, through its `versions`.
+/// A service without versions dates nothing: its one release is the oldest supported. A
+/// `line` of an older release is dated where each element comes from (decision 79).
+pub fn history(service: Service) -> Histories {
+    let cache = HistoryCache {}
+    history_cached(service, mut cache)
+}
+
+/// `history`, reading and filling `cache`.
+pub fn history_cached(service: Service, mut cache: HistoryCache) -> Histories {
+    if line_index(service) is .Some(release) { return line_history(service, release, mut cache) }
+    let versions = visible(service)
+    dated(versions, versions.len(), current_name(service), service, service)
+}
+
+/// `history_at(service, release)` from `cache`, computed on first use.
+priv fn HistoryCache.at_release(mut cache: HistoryCache, service: Service, release: u64) -> Histories {
+    for entry in cache.at {
+        if entry.0 == release { return entry.1.clone() }
+    }
+    let found = history_at(service, release)
+    cache.at.push((release, found.clone()))
+    found
+}
+
+/// The history of every element of the older release `versions[release]` of `service`, within
+/// the chain that ends there. Empty past the end of the chain.
+pub fn history_at(service: Service, release: u64) -> Histories {
+    let versions = visible(service)
+    let .Some(last) = versions.get_view(release) else { return Histories {} }
+    dated(versions, release, last.name, last.release.view(), last.service.view())
+}
+
+/// The history of each element of `line`, the line of its release `versions[release]`.
+priv fn line_history(line_in: Service, release: u64, mut cache: HistoryCache) -> Histories {
+    let line = line_in.clone()
+    if versions_external(line_in) { line.versions = visible(line_in) }
+    let .Some(current) = line_current(line) else { return Histories {} }
+    let newest = line.versions.len().saturating_sub(1)
+    let names: Vec<str> = [v.name.clone() for v in line.versions]
+    if cache.current.is_none() { cache.current = .Some(history(current)) }
+    let dates = cache.current.clone() ?? Histories {}
+    let out: IdMap<History> = IdMap.new()
+    for element in version_elements(line) {
+        let id = element.clone()
+        let restored_at: Option<u64> = .None
+        for index in release..newest {
+            if restored_at.is_none() {
+                if version_restored(line.versions[index], id) {
+                    restored_at = .Some(index)
+                } else {
+                    id = newer_id(line.versions[index].steps, id)
+                }
+            }
+        }
+        let .Some(index) = restored_at else {
+            out.insert(element.clone(), dates.get(id))
+            continue
+        }
+        let h = cache.at_release(current, index).get(id)
+        let changed: StrSet = StrSet.from_vec(h.changed)
+        if names.get_view(index + 1) is .Some(n) { changed.insert(n.to_owned()) }
+        let walk = newer_id(line.versions[index].steps, id)
+        for later in index + 1..newest {
+            let next = newer_id(line.versions[later].steps, walk)
+            let hit = false
+            for step in line.versions[later].steps {
+                for subject in version_subjects(step) {
+                    if subject == next || subject == walk { hit = true }
+                }
+            }
+            if hit {
+                if names.get_view(later + 1) is .Some(n) { changed.insert(n.to_owned()) }
+            }
+            walk = next
+        }
+        h.changed = [n.clone() for n in names if changed.contains(n)]
+        out.insert(element.clone(), h)
+    }
+    Histories { elements: out }
+}
+
+/// Whether the undo of `version` restored the element `id` from its frozen release: the
+/// element itself, or the definition it is a member of.
+priv fn version_restored(version: ApiVersion, id: ShapeId) -> bool {
+    ids_contain(version.restored, id) || (id.member.is_some() && ids_contain(version.restored, id.root()))
+}
+
+/// The name of the current release: the `api_version` a client sends, else the service's
+/// `version`.
+pub fn current_name(service: Service) -> str {
+    match service.api_version {
+        .Some(v) => v.clone()
+        .None => service.version.clone()
+    }
+}
+
+/// The ids a step names on its newer side, which `History.changed` reads: the member for
+/// `rename`, `require` and `retype`, the structure for `reshape`, the enum for an added value,
+/// and the operation for an added error, `move` and `behavior`. A `remove operation` names the
+/// older release's operation, which its newer side does not have.
+pub fn version_subjects(step: VersionStep) -> Vec<ShapeId> {
+    match step {
+        .Rename { new, to, .. } => [new.with_member(to)]
+        .Require { new, member, .. } => [new.with_member(member)]
+        .AddEnumValue { new, .. } => [new.clone()]
+        .AddError { operation, .. } => [operation.clone()]
+        .Move { operation, .. } => [operation.clone()]
+        .Behavior { operation, .. } => [operation.clone()]
+        .Hooked { hook, .. } => match hook {
+            .Reshape { new, .. } => [new.clone()]
+            .Retype { new, member, .. } => [new.with_member(member)]
+            .Require { new, member, .. } => [new.with_member(member)]
+            .RemoveOperation { operation } => [operation.clone()]
+        }
+    }
+}
+
+/// Whether `service` has the element `id`: an operation, a shape, a member of a structure,
+/// union, list or map, or an enum value by name.
+pub fn version_has(service: Service, id: ShapeId) -> bool {
+    match id.member {
+        .None => {
+            if service.shapes.contains(id) { return true }
+            for op in service.operations {
+                if op.id == id { return true }
+            }
+            false
+        }
+        .Some(name) => match service.shapes.get(id.root()) {
+            .Some(.Enum(e)) => {
+                for v in e.values {
+                    if v.name == name { return true }
+                }
+                false
+            }
+            .Some(.IntEnum(e)) => {
+                for v in e.values {
+                    if v.name == name { return true }
+                }
+                false
+            }
+            .Some(shape) => {
+                for m in shape.members() {
+                    if m.name == name { return true }
+                }
+                false
+            }
+            .None => false
+        }
+    }
+}
+
+/// Every element of `service`, as `version_has` knows them.
+priv fn version_elements(service: Service) -> Vec<ShapeId> {
+    let out: Vec<ShapeId> = [op.id.clone() for op in service.operations]
+    for e in service.shapes.entries {
+        out.push(e.key.clone())
+        match e.value {
+            .Enum(x) => for v in x.values { out.push(e.key.with_member(v.name)) }
+            .IntEnum(x) => for v in x.values { out.push(e.key.with_member(v.name)) }
+            shape => for m in shape.members() { out.push(e.key.with_member(m.name)) }
+        }
+    }
+    out
+}
+
+/// The element `id` of the newer release as the release before `steps` names it: its older
+/// name when a `rename` among them renamed it.
+priv fn older_id(steps: Vec<VersionStep>, id: ShapeId) -> ShapeId {
+    let .Some(member) = id.member else { return id.clone() }
+    for step in steps {
+        if step is .Rename { old, new, from, to, .. } {
+            if new == id.root() && to == member && !from.is_empty() { return old.with_member(from) }
+        }
+    }
+    id.clone()
+}
+
+/// The element `id` of the older release as the release after `steps` names it: its newer
+/// name when a `rename` among them renamed it.
+priv fn newer_id(steps: Vec<VersionStep>, id: ShapeId) -> ShapeId {
+    let .Some(member) = id.member else { return id.clone() }
+    for step in steps {
+        if step is .Rename { old, new, from, to, .. } {
+            if old == id.root() && from == member && !to.is_empty() { return new.with_member(to) }
+        }
+    }
+    id.clone()
+}
+
+/// Whether `model` sends `shape` with a payload: an operation's input or output bound to one,
+/// or an error whose body is one (decision 74).
+priv fn payload_bound(model: Service, shape: ShapeId) -> bool {
+    for op in model.operations {
+        let input = match op.input {
+            .Some(i) => i == shape && op.request.payload.is_some()
+            .None => false
+        }
+        let output = match op.output {
+            .Some(o) => o == shape && op.response.payload.is_some()
+            .None => false
+        }
+        if input || output { return true }
+    }
+    match model.shapes.get(shape) {
+        .Some(.Structure(s)) => match s.error {
+            .Some(e) => e.payload.is_some()
+            .None => false
+        }
+        _ => false
+    }
+}
+
+/// The structures whose older definition a migration restores whole (decision 74): a
+/// reshaped structure, by its newer id, and a removed operation's own input and output.
+priv fn restored_whole(steps: Vec<VersionStep>, older: Service) -> IdSet {
+    let out = IdSet.new()
+    for step in steps {
+        if step is .Hooked { hook, .. } {
+            match hook {
+                .Reshape { new, .. } => { out.insert(new.clone()) }
+                .RemoveOperation { operation } => {
+                    for op in older.operations {
+                        if op.id == operation {
+                            if op.input is .Some(i) { out.insert(i.clone()) }
+                            if op.output is .Some(o) { out.insert(o.clone()) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The model of chain entry `index`: `versions[index].release` before `older`, else `last`.
+priv fn chain_model(versions: Vec<ApiVersion>, older: u64, index: u64, last: Service) -> Service {
+    if index < older {
+        match versions.get_view(index) {
+            .Some(v) => return v.release.get()
+            .None => {}
+        }
+    }
+    last.clone()
+}
+
+priv fn chain_name(versions: Vec<ApiVersion>, older: u64, index: u64, last_name: str) -> str {
+    if index < older {
+        if versions.get_view(index) is .Some(v) { return v.name.clone() }
+    }
+    last_name.clone()
+}
+
+/// Dates every element of the chain's last release. The chain is `versions[..older]`, then
+/// `last`; `versions[i].steps` is the migration from entry `i` to `i + 1`, and
+/// `versions[i].service` entry `i` as the current model sees it, `top` the last one's.
+priv fn dated(versions: Vec<ApiVersion>, older: u64, last_name: str, last: Service, top: Service) -> Histories {
+    let newest = older
+    let models: Vec<Service> = []
+    let names: Vec<str> = []
+    for index in 0..newest + 1 {
+        models.push(chain_model(versions, older, index, last))
+        names.push(chain_name(versions, older, index, last_name))
+    }
+    let subjects: Vec<IdSet> = []
+    let whole: Vec<IdSet> = []
+    for index in 0..newest {
+        let set = IdSet.new()
+        for step in versions[index].steps {
+            for s in version_subjects(step) {
+                set.insert(s.clone())
+            }
+        }
+        subjects.push(set)
+        whole.push(restored_whole(versions[index].steps, models[index]))
+    }
+    let out: IdMap<History> = IdMap.new()
+    for element in version_elements(models[newest]) {
+        let id = element.clone()
+        let first = newest
+        let changed: Vec<str> = []
+        let index = newest
+        loop {
+            if index == 0 { break }
+            index -= 1
+            if subjects[index].contains(id) { changed.push(names[index + 1].clone()) }
+            let o = older_id(versions[index].steps, id)
+            if !version_has(models[index], o) { break }
+            first = index
+            id = o
+        }
+        changed.reverse()
+        changed.dedup()
+        let missing_through: Option<u64> = .None
+        if element.member.is_some() {
+            let parent = element.root()
+            for w in 0..whole.len() {
+                if first > w && whole[w].contains(parent) { missing_through = .Some(w) }
+            }
+            let newer = element.clone()
+            let k = newest
+            loop {
+                if k == 0 { break }
+                k -= 1
+                let o = older_id(versions[k].steps, newer)
+                let .Some(projection) = versions.get_view(k) else { break }
+                let p = projection.service.view()
+                let next_has = if k + 1 < older { version_has(versions[k + 1].service.view(), newer) } else { version_has(top, newer) }
+                if next_has && !version_has(p, o) && payload_bound(p, o.root()) {
+                    missing_through = match missing_through {
+                        .Some(m) => .Some(if m > k { m } else { k })
+                        .None => .Some(k)
+                    }
+                    break
+                }
+                newer = o
+            }
+        }
+        let missing: Vec<str> = match missing_through {
+            .Some(through) => [names[i].clone() for i in 0..through + 1]
+            .None => []
+        }
+        let added: Option<str> = if first > 0 { .Some(names[first].clone()) } else { .None }
+        out.insert(element.clone(), History { added, changed, missing })
+    }
+    Histories { elements: out }
+}
+
+/// What a step names on each side: on its older side, ids in the release the migration comes
+/// from; on its newer side, ids in the release it serves.
+@derive(Eq, Show)
+pub struct Named {
+    pub older: Vec<ShapeId> = []
+    pub newer: Vec<ShapeId> = []
+}
+
+/// Every id that makes `step` what it is, on each side: its subjects, the member's older name,
+/// an enum value and its downgrade, an error and its downgrade, a reshape's new member, a
+/// moved or removed operation.
+pub fn version_named(step: VersionStep) -> Named {
+    let older: Vec<ShapeId> = []
+    let newer = version_subjects(step)
+    match step {
+        .AddEnumValue { old, new, value, downgrade, .. } => {
+            older.push(old.with_member(downgrade))
+            newer.push(new.with_member(value))
+        }
+        .AddError { error, downgrade, .. } => {
+            older.push(downgrade.clone())
+            newer.push(error.clone())
+        }
+        .Move { operation, .. } => older.push(operation.clone())
+        .Hooked { hook, .. } => match hook {
+            .Reshape { old, new, into, .. } => {
+                older.push(old.clone())
+                newer.push(new.with_member(into))
+            }
+            .RemoveOperation { operation } => {
+                older.push(operation.clone())
+                newer = []
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    if older_member(step) is .Some(m) { older.push(m) }
+    Named { older, newer }
+}
+
+/// The member a `rename`, `require` or `retype` names, as the release the migration comes from
+/// has it: under its older name when the same migration renamed it.
+pub fn older_member(step: VersionStep) -> Option<ShapeId> {
+    match step {
+        .Rename { old, from, .. } => .Some(old.with_member(from))
+        .Require { old, member, from, .. } => .Some(old.with_member(if from.is_empty() { member.clone() } else { from.clone() }))
+        .Hooked { hook, .. } => match hook {
+            .Retype { old, member, from, .. } => .Some(old.with_member(if from.is_empty() { member.clone() } else { from.clone() }))
+            .Require { old, member, from, .. } => .Some(old.with_member(if from.is_empty() { member.clone() } else { from.clone() }))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn versions_external(service: Service) -> bool {
+    for v in service.versions {
+        if v.external { return true }
+    }
+    false
+}
+
+priv fn all_in(service: Service, ids: Vec<ShapeId>) -> bool {
+    for id in ids {
+        if !version_has(service, id) { return false }
+    }
+    true
+}
+
+/// `service.versions` as its audience sees them. An external projection marks the older
+/// releases and this projects them, best effort and never refused: each older model without its
+/// internal API; a step only when that audience sees every id it names on each side, a
+/// reshape's replaced members and an error's member mapping kept to those it sees; and a
+/// retired operation only when it sees it. As lowered, the versions are returned as they are.
+pub fn visible(service: Service) -> Vec<ApiVersion> {
+    if !versions_external(service) { return service.versions.clone() }
+    let models: Vec<Service> = [lenient_external(v.release.view()) for v in service.versions]
+    models.push(service.clone())
+    let out: Vec<ApiVersion> = []
+    for index in 0..service.versions.len() {
+        let version = service.versions[index].clone()
+        let model = models[index].clone()
+        let newer = models[index + 1]
+        let steps: Vec<VersionStep> = []
+        for step in version.steps {
+            let n = version_named(step)
+            if all_in(model, n.older) && all_in(newer, n.newer) { steps.push(visible_parts(step, model, newer)) }
+        }
+        let retired: Vec<ShapeId> = []
+        for id in version.retired {
+            if version_has(model, id) { retired.push(id.clone()) }
+        }
+        out.push(ApiVersion {
+            name: version.name.clone(),
+            service: Box.new(lenient_external(version.service.view())),
+            release: Box.new(model),
+            steps,
+            sunset: version.sunset.clone(),
+            sunset_docs: version.sunset_docs.clone(),
+            docs: version.docs.clone(),
+            retired,
+            restored: version.restored.clone(),
+            external: false,
+        })
+    }
+    out
+}
+
+/// A step with the lists it carries kept to what the audience sees: a reshape's replaced
+/// members, an error's member mapping.
+priv fn visible_parts(step: VersionStep, older: Service, newer: Service) -> VersionStep {
+    match step {
+        .Hooked { kind, operations, hook, is_async, docs } => match hook {
+            .Reshape { old, new, members, into } => {
+                let kept: Vec<str> = []
+                for m in members {
+                    if version_has(older, old.with_member(m)) { kept.push(m.clone()) }
+                }
+                .Hooked { kind: kind.clone(), operations: operations.clone(), hook: .Reshape { old: old.clone(), new: new.clone(), members: kept, into: into.clone() }, is_async, docs: docs.clone() }
+            }
+            _ => step.clone()
+        }
+        .AddError { operation, error, downgrade, members, docs } => {
+            let kept: Vec<MemberPair> = []
+            for p in members {
+                if version_has(older, downgrade.with_member(p.downgrade)) && version_has(newer, error.with_member(p.new)) { kept.push(p.clone()) }
+            }
+            .AddError { operation: operation.clone(), error: error.clone(), downgrade: downgrade.clone(), members: kept, docs: docs.clone() }
+        }
+        _ => step.clone()
+    }
+}
+
+/// Why a release cannot be selected or projected.
+@derive(Eq, Show)
+pub struct VersionsRefused {
+    pub diagnostics: Diagnostics
+}
+
+priv fn versions_refused(id: ShapeId, message: str) -> VersionsRefused {
+    let d = Diagnostics.new()
+    d.push(id, message)
+    VersionsRefused { diagnostics: d }
+}
+
+/// `service`, the current model, as its release `release` sees it: the model every output but
+/// a server is generated from for that release. The current release is `service` itself. A
+/// release outside the chain is refused, naming the supported ones.
+pub fn line(service: Service, release: str) -> Service fails { VersionsRefused } {
+    if line_index(service) is .Some(index) {
+        fail versions_refused(service.id, "this model is already release \"${service.versions[index].name}\" of the service as the current model sees it; select a release from the current model")
+    }
+    if release == current_name(service) { return service.clone() }
+    let found: Option<u64> = .None
+    for i in 0..service.versions.len() {
+        if found.is_none() && service.versions[i].name == release { found = .Some(i) }
+    }
+    let .Some(at) = found else {
+        let names = ""
+        for n in releases(service) {
+            names = if names == "" { rust_debug_str(n) } else { "$names, ${rust_debug_str(n)}" }
+        }
+        fail versions_refused(service.id, "release ${rust_debug_str(release)} is not one ${service.id.text()} serves: its releases are $names")
+    }
+    let current = service.clone()
+    let chain = std.mem.take(mut current.versions)
+    let name = current_name(service)
+    chain.push(ApiVersion { name, service: Box.new(current.clone()), release: Box.new(current) })
+    let out = service.versions[at].service.get()
+    out.versions = chain
+    out
+}
+
+/// The supported releases of `service`, oldest first, the current one last: the names `line`
+/// takes.
+pub fn releases(service: Service) -> Vec<str> {
+    let out: Vec<str> = [v.name.clone() for v in service.versions]
+    if line_index(service).is_none() { out.push(current_name(service)) }
+    out
+}
+
+/// Whether `service` is a line of an older release, as `line` builds one: its `version` names
+/// one of its own `versions`.
+pub fn is_line(service: Service) -> bool {
+    line_index(service).is_some()
+}
+
+/// The index in `service.versions` of the release a line was made for.
+priv fn line_index(service: Service) -> Option<u64> {
+    let name = current_name(service)
+    for i in 0..service.versions.len() {
+        if service.versions[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The current model a line was made from, with its own chain, or `.None` when `service` is
+/// not a line.
+pub fn line_current(service: Service) -> Option<Service> {
+    if line_index(service).is_none() { return .None }
+    let n = service.versions.len()
+    if n == 0 { return .None }
+    let current = service.versions[n - 1].release.get()
+    current.versions = [service.versions[i].clone() for i in 0..n - 1]
+    .Some(current)
+}
+
+/// The shared input, output and error closure of an operation in two models, when every
+/// lowered record and wire binding is identical. Missing shapes or differences, even
+/// documentation, give `.None`: callers may conservatively keep a conversion path.
+pub fn identical_operation_closure(older: Service, old: Operation, current: Service, new: Operation) -> Option<IdSet> {
+    if old.response_mode != new.response_mode || old.input != new.input || old.output != new.output || old.method != new.method || old.uri != new.uri || old.status != new.status || old.protocol_headers != new.protocol_headers || old.response_protocol_headers != new.response_protocol_headers || old.errors != new.errors || older.protocol != current.protocol || older.protocol_settings != current.protocol_settings || old.request != new.request || old.response != new.response {
+        return .None
+    }
+    let stack: Vec<ShapeId> = []
+    if old.input is .Some(i) { stack.push(i.clone()) }
+    if old.output is .Some(o) { stack.push(o.clone()) }
+    for e in old.errors {
+        stack.push(e.clone())
+    }
+    let closure = IdSet.new()
+    loop {
+        let .Some(id) = stack.try_pop() else { break }
+        if !closure.insert(id.clone()) { continue }
+        let .Some(before) = older.shape(id) else { return .None }
+        let .Some(after) = current.shape(id) else { return .None }
+        if before != after { return .None }
+        for m in before.members() {
+            stack.push(m.target.clone())
+        }
+    }
+    .Some(closure)
+}
