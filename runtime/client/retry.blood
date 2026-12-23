@@ -1,0 +1,286 @@
+/// Which failures are sent again, and when (Rust `Retry`, `docs/clients.md` "HTTP retry
+/// contract").
+///
+/// Backoff is a pure function of the policy, the attempt and one random word, over
+/// `pkg/schedule`, so tests pin every delay.
+namespace crucible.client
+
+/// How a backoff delay is drawn below its exponential bound.
+@derive(std.Eq, std.Show, Copy)
+pub enum RetryJitter {
+    /// Uniform in `[0, bound]`.
+    Full,
+    /// Uniform in `[bound / 2, bound]`.
+    Equal,
+    /// The bound itself.
+    None,
+}
+
+/// How failed attempts are retried. A modelled throttling error is always retried; other
+/// transient failures only when the operation is safe to repeat.
+@derive(std.Eq, std.Show, Copy)
+pub struct RetryPolicy {
+    /// Attempts in all, the first included. `0` and `1` both mean no retries.
+    pub max_attempts: u32 = 3u32
+    /// The bound of the first backoff; it doubles with each attempt.
+    pub base_delay_ms: u64 = 100u64
+    /// The largest backoff bound. `Retry-After` can exceed it.
+    pub max_delay_ms: u64 = 20_000u64
+    pub jitter: RetryJitter = RetryJitter.Full
+    /// Stops retrying when the next delay would end later than this after the call started.
+    pub max_elapsed_ms: Option<u64> = .None
+    /// Shortens a longer `Retry-After` to this. By default the service's word stands, bounded
+    /// only by the call deadline.
+    pub max_retry_after_ms: Option<u64> = .None
+    /// Also retries an unmodelled `429` of an operation that is safe to repeat. Off by default:
+    /// the contract every Crucible client shares treats only modelled throttling as such.
+    pub retry_unmodelled_429: bool = false
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+/// Only the first attempt.
+pub fn RetryPolicy.none() -> RetryPolicy {
+    RetryPolicy { max_attempts: 1u32 }
+}
+
+/// The base delay stops doubling after this many attempts, whatever the maximum is.
+priv const MAX_DOUBLINGS: u64 = 16u64
+
+/// The largest delay a clock can sleep for.
+priv const MAX_SLEEP_NS: u64 = 9_223_372_036_854_775_807u64
+
+/// The backoff before attempt `attempt + 1`, in nanoseconds, where `attempt` counts from one
+/// and `entropy` is a uniform random word.
+pub fn RetryPolicy.backoff_ns(p: RetryPolicy, attempt: u32, entropy: u64) -> u64 {
+    let base: u64 = schedule.ms(p.base_delay_ms)
+    let bound: u64 = std.num.min<u64>(schedule.ms(p.max_delay_ms), schedule.sat_shl_u64(base, MAX_DOUBLINGS))
+    let plan: schedule.Schedule = try { backoff_schedule(base, bound, p.jitter)? } catch {
+        // Three nodes and no ranged jitter: neither limit of `pkg/schedule` can be reached.
+        schedule.Error { .. } => return bound,
+    }
+    let driver: schedule.Driver = plan.start_at(0u64)
+    let last: u64 = std.num.min<u64>(attempt.to_u64(), MAX_DOUBLINGS + 1u64)
+    let delay: u64 = 0u64
+    for _i in 0u64..std.num.max<u64>(last, 1u64) {
+        match driver.step(0u64, entropy, .None) {
+            schedule.Step.Continue { delay_ns, .. } => delay = delay_ns,
+            schedule.Step.Done => break,
+        }
+    }
+    std.num.min<u64>(delay, MAX_SLEEP_NS)
+}
+
+priv fn backoff_schedule(base_ns: u64, bound_ns: u64, jitter: RetryJitter) -> schedule.Schedule fails { schedule.Error } {
+    let bounded: schedule.Schedule = schedule.exponential(base_ns).capped(bound_ns)?
+    match jitter {
+        .Full => bounded.jittered(schedule.Jitter.Full)?,
+        .Equal => bounded.jittered(schedule.Jitter.Equal)?,
+        .None => bounded,
+    }
+}
+
+/// The delay before the next attempt. `Retry-After` replaces the backoff; for an error that
+/// declares retry reasons it is a floor the backoff is added to, so that clients told the same
+/// delay do not return at the same instant.
+pub fn RetryPolicy.delay_ns(p: RetryPolicy, attempt: u32, entropy: u64, retry_after: Option<u64>, selective: bool) -> u64 {
+    let backoff: u64 = p.backoff_ns(attempt, entropy)
+    let .Some(asked) = retry_after else { return backoff }
+    let floor: u64 = match p.max_retry_after_ms {
+        .Some(max) => std.num.min<u64>(asked, schedule.ms(max)),
+        .None => asked,
+    }
+    let delay: u64 = if selective { floor.saturating_add(backoff) } else { floor }
+    std.num.min<u64>(delay, MAX_SLEEP_NS)
+}
+
+/// Whether an operation may be repeated without the service naming the failure transient.
+pub fn retry_safe(info: crucible.wire.OperationInfo) -> bool {
+    info.readonly || info.idempotent || info.idempotency_token.is_some()
+}
+
+/// Whether an error response is worth another attempt, attempts permitting.
+pub fn RetryPolicy.retries_response(p: RetryPolicy, status: u16, c: crucible.wire.RetryClassification, safe: bool) -> bool {
+    if c.throttling {
+        return true
+    }
+    let transient_status: bool = crucible.wire.retryable_status(status) || (p.retry_unmodelled_429 && status == 429u16)
+    safe && (c.retryable || (!c.selective && transient_status))
+}
+
+/// A `Retry-After` header as nanoseconds from `now`: fractional delta-seconds, or an HTTP or
+/// RFC 2822 date, a past one being zero. A value that is neither, or that no clock can
+/// represent, is absent.
+pub fn parse_retry_after(h: crucible.wire.Headers, now: crucible.wire.Timestamp) -> Option<u64> {
+    let .Some(raw) = h.get("retry-after") else { return .None }
+    if !crucible.wire.header_value_is_text(raw) {
+        return .None
+    }
+    let value: str = raw.trim()
+    match crucible.wire.parse_rust_f64(value) {
+        .Some(seconds) => seconds_to_ns(seconds),
+        .None => {
+            let .Some(at) = parse_rfc2822(value) else { return .None }
+            .Some(ns_between(now, at))
+        }
+    }
+}
+
+/// The first number of seconds past what a monotonic clock can hold.
+priv const CLOCK_SECONDS_END: f64 = 9223372036854775808.0
+
+/// The most seconds whose nanoseconds a clock can sleep for.
+priv const SLEEP_SECONDS_END: f64 = 9223372036.0
+
+priv fn seconds_to_ns(seconds: f64) -> Option<u64> {
+    // A NaN fails both comparisons.
+    if !(seconds >= 0.0 && seconds < CLOCK_SECONDS_END) {
+        return .None
+    }
+    if seconds >= SLEEP_SECONDS_END {
+        return .Some(MAX_SLEEP_NS)
+    }
+    .Some((seconds * 1000000000.0).to_u64())
+}
+
+/// `n` modulo `m`, never negative for a positive `m`.
+pub fn floor_mod(n: i64, m: i64) -> i64 {
+    let r: i64 = n % m
+    if r < 0i64 { r + m } else { r }
+}
+
+priv fn ns_between(from: crucible.wire.Timestamp, to: crucible.wire.Timestamp) -> u64 {
+    let seconds: i64 = to.seconds.saturating_sub(from.seconds)
+    let nanos: i64 = to.nanos.to_i64() - from.nanos.to_i64()
+    let total: i64 = seconds.saturating_mul(1_000_000_000i64).saturating_add(nanos)
+    if total <= 0i64 { 0u64 } else { total.to_u64() }
+}
+
+/// An RFC 2822 date-time, the obsolete forms HTTP still carries included: an optional weekday,
+/// a day, a month name, a year of two or four digits, a time with optional seconds, and a
+/// numeric or named zone.
+priv fn parse_rfc2822(text: str) -> Option<crucible.wire.Timestamp> {
+    let words: Vec<str> = split_words(text)
+    let at: u64 = 0u64
+    let weekday: Option<i64> = .None
+    let .Some(first) = words.get_view(0u64) else { return .None }
+    if first.ends_with(",") {
+        weekday = name_index(WEEKDAYS, first[0u64..first.len() - 1u64])
+        if weekday.is_none() {
+            return .None
+        }
+        at = 1u64
+    }
+    if words.len() != at + 5u64 {
+        return .None
+    }
+    let .Some(day) = digits_between(words.get_cloned(at) ?? "", 1u64, 2u64) else { return .None }
+    let .Some(month0) = name_index(MONTHS, words.get_cloned(at + 1u64) ?? "") else { return .None }
+    let .Some(year) = rfc2822_year(words.get_cloned(at + 2u64) ?? "") else { return .None }
+    let .Some(clock) = seconds_of_day(words.get_cloned(at + 3u64) ?? "") else { return .None }
+    let .Some(offset) = zone_seconds(words.get_cloned(at + 4u64) ?? "") else { return .None }
+    let month: i64 = month0 + 1i64
+    if day < 1i64 || day > crucible.wire.days_in_month(year, month) {
+        return .None
+    }
+    let days: i64 = crucible.wire.days_from_civil(year, month, day)
+    // Day zero of the epoch was a Thursday, index 3 from Monday.
+    if weekday is .Some(w) {
+        if floor_mod(days + 3i64, 7i64) != w {
+            return .None
+        }
+    }
+    crucible.wire.Timestamp.from_parts(days * 86400i64 + clock - offset, 0u32)
+}
+
+priv const WEEKDAYS: str = "montuewedthufrisatsun"
+priv const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// The index of a three-letter name in a run of them, ignoring case.
+priv fn name_index(names: str, word: str) -> Option<i64> {
+    if word.len() != 3u64 {
+        return .None
+    }
+    let lower: str = crucible.wire.ascii_lowercase(word)
+    let at: u64 = names.find(lower) ?? return .None
+    if at % 3u64 == 0u64 { .Some((at / 3u64).to_i64()) } else { .None }
+}
+
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in text.split(" ") {
+        let word: str = piece.trim()
+        if !word.is_empty() {
+            out.push(word)
+        }
+    }
+    out
+}
+
+/// A number of `min` to `max` ASCII digits, with `max` at most four.
+priv fn digits_between(word: str, min: u64, max: u64) -> Option<i64> {
+    let b: [u8] = word
+    if b.len < min || b.len > max {
+        return .None
+    }
+    let value: i64 = 0i64
+    for c in b {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10i64 + (c - '0').to_i64()
+    }
+    .Some(value)
+}
+
+/// RFC 2822 §4.3: two digits below 50 are this century, other two and three-digit years count
+/// from 1900.
+priv fn rfc2822_year(word: str) -> Option<i64> {
+    let .Some(n) = digits_between(word, 2u64, 4u64) else { return .None }
+    if word.len() == 4u64 {
+        return .Some(n)
+    }
+    if word.len() == 2u64 && n < 50i64 { .Some(n + 2000i64) } else { .Some(n + 1900i64) }
+}
+
+/// `hh:mm` or `hh:mm:ss` as seconds; a leap second counts into the next minute.
+priv fn seconds_of_day(word: str) -> Option<i64> {
+    let parts: Vec<str> = word.split(":")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(hour) = digits_between(parts.get_cloned(0u64) ?? "", 2u64, 2u64) else { return .None }
+    let .Some(minute) = digits_between(parts.get_cloned(1u64) ?? "", 2u64, 2u64) else { return .None }
+    let .Some(second) = digits_between(parts.get_cloned(2u64) ?? "00", 2u64, 2u64) else { return .None }
+    if hour > 23i64 || minute > 59i64 || second > 60i64 {
+        return .None
+    }
+    .Some(hour * 3600i64 + minute * 60i64 + second)
+}
+
+priv fn zone_seconds(word: str) -> Option<i64> {
+    let sign: i64 = if word.starts_with("+") { 1i64 } else if word.starts_with("-") { 0i64 - 1i64 } else { 0i64 }
+    if sign != 0i64 {
+        if word.len() != 5u64 {
+            return .None
+        }
+        let .Some(hhmm) = digits_between(word[1u64..5u64], 4u64, 4u64) else { return .None }
+        let minutes: i64 = hhmm % 100i64
+        if minutes > 59i64 {
+            return .None
+        }
+        return .Some(sign * ((hhmm / 100i64) * 3600i64 + minutes * 60i64))
+    }
+    let hours: i64 = match crucible.wire.ascii_lowercase(word) {
+        "gmt" | "ut" | "utc" | "z" => 0i64,
+        "edt" => 0i64 - 4i64,
+        "est" | "cdt" => 0i64 - 5i64,
+        "cst" | "mdt" => 0i64 - 6i64,
+        "mst" | "pdt" => 0i64 - 7i64,
+        "pst" => 0i64 - 8i64,
+        _ => return .None,
+    }
+    .Some(hours * 3600i64)
+}

@@ -1,0 +1,134 @@
+namespace crucible.client
+
+priv fn listing() -> Operation {
+    let op: Operation = with_input(test_operation("GET", [.Literal { text: "cities" }]), [
+        text_member("nextToken", .Query { name: "nextToken" }),
+        text_member("filter", .Query { name: "filter" }),
+    ])
+    op.descriptor.info.readonly = true
+    op.descriptor.pagination = .Some(crucible.wire.Pagination { input_token: crucible.wire.PaginationMember { name: "nextToken" } })
+    op
+}
+
+priv fn urls() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        out.push(r.url.replace("https://api.example.test", ""))
+    }
+    out
+}
+
+/// Every page as text, then the failure that ended the walk, if one did.
+priv fn walk(move p: Paginator, t: Transport) -> Vec<str> needs { Runtime } {
+    let out: Vec<str> = []
+    loop {
+        let page: Result<Option<Response>, ClientError> = try p.next_page(t)
+        match page {
+            .Ok(.Some(response)) => out.push(crucible.wire.json_text(response.value)),
+            .Ok(.None) => break,
+            .Err(e) => out.push(e.text()),
+        }
+        assert out.len() < 64u64
+    }
+    out
+}
+
+test "pages follow the response token until a response has none" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        Plan.replies([reply(200u16, "{\"n\":1,\"nextToken\":\"a b\"}"), reply(200u16, "{\"n\":2,\"nextToken\":\"c\"}"), reply(200u16, "{\"n\":3}")])
+        let pages: Vec<Response> = Paginator.new(listing(), json("{\"filter\":\"x\"}"), "nextToken").collect(t)?
+        assert pages.len() == 3u64
+        assert urls() == ["/cities?filter=x", "/cities?filter=x&nextToken=a%20b", "/cities?filter=x&nextToken=c"]
+    }
+}
+
+test "an empty, null or repeated token is the last page's" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        for last in ["{\"nextToken\":\"\"}", "{\"nextToken\":null}", "{\"nextToken\":\"a\"}"] {
+            Plan.replies([reply(200u16, "{\"nextToken\":\"a\"}"), reply(200u16, last)])
+            assert walk(Paginator.new(listing(), json("{}"), "nextToken"), t).len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+        // The token the caller starts from counts as sent.
+        Plan.replies([reply(200u16, "{\"nextToken\":\"start\"}")])
+        assert walk(Paginator.new(listing(), json("{\"nextToken\":\"start\"}"), "nextToken"), t).len() == 1u64
+    }
+}
+
+/// Answers page `n` with token `n % period` for ever.
+priv layer CyclingPages(period: u64): Interceptor needs { http.ClientStubCtrl } {
+    fn intercept(mut _request: http.ClientRequest) {
+        let n: u64 = http.ClientStubCtrl.request_count() % period
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200u16, "{\"nextToken\":\"t${n}\"}")))
+    }
+}
+
+test "a cycle of tokens fails instead of paging for ever" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, CyclingPages(5u64), Cancellation.Never,
+        IdempotencyTokens.Random, std.sys.Random.Fixed, TokenProvider.None, std.sys.Clock.Test,
+    } {
+        let pages: Vec<str> = walk(Paginator.new(listing(), json("{}"), "nextToken"), Transport.new(test_config()))
+        assert pages.len() < 25u64
+        assert pages[pages.len() - 1u64] == "unreadable response: the service repeated an earlier page token"
+        // The page that closed the cycle was still delivered.
+        assert pages[pages.len() - 2u64].starts_with("{\"nextToken\"")
+    }
+}
+
+test "a page limit stops the walk and tells there was more" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        Plan.replies([reply(200u16, "{\"nextToken\":\"a\"}"), reply(200u16, "{\"nextToken\":\"b\"}"), reply(200u16, "{}")])
+        let p: Paginator = Paginator.new(listing(), json("{}"), "nextToken").with_max_pages(2u64)
+        assert p.next_page(t)?.is_some()
+        assert p.next_page(t)?.is_some()
+        assert p.next_page(t)?.is_none()
+        assert p.has_more()
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "stop on empty ends at a page without items, and is off by default" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let replies: Vec<http.StubReply> = [reply(200u16, "{\"page\":{\"items\":[1],\"nextToken\":\"a\"}}"), reply(200u16, "{\"page\":{\"items\":[],\"nextToken\":\"b\"}}"), reply(200u16, "{\"page\":{\"items\":[2]}}")]
+        Plan.replies(replies)
+        assert walk(Paginator.new(listing(), json("{}"), "page.nextToken"), t).len() == 3u64
+        Plan.replies(replies)
+        assert walk(Paginator.new(listing(), json("{}"), "page.nextToken").with_stop_on_empty("page.items"), t).len() == 2u64
+    }
+}
+
+test "a failed page ends the walk" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        Plan.replies([reply(200u16, "{\"nextToken\":\"a\"}"), reply(400u16, "{\"message\":\"no\"}"), reply(200u16, "{}")])
+        assert walk(Paginator.new(listing(), json("{}"), "nextToken"), t) == ["{\"nextToken\":\"a\"}", "HTTP 400 error: no"]
+        assert http.ClientStubCtrl.request_count() == 2u64
+        // An operation without pagination is refused before it is sent.
+        Plan.replies([reply(200u16, "{}")])
+        assert walk(Paginator.new(probe(true), json("{}"), "nextToken"), t) == ["invalid request: the operation is not paginated"]
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "each page fills its own idempotency token" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, Planned, Cancellation.Never,
+        CountedTokens, std.sys.Random.Fixed, TokenProvider.None, std.sys.Clock.Test,
+    } {
+        let op: Operation = listing()
+        op.descriptor.info.input.push(text_member("clientToken", .Header { name: "x-client-token" }))
+        op.descriptor.info.idempotency_token = .Some("clientToken")
+        Plan.replies([reply(200u16, "{\"nextToken\":\"a\"}"), reply(200u16, "{}")])
+        let _pages: Vec<Response> = Paginator.new(op, json("{}"), "nextToken").collect(Transport.new(test_config()))?
+        let seen: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() {
+            seen.push(r.headers.get("x-client-token") ?? "")
+        }
+        assert seen == ["token-1", "token-2"]
+    }
+}

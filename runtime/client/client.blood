@@ -1,22 +1,100 @@
-/// Crucible Blood client runtime (`crucible.client`), matching Rust `crates/crucible-client-runtime-rust`.
+/// Crucible Blood client runtime (`crucible.client`): what a generated client calls, matching
+/// Rust `crates/crucible-client-runtime-rust`.
 ///
-/// Phase 2 Contract:
-/// - Transport abstraction over `crucible.compat` / `pkg/http` (`http.Client` service, supporting
-///   both `http.Client.Reactor` + `http.tls.Live` and in-process `http.Call.Loopback` tests).
-/// - Jittered retries (`pkg/schedule`), `std.tasks.CancelToken` cancellation, lazy pagination,
-///   modelled error decoding, and SSE/WS streaming.
-/// - Note: `pkg/http` dialer is IPv4-only in Blood 0.0.20.
+/// A generated operation builds an `Operation`, encodes its input as JSON, and calls
+/// `Transport.send` (or `send_stream`, or a `Paginator`). The transport builds the request from
+/// the operation's description, authenticates and intercepts every attempt, retries by
+/// `docs/clients.md`, and answers with decoded JSON or a `ClientError`.
+///
+/// The transport reaches the network only through `http.Call`, so one client runs over:
+/// - `http.Call.FromClient` on `http.Client.Reactor` or `http.Client.Live` (HTTP/1.1, pooled);
+/// - `http.Call.FromClient` on `http.Client.Stub`, with planned replies and recorded requests;
+/// - `http.Call.Loopback` on an in-process `http.App`, with no socket;
+/// - `Http2` over `H2Dialer.Live`: HTTP/2, one TLS connection for each call.
+///
+/// A WebSocket channel is a `ChannelClient` over `ChannelSockets.Live`.
+///
+/// The live dialers of Blood `0.0.20` resolve and connect IPv4 only: a host with nothing but
+/// `AAAA` records fails with `TransportErrorKind.Dns` or `Connect`. `https` needs an
+/// `http.Tls` layer from the program root, `http.tls.Live`.
+///
+/// Policy a generated client leaves to the program is a service with a default layer:
+/// `TokenProvider`, `Interceptor`, `Cancellation` and `IdempotencyTokens`. `Defaults` provides
+/// all four.
 namespace crucible.client
 
-/// Configuration shared by generated Blood service clients.
-@derive(std.Eq, std.Show)
-pub struct ClientConfig {
-    pub endpoint: str
-    pub timeout_ms: u64 = crucible.compat.DEFAULT_TIMEOUT_MS
-    pub max_retries: u32 = 3u32
+/// The services every call uses.
+pub bundle Runtime = { http.Call, std.sys.Clock, std.sys.Random, TokenProvider, Interceptor, Cancellation, IdempotencyTokens }
+
+/// Anonymous calls, no interceptor, no cancellation, random idempotency tokens.
+pub bundle Defaults = { TokenProvider.None, Interceptor.None, Cancellation.Never, IdempotencyTokens.Random }
+
+/// Sees, and may change, every attempt of every request before it is sent: tracing headers, a
+/// home-region pin. It runs after default headers, the bearer token and the content digest.
+/// Layers that need `Interceptor` and call it first or last stack in the order provided.
+pub service Interceptor {
+    /// A failure ends the call as `ClientError.Invalid`.
+    fn intercept(mut request: http.ClientRequest) fails { InterceptError };
 }
 
-test "client skeleton config defaults" {
-    let cfg = ClientConfig { endpoint: "https://api.example.com" }
-    assert cfg.max_retries == 3u32
+@derive(std.Eq, std.Show)
+pub struct InterceptError {
+    pub message: str
+}
+
+pub layer crucible.client.Interceptor.None: Interceptor {
+    fn intercept(mut _request: http.ClientRequest) {
+        ()
+    }
+}
+
+/// Cooperative cancellation of calls: read before each attempt, between body reads, and during
+/// a retry delay. An exchange blocked in the HTTP client also ends when the task scope around
+/// the call is cancelled; both arrive as `ClientError.Cancelled`.
+pub service Cancellation {
+    fn is_cancelled() -> bool;
+}
+
+pub layer crucible.client.Cancellation.Never: Cancellation {
+    fn is_cancelled() -> bool {
+        false
+    }
+}
+
+/// Calls stop once `source` is cancelled. The caller keeps the source and closes it.
+pub layer crucible.client.Cancellation.Source(source: std.tasks.CancelSource): Cancellation {
+    fn is_cancelled() -> bool {
+        source.is_cancelled()
+    }
+}
+
+/// Fills the idempotency token of an operation that models one when the caller left it out.
+pub service IdempotencyTokens {
+    fn next() -> str fails { TokenError };
+}
+
+/// A random UUID (version 4) for each call.
+pub layer crucible.client.IdempotencyTokens.Random: IdempotencyTokens needs { std.sys.Random } {
+    fn next() -> str fails { TokenError } {
+        let bytes: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch {
+            std.os.Errno { .. } => fail TokenError { message: "the system has no randomness" },
+        }
+        uuid4_text(bytes)
+    }
+}
+
+/// Sixteen random bytes as UUID text, with the version and variant bits set.
+pub fn uuid4_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    let digits: [u8] = "0123456789abcdef"
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let raw: u8 = if i < bytes.len { bytes[i] } else { 0u8 }
+        let b: u8 = if i == 6u64 { (raw & 0x0fu8) | 0x40u8 } else if i == 8u64 { (raw & 0x3fu8) | 0x80u8 } else { raw }
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? ""
 }

@@ -1,0 +1,221 @@
+/// Reading responses: the output of a success, the modelled or unknown error of a failure.
+namespace crucible.client
+
+pub const RESPONSE_LIMIT_MESSAGE: str = "response body exceeds the byte limit"
+pub const STREAM_ERROR_LIMIT_MESSAGE: str = "stream opening error body exceeds the byte limit"
+
+/// A decoded success. An empty body, such as a `204`'s, reads as `{}`.
+@derive(std.Eq)
+pub struct Response {
+    /// The output's members, header and payload members merged, by member name. A raw payload
+    /// is base64 text, as in any Crucible JSON document.
+    pub value: std.json.Value
+    pub metadata: ResponseMetadata
+}
+
+/// The documentation page of one error value that gives a reason.
+@derive(std.Eq, std.Show)
+pub struct ReasonDoc {
+    pub reason: str
+    pub url: str
+}
+
+/// Where a service documents one of its errors.
+@derive(std.Eq, std.Show)
+pub struct ErrorDoc {
+    pub error: str
+    pub url: str
+    /// The member whose value picks a page of `reasons`.
+    pub reason_member: Option<str> = .None
+    pub reasons: Vec<ReasonDoc> = []
+}
+
+/// One operation as a generated client describes it.
+@derive(std.Eq, std.Show)
+pub struct Operation {
+    pub descriptor: crucible.wire.OperationDescriptor
+    /// The errors the operation declares, each once.
+    pub errors: Vec<crucible.wire.ErrorInfo> = []
+    /// Error pages, when the service configures an error documentation base. An error body that
+    /// is not a JSON object is then unknown rather than an error without members.
+    pub docs: Option<Vec<ErrorDoc>> = .None
+}
+
+/// The operation's error with this shape name.
+pub fn Operation.error(op: Operation, name: str) -> Option<crucible.wire.ErrorInfo> {
+    for i in 0u64..op.errors.len() {
+        let .Some(info) = op.errors.get_view(i) else { break }
+        if info.name == name {
+            return .Some(info.to_owned())
+        }
+    }
+    .None
+}
+
+/// The declared error a response names, or the only one with its status when it names none.
+pub fn Operation.classify(op: Operation, status: u16, type_name: Option<str>) -> Option<crucible.wire.ErrorInfo> {
+    let named: Option<str> = if type_name.is_some() { type_name.clone() } else { crucible.wire.by_status(status, op.errors) }
+    let .Some(name) = named else { return .None }
+    op.error(name)
+}
+
+/// The page of `error`, or of its known reason in `fields`.
+pub fn Operation.doc_url(op: Operation, error: str, fields: Option<std.json.Value>) -> Option<str> {
+    let .Some(docs) = op.docs else { return .None }
+    for i in 0u64..docs.len() {
+        let .Some(doc) = docs.get_view(i) else { break }
+        if doc.error != error {
+            continue
+        }
+        if fields is .Some(members) {
+            if doc.reason_member is .Some(name) {
+                if crucible.wire.json_get(members, name) is .Some(std.json.Value.Str { value }) {
+                    for j in 0u64..doc.reasons.len() {
+                        let .Some(reason) = doc.reasons.get_view(j) else { break }
+                        if reason.reason == value {
+                            return .Some(reason.url.clone())
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(doc.url.clone())
+    }
+    .None
+}
+
+/// Response headers as text. Octets that are not UTF-8 become U+FFFD, so such a value stays
+/// present but is never taken for text.
+pub fn wire_headers(h: http.ClientHeaders) -> crucible.wire.Headers {
+    let out = crucible.wire.Headers.new()
+    for entry in h.entries() {
+        out.push(entry.name, std.text.from_utf8_lossy(entry.value))
+    }
+    out
+}
+
+pub fn response_metadata(status: u16, headers: crucible.wire.Headers) -> ResponseMetadata {
+    ResponseMetadata { status, request_id: crucible.wire.response_request_id(headers), headers: headers.clone() }
+}
+
+/// The members of a response, from its bound headers and its body.
+///
+/// `crucible.wire` trims more than JSON's whitespace before it reads a bare `null` as no
+/// members, so a body that only then becomes `null` is refused here as the invalid JSON it is.
+priv fn read_members(members: Vec<crucible.wire.MemberInfo>, h: crucible.wire.Headers, body: [u8]) -> std.json.Value fails { crucible.wire.TextError } {
+    let document: bool = crucible.wire.payload_member(members).is_none()
+    if document && body.len > 4u64 && body.trim_ascii().len == 4u64 && crucible.wire.parse_json_opt(body).is_none() {
+        fail crucible.wire.TextError { message: "invalid JSON" }
+    }
+    crucible.wire.read_response_object(members, h, body)?
+}
+
+/// The output of a successful response.
+pub fn decode_output(op: Operation, metadata: ResponseMetadata, body: [u8]) -> Response fails { ClientError } {
+    let value: std.json.Value = try { read_members(op.descriptor.info.output, metadata.headers, body)? } catch {
+        crucible.wire.TextError { message } => fail ClientError.Decode { message },
+    }
+    Response { value, metadata: metadata.clone() }
+}
+
+/// An error response and how it counts for retries.
+pub struct DecodedError {
+    pub error: ClientError
+    pub retry: crucible.wire.RetryClassification
+}
+
+/// The error of an unsuccessful response: `Service` when the operation declares it and its
+/// members read as modelled, else `Unknown` with whatever the response does say.
+pub fn decode_error(op: Operation, metadata: ResponseMetadata, body: [u8]) -> DecodedError {
+    let type_name: Option<str> = crucible.wire.response_error_name(metadata.headers, body)
+    let info: Option<crucible.wire.ErrorInfo> = op.classify(metadata.status, type_name)
+    let reason: Option<str> = match info {
+        .Some(i) => crucible.wire.retry_reason(i, metadata.headers, body),
+        .None => .None,
+    }
+    let retry: crucible.wire.RetryClassification = crucible.wire.classify_retry(info, reason)
+    if info is .Some(known) {
+        if modelled_fields(op, known, metadata.headers, body) is .Some(fields) {
+            let failure = ServiceFailure {
+                info: known.clone(),
+                fields: fields.clone(),
+                metadata: metadata.clone(),
+                retryable: retry.retryable,
+                throttling: retry.throttling,
+                doc_url: op.doc_url(known.name, .Some(fields.clone())),
+            }
+            return DecodedError { error: ClientError.Service { failure }, retry }
+        }
+    }
+    let name: Option<str> = if type_name.is_some() { type_name.clone() } else {
+        match info {
+            .Some(i) => .Some(i.name.clone()),
+            .None => .None,
+        }
+    }
+    let failure = UnknownFailure {
+        metadata: metadata.clone(),
+        type_name: name,
+        message: crucible.wire.response_error_message(body),
+        retryable: retry.retryable,
+        throttling: retry.throttling,
+        doc_url: match info {
+            .Some(i) => op.doc_url(i.name, .None),
+            .None => .None,
+        },
+    }
+    DecodedError { error: ClientError.Unknown { failure }, retry }
+}
+
+/// The members of a declared error, or `.None` when the response does not hold them.
+priv fn modelled_fields(op: Operation, info: crucible.wire.ErrorInfo, h: crucible.wire.Headers, body: [u8]) -> Option<std.json.Value> {
+    if op.docs.is_some() && !documented_body(info, body) {
+        return .None
+    }
+    try { .Some(read_members(info.members, h, body)?) } catch {
+        crucible.wire.TextError { .. } => .None,
+    }
+}
+
+/// Whether a documented error's body is one its model allows: empty, any JSON value for a JSON
+/// payload, a JSON object without a payload, and anything for a raw or text payload.
+priv fn documented_body(info: crucible.wire.ErrorInfo, body: [u8]) -> bool {
+    let json_payload: bool = match crucible.wire.payload_member(info.members) {
+        .Some(member) => match member.location {
+            .DocumentPayload { .. } => true,
+            _ => return true,
+        },
+        .None => false,
+    }
+    if crucible.wire.empty_json_body(body) {
+        return true
+    }
+    match crucible.wire.parse_json_opt(body) {
+        .Some(std.json.Value.Object { .. }) => true,
+        .Some(_) => json_payload,
+        .None => false,
+    }
+}
+
+/// The error a stream ended with. Its members are plain JSON: a stream's terminal event has no
+/// headers to bind.
+pub fn decode_stream_error(op: Operation, opening: ResponseMetadata, name: str, status: u16, fields: std.json.Value) -> ClientError {
+    let metadata = ResponseMetadata { status, request_id: opening.request_id.clone(), headers: opening.headers.clone() }
+    if op.classify(status, .Some(name.clone())) is .Some(info) {
+        return ClientError.Service {
+            failure: ServiceFailure {
+                doc_url: op.doc_url(name, .Some(fields.clone())),
+                retryable: info.retryable,
+                throttling: info.throttling,
+                info,
+                fields: fields.clone(),
+                metadata,
+            },
+        }
+    }
+    let message: Option<str> = match crucible.wire.json_get(fields, "message") {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+    ClientError.Unknown { failure: UnknownFailure { metadata, type_name: .Some(name.clone()), message } }
+}

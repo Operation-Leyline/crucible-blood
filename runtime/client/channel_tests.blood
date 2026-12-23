@@ -1,0 +1,287 @@
+namespace crucible.client
+
+priv struct FakeSockets {
+    /// The answers of the next connects; a connect past the last succeeds.
+    priv dials: Vec<Option<ChannelError>> = []
+    priv dialed: u64 = 0u64
+    /// The frames the open connection still has to give.
+    priv frames: Vec<SocketEvent> = []
+    priv break_writes: bool = false
+    /// Everything the channel did, in order.
+    priv log: Vec<str> = []
+}
+
+priv service Sockets {
+    /// Forgets the log, and answers with these connects and then these frames.
+    fn script(dials: Vec<Option<ChannelError>>, frames: Vec<SocketEvent>);
+    fn break_writes();
+    fn log() -> Vec<str>;
+}
+
+/// A connection with no frame left is silent: its reads pass the time they were given.
+priv layer ScriptedSockets: ChannelSockets, Sockets needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeSockets>> = std.sync.Shared.new_mutex<FakeSockets>(FakeSockets {})
+
+    fn script(dials: Vec<Option<ChannelError>>, frames: Vec<SocketEvent>) {
+        std.sync.Shared.with_mutex<FakeSockets, ()>(state, |mut s: FakeSockets| {
+            s = FakeSockets { dials: dials.clone(), frames: frames.clone() }
+        })
+    }
+
+    fn break_writes() {
+        std.sync.Shared.with_mutex<FakeSockets, ()>(state, |mut s: FakeSockets| { s.break_writes = true })
+    }
+
+    fn log() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeSockets, Vec<str>>(state, |mut s: FakeSockets| -> Vec<str> { s.log.clone() })
+    }
+
+    fn connect(url: str, headers: http.ClientHeaders, _timeout_ms: u64) -> u64 fails { ChannelError } {
+        let refused: Option<ChannelError> = std.sync.Shared.with_mutex<FakeSockets, Option<ChannelError>>(state, |mut s: FakeSockets| -> Option<ChannelError> {
+            s.log.push("connect ${url} ${headers.get("authorization") ?? "anonymous"}")
+            let answer: Option<ChannelError> = s.dials.get_cloned(s.dialed) ?? .None
+            s.dialed += 1u64
+            answer
+        })
+        if refused is .Some(error) { fail error }
+        1u64
+    }
+
+    fn next(_socket: u64, wait_ns: u64) -> Option<SocketEvent> {
+        let frame: Option<SocketEvent> = std.sync.Shared.with_mutex<FakeSockets, Option<SocketEvent>>(state, |mut s: FakeSockets| -> Option<SocketEvent> {
+            try { .Some(s.frames.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+        })
+        if frame.is_none() {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+        }
+        frame
+    }
+
+    fn send_text(_socket: u64, text: str) fails { ChannelError } {
+        let broken: bool = std.sync.Shared.with_mutex<FakeSockets, bool>(state, |mut s: FakeSockets| -> bool {
+            s.log.push("send ${text}")
+            s.break_writes
+        })
+        if broken { fail ChannelError.Transport { message: "broken pipe" } }
+    }
+
+    fn ping(_socket: u64) fails { ChannelError } {
+        let broken: bool = std.sync.Shared.with_mutex<FakeSockets, bool>(state, |mut s: FakeSockets| -> bool {
+            s.log.push("ping")
+            s.break_writes
+        })
+        if broken { fail ChannelError.Transport { message: "broken pipe" } }
+    }
+
+    fn close(_socket: u64) {
+        std.sync.Shared.with_mutex<FakeSockets, ()>(state, |mut s: FakeSockets| { s.log.push("close") })
+    }
+}
+
+priv bundle ChannelBench = { ScriptedSockets, std.sys.Clock.Test, std.sys.Random.Fixed }
+priv bundle ChannelTest = { ChannelRuntime, Sockets }
+
+priv fn channel_config() -> ChannelConfig fails { ChannelError } {
+    ChannelConfig.new(test_config(), "/chat")?
+}
+
+priv fn event_text(e: Option<ChannelEvent>) -> str {
+    match e {
+        .Some(.Message { value }) => "message ${crucible.wire.json_text(value)}",
+        .Some(.Invalid { error }) => "invalid: ${error.text()}",
+        .Some(.Disconnected { reason }) => "disconnected: ${reason}",
+        .Some(.Reconnected) => "reconnected",
+        .Some(.Closed { reason }) => "closed: ${reason ?? "by the caller"}",
+        .None => "end",
+    }
+}
+
+/// Connects and reads `count` events, or gives the reason the channel never opened.
+priv fn seen_events(move config: ChannelConfig, count: u64) -> Vec<str> needs { ChannelTest } {
+    let c: ChannelClient = try { ChannelClient.connect(move config)? } catch { err => return [err.text()] }
+    defer ChannelClient.close(move c)
+    let out: Vec<str> = []
+    for _i in 0u64..count {
+        out.push(event_text(c.recv()))
+    }
+    out
+}
+
+test "a channel address follows the endpoint's scheme" {
+    for (endpoint, expected) in [
+        ("https://api.test/v1/", "wss://api.test/v1/chat"),
+        ("http://127.0.0.1:8080", "ws://127.0.0.1:8080/chat"),
+        ("wss://api.test", "wss://api.test/chat"),
+        ("ws://api.test", "ws://api.test/chat"),
+    ] {
+        assert ChannelConfig.new(ClientConfig.new(endpoint), "/chat")?.url == expected
+    }
+    let refused: Result<ChannelConfig, ChannelError> = try ChannelConfig.new(ClientConfig.new("ftp://api.test"), "/chat")
+    assert refused is .Err(.Invalid { .. })
+}
+
+test "a channel yields messages and drops frames that are not messages" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [
+            SocketEvent.Text { text: "{\"n\":1}" },
+            SocketEvent.Text { text: "nope" },
+            SocketEvent.Binary,
+            SocketEvent.Text { text: "{\"n\":2}" },
+        ])
+        let seen: Vec<str> = seen_events(channel_config()?, 4u64)
+        assert seen[0] == "message {\"n\":1}"
+        assert seen[1].starts_with("invalid: malformed message: ")
+        assert seen[2] == "invalid: malformed message: binary frames are not part of a channel"
+        assert seen[3] == "message {\"n\":2}"
+        assert Sockets.log() == ["connect wss://api.example.test/chat anonymous", "close"]
+    }
+}
+
+/// `token-1` for the first connect, `token-2` for the second.
+priv layer RotatingToken: TokenProvider needs { IdempotencyTokens } {
+    fn token() -> Option<BearerToken> fails { TokenError } {
+        .Some(BearerToken.new(IdempotencyTokens.next()?))
+    }
+}
+
+test "a lost connection is reopened with a fresh token" {
+    provide { ChannelBench, CountedTokens, RotatingToken, Cancellation.Never } {
+        let busy = ChannelError.Refused { status: 503u16 }
+        Sockets.script([.None, .Some(busy), .Some(ChannelError.Transport { message: "down" })], [
+            SocketEvent.Ended { reason: "closed by the service (1001): deploy" },
+            SocketEvent.Text { text: "1" },
+        ])
+        assert seen_events(channel_config()?, 3u64) == ["disconnected: closed by the service (1001): deploy", "reconnected", "message 1"]
+        assert Sockets.log() == [
+            "connect wss://api.example.test/chat Bearer token-1",
+            "close",
+            "connect wss://api.example.test/chat Bearer token-2",
+            "connect wss://api.example.test/chat Bearer token-3",
+            "connect wss://api.example.test/chat Bearer token-4",
+            "close",
+        ]
+    }
+}
+
+test "the first refusal is an error and a later permanent one closes the channel" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        let denied = ChannelError.Refused { status: 401u16 }
+        Sockets.script([.Some(denied.clone())], [])
+        assert seen_events(channel_config()?, 1u64) == ["the service refused the connection with status 401"]
+        Sockets.script([.None, .Some(denied)], [SocketEvent.Ended { reason: "gone" }])
+        assert seen_events(channel_config()?, 3u64) == ["disconnected: gone", "closed: the service refused the connection with status 401", "end"]
+    }
+}
+
+test "a channel gives up after its last reconnect attempt" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        let down = ChannelError.Transport { message: "down" }
+        Sockets.script([.None, .Some(down.clone()), .Some(down.clone()), .Some(down)], [SocketEvent.Ended { reason: "gone" }])
+        let config: ChannelConfig = channel_config()?
+        config.backoff.max_attempts = .Some(2u32)
+        assert seen_events(move config, 3u64) == ["disconnected: gone", "closed: out of reconnect attempts", "end"]
+        // The first connection, its close, and two attempts.
+        assert Sockets.log().len() == 4u64
+    }
+}
+
+test "each lost connection has the whole number of attempts again" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [SocketEvent.Ended { reason: "one" }, SocketEvent.Ended { reason: "two" }])
+        let config: ChannelConfig = channel_config()?
+        config.backoff.max_attempts = .Some(1u32)
+        assert seen_events(move config, 4u64) == ["disconnected: one", "reconnected", "disconnected: two", "reconnected"]
+    }
+}
+
+test "only refusals that cannot change are permanent" {
+    for (status, permanent) in [(400u16, true), (401u16, true), (408u16, false), (429u16, false), (499u16, true), (500u16, false), (503u16, false), (302u16, false)] {
+        assert ChannelError.Refused { status }.is_permanent() == permanent
+    }
+    assert ChannelError.Invalid { message: "" }.is_permanent()
+    assert !ChannelError.Transport { message: "" }.is_permanent()
+}
+
+test "a silent channel pings each keepalive and tells the caller it is idle" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [])
+        let config: ChannelConfig = channel_config()?
+        config.keepalive_ms = 100u64
+        let c: ChannelClient = ChannelClient.connect(move config)?
+        defer ChannelClient.close(move c)
+        let idle: Result<Option<ChannelEvent>, ChannelIdle> = try c.recv_within(250u64)
+        assert idle is .Err(_)
+        assert Sockets.log() == ["connect wss://api.example.test/chat anonymous", "ping", "ping"]
+        assert c.is_connected()
+    }
+}
+
+test "a send that breaks the connection is reported, then refused until it reopens" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [])
+        let c: ChannelClient = ChannelClient.connect(channel_config()?)?
+        defer ChannelClient.close(move c)
+        c.send(json("{\"hi\":true}"))?
+        Sockets.break_writes()
+        assert send_text(mut c, "1") == "channel transport failed: broken pipe"
+        assert !c.is_connected()
+        assert send_text(mut c, "2") == "the channel is reconnecting"
+        assert event_text(c.recv()) == "disconnected: channel transport failed: broken pipe"
+        assert event_text(c.recv()) == "reconnected"
+        assert Sockets.log().filter(|line| line.starts_with("send")) == ["send {\"hi\":true}", "send 1"]
+    }
+}
+
+priv fn send_text(mut c: ChannelClient, message: str) -> str needs { ChannelTest } {
+    try {
+        c.send(json(message))?
+        "sent"
+    } catch { err => err.text() }
+}
+
+test "a message over the limit is not sent" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [])
+        let c: ChannelClient = ChannelClient.connect(channel_config()?)?
+        defer ChannelClient.close(move c)
+        let long: str = "\"${"x".repeat(crucible.wire.MAX_MESSAGE_BYTES)}\""
+        assert send_text(mut c, long) == "message of 131074 bytes is over the 131072 byte limit"
+        assert c.is_connected() && Sockets.log().len() == 1u64
+    }
+}
+
+test "cancellation closes a waiting channel" {
+    let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer source.close()
+    source.cancel()
+    provide { ChannelBench, TokenProvider.None, Cancellation.Source(source) } {
+        Sockets.script([], [SocketEvent.Text { text: "1" }])
+        assert seen_events(channel_config()?, 2u64) == ["closed: by the caller", "end"]
+        assert Sockets.log() == ["connect wss://api.example.test/chat anonymous", "close"]
+    }
+}
+
+test "the channel back-off doubles to its cap" {
+    let b = ChannelBackoff { base_ms: 100u64, max_ms: 1_000u64 }
+    let most: u64 = std.u64.MAX
+    assert b.delay_ns(1u32, most) <= 100_000_000u64
+    assert b.delay_ns(3u32, most) <= 400_000_000u64 && b.delay_ns(3u32, most) > 200_000_000u64
+    assert b.delay_ns(40u32, most) <= 1_000_000_000u64 && b.delay_ns(40u32, most) > 900_000_000u64
+    assert b.delay_ns(40u32, 0u64) == 0u64
+}
+
+test "a failed handshake is a refusal only with an HTTP status" {
+    let refused = http.WsConnError.Protocol(http.WsError.BadUpgrade { status: 403u16, why: "no" })
+    assert dial_failure(refused) == ChannelError.Refused { status: 403u16 }
+    let broken = http.WsConnError.Protocol(http.WsError.BadUpgrade { status: 101u16, why: "missing accept" })
+    assert dial_failure(broken) == ChannelError.Transport { message: "missing accept" }
+    assert dial_failure(http.WsConnError.Transport(http.FetchError.Timeout {})) == ChannelError.Transport { message: "connecting timed out" }
+    let secret = http.WsConnError.Transport(http.FetchError.Insecure { url: "ws://api.test?key=secret" })
+    assert dial_failure(secret) == ChannelError.Invalid { message: "cleartext ws is not allowed" }
+}
+
+test "a close frame names its code and reason" {
+    assert close_text(http.WsClosed.Clean(http.WsClose.try_new(1001u16, "deploy")?)) == "closed by the service (1001): deploy"
+    assert close_text(http.WsClosed.Clean(http.WsClose.NoStatus)) == "closed by the service"
+    assert close_text(http.WsClosed.Abnormal) == "the connection closed"
+}

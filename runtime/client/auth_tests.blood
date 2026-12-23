@@ -1,0 +1,136 @@
+namespace crucible.client
+
+priv fn bearer_probe() -> Operation {
+    let op: Operation = probe(true)
+    op.descriptor.auth_bearer = true
+    op
+}
+
+/// The `Authorization` header of the one request `op` sends.
+priv fn authorization(t: Transport, op: Operation) -> Option<str> needs { Harness } {
+    Plan.replies([reply(200u16, "{}")])
+    assert outcome(try t.send(op, json("{}"), CallOptions.default())) == "{}"
+    sent().headers.get("authorization")
+}
+
+test "only an operation that names bearer authentication carries the token" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.Fixed(BearerToken.new("secret")), std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        assert authorization(t, bearer_probe()) == .Some("Bearer secret")
+        assert authorization(t, probe(true)).is_none()
+        // The scheme list decides when the model has one, whatever the older flag says.
+        let listed: Operation = bearer_probe()
+        listed.descriptor.auth_schemes = .Some([])
+        assert authorization(t, listed).is_none()
+        listed.descriptor.auth_bearer = false
+        listed.descriptor.auth_schemes = .Some([crucible.wire.AuthScheme.Bearer])
+        assert authorization(t, listed) == .Some("Bearer secret")
+    }
+}
+
+test "without a token the call goes out anonymous" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        assert authorization(Transport.new(test_config()), bearer_probe()).is_none()
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.Fixed(BearerToken.new("")), std.sys.Clock.Test } {
+        assert authorization(Transport.new(test_config()), bearer_probe()).is_none()
+    }
+}
+
+/// A new token for every question, a failure when `broken`, and `cost_ms` on the clock.
+priv layer Refreshing(broken: bool, cost_ms: u64): TokenProvider, TokenCount needs { std.sys.Clock } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn token() -> Option<BearerToken> fails { TokenError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: (cost_ms * 1_000_000u64).to_i64() })
+        let n: u64 = std.sync.Shared.with_mutex<u64, u64>(count, |mut c: u64| -> u64 {
+            c += 1u64
+            c
+        })
+        if broken {
+            fail TokenError { message: "the issuer is down" }
+        }
+        .Some(BearerToken.new("t${n}"))
+    }
+
+    fn asked() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(count, |mut c: u64| -> u64 { c })
+    }
+}
+
+priv service TokenCount {
+    fn asked() -> u64;
+}
+
+test "the provider is asked again before every attempt" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, Refreshing(false, 0u64), std.sys.Clock.Test } {
+        Plan.replies([reply(503u16, "{}"), reply(503u16, "{}"), reply(200u16, "{}")])
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions.default())) == "{}"
+        let tokens: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() {
+            tokens.push(r.headers.get("authorization") ?? "")
+        }
+        assert tokens == ["Bearer t1", "Bearer t2", "Bearer t3"]
+    }
+}
+
+test "a caller's own bearer header outranks the provider, which is not asked" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, Refreshing(false, 0u64), std.sys.Clock.Test } {
+        let own = Transport.new(test_config().with_header("Authorization", "bEaReR mine")?)
+        assert authorization(own, bearer_probe()) == .Some("bEaReR mine")
+        assert TokenCount.asked() == 0u64
+        // Another scheme, or a bearer scheme without a token, is not a bearer credential.
+        for other in ["Basic dTpw", "Bearer  ", "Bearer"] {
+            let t = Transport.new(test_config().with_header("Authorization", other)?)
+            assert (authorization(t, bearer_probe()) ?? "").starts_with("Bearer t")
+        }
+    }
+}
+
+test "a provider that fails ends the call before anything is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, Refreshing(true, 0u64), std.sys.Clock.Test } {
+        Plan.replies([reply(200u16, "{}")])
+        let t = Transport.new(test_config())
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions.default())) == "invalid request: bearer token: the issuer is down"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "a token no header can carry is refused without being quoted" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.Fixed(BearerToken.new("s3cret\r\nx: y")), std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions.default())) == "invalid request: the value of header `Authorization` is not valid"
+    }
+}
+
+test "credentials spend the call budget, and an expired budget does not ask for them" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, Refreshing(false, 100u64), std.sys.Clock.Test } {
+        Plan.replies([reply(200u16, "{}")])
+        let t = Transport.new(test_config().with_timeout_ms(80u64))
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions.default())) == "call deadline exceeded"
+        assert TokenCount.asked() == 1u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions { timeout_ms: .Some(0u64) })) == "call deadline exceeded"
+        assert TokenCount.asked() == 1u64
+        // The call's own budget outranks the client's.
+        assert outcome(try t.send(bearer_probe(), json("{}"), CallOptions { timeout_ms: .Some(1_000u64) })) == "{}"
+    }
+}
+
+test "an API key is a header of every request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let config: ClientConfig = test_config().with_api_key("x-api-key", crucible.compat_pure.redact_str("k-1"))?
+        Plan.replies([reply(200u16, "{}")])
+        assert outcome(try Transport.new(config).send(probe(true), json("{}"), CallOptions.default())) == "{}"
+        assert sent().headers.get("X-Api-Key") == .Some("k-1")
+        let refused: Vec<str> = []
+        for key in ["", " ", "a\nb"] {
+            refused.push(try {
+                let _c: ClientConfig = test_config().with_api_key("x-api-key", crucible.compat_pure.redact_str(key.clone()))?
+                "accepted"
+            } catch { err => err.text() })
+        }
+        assert refused == ["invalid request: the API key is empty", "invalid request: the API key is empty", "invalid request: the value of header `x-api-key` is not valid"]
+    }
+}

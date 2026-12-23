@@ -1,0 +1,318 @@
+/// `Http2` against a server-side `H2Conn` in memory: the bytes are real HTTP/2, with no socket.
+namespace crucible.client
+
+/// What the test server does with a request.
+priv enum H2Answer {
+    /// A head, the body in these DATA frames, and trailers when `trailers`.
+    Reply { head: Vec<(str, str)>, chunks: Vec<str>, trailers: bool },
+    Reset,
+    /// Refuses the stream by closing the connection to new ones.
+    Refuse,
+    /// The head and one chunk, then the connection closes.
+    CutOff,
+    /// Nothing, for ever.
+    Silence,
+    /// Bytes that are not HTTP/2.
+    Noise,
+}
+
+priv struct H2Server {
+    priv answer: H2Answer = H2Answer.Silence
+    priv alpn: http.TlsAlpn = http.TlsAlpn.H2
+    priv conn: Option<http.H2Conn> = .None
+    priv outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv request: Vec<str> = []
+    priv body: Vec<u8> = []
+    priv closes: bool = false
+    priv open_sockets: u64 = 0u64
+    priv timeouts_ms: Vec<u64> = []
+}
+
+priv service H2Bench {
+    /// Forgets the last request and answers the next with `answer`.
+    fn answer(answer: H2Answer);
+    fn negotiate(alpn: http.TlsAlpn);
+    /// Pseudo-fields and headers of the request, one `name: value` each.
+    fn request() -> Vec<str>;
+    fn body() -> str;
+    fn open_sockets() -> u64;
+}
+
+priv const WIRE_READ_BYTES: u64 = 11u64
+
+/// The dialer, the TLS layer and the server behind them. Reads give a few bytes at a time, so
+/// frames arrive split.
+priv layer H2InMemory: H2Dialer, http.Tls, H2Bench {
+    let cap: http.TlsMintCap = http.TlsIssuer.next()
+    let server: std.sync.Shared<std.sync.Mutex<H2Server>> = std.sync.Shared.new_mutex<H2Server>(H2Server {})
+
+    fn answer(answer: H2Answer) {
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| {
+            let alpn: http.TlsAlpn = s.alpn
+            let open_sockets: u64 = s.open_sockets
+            s = H2Server { answer: answer.clone(), alpn, open_sockets }
+        })
+    }
+
+    fn negotiate(alpn: http.TlsAlpn) {
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| { s.alpn = alpn })
+    }
+
+    fn request() -> Vec<str> {
+        std.sync.Shared.with_mutex<H2Server, Vec<str>>(server, |mut s: H2Server| -> Vec<str> { s.request.clone() })
+    }
+
+    fn body() -> str {
+        std.sync.Shared.with_mutex<H2Server, str>(server, |mut s: H2Server| -> str { std.text.from_utf8_lossy(s.body) })
+    }
+
+    fn open_sockets() -> u64 {
+        std.sync.Shared.with_mutex<H2Server, u64>(server, |mut s: H2Server| -> u64 { s.open_sockets })
+    }
+
+    fn dial(host: str, _port: u16, _timeout_ms: u64) -> u64 fails { http.RequestError } {
+        if host == "down.test" {
+            fail http.RequestError.Connect { detail: "refused" }
+        }
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| { s.open_sockets += 1u64 })
+        7u64
+    }
+
+    fn hang_up(_socket: u64) {
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| { s.open_sockets -= 1u64 })
+    }
+
+    fn connect(_socket: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        if config.server_name == "badcert.test" || !config.alpn_h2 {
+            fail tls_error(http.TlsErrorKind.BadCert)
+        }
+        let alpn: http.TlsAlpn = std.sync.Shared.with_mutex<H2Server, http.TlsAlpn>(server, |mut s: H2Server| -> http.TlsAlpn {
+            s.conn = .Some(http.H2Conn.open(http.H2Role.Server, http.H2Config.streaming(), mut s.outgoing))
+            s.alpn
+        })
+        http.TlsOpened { stream: http.TlsStream.mint(cap, 1u32, 1u32), alpn }
+    }
+
+    fn connect_start(_socket: u64, _config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        fail tls_error(http.TlsErrorKind.Protocol)
+    }
+
+    fn handshake_within(_s: http.TlsStream, _timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        fail tls_error(http.TlsErrorKind.Protocol)
+    }
+
+    fn read_within(_s: http.TlsStream, max_bytes: u64, _timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        std.sync.Shared.with_mutex<H2Server, Option<Vec<u8>>>(server, |mut s: H2Server| -> Option<Vec<u8>> {
+            let n: u64 = std.num.min<u64>(std.num.min<u64>(max_bytes, WIRE_READ_BYTES), s.outgoing.len())
+            let data: Vec<u8> = []
+            data.push_bytes(s.outgoing.view_range(0u64, n))
+            s.outgoing.consume(n)
+            if n == 0u64 && !s.closes { .None } else { .Some(data) }
+        })
+    }
+
+    fn write_some_within(_s: http.TlsStream, data: [u8], _timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| { serve(mut s, data) })
+        .Some(data.len)
+    }
+
+    fn peer_info(_s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        fail tls_error(http.TlsErrorKind.Protocol)
+    }
+
+    fn close(move s: http.TlsStream) {
+        let known: bool = http.TlsStream.unpack(cap, move s).is_some()
+        std.sync.Shared.with_mutex<H2Server, ()>(server, |mut s: H2Server| {
+            if known { s.open_sockets -= 1u64 }
+        })
+    }
+}
+
+priv fn tls_error(kind: http.TlsErrorKind) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: "", kind: http.RequestError.Tls { kind, detail: "certificate refused" } }
+}
+
+/// Feeds client bytes to the server, and answers once the request has ended.
+priv fn serve(mut s: H2Server, data: [u8]) {
+    let conn: http.H2Conn = std.mem.replace<Option<http.H2Conn>>(mut s.conn, .None) ?? return
+    let at: u64 = 0u64
+    loop {
+        let event: Option<http.H2StreamEvent> = conn.receive_stream(data, mut at, mut s.outgoing) ?? break
+        match move event {
+            .None => break,
+            .Some(.Headers { stream, headers, end_stream }) => {
+                for f in headers {
+                    s.request.push("${std.text.from_utf8_lossy(f.name)}: ${std.text.from_utf8_lossy(f.value)}")
+                }
+                if end_stream { respond(mut s, mut conn, stream) }
+            }
+            .Some(.Data { stream, bytes, end_stream }) => {
+                s.body.push_bytes(bytes)
+                conn.release_stream_capacity(stream, bytes.len(), mut s.outgoing) ?? ()
+                if end_stream { respond(mut s, mut conn, stream) }
+            }
+            .Some(_) => {}
+        }
+    }
+    s.conn = .Some(move conn)
+}
+
+priv fn respond(mut s: H2Server, mut conn: http.H2Conn, stream: u32) {
+    match s.answer.clone() {
+        .Reply { head, chunks, trailers } => {
+            let fields: Vec<http.H2Field> = head.map(|pair| http.H2Field.new(pair.0, pair.1))
+            conn.send_headers(stream, move fields, chunks.is_empty() && !trailers, mut s.outgoing) ?? ()
+            for i in 0u64..chunks.len() {
+                conn.send_data(stream, chunks[i], !trailers && i + 1u64 == chunks.len(), mut s.outgoing) ?? ()
+            }
+            if trailers {
+                conn.send_trailers(stream, [http.H2Field.new("x-checksum", "1")], mut s.outgoing) ?? ()
+            }
+        }
+        .Reset => conn.cancel(stream, mut s.outgoing),
+        // A GOAWAY frame that accepted no stream: length 8, last stream 0, code 7.
+        .Refuse => s.outgoing.push_bytes([0u8, 0u8, 8u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8]),
+        .CutOff => {
+            conn.send_headers(stream, [http.H2Field.new(":status", "200")], false, mut s.outgoing) ?? ()
+            conn.send_data(stream, "{\"par", false, mut s.outgoing) ?? ()
+            s.closes = true
+        }
+        .Silence => {}
+        .Noise => s.outgoing.push_str("HTTP/1.1 400 Bad Request\r\n\r\n"),
+    }
+}
+
+priv bundle H2Net = { Http2, H2InMemory, Defaults, std.sys.Random.Fixed, std.sys.Clock.Test }
+
+priv fn once() -> Transport {
+    Transport.new(test_config().with_retry(RetryPolicy.none()))
+}
+
+priv fn ok_reply(chunks: Vec<str>) -> H2Answer {
+    H2Answer.Reply { head: [(":status", "200"), ("content-type", "application/json")], chunks: chunks.clone(), trailers: false }
+}
+
+test "an HTTP/2 call sends pseudo-fields first and reads a reply split over frames" {
+    provide { H2Net } {
+        H2Bench.answer(ok_reply(["{\"name\":", "\"ada\"", "}"]))
+        let op: Operation = with_output(with_input(probe(false), [text_member("title", crucible.wire.Location.Body)]), [text_member("name", crucible.wire.Location.Body)])
+        let sent = try once().send(op, json("{\"title\":\"hi\"}"), CallOptions.default())
+        assert outcome(sent) == "{\"name\":\"ada\"}"
+        let request: Vec<str> = H2Bench.request()
+        assert request.slice(0u64, 4u64) == [":method: POST", ":scheme: https", ":authority: api.example.test", ":path: /"]
+        assert request.contains("content-length: 14")
+        assert H2Bench.body() == "{\"title\":\"hi\"}"
+        assert H2Bench.open_sockets() == 0u64
+    }
+}
+
+test "a body larger than one HTTP/2 frame arrives whole" {
+    provide { H2Net } {
+        let long: str = "x".repeat(100_000u64)
+        H2Bench.answer(ok_reply(["{\"name\":\"", long.clone(), "\"}"]))
+        let op: Operation = with_output(with_input(probe(false), [text_member("title", crucible.wire.Location.Body)]), [text_member("name", crucible.wire.Location.Body)])
+        let sent = try once().send(op, json("{\"title\":\"${long}\"}"), CallOptions.default())
+        assert outcome(sent) == "{\"name\":\"${long}\"}"
+        assert H2Bench.body() == "{\"title\":\"${long}\"}"
+    }
+}
+
+test "an HTTP/2 error reply is modelled like any other" {
+    provide { H2Net } {
+        H2Bench.answer(H2Answer.Reply { head: [(":status", "404")], chunks: ["{\"message\":\"gone\"}"], trailers: true })
+        assert outcome(try once().send(probe(false), json("{}"), CallOptions.default())) == "HTTP 404 error: gone"
+    }
+}
+
+test "HTTP/2 connection failures are named and leave no socket open" {
+    provide { H2Net } {
+        for (answer, expected) in [
+            (H2Answer.Reset, "transport: the server reset the stream (HTTP/2 code 8)"),
+            (H2Answer.Refuse, "transport: the server refused the stream (HTTP/2 code 7)"),
+            (H2Answer.CutOff, "transport: the server closed the connection before the response ended"),
+            (H2Answer.Noise, "transport: the HTTP/2 connection failed (code 6)"),
+        ] {
+            H2Bench.answer(answer)
+            assert outcome(try once().send(probe(true), json("{}"), CallOptions.default())) == expected
+            assert H2Bench.open_sockets() == 0u64
+        }
+    }
+}
+
+test "a silent HTTP/2 server ends the phase that waited" {
+    provide { H2Net } {
+        H2Bench.answer(H2Answer.Silence)
+        let limits = http.ClientTimeout { connect_ms: 0u64, headers_ms: 5u64, total_ms: 0u64, idle_ms: 0u64 }
+        let t = Transport.new(test_config().with_retry(RetryPolicy.none()).with_attempt_timeout(limits))
+        assert outcome(try t.send(probe(false), json("{}"), CallOptions.default())) == "transport: the response headers took too long"
+        assert H2Bench.open_sockets() == 0u64
+    }
+}
+
+test "a dial, certificate, protocol or cleartext refusal keeps its kind" {
+    provide { H2Net } {
+        H2Bench.answer(ok_reply(["{}"]))
+        assert failure_of("https://down.test") == "transport: refused"
+        assert failure_of("https://badcert.test") == "transport: certificate refused"
+        assert failure_of("http://api.example.test") == "invalid request: the HTTP client refuses cleartext http"
+        H2Bench.negotiate(http.TlsAlpn.Http11)
+        assert failure_of("https://api.example.test") == "transport: the server did not negotiate HTTP/2"
+        assert H2Bench.open_sockets() == 0u64
+    }
+}
+
+priv fn failure_of(endpoint: str) -> str needs { Runtime } {
+    outcome(try Transport.new(ClientConfig.new(endpoint).with_retry(RetryPolicy.none())).send(probe(false), json("{}"), CallOptions.default()))
+}
+
+test "two open HTTP/2 bodies are read and closed apart" {
+    provide { H2Net } {
+        H2Bench.answer(ok_reply(["first"]))
+        let (_, _, one) = http.OpenedResponse.into_parts(http.Call.open(http.ClientRequest.get("https://api.example.test/1"))?)
+        defer http.Call.close_body_quiet(move one)
+        assert part_of(mut one) == "fir"
+        H2Bench.answer(ok_reply(["second"]))
+        {
+            let (_, _, two) = http.OpenedResponse.into_parts(http.Call.open(http.ClientRequest.get("https://api.example.test/2"))?)
+            defer http.Call.close_body_quiet(move two)
+            assert part_of(mut two) == "sec"
+            assert part_of(mut one) == "st, done"
+            assert part_of(mut two) == "ond, done"
+            assert H2Bench.open_sockets() == 2u64
+        }
+        assert H2Bench.open_sockets() == 1u64
+    }
+}
+
+/// The next three bytes of `body`, and whether they were its last.
+priv fn part_of(mut body: http.BodyHandle) -> str needs { http.Call } {
+    let chunk: http.ClientBodyChunk = http.Call.read_body(mut body, 3u64) ?? return "<not read>"
+    "${std.text.from_utf8_lossy(chunk.data)}${if chunk.done { ", done" } else { "" }}"
+}
+
+test "connection headers never reach HTTP/2 and credentials are never indexed" {
+    let req: http.ClientRequest = http.ClientRequest.get("https://api.example.test:8443/a?b=1")
+        .with_header("Connection", "close")?
+        .with_header("Transfer-Encoding", "chunked")?
+        .with_header("Authorization", "Bearer t")?
+        .with_header("X-Trace", "1")?
+    let fields: Vec<http.H2Field> = request_fields(req)?
+    let shown: Vec<str> = fields.map(|f| "${std.text.from_utf8_lossy(f.name)}: ${std.text.from_utf8_lossy(f.value)} ${f.never_index}")
+    assert shown == [
+        ":method: GET false",
+        ":scheme: https false",
+        ":authority: api.example.test:8443 false",
+        ":path: /a?b=1 false",
+        "authorization: Bearer t true",
+        "x-trace: 1 false",
+    ]
+}
+
+test "the dialer resolves IPv4 and refuses private addresses" {
+    provide { http.LiteralLookup } {
+        assert resolve_ipv4("93.184.216.34", false)? == [0x5db8_d822u32]
+        assert resolve_ipv4("127.0.0.1", true)? == [0x7f00_0001u32]
+        assert (try resolve_ipv4("127.0.0.1", false)) == Result<Vec<u32>, http.RequestError>.Err { error: http.RequestError.InvalidUrl { detail: "the host resolves to a private address" } }
+        assert (try resolve_ipv4("[2606:4700::1111]", false)) == Result<Vec<u32>, http.RequestError>.Err { error: http.RequestError.Dns { host: "[2606:4700::1111]", detail: "the host has no IPv4 address" } }
+    }
+}

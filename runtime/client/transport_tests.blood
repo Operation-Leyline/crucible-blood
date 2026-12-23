@@ -1,0 +1,318 @@
+namespace crucible.client
+
+test "a call sends the described request and decodes the output" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let op: Operation = with_input(test_operation("PUT", [.Literal { text: "cities" }, .Label { name: "id" }]), [text_member("id", .Label), text_member("name", .Body)])
+        Plan.replies([reply_with(201u16, [("x-request-id", "r-1")], "{\"ok\":true}")])
+        let t = Transport.new(ClientConfig.new("https://api.example.test/v1//").with_user_agent("weather/1.0")?)
+        let r: Response = t.send(op, json("{\"id\":\"a b\",\"name\":\"n\"}"), CallOptions.default())?
+        assert crucible.wire.json_text(r.value) == "{\"ok\":true}"
+        assert r.metadata.status == 201u16
+        assert r.metadata.request_id == .Some("r-1")
+        let request: http.ClientRequest = sent()
+        assert request.url == "https://api.example.test/v1/cities/a%20b"
+        assert request.method == http.Method.Put
+        assert request.headers.get("user-agent") == .Some("weather/1.0")
+        assert request.headers.get("content-type") == .Some("application/json")
+        assert body_text(request) == "{\"name\":\"n\"}"
+    }
+}
+
+test "a 204 and any other success without a body decode as no members" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        for status in [200u16, 204u16, 299u16] {
+            Plan.replies([reply(status, "")])
+            assert outcome(try Transport.new(test_config()).send(probe(true), json("{}"), CallOptions.default())) == "{}"
+        }
+    }
+}
+
+test "a redirect is an unknown error, and the bearer token goes nowhere else" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.Fixed(BearerToken.new("secret")), std.sys.Clock.Test } {
+        let op: Operation = probe(true)
+        op.descriptor.auth_bearer = true
+        Plan.replies([reply_with(302u16, [("location", "https://elsewhere.test/")], "")])
+        assert outcome(try Transport.new(test_config()).send(op, json("{}"), CallOptions.default())) == "HTTP 302 error: "
+        assert sent().url == "https://api.example.test/"
+    }
+}
+
+test "bound headers replace defaults, and the interceptor sees the finished request" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, Refusing, Cancellation.Never, IdempotencyTokens.Random,
+        std.sys.Random.Fixed, TokenProvider.Fixed(BearerToken.new("secret")), std.sys.Clock.Test,
+    } {
+        let op: Operation = with_input(probe(true), [text_member("trace", .Header { name: "x-trace" }), text_member("name", .Body)])
+        op.descriptor.auth_bearer = true
+        let t = Transport.new(test_config().with_header("X-Trace", "default")?.with_header("X-Env", "test")?.with_content_sha256(true))
+        assert outcome(try t.send(op, json("{\"trace\":\"bound\",\"name\":\"n\"}"), CallOptions.default()))
+            == "invalid request: trace=bound env=test auth=Bearer secret digest=64"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+/// Refuses every request with what it saw of it.
+priv layer Refusing: Interceptor {
+    fn intercept(mut request: http.ClientRequest) fails { InterceptError } {
+        let h: view http.ClientHeaders = request.headers
+        assert h.get_all("x-trace").len() == 1u64
+        fail InterceptError {
+            message: "trace=${h.get("x-trace") ?? ""} env=${h.get("x-env") ?? ""} auth=${h.get("authorization") ?? ""} digest=${(h.get("x-amz-content-sha256") ?? "").len()}",
+        }
+    }
+}
+
+/// Adds `name` to the `x-order` header, before the interceptor it wraps.
+priv layer Tagging(name: str): Interceptor needs { Interceptor } {
+    fn intercept(mut request: http.ClientRequest) fails { InterceptError } {
+        let before: str = request.headers.get("x-order") ?? ""
+        request.headers.set("x-order", "${before}${name}") ?? ()
+        Interceptor.intercept(mut request)?
+    }
+}
+
+test "interceptors stack, and run on every attempt" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), Bench, Tagging("a"), Tagging("b"),
+        TokenProvider.None, std.sys.Clock.Test,
+    } {
+        Plan.replies([reply(503u16, ""), reply(200u16, "{}")])
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        assert outcome(try t.send(probe(true), json("{}"), CallOptions.default())) == "{}"
+        let orders: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() {
+            orders.push(r.headers.get("x-order") ?? "")
+        }
+        // The last layer is outermost, so it runs first; no attempt sees another's header.
+        assert orders == ["ba", "ba"]
+    }
+}
+
+test "every attempt carries the same idempotency token, and a caller's own is kept" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, Planned, Cancellation.Never, CountedTokens,
+        std.sys.Random.Fixed, TokenProvider.None, std.sys.Clock.Test,
+    } {
+        let op: Operation = with_input(probe(false), [text_member("clientToken", .Body)])
+        op.descriptor.info.idempotency_token = .Some("clientToken")
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        for (input, expected) in [
+            ("{}", "{\"clientToken\":\"token-1\"}"),
+            ("{\"clientToken\":null}", "{\"clientToken\":\"token-2\"}"),
+            ("{\"clientToken\":\"mine\"}", "{\"clientToken\":\"mine\"}"),
+        ] {
+            // The token makes the operation safe to repeat, so a 503 is retried.
+            Plan.replies([reply(503u16, ""), reply(200u16, "{}")])
+            assert outcome(try t.send(op, json(input), CallOptions.default())) == "{}"
+            let bodies: Vec<str> = []
+            for r in http.ClientStubCtrl.requests() {
+                bodies.push(body_text(r))
+            }
+            assert bodies == [expected.clone(), expected.clone()]
+        }
+    }
+}
+
+test "generated idempotency tokens are version 4 UUIDs" {
+    assert uuid4_text([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 0xf6u8, 7u8, 0xf8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 0xffu8]) == "00010203-0405-4607-b809-0a0b0c0d0eff"
+    provide { std.sys.Random.Fixed, IdempotencyTokens.Random } {
+        let token: str = IdempotencyTokens.next()?
+        assert token.len() == 36u64
+        assert token.byte(14u64) == '4'
+    }
+}
+
+priv fn attempts_of(t: Transport, op: Operation, replies: Vec<http.StubReply>) -> (u64, str) needs { Harness } {
+    Plan.replies(replies)
+    let text: str = outcome(try t.send(op, json("{}"), CallOptions.default()))
+    assert http.ClientStubCtrl.open_body_count() == 0u64
+    (http.ClientStubCtrl.request_count(), text)
+}
+
+test "a lost connection is retried only when the operation is safe to repeat" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        let reset = http.StubReply.Err { kind: http.RequestError.Connect { detail: "refused" } }
+        let cut = http.StubReply.BodyErr { prefix: std.bytes.of_str("{\"a\""), kind: http.RequestError.BodyRead { detail: "reset" } }
+        for fault in [reset, cut] {
+            let detail: str = if fault is .Err { .. } { "transport: refused" } else { "transport: reset" }
+            assert attempts_of(t, probe(true), [fault.clone(), fault.clone(), reply(200u16, "{}")]) == (3u64, "{}")
+            assert attempts_of(t, probe(true), [fault.clone()]) == (3u64, detail.clone())
+            assert attempts_of(t, probe(false), [fault.clone(), reply(200u16, "{}")]) == (1u64, detail)
+        }
+        // What the HTTP client's own policy refuses fails the same way every time.
+        assert attempts_of(t, probe(true), [http.StubReply.Err { kind: http.RequestError.Insecure }]) == (1u64, "invalid request: the HTTP client refuses cleartext http")
+    }
+}
+
+test "a malformed success is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        let (attempts, text): (u64, str) = attempts_of(t, probe(true), [reply(200u16, "<html>")])
+        assert attempts == 1u64
+        assert text.starts_with("unreadable response: ")
+    }
+}
+
+test "an error that declares retry reasons is retried only for them" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let info: crucible.wire.ErrorInfo = crucible.wire.error_info("Busy", 503u16, crucible.wire.Fault.Server, false, false, [text_member("reason", .Body)])
+            .with_retryable_reasons(.Some("reason"), ["overloaded"], true)
+        let t = Transport.new(test_config().with_retry(eager(3u32)))
+        let matching: http.StubReply = reply(503u16, "{\"reason\":\"overloaded\"}")
+        let other: http.StubReply = reply(503u16, "{\"reason\":\"moved\"}")
+        // A matching reason throttles, so even an unsafe operation repeats.
+        assert attempts_of(t, with_errors(probe(false), [info.clone()]), [matching, reply(200u16, "{}")]) == (2u64, "{}")
+        // Another reason stops a safe operation, although its status alone would be transient.
+        assert attempts_of(t, with_errors(probe(true), [info]), [other, reply(200u16, "{}")]) == (1u64, "HTTP 503 Busy: ")
+    }
+}
+
+test "Retry-After sets the wait, and the call budget cuts it short" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        assert attempts_of(t, probe(true), [reply_with(503u16, [("retry-after", "7")], ""), reply(200u16, "{}")]) == (2u64, "{}")
+        assert std.sys.Clock.now() == 7_000_000_000u64
+        let short = Transport.new(test_config().with_timeout_ms(80u64))
+        assert attempts_of(short, probe(true), [reply_with(503u16, [("retry-after", "100")], "")]) == (1u64, "call deadline exceeded")
+        assert std.sys.Clock.now() == 7_080_000_000u64
+    }
+}
+
+test "a policy's elapsed limit returns the failure instead of waiting past it" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let policy = RetryPolicy { max_attempts: 9u32, base_delay_ms: 400u64, jitter: RetryJitter.None, max_elapsed_ms: .Some(1_300u64) }
+        let t = Transport.new(test_config().with_retry(policy))
+        // Waits of 400 and 800 fit; the next, 1600, does not.
+        assert attempts_of(t, probe(true), [reply(503u16, "")]) == (3u64, "HTTP 503 error: ")
+        assert std.sys.Clock.now() == 1_200_000_000u64
+    }
+}
+
+test "the attempt limit given to the HTTP client shrinks with the call budget" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let policy = RetryPolicy { base_delay_ms: 300u64, jitter: RetryJitter.None }
+        let t = Transport.new(test_config().with_retry(policy).with_timeout_ms(1_000u64))
+        assert attempts_of(t, probe(true), [reply(503u16, ""), reply(200u16, "{}")]) == (2u64, "{}")
+        let totals: Vec<u64> = []
+        for r in http.ClientStubCtrl.requests() {
+            totals.push(r.timeout.total_ms)
+        }
+        assert totals == [1_001u64, 701u64]
+        // Without a budget the attempt has no total of its own.
+        assert attempts_of(Transport.new(test_config()), probe(true), [reply(200u16, "{}")]) == (1u64, "{}")
+        assert sent().timeout.total_ms == 0u64
+    }
+}
+
+test "a budget no clock can hold is refused" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_timeout_ms(std.u64.MAX))
+        assert attempts_of(t, probe(true), [reply(200u16, "{}")]) == (0u64, "invalid request: call timeout out of range")
+    }
+}
+
+/// Cancelled once `after_ms` have passed.
+priv layer CancelledAfter(after_ms: u64): Cancellation needs { std.sys.Clock } {
+    fn is_cancelled() -> bool {
+        std.sys.Clock.now() >= after_ms * 1_000_000u64
+    }
+}
+
+test "cancellation wins over the deadline and interrupts a retry delay" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, Planned, CancelledAfter(120u64), IdempotencyTokens.Random,
+        std.sys.Random.Fixed, TokenProvider.None, std.sys.Clock.Test,
+    } {
+        let t = Transport.new(test_config().with_timeout_ms(60_000u64))
+        assert attempts_of(t, probe(true), [reply_with(503u16, [("retry-after", "30")], "")]) == (1u64, "call cancelled")
+        // It is noticed within one poll of the delay, not at its end.
+        assert std.sys.Clock.now() < 200_000_000u64
+        // Both a spent budget and a cancelled caller: the caller's word is reported.
+        Plan.replies([reply(200u16, "{}")])
+        assert outcome(try t.send(probe(true), json("{}"), CallOptions { timeout_ms: .Some(0u64) })) == "call cancelled"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "a cancel source stops calls that share it" {
+    let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer source.close()
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, Planned, Cancellation.Source(source), IdempotencyTokens.Random,
+        std.sys.Random.Fixed, TokenProvider.None, std.sys.Clock.Test,
+    } {
+        let t = Transport.new(test_config())
+        assert attempts_of(t, probe(true), [reply(200u16, "{}")]) == (1u64, "{}")
+        source.cancel()
+        assert attempts_of(t, probe(true), [reply(200u16, "{}")]) == (0u64, "call cancelled")
+    }
+}
+
+test "a response body over the limit is refused, whole or in pieces" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_retry(eager(3u32)).with_max_response_bytes(8u64))
+        for chunk in [0u64, 1u64, 3u64] {
+            http.ClientStubCtrl.set_chunk_size(chunk)
+            assert attempts_of(t, probe(true), [reply(200u16, "{\"a\":12}")]) == (1u64, "{\"a\":12}")
+            assert attempts_of(t, probe(true), [reply(200u16, "{\"a\":123}")]) == (1u64, "unreadable response: response body exceeds the byte limit")
+        }
+    }
+}
+
+test "a streaming operation cannot be sent as a buffered one, nor the reverse" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let op: Operation = probe(true)
+        op.descriptor.info.server_stream = true
+        let refused: str = "invalid request: transport response mode does not match the operation"
+        assert attempts_of(t, op, [reply(200u16, "{}")]) == (0u64, refused.clone())
+        let text: str = try {
+            let s: ResponseStream = t.send_stream(probe(true), json("{}"), CallOptions.default())?
+            s.close()
+            "opened"
+        } catch { err => err.text() }
+        assert text == refused
+    }
+}
+
+/// An in-process service behind the real HTTP/1.1 framing: it echoes a city, and is busy once.
+priv layer WeatherApp: http.App {
+    let hits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/cities/{id}", 1u32)?
+        b.add(http.Method.Put, "/busy", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        if req.route_id() == 1u32 {
+            return http.Response.text(200u16, "{\"id\":\"${req.param(0u64) ?? ""}\",\"auth\":\"${req.header("authorization") ?? ""}\"}")
+        }
+        let hit: u64 = std.sync.Shared.with_mutex<u64, u64>(hits, |mut c: u64| -> u64 {
+            c += 1u64
+            c
+        })
+        if hit == 1u64 { http.Response.status(503u16) } else { http.Response.status(204u16) }
+    }
+}
+
+test "a call round-trips an in-process service over HTTP/1.1 framing, with no socket" {
+    provide {
+        WeatherApp, http.Call.Loopback, Interceptor.None, Cancellation.Never, IdempotencyTokens.Random, std.sys.Random.Fixed,
+        TokenProvider.Fixed(BearerToken.new("secret")), std.sys.Clock.Test,
+    } {
+        let t = Transport.new(ClientConfig.new("http://weather.test").with_retry(eager(2u32)))
+        let get: Operation = with_input(test_operation("GET", [.Literal { text: "cities" }, .Label { name: "id" }]), [text_member("id", .Label)])
+        get.descriptor.auth_bearer = true
+        assert outcome(try t.send(get, json("{\"id\":\"oslo\"}"), CallOptions.default())) == "{\"id\":\"oslo\",\"auth\":\"Bearer secret\"}"
+        let busy: Operation = test_operation("PUT", [.Literal { text: "busy" }])
+        busy.descriptor.info.idempotent = true
+        assert outcome(try t.send(busy, json("{}"), CallOptions.default())) == "{}"
+        let gone: Operation = test_operation("GET", [.Literal { text: "none" }])
+        assert outcome(try t.send(gone, json("{}"), CallOptions.default())).starts_with("HTTP 404 ")
+    }
+}

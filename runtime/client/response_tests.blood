@@ -1,0 +1,204 @@
+namespace crucible.client
+
+priv fn names_header(list: bool) -> Vec<crucible.wire.MemberInfo> {
+    let scalar: crucible.wire.Scalar = if list { crucible.wire.Scalar.List { item: crucible.wire.Scalar.Text } } else { crucible.wire.Scalar.Text }
+    [crucible.wire.member_info("names", .Header { name: "x-names" }, scalar), text_member("message", .Body)]
+}
+
+/// The decoded output of a `200` with `headers`, or the failure.
+priv fn output_text(members: Vec<crucible.wire.MemberInfo>, headers: http.ClientHeaders, body: [u8]) -> str {
+    let metadata: ResponseMetadata = response_metadata(200u16, wire_headers(headers))
+    outcome(try decode_output(with_output(probe(true), members), metadata, body))
+}
+
+test "repeated response header lines join a list, and a scalar reads the first" {
+    assert output_text(names_header(true), reply_headers([("x-names", "a"), ("X-Names", "\"b,c\", d")]), "{}") == "{\"names\":[\"a\",\"b,c\",\"d\"]}"
+    assert output_text(names_header(false), reply_headers([("x-names", "a"), ("x-names", "b")]), "{}") == "{\"names\":\"a\"}"
+    assert output_text(names_header(true), reply_headers([]), "{}") == "{}"
+}
+
+test "a response header that is not visible ASCII is a decode error naming it" {
+    for list in [false, true] {
+        let headers: http.ClientHeaders = reply_headers([])
+        headers.append_bytes("x-names", [0xffu8])?
+        assert output_text(names_header(list), headers, "{}") == "unreadable response: x-names: is not visible ASCII"
+    }
+}
+
+test "a body cannot supply a header-bound member" {
+    let body: str = "{\"names\":\"from-body\",\"message\":\"kept\"}"
+    assert output_text(names_header(false), reply_headers([]), body) == "{\"message\":\"kept\"}"
+    let value: std.json.Value = json(output_text(names_header(false), reply_headers([("x-names", "from-header")]), body))
+    assert crucible.wire.json_get(value, "names") == .Some(crucible.wire.json_str("from-header"))
+    assert crucible.wire.json_get(value, "message") == .Some(crucible.wire.json_str("kept"))
+}
+
+test "an empty body and a null one read as no members" {
+    for body in ["", "null", " null\r\n", "{}"] {
+        assert output_text([], reply_headers([]), body) == "{}"
+    }
+    for body in ["{invalid", "\u{b}null", "null\u{c}", "null\u{a0}", "{\"a\":1}}", "\u{feff}{}", "[]"] {
+        assert output_text([], reply_headers([]), body).starts_with("unreadable response: ")
+    }
+}
+
+test "raw, text and JSON payloads read from the whole body" {
+    let blob: Vec<crucible.wire.MemberInfo> = [crucible.wire.member_info("data", .Payload { media_type: "application/octet-stream" }, crucible.wire.Scalar.Json)]
+    assert output_text(blob, reply_headers([]), [0x20u8, 0x0bu8, 0xffu8]) == "{\"data\":\"IAv/\"}"
+    let text: Vec<crucible.wire.MemberInfo> = [text_member("data", .TextPayload { media_type: "text/plain" })]
+    assert output_text(text, reply_headers([]), "NaN") == "{\"data\":\"NaN\"}"
+    assert output_text(text, reply_headers([]), [0xffu8]) == "unreadable response: data: the payload is not UTF-8 text"
+    let document: Vec<crucible.wire.MemberInfo> = [crucible.wire.member_info("data", .DocumentPayload { media_type: "application/json" }, crucible.wire.Scalar.Json)]
+    assert output_text(document, reply_headers([]), "[1]") == "{\"data\":[1]}"
+    assert output_text(document, reply_headers([]), " \t") == "{}"
+    assert output_text(document, reply_headers([]), "NaN").starts_with("unreadable response: ")
+}
+
+test "a deeply nested body is refused without exhausting the stack" {
+    let deep: str = ""
+    for _i in 0u64..100_000u64 {
+        deep.push("[")
+    }
+    assert output_text([], reply_headers([]), deep).starts_with("unreadable response: ")
+    let metadata: ResponseMetadata = response_metadata(500u16, wire_headers(reply_headers([])))
+    assert decode_error(probe(true), metadata, deep).error.text() == "HTTP 500 error: "
+}
+
+priv fn failing() -> Operation {
+    with_errors(probe(true), [
+        crucible.wire.error_info("NotFound", 404u16, crucible.wire.Fault.Client, false, false, [text_member("message", .Body), text_member("city", .Header { name: "x-city" })]),
+        crucible.wire.error_info("Throttled", 429u16, crucible.wire.Fault.Client, true, true, [text_member("message", .Body)]),
+        crucible.wire.error_info("Bad", 400u16, crucible.wire.Fault.Client, false, false, []),
+        crucible.wire.error_info("Worse", 400u16, crucible.wire.Fault.Client, false, false, []),
+    ])
+}
+
+priv fn error_of(op: Operation, status: u16, headers: http.ClientHeaders, body: str) -> ClientError {
+    decode_error(op, response_metadata(status, wire_headers(headers)), body).error
+}
+
+test "a modelled error keeps its members and the response's metadata" {
+    let headers: http.ClientHeaders = reply_headers([("x-request-id", "request-17"), ("retry-after", "2"), ("x-city", "Oslo")])
+    let e: ClientError = error_of(failing(), 404u16, headers, "{\"__type\":\"weather#NotFound:detail\",\"message\":\"no city\"}")
+    let .Service { failure } = e else {
+        assert false
+        return
+    }
+    assert failure.info.name == "NotFound"
+    assert crucible.wire.json_get(failure.fields, "city") == .Some(crucible.wire.json_str("Oslo"))
+    assert failure.metadata.request_id == .Some("request-17")
+    assert failure.metadata.retry_after_ns(crucible.wire.Timestamp { seconds: 0i64, nanos: 0u32 }) == .Some(2_000_000_000u64)
+    assert e.text() == "HTTP 404 NotFound: no city"
+    assert e.service_error() == .Some(crucible.wire.ServiceError { status: 404u16, code: "NotFound", message: "no city" })
+}
+
+test "an unmodelled error keeps the same metadata, its name and its message" {
+    let headers: http.ClientHeaders = reply_headers([("x-amzn-requestid", "r-2")])
+    let e: ClientError = error_of(failing(), 418u16, headers, "{\"__type\":\"Future\",\"message\":\"new\"}")
+    let .Unknown { failure } = e else {
+        assert false
+        return
+    }
+    assert failure.type_name == .Some("Future")
+    assert failure.message == .Some("new")
+    assert failure.metadata.request_id == .Some("r-2")
+    assert !failure.retryable && !failure.throttling
+    assert e.service_error() == .Some(crucible.wire.ServiceError { status: 418u16, code: "Future", message: "new" })
+    // A name the operation does not declare is never replaced by the status's error.
+    assert error_of(failing(), 404u16, reply_headers([]), "{\"__type\":\"Future\"}").code() == .Some("Future")
+}
+
+test "the header names the error before the body does, and a status names an only error" {
+    let named: http.ClientHeaders = reply_headers([("X-Crucible-Error", "ns#Throttled")])
+    assert error_of(failing(), 404u16, named, "{\"__type\":\"NotFound\"}").code() == .Some("Throttled")
+    assert error_of(failing(), 404u16, reply_headers([]), "{}").code() == .Some("NotFound")
+    // Two errors share 400, so the status alone names neither.
+    assert error_of(failing(), 400u16, reply_headers([]), "{}").code().is_none()
+    assert error_of(failing(), 502u16, reply_headers([]), "<html>").text() == "HTTP 502 error: "
+}
+
+test "members that cannot be read keep a known error's name and retry flags" {
+    let e: ClientError = error_of(failing(), 429u16, reply_headers([]), "{\"message\":")
+    assert e.code() == .Some("Throttled")
+    assert e.retryable()
+    let .Unknown { failure } = e else {
+        assert false
+        return
+    }
+    assert failure.throttling
+    // The same outcome when the bytes are JSON and only the generated type refuses them.
+    let refused: ClientError = error_of(failing(), 429u16, reply_headers([]), "{\"message\":42}").undecodable()
+    let .Unknown { failure: kept } = refused else {
+        assert false
+        return
+    }
+    assert kept.type_name == .Some("Throttled")
+    assert kept.throttling && kept.message.is_none()
+}
+
+priv fn documented() -> Operation {
+    let op: Operation = with_errors(probe(true), [
+        crucible.wire.error_info("Denied", 403u16, crucible.wire.Fault.Client, false, false, [text_member("reason", .Body)]),
+        crucible.wire.error_info("Doc", 423u16, crucible.wire.Fault.Client, false, false, [crucible.wire.member_info("data", .DocumentPayload { media_type: "application/json" }, crucible.wire.Scalar.Json)]),
+        crucible.wire.error_info("Text", 424u16, crucible.wire.Fault.Client, false, false, [text_member("data", .TextPayload { media_type: "text/plain" })]),
+    ])
+    op.docs = .Some([ErrorDoc { error: "Denied", url: "https://d.test/Denied", reason_member: .Some("reason"), reasons: [ReasonDoc { reason: "expired", url: "https://d.test/Denied/expired" }] }])
+    op
+}
+
+test "an error links to its documentation page, by reason when it is known" {
+    let op: Operation = documented()
+    assert error_of(op, 403u16, reply_headers([]), "{\"reason\":\"expired\"}").doc_url() == .Some("https://d.test/Denied/expired")
+    assert error_of(op, 403u16, reply_headers([]), "{\"reason\":\"other\"}").doc_url() == .Some("https://d.test/Denied")
+    assert error_of(op, 403u16, reply_headers([]), "[]").doc_url() == .Some("https://d.test/Denied")
+    assert error_of(op, 424u16, reply_headers([]), "x").doc_url().is_none()
+    assert error_of(op, 500u16, reply_headers([]), "{}").doc_url().is_none()
+}
+
+priv fn is_service(op: Operation, status: u16, body: str) -> bool {
+    error_of(op, status, reply_headers([]), body) is .Service { .. }
+}
+
+test "a documented error tells a malformed body from an omitted one" {
+    let op: Operation = documented()
+    for body in ["", "{}", " \t\r\n "] {
+        assert is_service(op, 403u16, body)
+    }
+    for body in ["null", "[]", "42", "{invalid", "\u{b}", "\u{a0}"] {
+        assert !is_service(op, 403u16, body)
+    }
+    for body in ["", "null", "[]", "42", "{}"] {
+        assert is_service(op, 423u16, body)
+    }
+    assert !is_service(op, 423u16, "NaN")
+    for body in ["", "NaN", "\u{b}\u{c}\u{a0}"] {
+        assert is_service(op, 424u16, body)
+    }
+    // Without documentation a null body reads as no members.
+    op.docs = .None
+    assert is_service(op, 403u16, "null")
+}
+
+priv fn mapped(move kind: http.RequestError) -> str {
+    from_http_error(http.ClientError.Request { method: http.Method.Get, url: "https://user:pw@h.test/?token=secret", kind }).text()
+}
+
+test "HTTP client failures map to what a caller can act on, without the URL" {
+    assert mapped(.Connect { detail: "refused" }) == "transport: refused"
+    assert mapped(.Dns { host: "h.test", detail: "no records" }) == "transport: h.test: no records"
+    assert mapped(.Tls { kind: http.TlsErrorKind.UnknownCa, detail: "unknown CA" }) == "transport: unknown CA"
+    assert mapped(.Timeout { phase: http.TimeoutPhase.Header }) == "transport: the response headers took too long"
+    assert mapped(.BodyRead { detail: "reset" }) == "transport: reset"
+    assert mapped(.Cancelled) == "call cancelled"
+    assert mapped(.Insecure) == "invalid request: the HTTP client refuses cleartext http"
+    assert mapped(.InvalidUrl { detail: "no host" }) == "invalid request: the URL is not valid: no host"
+    assert mapped(.InvalidHeader { err: http.InvalidHeader.BadValueByte { name: "x-a", at: 0u64, byte: 10u8 } }) == "invalid request: the value of header `x-a` is not valid"
+    let kinds: Vec<Option<TransportErrorKind>> = []
+    for kind in [http.RequestError.Tls { kind: http.TlsErrorKind.Expired, detail: "" }, http.RequestError.Timeout { phase: http.TimeoutPhase.Connect }, http.RequestError.Insecure] {
+        kinds.push(match from_http_error(http.ClientError.Request { method: http.Method.Get, url: "", kind: kind.clone() }) {
+            .Transport { error } => .Some(error.kind),
+            _ => .None,
+        })
+    }
+    assert kinds == [.Some(TransportErrorKind.Tls), .Some(TransportErrorKind.Timeout), .None]
+}
