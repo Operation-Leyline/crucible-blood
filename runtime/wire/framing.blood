@@ -1,0 +1,375 @@
+/// Stream framing shared by servers and clients: Crucible's server-sent-events profile (Rust
+/// `crucible::protocol::json_protocol` writer, `crucible-client-runtime-rust` `stream_parser`
+/// and `stream_body` reader) and bounded NDJSON.
+///
+/// The parser is incremental and byte-bounded per event, framing included; it never buffers
+/// more than the limit, validates UTF-8 per line, and dispatches on a bare CR at once.
+namespace crucible.wire
+
+pub const SSE_CONTENT_TYPE: str = "text/event-stream; charset=utf-8; crucible-stream=1"
+pub const SSE_HEARTBEAT: str = ": heartbeat\n\n"
+pub const SSE_COMPLETE: str = "event: crucible.complete\ndata: {}\n\n"
+pub const SSE_INTERNAL_ERROR: str = "event: crucible.error\ndata: {\"type\":\"InternalFailure\",\"status\":500,\"error\":{\"message\":\"Internal server error\"}}\n\n"
+pub const STREAM_LIMIT_MESSAGE: str = "stream event exceeds the byte limit"
+pub const STREAM_UTF8_MESSAGE: str = "invalid UTF-8 in response stream"
+
+/// The headers a streaming response sends beside its status.
+pub fn sse_headers() -> Headers {
+    let h: Headers = Headers.new()
+    h.push("content-type", SSE_CONTENT_TYPE)
+    h.push("crucible-stream", "1")
+    h.push("cache-control", "no-store")
+    h
+}
+
+/// Why a stream could not be written or read.
+@derive(std.Eq, std.Show)
+pub struct StreamError {
+    pub message: str
+}
+
+/// One item's frame, `event: message` with its JSON text, refused over `limit` bytes.
+pub fn sse_item_frame(json: str, limit: u64) -> str fails { StreamError } {
+    let out: str = "event: message\ndata: "
+    if json.len() > limit.saturating_sub(2u64).saturating_sub(out.len()) {
+        fail StreamError { message: "stream item is invalid or exceeds the byte limit" }
+    }
+    out.push(json)
+    out.push("\n\n")
+    out
+}
+
+/// A terminal error frame: `{"type":name,"status":status,"error":fields}`, refused over
+/// `limit` bytes.
+pub fn sse_error_frame(name: str, status: u16, fields: str, limit: u64) -> str fails { StreamError } {
+    let out: str = "event: crucible.error\ndata: {\"type\":"
+    let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut nb, name)
+    out.push(try { nb.to_str()? } catch { std.Malformed { .. } => "\"\"" })
+    out.push(",\"status\":$status,\"error\":")
+    out.push(fields)
+    if out.len() > limit.saturating_sub(3u64) {
+        fail StreamError { message: "terminal stream error is invalid or exceeds byte limit" }
+    }
+    out.push("}\n\n")
+    out
+}
+
+/// A framework error's terminal frame: its message, and a not-found error's resource type.
+pub fn sse_framework_error_frame(e: FrameworkError, limit: u64) -> str fails { StreamError } {
+    let b = std.json.object()
+    b.push("message", json_str(e.message()))
+    match e {
+        .NotFound { resource } => b.push("resourceType", json_str(resource.name)),
+        _ => {}
+    }
+    sse_error_frame(e.name(), e.status(), canonical_json(b.finish()), limit)?
+}
+
+/// A modelled error's terminal frame: every member, header members included.
+pub fn sse_modelled_error_frame(e: ModelledErrorValue, limit: u64) -> str fails { StreamError } {
+    sse_error_frame(e.info.name, e.info.status, e.members.encode(), limit)?
+}
+
+/// One SSE event: its `event` field (empty when none) and its joined `data` lines.
+@derive(std.Eq, std.Show)
+pub struct SseEvent {
+    pub kind: str
+    pub data: Vec<u8>
+}
+
+/// An incremental SSE reader with a per-event byte limit.
+pub struct SseParser {
+    priv line: Vec<u8>
+    priv data: Vec<u8>
+    priv kind: str
+    priv first: bool
+    /// The frame byte count when a CR ended a line, while its LF may still follow.
+    priv cr: Option<u64>
+    priv bytes: u64
+    priv limit: u64
+    priv pending: Vec<u8>
+    priv at: u64
+}
+
+pub fn SseParser.new(limit: u64) -> SseParser {
+    SseParser {
+        line: Vec.new<u8>(),
+        data: Vec.new<u8>(),
+        kind: "",
+        first: true,
+        cr: .None,
+        bytes: 0u64,
+        limit,
+        pending: Vec.new<u8>(),
+        at: 0u64,
+    }
+}
+
+/// Hands the parser the next chunk; call `next` until it returns `.None`, then feed again.
+/// Bytes of an earlier chunk not yet read are dropped.
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) {
+    let v: Vec<u8> = Vec.with_capacity<u8>(chunk.len)
+    for i in 0u64..chunk.len {
+        v.push(chunk[i])
+    }
+    p.pending = v
+    p.at = 0u64
+}
+
+/// The bytes of the current chunk not read yet.
+pub fn SseParser.remaining(p: SseParser) -> u64 {
+    p.pending.len() - std.num.min(p.at, p.pending.len())
+}
+
+/// The current line's length (bounded by the limit).
+pub fn SseParser.line_len(p: SseParser) -> u64 {
+    p.line.len()
+}
+
+priv fn limit_error() -> StreamError {
+    StreamError { message: STREAM_LIMIT_MESSAGE }
+}
+
+priv fn count(mut p: SseParser) fails { StreamError } {
+    if p.bytes == p.limit {
+        fail limit_error()
+    }
+    p.bytes += 1u64
+}
+
+/// Skips the LF of a CRLF whose CR ended the previous line, charging it to that frame.
+pub fn SseParser.skip_lf(mut p: SseParser) fails { StreamError } {
+    let .Some(byte) = p.pending.get_cloned(p.at) else { return }
+    let .Some(bytes) = p.cr else { return }
+    p.cr = .None
+    if byte != '\n' {
+        return
+    }
+    if bytes == p.limit {
+        fail limit_error()
+    }
+    if p.bytes != 0u64 {
+        count(mut p)?
+    }
+    p.at += 1u64
+}
+
+/// The next complete event in the current chunk, or `.None` when it needs more bytes.
+pub fn SseParser.next(mut p: SseParser) -> Option<SseEvent> fails { StreamError } {
+    loop {
+        if p.at >= p.pending.len() {
+            return .None
+        }
+        p.skip_lf()?
+        let .Some(byte) = p.pending.get_cloned(p.at) else { return .None }
+        p.at += 1u64
+        count(mut p)?
+        if byte == '\r' {
+            p.cr = .Some(p.bytes)
+            let .Some(event) = line_done(mut p)? else { continue }
+            return .Some(event)
+        }
+        if byte == '\n' {
+            let .Some(event) = line_done(mut p)? else { continue }
+            return .Some(event)
+        }
+        p.line.push(byte)
+    }
+}
+
+/// The end of the stream: a partial line must still be UTF-8; no event is dispatched.
+pub fn SseParser.finish(mut p: SseParser) -> Option<SseEvent> fails { StreamError } {
+    p.cr = .None
+    let _t: str = try { std.text.from_utf8_slice(p.line.view_of())? } catch { std.Malformed { .. } => fail StreamError { message: STREAM_UTF8_MESSAGE } }
+    .None
+}
+
+priv fn line_done(mut p: SseParser) -> Option<SseEvent> fails { StreamError } {
+    let text: str = try { std.text.from_utf8_slice(p.line.view_of())? } catch { std.Malformed { .. } => fail StreamError { message: STREAM_UTF8_MESSAGE } }
+    let line: str = text
+    if p.first {
+        p.first = false
+        if line.starts_with("\u{feff}") {
+            let rest: view str = line[3u64..line.len()]
+            line = rest.to_owned()
+        }
+    }
+    let result: Option<SseEvent> = .None
+    if line.len() == 0u64 {
+        p.bytes = 0u64
+        let kind: str = p.kind.clone()
+        p.kind = ""
+        if p.data.len() > 0u64 {
+            let data: Vec<u8> = p.data.clone()
+            let _last: u8 = data.pop() ?? 0u8
+            p.data = Vec.new<u8>()
+            result = .Some(SseEvent { kind, data })
+        }
+    } else if !line.starts_with(":") {
+        let lb: [u8] = line
+        let colon: u64 = 0u64
+        while colon < lb.len && lb[colon] != ':' {
+            colon += 1u64
+        }
+        let field: view str = line[0u64..colon]
+        let value_start: u64 = if colon < lb.len { colon + 1u64 } else { lb.len }
+        let vs: u64 = if value_start < lb.len && lb[value_start] == ' ' { value_start + 1u64 } else { value_start }
+        let value: view str = line[vs..lb.len]
+        let f: str = field.to_owned()
+        if f == "event" {
+            p.kind = value.to_owned()
+        } else if f == "data" {
+            let vb: [u8] = value
+            for i in 0u64..vb.len {
+                p.data.push(vb[i])
+            }
+            p.data.push('\n')
+        }
+    }
+    p.line = Vec.new<u8>()
+    result
+}
+
+/// What one event of a Crucible stream means to its consumer.
+@derive(std.Eq)
+pub enum StreamOutcome {
+    /// A modelled item (`event: message` or no event field).
+    Item { value: std.json.Value },
+    /// `crucible.complete`: the stream ended successfully.
+    Complete,
+    /// `crucible.error`: the stream ended with an error of `name` and `status`.
+    Failure { name: str, status: u16, error: std.json.Value },
+}
+
+/// Reads one event as the client's stream body does: items must be JSON other than `null`;
+/// a completion must be `{}`; an error needs a non-empty `type`, a `status` from 400 to 599
+/// and an `error` object; any other event kind is unsupported.
+pub fn stream_outcome(e: SseEvent) -> StreamOutcome fails { StreamError } {
+    let data: [u8] = e.data.view_of()
+    if e.kind.len() == 0u64 || e.kind == "message" {
+        let trimmed: [u8] = std.bytes.trim_ascii(data)
+        if trimmed.len == 4u64 && trimmed[0u64] == 'n' && trimmed[1u64] == 'u' && trimmed[2u64] == 'l' && trimmed[3u64] == 'l' {
+            fail StreamError { message: "invalid modeled stream item" }
+        }
+        let .Some(v) = parse_json_opt(data) else { fail StreamError { message: "invalid modeled stream item" } }
+        return StreamOutcome.Item { value: v }
+    }
+    let .Some(value) = parse_json_opt(data) else { fail StreamError { message: "invalid JSON in response stream" } }
+    if e.kind == "crucible.complete" {
+        if json_object_len(value) != .Some(0u64) {
+            fail StreamError { message: "invalid stream completion" }
+        }
+        return StreamOutcome.Complete
+    }
+    if e.kind == "crucible.error" {
+        let invalid = StreamError { message: "invalid terminal stream error" }
+        if json_object_len(value).is_none() {
+            fail invalid
+        }
+        let name: str = match json_get(value, "type") {
+            .Some(std.json.Value.Str { value: n }) => n.clone(),
+            _ => "",
+        }
+        if name.len() == 0u64 {
+            fail invalid
+        }
+        let status_text: str = match json_get(value, "status") {
+            .Some(std.json.Value.Number { value: n }) => n.text.clone(),
+            _ => "",
+        }
+        let .Some(status) = parse_rust_i64(status_text) else { fail invalid }
+        if status < 400i64 || status >= 600i64 || !integer_text(status_text) {
+            fail invalid
+        }
+        let .Some(error) = json_get(value, "error") else { fail invalid }
+        if json_object_len(error).is_none() {
+            fail invalid
+        }
+        return StreamOutcome.Failure { name, status: status.to_u16(), error }
+    }
+    fail StreamError { message: "unsupported stream event" }
+}
+
+priv fn integer_text(t: str) -> bool {
+    let b: [u8] = t
+    if b.len == 0u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+// --- NDJSON ---------------------------------------------------------------------------------
+
+/// One NDJSON line: the value's compact JSON and `\n`.
+pub fn ndjson_line(v: std.json.Value) -> str {
+    let out: str = v.encode()
+    out.push("\n")
+    out
+}
+
+/// An incremental NDJSON reader: one JSON value per `\n`-terminated line (a trailing `\r` is
+/// dropped, blank lines are skipped), each line at most `limit` bytes.
+pub struct NdjsonParser {
+    priv line: Vec<u8>
+    priv limit: u64
+    priv pending: Vec<u8>
+    priv at: u64
+}
+
+pub fn NdjsonParser.new(limit: u64) -> NdjsonParser {
+    NdjsonParser { line: Vec.new<u8>(), limit, pending: Vec.new<u8>(), at: 0u64 }
+}
+
+pub fn NdjsonParser.feed(mut p: NdjsonParser, chunk: [u8]) {
+    let v: Vec<u8> = Vec.with_capacity<u8>(chunk.len)
+    for i in 0u64..chunk.len {
+        v.push(chunk[i])
+    }
+    p.pending = v
+    p.at = 0u64
+}
+
+priv fn ndjson_value(line: Vec<u8>) -> Option<std.json.Value> fails { StreamError } {
+    let bytes: [u8] = line.view_of()
+    let end: u64 = bytes.len
+    if end > 0u64 && bytes[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    let body: [u8] = bytes[0u64..end]
+    if empty_json_body(body) {
+        return .None
+    }
+    let .Some(v) = parse_json_opt(body) else { fail StreamError { message: "invalid JSON in NDJSON stream" } }
+    .Some(v)
+}
+
+/// The next complete line's value, or `.None` when it needs more bytes.
+pub fn NdjsonParser.next(mut p: NdjsonParser) -> Option<std.json.Value> fails { StreamError } {
+    loop {
+        let .Some(byte) = p.pending.get_cloned(p.at) else { return .None }
+        p.at += 1u64
+        if byte == '\n' {
+            let line: Vec<u8> = p.line.clone()
+            p.line = Vec.new<u8>()
+            let .Some(v) = ndjson_value(line)? else { continue }
+            return .Some(v)
+        }
+        if p.line.len() >= p.limit {
+            fail StreamError { message: "NDJSON line exceeds the byte limit" }
+        }
+        p.line.push(byte)
+    }
+}
+
+/// The end of the stream: a final unterminated line is read like a terminated one.
+pub fn NdjsonParser.finish(mut p: NdjsonParser) -> Option<std.json.Value> fails { StreamError } {
+    let line: Vec<u8> = p.line.clone()
+    p.line = Vec.new<u8>()
+    ndjson_value(line)?
+}

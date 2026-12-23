@@ -1,0 +1,388 @@
+/// Errors on the wire (Rust `crucible-wire::error`, plus the envelope and classification rules
+/// the Rust server and client runtimes share).
+///
+/// - `Error`: any failure, as a message with a bounded source chain for logs.
+/// - `FrameworkError`: what the framework answers itself, with exact names, statuses and
+///   messages; its JSON and Invoke envelopes; and the headers it sends.
+/// - `ModelledErrorValue`: a model `@error` with its members as JSON.
+/// - Client-side classification: the type name a response carries, status fallbacks,
+///   retry-reason rules, request ids.
+namespace crucible.wire
+
+/// Maximum depth of error source traversal, against cycles and unbounded chains.
+pub const MAX_SOURCE_DEPTH: u64 = 64
+
+/// The discriminator header every error response carries.
+pub const ERROR_HEADER: str = "x-crucible-error"
+
+/// The body member naming an error's shape.
+pub const ERROR_TYPE_MEMBER: str = "__type"
+
+/// The message a generated `unknown()` sends when no operation matches.
+pub const UNKNOWN_OPERATION_MESSAGE: str = "No operation matches the request's method and path."
+
+/// The message a generated internal error sends.
+pub const INTERNAL_MESSAGE: str = "The request failed. Quote its request id when reporting it."
+
+/// The response headers a client reads a request id from, in order.
+pub const REQUEST_ID_HEADERS: [str; 3] = ["x-request-id", "x-amzn-requestid", "x-amz-request-id"]
+
+/// Any failure: its message, then its sources' messages, outermost first.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub message: str
+    pub sources: Vec<str> = []
+}
+
+/// An error with no source.
+pub fn Error.new(message: str) -> Error {
+    Error { message: message.clone(), sources: Vec.new<str>() }
+}
+
+/// An internal failure with a message for the logs; callers never see it.
+pub fn Error.internal(message: str) -> Error {
+    Error.new(message)
+}
+
+/// `e` caused by `source` (and its chain).
+pub fn Error.caused_by(e: Error, source: Error) -> Error {
+    let sources: Vec<str> = e.sources.clone()
+    sources.push(source.message.clone())
+    for i in 0u64..source.sources.len() {
+        let .Some(s) = source.sources.get_cloned(i) else { break }
+        sources.push(s)
+    }
+    Error { message: e.message.clone(), sources }
+}
+
+/// This error and at most `MAX_SOURCE_DEPTH` of its sources, joined with `": "`.
+pub fn Error.chain(e: Error) -> str {
+    let text: str = e.message.clone()
+    let n: u64 = std.num.min(e.sources.len(), MAX_SOURCE_DEPTH)
+    for i in 0u64..n {
+        let .Some(s) = e.sources.get_cloned(i) else { break }
+        text.push(": ")
+        text.push(s)
+    }
+    text
+}
+
+/// Errors the framework answers itself, outside any model.
+@derive(std.Eq, std.Show)
+pub enum FrameworkError {
+    /// Credentials were absent or refused by an authentication extension.
+    Unauthenticated,
+    /// An authenticated principal cannot perform the requested action.
+    Forbidden,
+    /// The request conflicts with one the service already accepted.
+    Conflict { message: str },
+    /// The resource does not exist, or the caller may not know that it does.
+    NotFound { resource: ResourceInfo },
+    /// An authenticated caller can see the resource but lacks `permission` on it.
+    PermissionDenied { permission: PermissionInfo },
+    UnknownOperation,
+    MethodNotAllowed { allowed: Vec<str> },
+    UnsupportedMediaType,
+    InternalFailure,
+}
+
+pub fn FrameworkError.name(e: FrameworkError) -> str {
+    match e {
+        .Unauthenticated => "UnauthenticatedException",
+        .Forbidden => "ForbiddenException",
+        .Conflict { message: _ } => "ConflictException",
+        .NotFound { resource: _ } => "NotFoundException",
+        .PermissionDenied { permission: _ } => "ForbiddenException",
+        .UnknownOperation => "UnknownOperation",
+        .MethodNotAllowed { allowed: _ } => "MethodNotAllowed",
+        .UnsupportedMediaType => "UnsupportedMediaTypeException",
+        .InternalFailure => "InternalFailure",
+    }
+}
+
+pub fn FrameworkError.status(e: FrameworkError) -> u16 {
+    match e {
+        .Unauthenticated => 401u16,
+        .Forbidden => 403u16,
+        .Conflict { message: _ } => 409u16,
+        .NotFound { resource: _ } => 404u16,
+        .PermissionDenied { permission: _ } => 403u16,
+        .UnknownOperation => 404u16,
+        .MethodNotAllowed { allowed: _ } => 405u16,
+        .UnsupportedMediaType => 415u16,
+        .InternalFailure => 500u16,
+    }
+}
+
+/// The caller-facing message; an internal permission's own message is never used.
+pub fn FrameworkError.message(e: FrameworkError) -> str {
+    match e {
+        .Unauthenticated => "authentication is required",
+        .Forbidden => "access is forbidden",
+        .Conflict { message } => message.clone(),
+        .NotFound { resource } => resource.not_found.clone(),
+        .PermissionDenied { permission } => {
+            if permission.is_public() {
+                permission.denied.clone()
+            } else {
+                "This principal may not perform this operation."
+            }
+        }
+        .UnknownOperation => "no operation serves this request",
+        .MethodNotAllowed { allowed: _ } => "the request method is not allowed for this target",
+        .UnsupportedMediaType => "the request content-type is not supported",
+        .InternalFailure => "the request failed; quote the request id when reporting it",
+    }
+}
+
+/// The error's members as a JSON object (sorted keys): `__type`, `message`, and a not-found
+/// error's `resourceType`.
+pub fn FrameworkError.members_json(e: FrameworkError) -> std.json.Value {
+    let b = std.json.object()
+    b.push("__type", json_str(e.name()))
+    b.push("message", json_str(e.message()))
+    match e {
+        .NotFound { resource } => b.push("resourceType", json_str(resource.name)),
+        _ => {}
+    }
+    b.finish()
+}
+
+/// The HTTP/JSON protocol's body for `e`.
+pub fn FrameworkError.json_body(e: FrameworkError) -> str {
+    canonical_json(e.members_json())
+}
+
+/// The headers the HTTP/JSON protocol sends with `e`, beside `content-type:
+/// application/json`: a not-found error is never cached; a 405 lists what is allowed.
+pub fn FrameworkError.headers(e: FrameworkError) -> Headers {
+    let h: Headers = Headers.new()
+    match e {
+        .NotFound { resource: _ } => h.push("cache-control", "no-store"),
+        _ => {}
+    }
+    h.push(ERROR_HEADER, e.name())
+    match e {
+        .MethodNotAllowed { allowed } => {
+            let text: str = ""
+            for i in 0u64..allowed.len() {
+                let .Some(m) = allowed.get_cloned(i) else { break }
+                if i > 0u64 {
+                    text.push(", ")
+                }
+                text.push(m)
+            }
+            h.push("allow", text)
+        }
+        _ => {}
+    }
+    h
+}
+
+/// The Invoke protocol's answer for `e`: `{"error":{...}}`.
+pub fn FrameworkError.invoke_body(e: FrameworkError) -> str {
+    let b = std.json.object()
+    b.push("error", e.members_json())
+    canonical_json(b.finish())
+}
+
+/// A modelled error: its description and every member as on the wire.
+@derive(std.Eq)
+pub struct ModelledErrorValue {
+    pub info: ErrorInfo
+    pub members: std.json.Value
+}
+
+/// The model's shape id.
+pub fn ModelledErrorValue.shape_id(e: ModelledErrorValue) -> str {
+    e.info.name.clone()
+}
+
+/// `members` with `__type` set, as an Invoke answer writes a modelled error (header members
+/// stay: an invoke has no headers). Keys sort as a `serde_json::Value` map sorts them.
+pub fn ModelledErrorValue.invoke_body(e: ModelledErrorValue) -> str {
+    let fields: std.json.Value = with_member(e.members, ERROR_TYPE_MEMBER, json_str(e.info.name))
+    let b = std.json.object()
+    b.push("error", fields)
+    canonical_json(b.finish())
+}
+
+/// `v` (an object) with member `key` set to `value`; any other value is returned unchanged.
+pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let b = std.json.object()
+            let n: u64 = std.num.min(keys.len(), values.len())
+            for i in 0u64..n {
+                if keys.get(i) != key {
+                    b.push(keys.get(i).clone(), values.get(i).clone())
+                }
+            }
+            b.push(key.clone(), value)
+            b.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// One field of a generated validation error's `fieldList`.
+@derive(std.Eq, std.Show)
+pub struct ValidationField {
+    pub path: str
+    pub message: str
+}
+
+/// What a generated `reject` reads from a rejection: its summary, its reason
+/// (`cannotParse` when the request could not be read, else `fieldValidationFailed`), and its
+/// listed violations as fields.
+@derive(std.Eq, std.Show)
+pub struct ValidationReport {
+    pub message: str
+    pub reason: str
+    pub fields: Vec<ValidationField>
+}
+
+pub fn validation_report(r: Rejection) -> ValidationReport {
+    let fields: Vec<ValidationField> = Vec.new<ValidationField>()
+    let listed: Vec<Violation> = r.violations()
+    for i in 0u64..listed.len() {
+        let .Some(v) = listed.get_cloned(i) else { break }
+        fields.push(ValidationField { path: v.path, message: v.message })
+    }
+    ValidationReport {
+        message: r.summary(),
+        reason: if r.is_malformed() { "cannotParse" } else { "fieldValidationFailed" },
+        fields,
+    }
+}
+
+// --- Client-side classification ------------------------------------------------------------
+
+/// A qualified name (`namespace#Name:detail`) reduced to its shape name.
+pub fn short_error_name(name: str) -> str {
+    let b: [u8] = name
+    let end: u64 = 0u64
+    while end < b.len && b[end] != ':' {
+        end += 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && b[start - 1u64] != '#' {
+        start -= 1u64
+    }
+    let v: view str = name[start..end]
+    v.to_owned()
+}
+
+/// The status fallback every client runtime retries on.
+pub fn retryable_status(status: u16) -> bool {
+    status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+/// The one error of `errors` with `status`, if exactly one has it.
+pub fn by_status(status: u16, errors: Vec<ErrorInfo>) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..errors.len() {
+        let .Some(info) = errors.get_cloned(i) else { break }
+        if info.status == status {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(info.name)
+        }
+    }
+    found
+}
+
+/// The error type a response names: the `x-crucible-error` header (when it is text) before
+/// the body's `__type` string, reduced to the shape name.
+pub fn response_error_name(h: Headers, body: [u8]) -> Option<str> {
+    match h.get(ERROR_HEADER) {
+        .Some(v) => {
+            if header_value_is_text(v) {
+                return .Some(short_error_name(v))
+            }
+        }
+        .None => {}
+    }
+    let .Some(envelope) = parse_json_opt(body) else { return .None }
+    match json_get(envelope, ERROR_TYPE_MEMBER) {
+        .Some(std.json.Value.Str { value }) => .Some(short_error_name(value)),
+        _ => .None,
+    }
+}
+
+/// The body's `message` string, when the body is a JSON object holding one.
+pub fn response_error_message(body: [u8]) -> Option<str> {
+    let .Some(envelope) = parse_json_opt(body) else { return .None }
+    match json_get(envelope, "message") {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// The request id a response carries, from the first of `REQUEST_ID_HEADERS` that is text.
+pub fn response_request_id(h: Headers) -> Option<str> {
+    for name in REQUEST_ID_HEADERS {
+        match h.get(name) {
+            .Some(v) => {
+                if header_value_is_text(v) {
+                    return .Some(v)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// How a client classifies a failed response for retries.
+@derive(std.Eq, std.Show)
+pub struct RetryClassification {
+    pub retryable: bool
+    pub throttling: bool
+    /// The error declares retry reasons, so only a matching reason retries.
+    pub selective: bool
+}
+
+/// The retry reason an undecoded response carries for `info`'s rule: the rule's member read
+/// from the body, a header, or a text payload.
+pub fn retry_reason(info: ErrorInfo, h: Headers, body: [u8]) -> Option<str> {
+    let .Some(rule) = info.retryable_reasons else { return .None }
+    let .Some(name) = rule.member else { return .None }
+    let .Some(member) = find_member(info.members, name) else { return .None }
+    match member.location {
+        .Body => {
+            let .Some(envelope) = parse_json_opt(body) else { return .None }
+            match json_get(envelope, name) {
+                .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+                _ => .None,
+            }
+        }
+        .Header { name: header } => {
+            let .Some(v) = h.get(header) else { return .None }
+            if header_value_is_text(v) { .Some(v) } else { .None }
+        }
+        .TextPayload { media_type: _ } => {
+            try { .Some(std.text.from_utf8_slice(body)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+/// The retry classification of an error described by `info` (or none), given the reason a
+/// decoded or undecoded response carried.
+pub fn classify_retry(info: Option<ErrorInfo>, reason: Option<str>) -> RetryClassification {
+    let .Some(i) = info else {
+        return RetryClassification { retryable: false, throttling: false, selective: false }
+    }
+    match i.retryable_reasons {
+        .Some(rule) => {
+            let matched: bool = match reason {
+                .Some(r) => rule.values.contains(r),
+                .None => false,
+            }
+            RetryClassification { retryable: matched, throttling: matched && rule.throttling, selective: true }
+        }
+        .None => RetryClassification { retryable: i.retryable, throttling: i.throttling, selective: false },
+    }
+}
