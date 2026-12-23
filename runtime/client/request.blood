@@ -1,0 +1,242 @@
+/// Building requests from an operation's description: path labels, query parameters, headers
+/// and the body, once per call. Every attempt resends the same parts.
+namespace crucible.client
+
+/// A body and the media type it is sent under.
+@derive(std.Eq, std.Show)
+pub struct RequestBody {
+    pub media_type: str
+    pub bytes: Vec<u8>
+}
+
+/// Everything of a request that does not change between attempts.
+@derive(std.Eq, std.Show)
+pub struct PreparedRequest {
+    pub method: http.Method
+    pub url: str
+    /// Headers bound to input members, and the API version.
+    pub headers: crucible.wire.Headers
+    pub body: Option<RequestBody>
+}
+
+priv const CONTENT_TYPE: str = "content-type"
+pub const CONTENT_SHA256_HEADER: str = "x-amz-content-sha256"
+
+/// The request of one call to `op` at `endpoint`.
+pub fn prepare_request(op: Operation, endpoint: str, input: std.json.Value) -> PreparedRequest fails { ClientError } {
+    let info: view crucible.wire.OperationInfo = op.descriptor.info
+    let split: crucible.wire.Split = try { crucible.wire.split_write_bound(input, info.input)? } catch {
+        crucible.wire.TextError { message } => fail ClientError.Invalid { message },
+    }
+    let url: str = request_path(info, endpoint, split.taken)?
+    push_query(mut url, info, split.taken)?
+    let headers: crucible.wire.Headers = bound_headers(split.taken)?
+    // The release this client was generated for.
+    if op.descriptor.api_version is .Some(version) {
+        if crucible.wire.header_value_is_valid(version) {
+            headers.set(op.descriptor.api_version_header, version)
+        }
+    }
+    let body: Option<RequestBody> = match crucible.wire.payload_member(info.input) {
+        // A payload is sent raw under its media type; an absent one sends no body.
+        .Some(member) => if split.body.len() == 0u64 { .None } else {
+            .Some(RequestBody { media_type: member.location.media_type() ?? crucible.wire.JSON_MEDIA_TYPE, bytes: split.body.clone() })
+        },
+        .None => if has_body_member(info.input) {
+            .Some(RequestBody { media_type: crucible.wire.JSON_MEDIA_TYPE, bytes: split.body.clone() })
+        } else { .None },
+    }
+    PreparedRequest { method: http_method(info.method)?, url, headers, body }
+}
+
+priv fn has_body_member(members: Vec<crucible.wire.MemberInfo>) -> bool {
+    for i in 0u64..members.len() {
+        let .Some(member) = members.get_view(i) else { break }
+        if member.location.is_body() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_method(name: str) -> http.Method fails { ClientError } {
+    match name {
+        "GET" => http.Method.Get,
+        "HEAD" => http.Method.Head,
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "DELETE" => http.Method.Delete,
+        "PATCH" => http.Method.Patch,
+        "OPTIONS" => http.Method.Options,
+        "TRACE" => http.Method.Trace,
+        _ => fail ClientError.Invalid { message: "unsupported HTTP method `${name}`" },
+    }
+}
+
+priv fn scalar_or_invalid(value: std.json.Value, scalar: crucible.wire.Scalar) -> str fails { ClientError } {
+    try { crucible.wire.scalar_text(value, scalar)? } catch {
+        crucible.wire.TextError { message } => fail ClientError.Invalid { message },
+    }
+}
+
+priv fn request_path(info: crucible.wire.OperationInfo, endpoint: str, taken: Vec<crucible.wire.TakenMember>) -> str fails { ClientError } {
+    let url: str = endpoint.clone()
+    for i in 0u64..info.path.len() {
+        let .Some(segment) = info.path.get_view(i) else { break }
+        url.push("/")
+        match segment {
+            .Literal { text } => url.push(text),
+            .Label { name } => url.push(crucible.wire.percent_encode_unreserved(label_text(name, taken, false)?)),
+            .GreedyLabel { name } => {
+                let parts: Vec<str> = label_text(name, taken, true)?.split("/")
+                for j in 0u64..parts.len() {
+                    let .Some(part) = parts.get_view(j) else { break }
+                    if j > 0u64 {
+                        url.push("/")
+                    }
+                    url.push(crucible.wire.percent_encode_unreserved(part))
+                }
+            }
+        }
+    }
+    if info.path.len() == 0u64 {
+        url.push("/")
+    }
+    url
+}
+
+/// A path label's text. An empty or dot-only segment would address another resource.
+priv fn label_text(name: str, taken: Vec<crucible.wire.TakenMember>, greedy: bool) -> str fails { ClientError } {
+    let text: str = ""
+    for i in 0u64..taken.len() {
+        let .Some(entry) = taken.get_view(i) else { break }
+        if entry.member.name == name {
+            text = scalar_or_invalid(entry.value, entry.member.scalar)?
+            break
+        }
+    }
+    if text.is_empty() {
+        fail ClientError.Invalid { message: "`${name}` is required" }
+    }
+    let dots: bool = text == "." || text == ".."
+    if greedy && !dots {
+        for part in text.split("/") {
+            if part == "." || part == ".." {
+                dots = true
+            }
+        }
+    }
+    if dots {
+        fail ClientError.Invalid { message: "`${name}` cannot be a dot-only path segment" }
+    }
+    text
+}
+
+/// Appends the model's literal query, then one parameter per bound value; lists repeat theirs.
+priv fn push_query(mut url: str, info: crucible.wire.OperationInfo, taken: Vec<crucible.wire.TakenMember>) fails { ClientError } {
+    let first: bool = true
+    for i in 0u64..info.literal_query.len() {
+        let .Some(literal) = info.literal_query.get_view(i) else { break }
+        push_parameter(mut url, mut first, literal.name, literal.value.clone())
+    }
+    for i in 0u64..taken.len() {
+        let .Some(entry) = taken.get_view(i) else { break }
+        let .Query { name } = entry.member.location else { continue }
+        match entry.value {
+            std.json.Value.List { items } => {
+                for j in 0u64..items.len() {
+                    let item: std.json.Value = items.get(j).clone()
+                    let text: str = match entry.member.scalar {
+                        .List { item: scalar } => scalar_or_invalid(item, scalar)?,
+                        _ => crucible.wire.value_text(item),
+                    }
+                    push_parameter(mut url, mut first, name, .Some(text))
+                }
+            }
+            _ => push_parameter(mut url, mut first, name, .Some(scalar_or_invalid(entry.value, entry.member.scalar)?)),
+        }
+    }
+}
+
+priv fn push_parameter(mut url: str, mut first: bool, name: str, value: Option<str>) {
+    url.push(if first { "?" } else { "&" })
+    first = false
+    url.push(crucible.wire.percent_encode_unreserved(name))
+    if value is .Some(text) {
+        url.push("=")
+        url.push(crucible.wire.percent_encode_unreserved(text))
+    }
+}
+
+priv fn bound_headers(taken: Vec<crucible.wire.TakenMember>) -> crucible.wire.Headers fails { ClientError } {
+    let headers = crucible.wire.Headers.new()
+    for i in 0u64..taken.len() {
+        let .Some(entry) = taken.get_view(i) else { break }
+        let .Header { name } = entry.member.location else { continue }
+        let value: str = try { crucible.wire.header_text(entry.value, entry.member.scalar)? } catch {
+            crucible.wire.TextError { message } => fail ClientError.Invalid { message },
+        }
+        if !crucible.wire.header_name_is_valid(name) {
+            fail invalid("a header name is not a token")
+        }
+        if !crucible.wire.header_value_is_valid(value) {
+            fail ClientError.Invalid { message: "the value of header `${name}` is not valid" }
+        }
+        headers.set(name.clone(), value)
+    }
+    headers
+}
+
+/// One attempt: default headers under bound ones, the body's media type, the bearer token, the
+/// content digest, then the interceptor.
+pub fn attempt_request(c: ClientConfig, op: Operation, p: PreparedRequest)
+    -> http.ClientRequest
+    needs { TokenProvider, Interceptor }
+    fails { ClientError } {
+    let request: http.ClientRequest = http.ClientRequest.new(p.method, p.url)
+    set_headers(mut request, c.headers)?
+    set_headers(mut request, p.headers)?
+    let digest: str = ""
+    if p.body is .Some(body) {
+        // Only a Content-Type bound to an input member outranks a payload's media type; a JSON
+        // document always names its own encoding.
+        let modelled: bool = p.headers.contains(CONTENT_TYPE) && crucible.wire.payload_member(op.descriptor.info.input).is_some()
+        if !modelled {
+            set_header(mut request, "Content-Type", body.media_type)?
+        }
+        if c.content_sha256 {
+            digest = crucible.compat_pure.sha256_hex(body.bytes)
+        }
+        request.body = http.ClientBody.Bytes { data: body.bytes.clone() }
+    } else if c.content_sha256 && is_write(p.method) {
+        digest = crucible.compat_pure.sha256_hex("")
+    }
+    authenticate(mut request, op.descriptor)?
+    if !digest.is_empty() {
+        set_header(mut request, CONTENT_SHA256_HEADER, digest)?
+    }
+    try { Interceptor.intercept(mut request)? } catch {
+        InterceptError { message } => fail ClientError.Invalid { message },
+    }
+    request
+}
+
+priv fn is_write(method: http.Method) -> bool {
+    match method {
+        http.Method.Post | http.Method.Put | http.Method.Patch => true,
+        _ => false,
+    }
+}
+
+priv fn set_headers(mut request: http.ClientRequest, headers: crucible.wire.Headers) fails { ClientError } {
+    for i in 0u64..headers.fields.len() {
+        let .Some(field) = headers.fields.get_view(i) else { break }
+        set_header(mut request, field.name, field.value)?
+    }
+}
+
+priv fn set_header(mut request: http.ClientRequest, name: str, value: str) fails { ClientError } {
+    try { request.headers.set(name, value)? } catch {
+        err => fail ClientError.Invalid { message: invalid_header_text(err) },
+    }
+}

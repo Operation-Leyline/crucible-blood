@@ -1,0 +1,223 @@
+/// Reading a typed response sequence (Rust `ResponseStream`), over `crucible.wire`'s framing.
+///
+/// The body is pulled one read at a time, only when the caller asks for an item, so a slow
+/// consumer holds the service back instead of filling memory.
+namespace crucible.client
+
+/// How a response body is cut into items.
+@derive(std.Eq, std.Show, Copy)
+pub enum StreamFraming {
+    /// `text/event-stream` with Crucible's terminal events: the end of the body alone is an
+    /// error, so a cut connection never passes for a complete stream.
+    Sse,
+    /// `application/x-ndjson`: the end of the body completes the stream.
+    Ndjson,
+}
+
+/// A single-consumer response sequence. Close it on every path; once it has ended or failed,
+/// its body is already released and `close` does nothing more.
+pub linear struct ResponseStream {
+    pub metadata: ResponseMetadata
+    priv op: Operation
+    priv handle: Option<http.BodyHandle>
+    priv framing: StreamFraming
+    priv sse: crucible.wire.SseParser
+    priv ndjson: crucible.wire.NdjsonParser
+    priv budget: Budget
+    priv eof: bool
+}
+
+/// Takes over the open body of a successful streaming response, or closes it when its media
+/// type is not the framing's.
+pub fn ResponseStream.open(op: Operation, move metadata: ResponseMetadata, move handle: http.BodyHandle, budget: Budget, limit: u64, framing: StreamFraming)
+    -> ResponseStream
+    needs { http.Call }
+    fails { ClientError } {
+    let content_type: str = metadata.headers.get("content-type") ?? ""
+    let known: bool = match framing {
+        .Sse => is_crucible_stream(content_type),
+        .Ndjson => crucible.wire.ascii_eq_ignore_case(crucible.wire.media_type_of(content_type), "application/x-ndjson"),
+    }
+    if !known {
+        http.Call.close_body_quiet(move handle)
+        fail undecoded("unsupported streaming response")
+    }
+    ResponseStream {
+        metadata,
+        op: op.clone(),
+        handle: .Some(move handle),
+        framing,
+        sse: crucible.wire.SseParser.new(limit),
+        ndjson: crucible.wire.NdjsonParser.new(limit),
+        budget,
+        eof: false,
+    }
+}
+
+/// Whether a content type is an event stream of the profile this client reads.
+priv fn is_crucible_stream(content_type: str) -> bool {
+    let parts: Vec<str> = content_type.split(";")
+    if !crucible.wire.ascii_eq_ignore_case((parts.get_cloned(0u64) ?? "").trim(), "text/event-stream") {
+        return false
+    }
+    for i in 1u64..parts.len() {
+        let pair: str = (parts.get_cloned(i) ?? "").trim()
+        let eq: u64 = pair.find("=") ?? continue
+        let name: str = pair[0u64..eq].trim()
+        let value: str = pair[eq + 1u64..pair.len()].trim()
+        if crucible.wire.ascii_eq_ignore_case(name, "crucible-stream") && (value == "1" || value == "\"1\"") {
+            return true
+        }
+    }
+    false
+}
+
+/// The next item, or `.None` once the stream has completed. A failure ends the stream: every
+/// later call answers `.None`.
+pub fn ResponseStream.next(mut s: ResponseStream) -> Option<std.json.Value> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    if s.handle.is_none() {
+        return .None
+    }
+    let item: Option<std.json.Value> = try {
+        s.budget.check()?
+        let read: Option<std.json.Value> = read_item(mut s)?
+        // Reading may have outlived the budget; an outcome after it does not count.
+        s.budget.check()?
+        move read
+    } catch {
+        err => {
+            release(mut s)
+            fail err
+        }
+    }
+    if item.is_none() {
+        release(mut s)
+    }
+    item
+}
+
+/// Whether the stream has completed, failed or been cancelled.
+pub fn ResponseStream.is_done(s: ResponseStream) -> bool {
+    s.handle.is_none()
+}
+
+/// Stops the stream and releases its connection. Later calls of `next` answer `.None`.
+pub fn ResponseStream.cancel(mut s: ResponseStream) needs { http.Call } {
+    release(mut s)
+}
+
+/// Consumes the stream, releasing its connection if it is still open.
+pub fn ResponseStream.close(move s: ResponseStream) needs { http.Call } {
+    let ResponseStream { handle, .. } = move s
+    if move handle is .Some(open) {
+        http.Call.close_body_quiet(move open)
+    }
+}
+
+/// Every remaining item in order, up to `max` of them; more is a failure.
+pub fn ResponseStream.collect(move s: ResponseStream, max: u64) -> Vec<std.json.Value> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    defer ResponseStream.close(move s)
+    let items: Vec<std.json.Value> = []
+    while s.next()? is .Some(item) {
+        if items.len() >= max {
+            fail ClientError.Decode { message: "the stream has more than ${max} items" }
+        }
+        items.push(item)
+    }
+    items
+}
+
+priv fn release(mut s: ResponseStream) needs { http.Call } {
+    if std.mem.replace(mut s.handle, .None) is .Some(open) {
+        http.Call.close_body_quiet(move open)
+    }
+}
+
+priv fn read_item(mut s: ResponseStream) -> Option<std.json.Value> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    match s.framing {
+        .Sse => read_event(mut s)?,
+        .Ndjson => read_line(mut s)?,
+    }
+}
+
+priv fn read_line(mut s: ResponseStream) -> Option<std.json.Value> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    try {
+        loop {
+            if s.ndjson.next()? is .Some(value) {
+                return .Some(value)
+            }
+            if s.eof {
+                return s.ndjson.finish()?
+            }
+            let data: Vec<u8> = read_chunk(mut s)?
+            s.ndjson.feed(data)
+        }
+    } catch {
+        crucible.wire.StreamError { message } => fail ClientError.Decode { message },
+        err => fail err,
+    }
+}
+
+priv fn read_event(mut s: ResponseStream) -> Option<std.json.Value> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    try {
+        loop {
+            let found: Option<crucible.wire.SseEvent> = s.sse.next()?
+            if found.is_none() && s.eof {
+                found = s.sse.finish()?
+                if found.is_none() {
+                    fail undecoded("response stream ended without a terminal outcome")
+                }
+            }
+            if found is .Some(event) {
+                match crucible.wire.stream_outcome(event)? {
+                    .Item { value } => return .Some(value),
+                    .Complete => {
+                        expect_end(mut s)?
+                        return .None
+                    }
+                    .Failure { name, status, error } => {
+                        expect_end(mut s)?
+                        fail decode_stream_error(s.op, s.metadata, name, status, error)
+                    }
+                }
+            }
+            let data: Vec<u8> = read_chunk(mut s)?
+            s.sse.feed(data)
+        }
+    } catch {
+        crucible.wire.StreamError { message } => fail ClientError.Decode { message },
+        err => fail err,
+    }
+}
+
+/// Reads to the end of the body: nothing may follow a terminal event.
+priv fn expect_end(mut s: ResponseStream) needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError, crucible.wire.StreamError } {
+    loop {
+        s.sse.skip_lf()?
+        if s.sse.remaining() > 0u64 {
+            fail undecoded("data after terminal stream outcome")
+        }
+        if s.eof {
+            return
+        }
+        let data: Vec<u8> = read_chunk(mut s)?
+        s.sse.feed(data)
+    }
+}
+
+/// One read of the body. It notes the end, which can arrive with the last bytes.
+priv fn read_chunk(mut s: ResponseStream) -> Vec<u8> needs { http.Call, std.sys.Clock, Cancellation } fails { ClientError } {
+    s.budget.check()?
+    let .Some(open) = std.mem.replace(mut s.handle, .None) else { return [] }
+    let outcome: Result<http.ClientBodyChunk, http.ClientError> = try http.Call.read_body(mut open, READ_CHUNK_BYTES)
+    // The slot was just emptied, so this puts the handle back and drops nothing.
+    if std.mem.replace(mut s.handle, .Some(move open)) is .Some(stale) {
+        http.Call.close_body_quiet(move stale)
+    }
+    let chunk: http.ClientBodyChunk = match move outcome {
+        .Ok(read) => read,
+        .Err(err) => fail from_http_error(err),
+    }
+    s.eof = chunk.done
+    chunk.data
+}

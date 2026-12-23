@@ -1,0 +1,165 @@
+/// How a client reaches its service (Rust `Config`, `CallOptions`).
+namespace crucible.client
+
+/// The default bound of one stream event and of a refused stream's error body.
+pub const DEFAULT_STREAM_EVENT_BYTES: u64 = 1_048_576u64
+
+/// The smallest stream event bound a client accepts.
+pub const MIN_STREAM_EVENT_BYTES: u64 = 256u64
+
+/// A client's settings: `ClientConfig.new(endpoint)` and the `with_*` functions.
+///
+/// It has no `std.Show`: default headers can hold credentials.
+pub struct ClientConfig {
+    pub endpoint: str
+    /// Sent on every request, under headers bound to input members.
+    pub headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    pub retry: RetryPolicy = RetryPolicy {}
+    /// The budget of one call: credentials, every attempt, delays and body reads. None by
+    /// default, as in Rust: a service that never answers, or that asks for a long
+    /// `Retry-After`, is then waited for until the call is cancelled.
+    pub timeout_ms: Option<u64> = .None
+    /// The limits of one attempt, enforced by the HTTP client. By default only connecting is
+    /// limited, so a slow operation is bounded by the call budget alone.
+    pub attempt_timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+    /// The largest buffered response body.
+    pub max_response_bytes: u64 = crucible.compat.DEFAULT_MAX_RESPONSE_BYTES
+    /// The largest stream event, and the largest error body of a stream that was refused.
+    pub max_stream_event_bytes: u64 = DEFAULT_STREAM_EVENT_BYTES
+    /// Sends the SHA-256 of the body as `x-amz-content-sha256`, empty writes included.
+    pub content_sha256: bool = false
+}
+
+/// Settings with three attempts, no redirects and no call budget. Trailing slashes of the
+/// endpoint are dropped.
+pub fn ClientConfig.new(endpoint: str) -> ClientConfig {
+    let end: u64 = endpoint.len()
+    let bytes: [u8] = endpoint
+    while end > 0u64 && bytes[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    ClientConfig { endpoint: endpoint[0u64..end].clone() }
+}
+
+/// A budget for each call, in milliseconds.
+pub fn ClientConfig.with_timeout_ms(move c: ClientConfig, timeout_ms: u64) -> ClientConfig {
+    c.timeout_ms = .Some(timeout_ms)
+    c
+}
+
+pub fn ClientConfig.with_retry(move c: ClientConfig, retry: RetryPolicy) -> ClientConfig {
+    c.retry = retry
+    c
+}
+
+/// Replaces a default header.
+pub fn ClientConfig.with_header(move c: ClientConfig, name: str, value: str) -> ClientConfig fails { ClientError } {
+    if !crucible.wire.header_name_is_valid(name) {
+        fail invalid("a header name is not a token")
+    }
+    if !crucible.wire.header_value_is_valid(value) {
+        fail ClientError.Invalid { message: "the value of header `${name}` is not valid" }
+    }
+    c.headers.set(name, value)
+    c
+}
+
+/// An API key, sent in `header` on every request whatever the operation's authentication.
+pub fn ClientConfig.with_api_key(move c: ClientConfig, header: str, key: std.Redacted<str>) -> ClientConfig fails { ClientError } {
+    let value: str = key.expose().to_owned()
+    if crucible.wire.is_blank(value) {
+        fail invalid("the API key is empty")
+    }
+    ClientConfig.with_header(move c, header, value)?
+}
+
+/// The `User-Agent` of every request.
+pub fn ClientConfig.with_user_agent(move c: ClientConfig, agent: str) -> ClientConfig fails { ClientError } {
+    ClientConfig.with_header(move c, "User-Agent", agent)?
+}
+
+pub fn ClientConfig.with_content_sha256(move c: ClientConfig, enabled: bool) -> ClientConfig {
+    c.content_sha256 = enabled
+    c
+}
+
+/// Bounds a stream event. A stream refuses to open under `MIN_STREAM_EVENT_BYTES`.
+pub fn ClientConfig.with_max_stream_event_bytes(move c: ClientConfig, bytes: u64) -> ClientConfig {
+    c.max_stream_event_bytes = bytes
+    c
+}
+
+pub fn ClientConfig.with_max_response_bytes(move c: ClientConfig, bytes: u64) -> ClientConfig {
+    c.max_response_bytes = bytes
+    c
+}
+
+pub fn ClientConfig.with_attempt_timeout(move c: ClientConfig, timeout: http.ClientTimeout) -> ClientConfig {
+    c.attempt_timeout = timeout
+    c
+}
+
+/// Settings of one call.
+@derive(std.Eq, std.Show, Copy)
+pub struct CallOptions {
+    /// The budget of the call; `.None` uses the client's.
+    pub timeout_ms: Option<u64> = .None
+}
+
+pub fn CallOptions.default() -> CallOptions {
+    CallOptions {}
+}
+
+/// The budget of one call: an absolute instant, or none.
+@derive(std.Eq, std.Show, Copy)
+pub struct Budget {
+    pub deadline_ns: Option<u64> = .None
+}
+
+/// The longest a retry delay sleeps before cancellation is read again.
+priv const CANCEL_POLL_NS: u64 = 50_000_000u64
+
+pub fn Budget.start(c: ClientConfig, options: CallOptions) -> Budget needs { std.sys.Clock } fails { ClientError } {
+    let chosen: Option<u64> = if options.timeout_ms.is_some() { options.timeout_ms } else { c.timeout_ms }
+    let .Some(timeout_ms) = chosen else { return Budget {} }
+    let deadline_ns: u64 = try { std.sys.Clock.now().checked_add(timeout_ms.checked_mul(1_000_000u64)?)? } catch {
+        std.Overflow { .. } => fail invalid("call timeout out of range"),
+    }
+    Budget { deadline_ns: .Some(deadline_ns) }
+}
+
+/// Fails once the call is cancelled or its deadline has passed, cancellation first.
+pub fn Budget.check(b: Budget) needs { std.sys.Clock, Cancellation } fails { ClientError } {
+    if Cancellation.is_cancelled() || std.tasks.scope_cancelled() {
+        fail ClientError.Cancelled
+    }
+    let .Some(deadline_ns) = b.deadline_ns else { return }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail ClientError.Timeout
+    }
+}
+
+/// Waits `delay_ns`, or fails when the budget ends first.
+pub fn Budget.sleep(b: Budget, delay_ns: u64) needs { std.sys.Clock, Cancellation } fails { ClientError } {
+    let wake_ns: u64 = std.sys.Clock.now().saturating_add(delay_ns)
+    loop {
+        b.check()?
+        let now: u64 = std.sys.Clock.now()
+        if now >= wake_ns {
+            return
+        }
+        let end: u64 = std.num.min<u64>(wake_ns, b.deadline_ns ?? wake_ns)
+        let slice: u64 = std.num.min<u64>(end.saturating_sub(now), CANCEL_POLL_NS)
+        std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+    }
+}
+
+/// `limits` with its total cut to what is left of the budget, rounded up so that the HTTP
+/// client never gives up before the deadline itself.
+pub fn Budget.attempt_timeout(b: Budget, limits: http.ClientTimeout) -> http.ClientTimeout needs { std.sys.Clock } {
+    let .Some(deadline_ns) = b.deadline_ns else { return limits }
+    let left_ns: u64 = deadline_ns.saturating_sub(std.sys.Clock.now())
+    let left_ms: u64 = left_ns / 1_000_000u64 + 1u64
+    let total_ms: u64 = if limits.total_ms == 0u64 { left_ms } else { std.num.min<u64>(limits.total_ms, left_ms) }
+    http.ClientTimeout { connect_ms: limits.connect_ms, headers_ms: limits.headers_ms, total_ms, idle_ms: limits.idle_ms }
+}

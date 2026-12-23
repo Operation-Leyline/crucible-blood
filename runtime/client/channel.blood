@@ -1,0 +1,484 @@
+/// A client for a WebSocket channel (Rust `channel`, `docs/channels.md`): connect with
+/// credentials, read the service's messages, send the client's, reconnect with back-off, and
+/// ping under the idle timeout of an API Gateway in front of the service.
+///
+/// Rust runs a task behind the client. Here the caller's own `recv` drives the connection, so
+/// keepalives and reconnects happen while it waits. A program that must also send meanwhile
+/// alternates `send` with `recv_within`.
+///
+/// Messages are JSON values. Generated code decodes and validates them, and reports what the
+/// model refuses with `crucible.wire.message_malformed` and `message_invalid`.
+namespace crucible.client
+
+/// How a channel waits between attempts to reconnect: full-jitter exponential growth.
+@derive(std.Eq, std.Show, Copy)
+pub struct ChannelBackoff {
+    pub base_ms: u64 = 250u64
+    pub max_ms: u64 = 30_000u64
+    /// Attempts in a row before the channel closes; `.None` never gives up.
+    pub max_attempts: Option<u32> = .None
+}
+
+/// The wait before reconnect `attempt`, counted from one, for a uniform random word.
+pub fn ChannelBackoff.delay_ns(b: ChannelBackoff, attempt: u32, entropy: u64) -> u64 {
+    RetryPolicy { base_delay_ms: b.base_ms, max_delay_ms: b.max_ms }.backoff_ns(attempt, entropy)
+}
+
+/// Under API Gateway's 10 minute idle timeout.
+priv const KEEPALIVE_MS: u64 = 240_000u64
+
+/// A keepalive shorter than this would be a busy loop.
+priv const MIN_KEEPALIVE_MS: u64 = 10u64
+
+/// Where and how a channel connects.
+pub struct ChannelConfig {
+    pub url: str
+    /// Sent with every handshake.
+    pub headers: crucible.wire.Headers
+    pub keepalive_ms: u64 = KEEPALIVE_MS
+    pub backoff: ChannelBackoff = ChannelBackoff {}
+    pub connect_timeout_ms: u64 = 30_000u64
+}
+
+/// The channel at `path` of the service `config` names, with its default headers: `http`
+/// becomes `ws` and `https` becomes `wss`.
+pub fn ChannelConfig.new(config: ClientConfig, path: str) -> ChannelConfig fails { ChannelError } {
+    let endpoint: str = config.endpoint
+    let base: str = if endpoint.starts_with("https://") {
+        "wss${endpoint[5u64..endpoint.len()]}"
+    } else if endpoint.starts_with("http://") {
+        "ws${endpoint[4u64..endpoint.len()]}"
+    } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+        endpoint.clone()
+    } else {
+        fail ChannelError.Invalid { message: "the endpoint is not an http(s) or ws(s) address" }
+    }
+    ChannelConfig { url: "${base}${path}", headers: config.headers.clone() }
+}
+
+/// Why a channel call failed.
+@derive(std.Eq, std.Show)
+pub enum ChannelError {
+    /// The address, a header or the credentials could not make a request.
+    Invalid { message: str },
+    /// The service refused the handshake: the connection never opened. `pkg/http` does not
+    /// keep the refusal's body.
+    Refused { status: u16 },
+    /// The socket could not be opened, or broke.
+    Transport { message: str },
+    /// The message is over the limit; nothing was sent.
+    Message { error: crucible.wire.MessageError },
+    /// The channel is between connections. A message sent now would be lost, so it is refused.
+    NotConnected,
+    /// The channel stopped for good.
+    Closed,
+}
+
+pub fn ChannelError.text(e: ChannelError) -> str {
+    match e {
+        .Invalid { message } => "invalid channel request: ${message}",
+        .Refused { status } => "the service refused the connection with status ${status}",
+        .Transport { message } => "channel transport failed: ${message}",
+        .Message { error } => error.text(),
+        .NotConnected => "the channel is reconnecting",
+        .Closed => "the channel is closed",
+    }
+}
+
+/// Whether trying again cannot help: the request or the credentials are wrong, rather than the
+/// service busy.
+pub fn ChannelError.is_permanent(e: ChannelError) -> bool {
+    match e {
+        .Refused { status } => status >= 400u16 && status < 500u16 && status != 408u16 && status != 429u16,
+        .Invalid { .. } => true,
+        _ => false,
+    }
+}
+
+/// What a channel's stream yields.
+@derive(std.Eq)
+pub enum ChannelEvent {
+    Message { value: std.json.Value },
+    /// A message that is not JSON, or a binary frame. It was dropped; the connection stays open.
+    Invalid { error: crucible.wire.MessageError },
+    /// The connection ended, and the channel is reconnecting.
+    Disconnected { reason: str },
+    /// A new connection is open. Nothing is replayed: catch up as the service defines.
+    Reconnected,
+    /// The channel stopped for good: cancelled, refused on a reconnect, or out of attempts.
+    Closed { reason: Option<str> },
+}
+
+/// Nothing arrived within the wait; the channel is still running.
+@derive(std.Eq, std.Show, Copy)
+pub struct ChannelIdle {}
+
+/// One frame from the service.
+@derive(std.Eq, std.Show)
+pub enum SocketEvent {
+    Text { text: str },
+    Binary,
+    /// The connection is over, for this reason.
+    Ended { reason: str },
+}
+
+/// The WebSocket connections under a channel. Layers answer pings themselves.
+pub service ChannelSockets {
+    /// Opens a connection and returns its number.
+    fn connect(url: str, headers: http.ClientHeaders, timeout_ms: u64) -> u64 fails { ChannelError };
+    /// The next frame, or `.None` when none arrives within `wait_ns`.
+    fn next(socket: u64, wait_ns: u64) -> Option<SocketEvent>;
+    fn send_text(socket: u64, text: str) fails { ChannelError };
+    fn ping(socket: u64) fails { ChannelError };
+    fn close(socket: u64);
+}
+
+/// The services a channel uses.
+pub bundle ChannelRuntime = { ChannelSockets, std.sys.Clock, std.sys.Random, TokenProvider, Cancellation }
+
+/// An open channel. Delivery is at most once: nothing is replayed across connections, and a
+/// `send` while reconnecting is refused rather than queued.
+pub linear struct ChannelClient {
+    priv config: ChannelConfig
+    priv socket: Option<u64>
+    /// Why the connection ended, until `recv` reports it.
+    priv lost: Option<str> = .None
+    priv attempt: u32 = 0u32
+    /// When the next ping, or the next attempt to reconnect, is due.
+    priv due_ns: u64
+    priv closed: bool = false
+}
+
+/// The longest a wait lasts before cancellation is read again.
+priv const CHANNEL_POLL_NS: u64 = 50_000_000u64
+
+/// How long a frame may take to go out.
+priv const CHANNEL_WRITE_MS: u64 = 30_000u64
+
+/// Opens the channel, or fails with the service's refusal: only a channel that was once open
+/// reconnects.
+pub fn ChannelClient.connect(move config: ChannelConfig) -> ChannelClient needs { ChannelRuntime } fails { ChannelError } {
+    let socket: u64 = dial_channel(config)?
+    let due_ns: u64 = next_ping_ns(config)
+    ChannelClient { config, socket: .Some(socket), due_ns }
+}
+
+pub fn ChannelClient.is_connected(c: ChannelClient) -> bool {
+    c.socket.is_some()
+}
+
+/// Sends one message, already checked against the model.
+pub fn ChannelClient.send(mut c: ChannelClient, message: std.json.Value) needs { ChannelRuntime } fails { ChannelError } {
+    let text: str = try { crucible.wire.encode_message(message)? } catch { error => fail ChannelError.Message { error } }
+    if c.closed {
+        fail ChannelError.Closed
+    }
+    let .Some(socket) = c.socket else { fail ChannelError.NotConnected }
+    try { ChannelSockets.send_text(socket, text)? } catch {
+        err => {
+            lose(mut c, socket, err.text())
+            fail err
+        }
+    }
+}
+
+/// The next event; `.None` once `ChannelEvent.Closed` has been given.
+pub fn ChannelClient.recv(mut c: ChannelClient) -> Option<ChannelEvent> needs { ChannelRuntime } {
+    // Without a limit there is no idle end to wait for.
+    recv_until(mut c, .None) ?? .None
+}
+
+/// The next event, or `ChannelIdle` when `wait_ms` passes without one.
+pub fn ChannelClient.recv_within(mut c: ChannelClient, wait_ms: u64) -> Option<ChannelEvent> needs { ChannelRuntime } fails { ChannelIdle } {
+    recv_until(mut c, .Some(std.sys.Clock.now().saturating_add(schedule.ms(wait_ms))))?
+}
+
+/// The next message, skipping every other event; `.None` once the channel stopped.
+pub fn ChannelClient.recv_message(mut c: ChannelClient) -> Option<std.json.Value> needs { ChannelRuntime } {
+    loop {
+        match c.recv() {
+            .Some(.Message { value }) => return .Some(value),
+            .Some(_) => {}
+            .None => return .None,
+        }
+    }
+}
+
+/// Closes the connection and stops reconnecting.
+pub fn ChannelClient.close(move c: ChannelClient) needs { ChannelSockets } {
+    let ChannelClient { socket, .. } = move c
+    if socket is .Some(id) {
+        ChannelSockets.close(id)
+    }
+}
+
+priv fn recv_until(mut c: ChannelClient, until_ns: Option<u64>) -> Option<ChannelEvent> needs { ChannelRuntime } fails { ChannelIdle } {
+    loop {
+        if std.mem.replace<Option<str>>(mut c.lost, .None) is .Some(reason) {
+            schedule_reconnect(mut c)
+            return .Some(ChannelEvent.Disconnected { reason })
+        }
+        if c.closed {
+            return .None
+        }
+        if Cancellation.is_cancelled() || std.tasks.scope_cancelled() {
+            return .Some(stop(mut c, .None))
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= c.due_ns {
+            if due(mut c) is .Some(event) {
+                return .Some(event)
+            }
+            continue
+        }
+        let wake_ns: u64 = std.num.min<u64>(c.due_ns, until_ns ?? c.due_ns)
+        if now >= wake_ns {
+            fail ChannelIdle {}
+        }
+        let wait_ns: u64 = std.num.min<u64>(wake_ns - now, CHANNEL_POLL_NS)
+        let .Some(socket) = c.socket else {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+            continue
+        }
+        match ChannelSockets.next(socket, wait_ns) {
+            .None => {}
+            .Some(.Text { text }) => return .Some(read_message(text)),
+            .Some(.Binary) => return .Some(ChannelEvent.Invalid {
+                error: crucible.wire.MessageError.Malformed { reason: "binary frames are not part of a channel" },
+            }),
+            .Some(.Ended { reason }) => lose(mut c, socket, reason),
+        }
+    }
+}
+
+priv fn read_message(text: str) -> ChannelEvent {
+    try { ChannelEvent.Message { value: crucible.wire.decode_message(text)? } } catch { error => ChannelEvent.Invalid { error } }
+}
+
+/// Does what `due_ns` was set for: a ping on an open connection, else an attempt to reconnect.
+priv fn due(mut c: ChannelClient) -> Option<ChannelEvent> needs { ChannelRuntime } {
+    if c.socket is .Some(socket) {
+        c.due_ns = next_ping_ns(c.config)
+        try { ChannelSockets.ping(socket)? } catch { err => lose(mut c, socket, err.text()) }
+        return .None
+    }
+    if c.config.backoff.max_attempts is .Some(max) {
+        if c.attempt > max {
+            return .Some(stop(mut c, .Some("out of reconnect attempts")))
+        }
+    }
+    let dialed: Result<u64, ChannelError> = try dial_channel(c.config)
+    match move dialed {
+        .Ok(socket) => {
+            c.socket = .Some(socket)
+            c.attempt = 0u32
+            c.due_ns = next_ping_ns(c.config)
+            .Some(ChannelEvent.Reconnected)
+        }
+        .Err(err) => {
+            if err.is_permanent() {
+                return .Some(stop(mut c, .Some(err.text())))
+            }
+            schedule_reconnect(mut c)
+            .None
+        }
+    }
+}
+
+priv fn stop(mut c: ChannelClient, reason: Option<str>) -> ChannelEvent needs { ChannelSockets } {
+    if std.mem.replace<Option<u64>>(mut c.socket, .None) is .Some(socket) {
+        ChannelSockets.close(socket)
+    }
+    c.closed = true
+    ChannelEvent.Closed { reason: reason.clone() }
+}
+
+priv fn lose(mut c: ChannelClient, socket: u64, reason: str) needs { ChannelSockets } {
+    ChannelSockets.close(socket)
+    c.socket = .None
+    c.lost = .Some(reason.clone())
+}
+
+/// Counts the coming attempt and draws its wait. An attempt past the limit is due at once, and
+/// closes the channel.
+priv fn schedule_reconnect(mut c: ChannelClient) needs { std.sys.Clock, std.sys.Random } {
+    c.attempt = c.attempt.saturating_add(1u32)
+    let spent: bool = match c.config.backoff.max_attempts { .Some(max) => c.attempt > max, .None => false }
+    let delay_ns: u64 = if spent { 0u64 } else { c.config.backoff.delay_ns(c.attempt, random_word()) }
+    c.due_ns = std.sys.Clock.now().saturating_add(delay_ns)
+}
+
+priv fn next_ping_ns(config: ChannelConfig) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(schedule.ms(std.num.max<u64>(config.keepalive_ms, MIN_KEEPALIVE_MS)))
+}
+
+/// Opens one connection, with a token asked for afresh.
+priv fn dial_channel(config: ChannelConfig) -> u64 needs { ChannelSockets, TokenProvider } fails { ChannelError } {
+    let headers = http.ClientHeaders.new()
+    for i in 0u64..config.headers.fields.len() {
+        let .Some(field) = config.headers.fields.get_view(i) else { break }
+        try { headers.set(field.name, field.value)? } catch {
+            err => fail ChannelError.Invalid { message: invalid_header_text(err) },
+        }
+    }
+    let answer: Option<Vec<u8>> = try { bearer_value()? } catch {
+        TokenError { message } => fail ChannelError.Invalid { message: "bearer token: ${message}" },
+    }
+    if move answer is .Some(value) {
+        defer crucible.compat_pure.wipe_slice(mut value)
+        try { headers.set_bytes("Authorization", value)? } catch {
+            err => fail ChannelError.Invalid { message: invalid_header_text(err) },
+        }
+    }
+    ChannelSockets.connect(config.url, headers, config.connect_timeout_ms)?
+}
+
+priv struct LiveSocket {
+    priv id: u64
+    priv conn: http.WsConn
+}
+
+priv struct LiveSockets {
+    priv next: u64
+    priv open: Vec<LiveSocket>
+}
+
+/// WebSockets over `pkg/http`: IPv4 only, `wss` verified against the system's roots.
+/// `ws` and private addresses are refused unless allowed here.
+pub layer crucible.client.ChannelSockets.Live(allow_insecure: bool, allow_private_ips: bool): ChannelSockets
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let table: std.sync.Mutex<LiveSockets> = std.sync.Mutex.new<LiveSockets>(LiveSockets { next: 0u64, open: Vec.new_linear<LiveSocket>() })
+    defer close_sockets(move table)
+
+    fn connect(url: str, headers: http.ClientHeaders, timeout_ms: u64) -> u64 fails { ChannelError } {
+        let limits = http.WsClientConfig { max_frame_bytes: crucible.wire.MAX_MESSAGE_BYTES, max_message_bytes: crucible.wire.MAX_MESSAGE_BYTES }
+        let config = http.WsDialConfig { allow_insecure, allow_private_ips, connect_timeout_ms: timeout_ms, client: limits }
+        let extra: Vec<(str, str)> = []
+        for h in headers.entries() {
+            extra.push((h.name.clone(), header_str(h.value)?))
+        }
+        let conn: http.WsConn = try { http.WsConn.connect(url, extra, .None, config)? } catch { err => fail dial_failure(err) }
+        let id: u64 = std.sync.Mutex.with<LiveSockets, u64>(table, |mut t: LiveSockets| -> u64 {
+            t.next = t.next.saturating_add(1u64)
+            t.next
+        })
+        put_socket(table, LiveSocket { id, conn: move conn })
+        id
+    }
+
+    fn next(socket: u64, wait_ns: u64) -> Option<SocketEvent> {
+        let .Some(live) = take_socket(table, socket) else { return .Some(SocketEvent.Ended { reason: "the connection closed" }) }
+        let event: Option<SocketEvent> = next_frame(mut live.conn, std.sys.Clock.now().saturating_add(wait_ns))
+        put_socket(table, move live)
+        event
+    }
+
+    fn send_text(socket: u64, text: str) fails { ChannelError } {
+        let .Some(live) = take_socket(table, socket) else { fail ChannelError.NotConnected }
+        let sent: Result<(), http.WsConnError> = try live.conn.send_text(text, http.read_deadline(std.sys.Clock.now(), CHANNEL_WRITE_MS))
+        put_socket(table, move live)
+        if move sent is .Err(err) { fail ChannelError.Transport { message: connection_text(err) } }
+    }
+
+    fn ping(socket: u64) fails { ChannelError } {
+        let .Some(live) = take_socket(table, socket) else { fail ChannelError.NotConnected }
+        let sent: Result<(), http.WsConnError> = try live.conn.send_ping([], http.read_deadline(std.sys.Clock.now(), CHANNEL_WRITE_MS))
+        put_socket(table, move live)
+        if move sent is .Err(err) { fail ChannelError.Transport { message: connection_text(err) } }
+    }
+
+    fn close(socket: u64) {
+        if take_socket(table, socket) is .Some(live) {
+            let LiveSocket { conn, .. } = move live
+            http.WsConn.close(move conn, http.WsClose.normal(), CLOSE_HANDSHAKE_MS)
+        }
+    }
+}
+
+/// How long a closing channel waits for the service's own close frame.
+priv const CLOSE_HANDSHAKE_MS: u64 = 1_000u64
+
+priv fn header_str(value: [u8]) -> str fails { ChannelError } {
+    std.bytes.to_str(value) ?? fail ChannelError.Invalid { message: "a channel header is not text" }
+}
+
+/// Reads past pings and pongs, which `pkg/http` answers itself.
+priv fn next_frame(mut conn: http.WsConn, deadline: u64) -> Option<SocketEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        let event: Option<http.WsEvent> = try { conn.next_event(deadline)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => return .None,
+            err => return .Some(SocketEvent.Ended { reason: connection_text(err) }),
+        }
+        match move event {
+            .Some(.Message(http.WsMessage.Text(text))) => return .Some(SocketEvent.Text { text }),
+            .Some(.Message(http.WsMessage.Binary(_))) => return .Some(SocketEvent.Binary),
+            .Some(.Closed(closed)) => return .Some(SocketEvent.Ended { reason: close_text(closed) }),
+            .Some(_) => {}
+            .None => return .Some(SocketEvent.Ended { reason: "the connection closed" }),
+        }
+    }
+}
+
+pub fn close_text(closed: http.WsClosed) -> str {
+    match closed {
+        http.WsClosed.Clean(http.WsClose.Status { code, reason }) => "closed by the service (${code}): ${reason}",
+        http.WsClosed.Clean(http.WsClose.NoStatus) => "closed by the service",
+        http.WsClosed.Abnormal => "the connection closed",
+    }
+}
+
+/// What a failed handshake means. The texts name no URL and no header value.
+pub fn dial_failure(e: http.WsConnError) -> ChannelError {
+    match e {
+        http.WsConnError.Protocol(http.WsError.BadUrl { .. }) => ChannelError.Invalid { message: "the URL is not valid" },
+        http.WsConnError.Protocol(http.WsError.BadHeader { why }) => ChannelError.Invalid { message: "a header is not valid: ${why}" },
+        // Status 0 is an answer that is not HTTP, and 101 one that agreed but got the upgrade wrong.
+        http.WsConnError.Protocol(http.WsError.BadUpgrade { status, why }) =>
+            if status == 0u16 || status == 101u16 { ChannelError.Transport { message: why.clone() } } else { ChannelError.Refused { status } },
+        http.WsConnError.Transport(http.FetchError.BadUrl { .. }) => ChannelError.Invalid { message: "the URL is not valid" },
+        http.WsConnError.Transport(http.FetchError.Insecure { .. }) => ChannelError.Invalid { message: "cleartext ws is not allowed" },
+        http.WsConnError.Transport(http.FetchError.PrivateAddress { .. }) => ChannelError.Invalid { message: "the host resolves to a private address" },
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => ChannelError.Transport { message: "connecting timed out" },
+        _ => ChannelError.Transport { message: connection_text(e) },
+    }
+}
+
+priv fn connection_text(e: http.WsConnError) -> str {
+    match e {
+        http.WsConnError.Protocol(err) => std.text.show(err),
+        http.WsConnError.Transport(err) => std.text.show(err),
+    }
+}
+
+priv fn put_socket(table: std.sync.Mutex<LiveSockets>, move live: LiveSocket) {
+    std.sync.Mutex.with<LiveSockets, ()>(table, |mut t: LiveSockets| { t.open.push_linear(move live) })
+}
+
+/// Takes a socket out of the table, so its I/O runs without the lock.
+priv fn take_socket(table: std.sync.Mutex<LiveSockets>, id: u64) -> Option<LiveSocket> {
+    std.sync.Mutex.with<LiveSockets, Option<LiveSocket>>(table, |mut t: LiveSockets| -> Option<LiveSocket> { find_socket(mut t, id) })
+}
+
+priv fn find_socket(mut t: LiveSockets, id: u64) -> Option<LiveSocket> {
+    let others: Vec<LiveSocket> = Vec.new_linear<LiveSocket>()
+    let found: Option<LiveSocket> = loop {
+        let live: LiveSocket = t.open.pop_linear() ?? break .None
+        if live.id == id {
+            break .Some(move live)
+        }
+        others.push_linear(move live)
+    }
+    for live in move others {
+        t.open.push_linear(move live)
+    }
+    found
+}
+
+priv fn close_sockets(move table: std.sync.Mutex<LiveSockets>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveSockets { open, .. } = std.sync.Mutex.into_inner<LiveSockets>(move table)
+    for live in move open {
+        let LiveSocket { conn, .. } = move live
+        http.WsConn.abort(move conn)
+    }
+}

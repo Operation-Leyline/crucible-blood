@@ -1,0 +1,247 @@
+namespace crucible.client
+
+priv const EVENTS: str = "text/event-stream; charset=utf-8; crucible-stream=1"
+priv const DONE: str = "event: crucible.complete\ndata: {}\n\n"
+
+priv fn streaming() -> Operation {
+    let op: Operation = with_errors(probe(true), [crucible.wire.error_info("Busy", 503u16, crucible.wire.Fault.Server, true, true, [text_member("message", .Body)])])
+    op.descriptor.info.server_stream = true
+    op
+}
+
+/// Reads `s` to its end, which must release its body and leave nothing more to read.
+priv fn drain(mut s: ResponseStream, mut out: Vec<str>) needs { Harness } fails { ClientError } {
+    while !s.is_done() {
+        let item: Result<Option<std.json.Value>, ClientError> = try s.next()
+        out.push(match item {
+            .Ok(.Some(value)) => crucible.wire.json_text(value),
+            .Ok(.None) => "end",
+            .Err(e) => e.text(),
+        })
+    }
+    assert http.ClientStubCtrl.open_body_count() == 0u64
+    assert s.next()?.is_none()
+}
+
+/// Opens a stream over `replies`: every item as text, then `end` or the failure. Nothing is
+/// left open, and a finished stream answers nothing more.
+priv fn read(t: Transport, op: Operation, replies: Vec<http.StubReply>, framing: StreamFraming) -> Vec<str> needs { Harness } {
+    Plan.replies(replies)
+    let out: Vec<str> = []
+    try {
+        let s: ResponseStream = match framing {
+            .Sse => t.send_stream(op, json("{}"), CallOptions.default())?,
+            .Ndjson => t.send_ndjson(op, json("{}"), CallOptions.default())?,
+        }
+        defer s.close()
+        drain(mut s, mut out)?
+    } catch {
+        err => out.push(err.text()),
+    }
+    assert http.ClientStubCtrl.open_body_count() == 0u64
+    out
+}
+
+priv fn events(body: str) -> http.StubReply {
+    reply_with(200u16, [("content-type", EVENTS)], body)
+}
+
+test "items arrive in order however the body is cut" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let body: str = ": heartbeat\n\ndata: {\"n\":1}\n\nevent: message\r\ndata: {\"n\":\r\ndata: 2}\r\n\r\n${DONE}"
+        for chunk in [0u64, 1u64, 2u64, 7u64] {
+            http.ClientStubCtrl.set_chunk_size(chunk)
+            assert read(t, streaming(), [events(body)], .Sse) == ["{\"n\":1}", "{\"n\":2}", "end"]
+        }
+    }
+}
+
+test "a stream without its terminal event is never complete" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let cut: str = "unreadable response: response stream ended without a terminal outcome"
+        assert read(t, streaming(), [events("")], .Sse) == [cut.clone()]
+        assert read(t, streaming(), [events("data: 1\n\n")], .Sse) == ["1", cut.clone()]
+        assert read(t, streaming(), [events("data: 1\n\nevent: crucible.complete\ndata: {}\n")], .Sse) == ["1", cut]
+        let lost = http.StubReply.BodyErr { headers: reply_headers([("content-type", EVENTS)]), prefix: std.bytes.of_str("data: 1\n\ndata: 2"), kind: http.RequestError.BodyRead { detail: "reset" } }
+        // Once items have been delivered the call is not repeated.
+        assert read(t, streaming(), [lost], .Sse) == ["1", "transport: reset"]
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "nothing may follow a terminal event" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let after: str = "unreadable response: data after terminal stream outcome"
+        for chunk in [0u64, 1u64] {
+            http.ClientStubCtrl.set_chunk_size(chunk)
+            assert read(t, streaming(), [events("${DONE}data: 1\n\n")], .Sse) == [after.clone()]
+            assert read(t, streaming(), [events("${DONE}\n")], .Sse) == [after.clone()]
+            // The LF of a final CRLF still belongs to the terminal event.
+            assert read(t, streaming(), [events("event: crucible.complete\r\ndata: {}\r\n\r\n")], .Sse) == ["end"]
+        }
+    }
+}
+
+test "malformed events end the stream with what was wrong" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_max_stream_event_bytes(256u64))
+        let long: str = "data: \""
+        for _i in 0u64..300u64 {
+            long.push("x")
+        }
+        for (body, message) in [
+            ("data: {oops\n\n", "invalid modeled stream item"),
+            ("data: null\n\n", "invalid modeled stream item"),
+            ("event: crucible.complete\ndata: {\"a\":1}\n\n", "invalid stream completion"),
+            ("event: crucible.error\ndata: {\"type\":\"Busy\",\"status\":200,\"error\":{}}\n\n", "invalid terminal stream error"),
+            ("event: other\ndata: {}\n\n", "unsupported stream event"),
+            (long, "stream event exceeds the byte limit"),
+        ] {
+            assert read(t, streaming(), [events(body)], .Sse) == ["unreadable response: ${message}"]
+        }
+        let bad = http.StubReply.Ok { status: 200u16, headers: reply_headers([("content-type", EVENTS)]), body: [100u8, 97u8, 116u8, 97u8, 58u8, 0xffu8, 10u8, 10u8] }
+        assert read(t, streaming(), [bad], .Sse) == ["unreadable response: invalid UTF-8 in response stream"]
+    }
+}
+
+test "a terminal error is modelled when the operation declares it" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        let busy: str = "data: 1\n\nevent: crucible.error\ndata: {\"type\":\"Busy\",\"status\":503,\"error\":{\"message\":\"full\"}}\n\n"
+        assert read(t, streaming(), [events(busy)], .Sse) == ["1", "HTTP 503 Busy: full"]
+        Plan.replies([reply_with(200u16, [("content-type", EVENTS), ("x-request-id", "r-9")], busy)])
+        let s: ResponseStream = t.send_stream(streaming(), json("{}"), CallOptions.default())?
+        defer s.close()
+        assert s.metadata.request_id == .Some("r-9")
+        assert s.next()?.is_some()
+        let e: ClientError = try {
+            let _none: Option<std.json.Value> = s.next()?
+            ClientError.Cancelled
+        } catch { err => err }
+        // The error's own status, on the opening response's request id.
+        let .Some(metadata) = e.metadata() else {
+            assert false
+            return
+        }
+        assert metadata.status == 503u16
+        assert metadata.request_id == .Some("r-9")
+        assert e.retryable()
+        let future: str = "event: crucible.error\ndata: {\"type\":\"Future\",\"status\":500,\"error\":{\"message\":\"new\"}}\n\n"
+        assert read(t, streaming(), [events(future)], .Sse) == ["HTTP 500 Future: new"]
+    }
+}
+
+test "only Crucible's event stream profile opens" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        for good in ["text/event-stream;crucible-stream=1", "Text/Event-Stream; Crucible-Stream=\"1\"; charset=utf-8"] {
+            assert read(t, streaming(), [reply_with(200u16, [("content-type", good.clone())], DONE)], .Sse) == ["end"]
+        }
+        for bad in ["text/event-stream", "text/event-stream; crucible-stream=2", "application/json; crucible-stream=1", "", ";;=;"] {
+            assert read(t, streaming(), [reply_with(200u16, [("content-type", bad.clone())], DONE)], .Sse) == ["unreadable response: unsupported streaming response"]
+        }
+        assert read(t, streaming(), [reply(200u16, DONE)], .Sse) == ["unreadable response: unsupported streaming response"]
+    }
+}
+
+test "opening a stream is retried like any call, and its errors are modelled" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_retry(eager(2u32)))
+        assert read(t, streaming(), [reply(502u16, ""), events(DONE)], .Sse) == ["end"]
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert read(t, streaming(), [reply(503u16, "{\"message\":\"full\"}")], .Sse) == ["HTTP 503 Busy: full"]
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "an opening error over the byte limit is retried by its status, unless its reason decides" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_retry(eager(2u32)).with_max_stream_event_bytes(256u64))
+        let huge: str = ""
+        for _i in 0u64..300u64 {
+            huge.push("x")
+        }
+        let over: str = "unreadable response: stream opening error body exceeds the byte limit"
+        assert read(t, streaming(), [reply(503u16, huge), events(DONE)], .Sse) == ["end"]
+        assert read(t, streaming(), [reply(400u16, huge), events(DONE)], .Sse) == [over.clone()]
+        let selective: Operation = streaming()
+        selective.errors = [crucible.wire.error_info("Selective", 503u16, crucible.wire.Fault.Server, false, false, []).with_retryable_reasons(.None, ["transient"], false)]
+        assert read(t, selective, [reply_with(503u16, [("x-crucible-error", "ns#Selective:detail"), ("retry-after", "120")], huge), events(DONE)], .Sse) == [over]
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "the smallest accepted event limit is 256 bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        assert read(Transport.new(test_config().with_max_stream_event_bytes(255u64)), streaming(), [events(DONE)], .Sse)
+            == ["invalid request: stream event byte limit must be at least 256"]
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert read(Transport.new(test_config().with_max_stream_event_bytes(256u64)), streaming(), [events(DONE)], .Sse) == ["end"]
+    }
+}
+
+test "the call budget covers the open stream" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config().with_timeout_ms(100u64))
+        Plan.replies([events("data: 1\n\ndata: 2\n\n${DONE}")])
+        let s: ResponseStream = t.send_stream(streaming(), json("{}"), CallOptions.default())?
+        defer s.close()
+        assert s.next()?.is_some()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000i64 })
+        // The second item is already buffered, but the budget ended before it was asked for.
+        let text: str = try {
+            let _item: Option<std.json.Value> = s.next()?
+            "an item"
+        } catch { err => err.text() }
+        assert text == "call deadline exceeded"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        assert s.next()?.is_none()
+    }
+}
+
+test "cancelling a stream releases its body at once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        Plan.replies([events("data: 1\n\ndata: 2\n\n${DONE}")])
+        let s: ResponseStream = Transport.new(test_config()).send_stream(streaming(), json("{}"), CallOptions.default())?
+        defer s.close()
+        assert s.next()?.is_some()
+        assert http.ClientStubCtrl.open_body_count() == 1u64
+        s.cancel()
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        assert s.next()?.is_none()
+    }
+}
+
+test "collect bounds how many items it keeps" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        Plan.replies([events("data: 1\n\ndata: 2\n\n${DONE}")])
+        assert t.send_stream(streaming(), json("{}"), CallOptions.default())?.collect(2u64)?.len() == 2u64
+        let text: str = try {
+            let _items: Vec<std.json.Value> = t.send_stream(streaming(), json("{}"), CallOptions.default())?.collect(1u64)?
+            "collected"
+        } catch { err => err.text() }
+        assert text == "unreadable response: the stream has more than 1 items"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv fn lines(body: str) -> http.StubReply {
+    reply_with(200u16, [("content-type", "application/x-ndjson")], body)
+}
+
+test "newline-delimited JSON is one item a line, complete at the end of the body" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let t = Transport.new(test_config())
+        for chunk in [0u64, 1u64, 5u64] {
+            http.ClientStubCtrl.set_chunk_size(chunk)
+            assert read(t, streaming(), [lines("{\"n\":1}\r\n\n{\"n\":2}\n3")], .Ndjson) == ["{\"n\":1}", "{\"n\":2}", "3", "end"]
+        }
+        assert read(t, streaming(), [lines("")], .Ndjson) == ["end"]
+        assert read(t, streaming(), [lines("1\n{\n2\n")], .Ndjson) == ["1", "unreadable response: invalid JSON in NDJSON stream"]
+        assert read(t, streaming(), [events("1\n")], .Ndjson) == ["unreadable response: unsupported streaming response"]
+    }
+}

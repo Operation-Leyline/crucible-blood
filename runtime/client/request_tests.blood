@@ -1,0 +1,140 @@
+namespace crucible.client
+
+priv fn url_of(op: Operation, input: str) -> str {
+    try { prepare_request(op, "https://h.test/base", json(input))?.url } catch { err => err.text() }
+}
+
+priv fn label_op(greedy: bool) -> Operation {
+    let last: crucible.wire.Segment = if greedy { crucible.wire.Segment.GreedyLabel { name: "key" } } else { crucible.wire.Segment.Label { name: "key" } }
+    with_input(test_operation("GET", [.Literal { text: "files" }, last]), [text_member("key", .Label)])
+}
+
+test "labels are percent-encoded, and a greedy one keeps its slashes" {
+    assert url_of(label_op(false), "{\"key\":\"a/b c~\u{e9}\"}") == "https://h.test/base/files/a%2Fb%20c~%C3%A9"
+    assert url_of(label_op(true), "{\"key\":\"a/b c/?#\"}") == "https://h.test/base/files/a/b%20c/%3F%23"
+    assert url_of(probe(true), "{}") == "https://h.test/base/"
+}
+
+test "a label that would address another resource is refused" {
+    let required: str = "invalid request: `key` is required"
+    let dots: str = "invalid request: `key` cannot be a dot-only path segment"
+    for greedy in [false, true] {
+        assert url_of(label_op(greedy), "{}") == required
+        assert url_of(label_op(greedy), "{\"key\":\"\"}") == required
+        assert url_of(label_op(greedy), "{\"key\":\".\"}") == dots
+        assert url_of(label_op(greedy), "{\"key\":\"..\"}") == dots
+        assert url_of(label_op(greedy), "{\"key\":\"...\"}") == "https://h.test/base/files/..."
+    }
+    assert url_of(label_op(true), "{\"key\":\"a/../b\"}") == dots
+    // Inside a plain label the slashes are encoded, so the dots are text.
+    assert url_of(label_op(false), "{\"key\":\"a/../b\"}") == "https://h.test/base/files/a%2F..%2Fb"
+}
+
+test "the literal query comes first and lists repeat their parameter" {
+    let op: Operation = with_input(test_operation("GET", [.Literal { text: "search" }]), [
+        text_member("q", .Query { name: "q&a" }),
+        crucible.wire.member_info("tags", .Query { name: "tag" }, .List { item: crucible.wire.Scalar.Text }),
+        crucible.wire.member_info("limit", .Query { name: "limit" }, crucible.wire.Scalar.Integer),
+        crucible.wire.member_info("deep", .Query { name: "deep" }, crucible.wire.Scalar.Boolean),
+    ])
+    op.descriptor.info.literal_query = [crucible.wire.LiteralQuery { name: "list-type", value: .Some("2") }, crucible.wire.LiteralQuery { name: "acl" }]
+    assert url_of(op, "{\"q\":\"x=1&y\",\"tags\":[\"a b\",\"c\"],\"limit\":10,\"deep\":true}")
+        == "https://h.test/base/search?list-type=2&acl&q%26a=x%3D1%26y&tag=a%20b&tag=c&limit=10&deep=true"
+    assert url_of(op, "{\"tags\":[]}") == "https://h.test/base/search?list-type=2&acl"
+    op.descriptor.info.literal_query = []
+    assert url_of(op, "{\"limit\":1}") == "https://h.test/base/search?limit=1"
+}
+
+test "header members leave the body, and one that would split the request is refused" {
+    let op: Operation = with_input(probe(true), [
+        text_member("name", .Body),
+        text_member("trace", .Header { name: "x-trace" }),
+        crucible.wire.member_info("tags", .Header { name: "x-tags" }, .List { item: crucible.wire.Scalar.Text }),
+    ])
+    let p: PreparedRequest = prepare_request(op, "https://h.test", json("{\"name\":\"n\",\"trace\":\"t\",\"tags\":[\"a\",\"b,c\"]}"))?
+    assert p.headers.get("X-Trace") == .Some("t")
+    assert p.headers.get("x-tags") == .Some("a, \"b,c\"")
+    let .Some(body) = p.body else {
+        assert false
+        return
+    }
+    assert body == RequestBody { media_type: "application/json", bytes: std.bytes.of_str("{\"name\":\"n\"}") }
+    assert url_of(op, "{\"trace\":\"a\\r\\nHost: evil\"}") == "invalid request: the value of header `x-trace` is not valid"
+}
+
+test "only an operation with body members sends a JSON body" {
+    let bare: PreparedRequest = prepare_request(probe(true), "https://h.test", json("{}"))?
+    assert bare.body.is_none()
+    let op: Operation = with_input(probe(true), [text_member("name", .Body)])
+    let empty: PreparedRequest = prepare_request(op, "https://h.test", json("{}"))?
+    let .Some(body) = empty.body else {
+        assert false
+        return
+    }
+    assert body.bytes == std.bytes.of_str("{}")
+}
+
+test "the descriptor's API version is a header" {
+    let op: Operation = probe(true)
+    op.descriptor.api_version = .Some("2025-01-15")
+    assert prepare_request(op, "https://h.test", json("{}"))?.headers.get("crucible-version") == .Some("2025-01-15")
+    op.descriptor.api_version_header = "x-weather-version"
+    assert prepare_request(op, "https://h.test", json("{}"))?.headers.get("x-weather-version") == .Some("2025-01-15")
+}
+
+test "an unknown method is refused" {
+    assert url_of(test_operation("BREW", []), "{}") == "invalid request: unsupported HTTP method `BREW`"
+}
+
+priv fn upload(payload: crucible.wire.Location) -> Operation {
+    with_input(test_operation("PUT", []), [
+        crucible.wire.member_info("data", payload, crucible.wire.Scalar.Text),
+        text_member("type", .Header { name: "content-type" }),
+    ])
+}
+
+/// The content type of the one request `op` sends for `input`.
+priv fn content_type(t: Transport, op: Operation, input: str) -> str needs { Harness } {
+    Plan.replies([reply(200u16, "{}")])
+    assert outcome(try t.send(op, json(input), CallOptions.default())) == "{}"
+    sent().headers.get("content-type") ?? "<none>"
+}
+
+test "a modelled content type outranks a payload's media type, which outranks the default" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let plain = Transport.new(test_config())
+        let defaulted = Transport.new(test_config().with_header("Content-Type", "image/jpeg")?)
+        let blob: Operation = upload(.Payload { media_type: "application/octet-stream" })
+        let typed: str = "{\"data\":\"cG5nLWRhdGE=\",\"type\":\"image/png\"}"
+        let untyped: str = "{\"data\":\"cG5nLWRhdGE=\"}"
+        assert content_type(plain, blob, typed) == "image/png"
+        assert body_text(sent()) == "png-data"
+        assert content_type(plain, blob, untyped) == "application/octet-stream"
+        assert content_type(defaulted, blob, untyped) == "application/octet-stream"
+        assert content_type(defaulted, blob, typed) == "image/png"
+        // A JSON document names its own encoding whatever is configured or modelled.
+        let document: Operation = upload(.Body)
+        assert content_type(defaulted, document, "{\"data\":\"x\"}") == "application/json"
+        assert content_type(defaulted, document, "{\"data\":\"x\",\"type\":\"image/png\"}") == "application/json"
+        // An absent payload sends no body.
+        assert content_type(plain, blob, "{}") == "<none>"
+        assert body_text(sent()) == "<none>"
+    }
+}
+
+/// The digest header of the one request `op` sends for `input`.
+priv fn digest(op: Operation, input: str) -> Option<str> needs { Harness } {
+    let t = Transport.new(test_config().with_content_sha256(true))
+    Plan.replies([reply(200u16, "{}")])
+    assert outcome(try t.send(op, json(input), CallOptions.default())) == "{}"
+    sent().headers.get("x-amz-content-sha256")
+}
+
+test "body digests cover empty writes and raw bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        assert digest(probe(true), "{}") == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        assert digest(upload(.Payload { media_type: "application/octet-stream" }), "{\"data\":\"YWJj\"}")
+            == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert digest(test_operation("GET", []), "{}").is_none()
+    }
+}

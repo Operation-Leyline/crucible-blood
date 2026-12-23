@@ -1,0 +1,159 @@
+namespace crucible.client
+
+test "a backoff bound doubles from the base to the maximum" {
+    let policy = RetryPolicy { base_delay_ms: 100u64, max_delay_ms: 1_000u64 }
+    let bounds: Vec<u64> = []
+    for attempt in 1u32..7u32 {
+        // The largest word draws the bound itself.
+        bounds.push(policy.backoff_ns(attempt, std.u64.MAX) / 1_000_000u64)
+    }
+    assert bounds == [100u64, 200u64, 400u64, 800u64, 1000u64, 1000u64]
+}
+
+test "jitter draws from the whole range below the bound, or its upper half" {
+    let half: u64 = std.u64.MAX / 2u64
+    let full = RetryPolicy { base_delay_ms: 100u64 }
+    assert full.backoff_ns(1u32, 0u64) == 0u64
+    assert full.backoff_ns(1u32, half) == 50_000_000u64
+    let equal = RetryPolicy { base_delay_ms: 100u64, jitter: RetryJitter.Equal }
+    assert equal.backoff_ns(1u32, 0u64) == 50_000_000u64
+    assert equal.backoff_ns(1u32, std.u64.MAX) == 100_000_000u64
+    let none = RetryPolicy { base_delay_ms: 100u64, jitter: RetryJitter.None }
+    assert none.backoff_ns(2u32, 0u64) == 200_000_000u64
+}
+
+test "extreme policies saturate instead of trapping" {
+    let huge = RetryPolicy { base_delay_ms: std.u64.MAX, max_delay_ms: std.u64.MAX, jitter: RetryJitter.None }
+    assert huge.backoff_ns(std.u32.MAX, 0u64) == 9_223_372_036_854_775_807u64
+    let zero = RetryPolicy { base_delay_ms: 0u64, max_delay_ms: 0u64 }
+    assert zero.backoff_ns(0u32, std.u64.MAX) == 0u64
+    assert zero.backoff_ns(std.u32.MAX, std.u64.MAX) == 0u64
+    // The base stops doubling after sixteen attempts, whatever the maximum is.
+    let small = RetryPolicy { base_delay_ms: 1u64, max_delay_ms: std.u64.MAX, jitter: RetryJitter.None }
+    assert small.backoff_ns(17u32, 0u64) == 65_536_000_000u64
+    assert small.backoff_ns(40u32, 0u64) == 65_536_000_000u64
+}
+
+test "Retry-After replaces the backoff and is a floor for a selective error" {
+    let policy = RetryPolicy { base_delay_ms: 100u64, jitter: RetryJitter.None }
+    let two_seconds: Option<u64> = .Some(2_000_000_000u64)
+    assert policy.delay_ns(1u32, 0u64, .None, false) == 100_000_000u64
+    assert policy.delay_ns(1u32, 0u64, .Some(0u64), false) == 0u64
+    assert policy.delay_ns(1u32, 0u64, two_seconds, false) == 2_000_000_000u64
+    assert policy.delay_ns(1u32, 0u64, two_seconds, true) == 2_100_000_000u64
+    assert policy.delay_ns(1u32, 0u64, .Some(std.u64.MAX), true) == 9_223_372_036_854_775_807u64
+}
+
+test "a policy can clamp Retry-After" {
+    let policy = RetryPolicy { base_delay_ms: 100u64, jitter: RetryJitter.None, max_retry_after_ms: .Some(500u64) }
+    assert policy.delay_ns(1u32, 0u64, .Some(86_400_000_000_000u64), false) == 500_000_000u64
+    assert policy.delay_ns(1u32, 0u64, .Some(86_400_000_000_000u64), true) == 600_000_000u64
+    assert policy.delay_ns(1u32, 0u64, .Some(1_000_000u64), false) == 1_000_000u64
+}
+
+priv fn retry_after_of(value: str) -> Option<u64> {
+    // Wed, 21 Oct 2015 07:28:00 GMT
+    let now = crucible.wire.Timestamp { seconds: 1_445_412_480i64, nanos: 0u32 }
+    let h = crucible.wire.Headers.new()
+    h.push("Retry-After", value)
+    parse_retry_after(h, now)
+}
+
+test "Retry-After reads fractional seconds and ignores what is neither a number nor a date" {
+    assert retry_after_of("0") == .Some(0u64)
+    assert retry_after_of(" 1.5 ") == .Some(1_500_000_000u64)
+    assert retry_after_of("120") == .Some(120_000_000_000u64)
+    // Longer than any sleep, but still a number of seconds a clock can name.
+    assert retry_after_of("9223372036854") == .Some(9_223_372_036_854_775_807u64)
+    for bad in ["soon", "", "-1", "NaN", "inf", "1e300", "18446744073709551615", "1,5", "0x10", "\u{661}"] {
+        assert retry_after_of(bad).is_none()
+    }
+    assert parse_retry_after(crucible.wire.Headers.new(), crucible.wire.Timestamp { seconds: 0i64, nanos: 0u32 }).is_none()
+}
+
+test "Retry-After reads HTTP and RFC 2822 dates, a past one as zero" {
+    let two: Option<u64> = .Some(2_000_000_000u64)
+    assert retry_after_of("Wed, 21 Oct 2015 07:28:02 GMT") == two
+    assert retry_after_of("21 Oct 2015 07:28:02 GMT") == two
+    assert retry_after_of("Wed, 21 Oct 15 09:28:02 +0200") == two
+    assert retry_after_of("Wed, 21 Oct 2015 02:28:02 EST") == .Some(2_000_000_000u64)
+    assert retry_after_of("Wed, 21 Oct 2015 07:29 GMT") == .Some(60_000_000_000u64)
+    assert retry_after_of("Wed, 21 Oct 2015 07:27:59 GMT") == .Some(0u64)
+}
+
+test "malformed dates are ignored without a trap" {
+    for bad in [
+        "Tue, 21 Oct 2015 07:28:02 GMT",
+        "Wed, 32 Oct 2015 07:28:02 GMT",
+        "Sun, 30 Feb 2020 00:00:00 GMT",
+        "Wed, 21 Okt 2015 07:28:02 GMT",
+        "Wed, 21 Oct 2015 24:28:02 GMT",
+        "Wed, 21 Oct 2015 07:60:02 GMT",
+        "Wed, 21 Oct 2015 07:28:61 GMT",
+        "Wed, 21 Oct 2015 7:28:02 GMT",
+        "Wed, 21 Oct 2015 07:28:02",
+        "Wed, 21 Oct 2015 07:28:02 GMT extra",
+        "Wed, 21 Oct 2015 07:28:02 +99",
+        "Wed, 21 Oct 2015 07:28:02 +0099",
+        "Wed, 21 Oct 2015 07:28:02 Mars",
+        "Wed, 21 Oct 2 07:28:02 GMT",
+        ",",
+        "Wed,",
+        "::",
+        "- - - - -",
+    ] {
+        assert retry_after_of(bad).is_none()
+    }
+}
+
+/// The attempts one shared retry case makes, and whether the call succeeded.
+priv fn run_case(safe: bool, status: u16, body: str, failures: u64, policy: RetryPolicy) -> (u64, bool) needs { Harness } {
+    let op: Operation = with_errors(probe(safe), [
+        crucible.wire.error_info("Ordinary", 400u16, crucible.wire.Fault.Client, false, false, []),
+        crucible.wire.error_info("Transient", 400u16, crucible.wire.Fault.Client, true, false, []),
+        crucible.wire.error_info("Throttled", 429u16, crucible.wire.Fault.Client, true, true, []),
+    ])
+    let replies: Vec<http.StubReply> = []
+    for _i in 0u64..failures {
+        replies.push(reply(status, body))
+    }
+    replies.push(reply(200u16, "{}"))
+    Plan.replies(replies)
+    let t = Transport.new(test_config().with_retry(policy))
+    let r: Result<Response, ClientError> = try t.send(op, json("{}"), CallOptions.default())
+    assert http.ClientStubCtrl.open_body_count() == 0u64
+    (http.ClientStubCtrl.request_count(), r.is_ok())
+}
+
+// The rows of `tests/conformance/retry.json` in the Rust repository, which every Crucible
+// client runs.
+test "the shared retry contract holds" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let unmodelled: str = "{\"__type\":\"Unmodeled\"}"
+        for status in [400u16, 401u16, 402u16, 403u16, 404u16, 408u16, 429u16, 501u16, 599u16] {
+            assert run_case(true, status, unmodelled, 1u64, eager(3u32)) == (1u64, false)
+        }
+        for status in [500u16, 502u16, 503u16, 504u16] {
+            assert run_case(true, status, unmodelled, 1u64, eager(3u32)) == (2u64, true)
+        }
+        assert run_case(false, 503u16, unmodelled, 1u64, eager(3u32)) == (1u64, false)
+        assert run_case(true, 400u16, "{\"__type\":\"Transient\"}", 1u64, eager(3u32)) == (2u64, true)
+        assert run_case(false, 400u16, "{\"__type\":\"Transient\"}", 1u64, eager(3u32)) == (1u64, false)
+        assert run_case(false, 429u16, "{\"__type\":\"Throttled\"}", 1u64, eager(3u32)) == (2u64, true)
+        assert run_case(true, 400u16, "{\"__type\":\"Ordinary\"}", 1u64, eager(3u32)) == (1u64, false)
+        assert run_case(true, 503u16, "{\"__type\":\"Ordinary\"}", 1u64, eager(3u32)) == (2u64, true)
+        assert run_case(true, 503u16, unmodelled, 9u64, eager(3u32)) == (3u64, false)
+        assert run_case(true, 503u16, unmodelled, 1u64, eager(1u32)) == (1u64, false)
+        // The status names the one error declared with it.
+        assert run_case(false, 429u16, "{}", 1u64, eager(3u32)) == (2u64, true)
+    }
+}
+
+test "a policy can opt in to retrying an unmodelled 429 of a safe operation" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Bench, TokenProvider.None, std.sys.Clock.Test } {
+        let policy: RetryPolicy = eager(3u32)
+        policy.retry_unmodelled_429 = true
+        assert run_case(true, 429u16, "{\"__type\":\"Unmodeled\"}", 1u64, policy) == (2u64, true)
+        assert run_case(false, 429u16, "{\"__type\":\"Unmodeled\"}", 1u64, policy) == (1u64, false)
+    }
+}

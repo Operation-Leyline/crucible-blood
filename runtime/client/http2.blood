@@ -1,0 +1,476 @@
+/// HTTP/2 for `http.Call`, over TLS with ALPN `h2` (RFC 9113). `pkg/http`'s client speaks only
+/// HTTP/1.1, so this drives its `H2Conn` state machine over the `http.Tls` service.
+///
+/// Every exchange has a connection of its own, closed with its body: no failure of one call can
+/// reach another. Cleartext `http` is refused, and a server that does not choose `h2` is a TLS
+/// failure rather than a silent change to HTTP/1.1.
+namespace crucible.client
+
+/// Opens the TCP connections `Http2` runs TLS over. Tests answer with any token their
+/// `http.Tls` layer knows.
+pub service H2Dialer {
+    /// A connected socket, as the raw descriptor `http.Tls.connect` takes over.
+    /// `timeout_ms` of zero sets no limit.
+    fn dial(host: str, port: u16, timeout_ms: u64) -> u64 fails { http.RequestError };
+    /// Closes a socket TLS did not take over.
+    fn hang_up(socket: u64);
+}
+
+/// Dials IPv4, trying each address in turn. A host with any private address is refused unless
+/// `allow_private_ips`, before a socket opens.
+pub layer crucible.client.H2Dialer.Live(allow_private_ips: bool): H2Dialer needs { std.sys.Net, std.sys.Clock, http.HostLookup } {
+    fn dial(host: str, port: u16, timeout_ms: u64) -> u64 fails { http.RequestError } {
+        let limit: Limit = Limit.start(timeout_ms, http.TimeoutPhase.Connect)
+        let addresses: Vec<u32> = resolve_ipv4(host, allow_private_ips)?
+        let last = http.RequestError.Connect { detail: "no address was tried" }
+        for address in addresses {
+            let left_ns: Option<u64> = limit.left_ns()?
+            let timeout: Option<std.os.Timespec> = match left_ns {
+                .Some(ns) => .Some(std.os.Timespec {
+                    sec: (ns / 1_000_000_000u64).to_i64(),
+                    nsec: (ns % 1_000_000_000u64).to_i64(),
+                }),
+                .None => .None,
+            }
+            let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(address), port), timeout)
+            match move dialed {
+                .Ok(fd) => return std.os.into_raw(move fd).to_u64(),
+                .Err(err) => { last = dial_error(err) }
+            }
+        }
+        fail last
+    }
+
+    fn hang_up(socket: u64) {
+        if socket <= std.i32.MAX.to_u64() {
+            std.sys.Net.close(std.os.from_raw(socket.to_i32())) ?? ()
+        }
+    }
+}
+
+priv fn dial_error(err: std.sys.IoError) -> http.RequestError {
+    if err.kind is std.sys.IoKind.TimedOut {
+        http.RequestError.Timeout { phase: http.TimeoutPhase.Connect }
+    } else {
+        http.RequestError.Connect { detail: std.text.show(err) }
+    }
+}
+
+/// The IPv4 addresses of `host`.
+pub fn resolve_ipv4(host: str, allow_private_ips: bool) -> Vec<u32> needs { http.HostLookup } fails { http.RequestError } {
+    let found: Vec<str> = try { http.HostLookup.resolve(host)? } catch {
+        err => fail http.RequestError.Dns { host: host.clone(), detail: std.text.show(err) },
+    }
+    let out: Vec<u32> = []
+    for text in found {
+        if !allow_private_ips && http.is_private(text) {
+            fail http.RequestError.InvalidUrl { detail: "the host resolves to a private address" }
+        }
+        if http.parse_ip(text) is .Some(http.Ip.V4 { addr }) {
+            out.push(addr)
+        }
+    }
+    if out.is_empty() {
+        fail http.RequestError.Dns { host: host.clone(), detail: "the host has no IPv4 address" }
+    }
+    out
+}
+
+/// When a phase of an exchange ends, and which phase to name if it does.
+@derive(Copy)
+priv struct Limit {
+    priv at_ns: Option<u64>
+    priv phase: http.TimeoutPhase
+}
+
+/// Zero milliseconds is no limit.
+priv fn Limit.start(ms: u64, phase: http.TimeoutPhase) -> Limit needs { std.sys.Clock } {
+    let at_ns: Option<u64> = if ms == 0u64 { .None } else { .Some(std.sys.Clock.now().saturating_add(schedule.ms(ms))) }
+    Limit { at_ns, phase }
+}
+
+priv fn Limit.sooner(a: Limit, b: Limit) -> Limit {
+    match (a.at_ns, b.at_ns) {
+        (.Some(x), .Some(y)) => if y < x { b } else { a },
+        (.None, .Some(_)) => b,
+        _ => a,
+    }
+}
+
+priv fn Limit.left_ns(l: Limit) -> Option<u64> needs { std.sys.Clock } fails { http.RequestError } {
+    let .Some(at_ns) = l.at_ns else { return .None }
+    let left: u64 = at_ns.saturating_sub(std.sys.Clock.now())
+    if left == 0u64 {
+        fail http.RequestError.Timeout { phase: l.phase }
+    }
+    .Some(left)
+}
+
+/// What is left in the milliseconds a connect takes: at least one, or zero for no limit.
+priv fn Limit.left_ms(l: Limit) -> u64 needs { std.sys.Clock } fails { http.RequestError } {
+    match l.left_ns()? {
+        .Some(ns) => (ns / 1_000_000u64).saturating_add(1u64),
+        .None => 0u64,
+    }
+}
+
+priv struct Head {
+    priv status: u16
+    priv headers: http.ClientHeaders
+}
+
+/// One open exchange: its connection, and what of the response has arrived.
+priv linear struct H2Link {
+    priv serial: u32
+    priv method: http.Method
+    priv url: str
+    priv socket: http.TlsStream
+    priv conn: http.H2Conn
+    priv stream: u32 = 0u32
+    /// Received bytes, read by the state machine up to `at`.
+    priv received: Vec<u8> = []
+    priv at: u64 = 0u64
+    priv head: Option<Head> = .None
+    /// Body bytes, given to the caller up to `taken`. It holds at most one DATA frame past the
+    /// response head, because credit returns to the server only as frames are taken.
+    priv body: Vec<u8> = []
+    priv taken: u64 = 0u64
+    priv ended: bool = false
+    priv total: Limit
+    priv idle_ms: u64
+}
+
+priv linear struct H2Links {
+    priv cap: http.BodyMintCap
+    priv next: u32
+    priv links: Vec<H2Link>
+}
+
+pub layer Http2: http.Call needs { http.Tls, H2Dialer, std.sys.Clock } {
+    let table: std.sync.Mutex<H2Links> = std.sync.Mutex.new<H2Links>(H2Links { cap: http.next_client_issuer(), next: 0u32, links: Vec.new_linear<H2Link>() })
+    defer close_links(move table)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let link: H2Link = try { connect_link(req)? } catch { kind => fail request_failure(req.method, req.url, kind) }
+        let started: Result<Head, http.RequestError> = try exchange_head(mut link, req)
+        match move started {
+            .Ok(head) => {
+                let Head { status, headers } = move head
+                let (cap, serial): (http.BodyMintCap, u32) = put_new(table, move link)
+                http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, serial, 0u32))
+            }
+            .Err(kind) => {
+                close_link(move link)
+                fail request_failure(req.method, req.url, kind)
+            }
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((serial, _)) = http.BodyHandle.parts(table_cap(table), handle) else { fail unknown_body() }
+        let .Some(link) = take_link(table, serial) else { fail unknown_body() }
+        let method: http.Method = link.method
+        let url: str = link.url.clone()
+        let chunk: Result<http.ClientBodyChunk, http.RequestError> = try read_link(mut link, max_bytes)
+        put_link(table, move link)
+        match move chunk {
+            .Ok(value) => move value,
+            .Err(kind) => fail request_failure(method, url, kind),
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((serial, _)) = http.BodyHandle.unpack(table_cap(table), move handle) else { fail unknown_body() }
+        let .Some(link) = take_link(table, serial) else { fail unknown_body() }
+        close_link(move link)
+    }
+}
+
+priv fn unknown_body() -> http.ClientError {
+    http.invalid_body_handle_error(http.Method.Get, "", "the body handle is not open in this HTTP/2 client")
+}
+
+priv fn request_failure(method: http.Method, url: str, kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method, url: url.clone(), kind: kind.clone() }
+}
+
+/// The request-side reason of a TLS layer's failure.
+priv fn tls_failure(e: http.ClientError) -> http.RequestError {
+    match e {
+        http.ClientError.Request { kind, .. } => kind.clone(),
+        http.ClientError.Response { .. } => http.RequestError.Transport { detail: "the TLS layer failed" },
+    }
+}
+
+priv fn protocol_failure(e: http.H2Error) -> http.RequestError {
+    http.RequestError.Transport { detail: "the HTTP/2 connection failed (code ${e.code.to_u32()})" }
+}
+
+priv fn table_cap(table: std.sync.Mutex<H2Links>) -> http.BodyMintCap {
+    std.sync.Mutex.with<H2Links, http.BodyMintCap>(table, |mut t: H2Links| -> http.BodyMintCap { t.cap })
+}
+
+/// Files a new link under the next serial number.
+priv fn put_new(table: std.sync.Mutex<H2Links>, move link: H2Link) -> (http.BodyMintCap, u32) {
+    let (cap, serial): (http.BodyMintCap, u32) = std.sync.Mutex.with<H2Links, (http.BodyMintCap, u32)>(table, |mut t: H2Links| -> (http.BodyMintCap, u32) {
+        t.next = t.next.wrapping_add(1u32)
+        (t.cap, t.next)
+    })
+    link.serial = serial
+    put_link(table, move link)
+    (cap, serial)
+}
+
+priv fn put_link(table: std.sync.Mutex<H2Links>, move link: H2Link) {
+    std.sync.Mutex.with<H2Links, ()>(table, |mut t: H2Links| { t.links.push_linear(move link) })
+}
+
+/// Takes a link out of the table, so its I/O runs without the lock.
+priv fn take_link(table: std.sync.Mutex<H2Links>, serial: u32) -> Option<H2Link> {
+    std.sync.Mutex.with<H2Links, Option<H2Link>>(table, |mut t: H2Links| -> Option<H2Link> { find_link(mut t, serial) })
+}
+
+priv fn find_link(mut t: H2Links, serial: u32) -> Option<H2Link> {
+    let others: Vec<H2Link> = Vec.new_linear<H2Link>()
+    let found: Option<H2Link> = loop {
+        let link: H2Link = t.links.pop_linear() ?? break .None
+        if link.serial == serial {
+            break .Some(move link)
+        }
+        others.push_linear(move link)
+    }
+    for link in move others {
+        t.links.push_linear(move link)
+    }
+    found
+}
+
+priv fn close_links(move table: std.sync.Mutex<H2Links>) needs { http.Tls } {
+    let H2Links { links, .. } = std.sync.Mutex.into_inner<H2Links>(move table)
+    for link in move links {
+        close_link(move link)
+    }
+}
+
+priv fn close_link(move link: H2Link) needs { http.Tls } {
+    let H2Link { socket, .. } = move link
+    http.Tls.close(move socket)
+}
+
+/// Connects and negotiates `h2` for `req`.
+priv fn connect_link(req: http.ClientRequest) -> H2Link needs { http.Tls, H2Dialer, std.sys.Clock } fails { http.RequestError } {
+    let url: http.Url = try { http.parse_url(req.url)? } catch {
+        http.BadUrl { .. } => fail http.RequestError.InvalidUrl { detail: "it is not an https URL" },
+    }
+    if url.scheme is http.Scheme.Http {
+        fail http.RequestError.Insecure
+    }
+    let total: Limit = Limit.start(req.timeout.total_ms, http.TimeoutPhase.Total)
+    let connect: Limit = Limit.start(req.timeout.connect_ms, http.TimeoutPhase.Connect).sooner(total)
+    let raw: u64 = H2Dialer.dial(url.host, url.port, connect.left_ms()?)?
+    let timeout_ms: u64 = try { connect.left_ms()? } catch {
+        kind => {
+            H2Dialer.hang_up(raw)
+            fail kind
+        }
+    }
+    let opened: http.TlsOpened = try { http.Tls.connect(raw, http.TlsConnectConfig { server_name: url.host.clone(), alpn_h2: true, timeout_ms })? } catch {
+        err => {
+            H2Dialer.hang_up(raw)
+            fail tls_failure(err)
+        }
+    }
+    let http.TlsOpened { stream: socket, alpn } = move opened
+    if !(alpn is http.TlsAlpn.H2) {
+        http.Tls.close(move socket)
+        fail http.RequestError.Tls { kind: http.TlsErrorKind.Protocol, detail: "the server did not negotiate HTTP/2" }
+    }
+    let config: http.H2Config = http.H2Config.streaming()
+    // A request body is whole before the call starts, so the send queue need only fit it.
+    config.max_send_body = std.num.max<u64>(req.body.len(), 1u64)
+    config.max_send_buffered = config.max_send_body
+    let hello = std.bytes.Bytes.new()
+    let conn: http.H2Conn = http.H2Conn.open(http.H2Role.Client, config, mut hello)
+    let link = H2Link { serial: 0u32, method: req.method, url: req.url.clone(), socket: move socket, conn: move conn, total, idle_ms: req.timeout.idle_ms }
+    let sent: Result<(), http.RequestError> = try write_link(link.socket, hello, connect)
+    if move sent is .Err(kind) {
+        close_link(move link)
+        fail kind
+    }
+    link
+}
+
+/// Sends the request and waits for the final response head. A server may answer before it has
+/// read the whole body; what is left of the body then goes out as the response is read.
+priv fn exchange_head(mut link: H2Link, req: http.ClientRequest) -> Head needs { http.Tls, std.sys.Clock } fails { http.RequestError } {
+    let limit: Limit = Limit.start(req.timeout.headers_ms, http.TimeoutPhase.Header).sooner(link.total)
+    let fields: Vec<http.H2Field> = request_fields(req)?
+    // It holds the request's credentials.
+    let out = std.bytes.Bytes.new()
+    defer out.zeroize()
+    try {
+        let empty: bool = req.body.is_empty()
+        link.stream = link.conn.open_stream(move fields, empty, mut out)?
+        if !empty {
+            link.conn.send_data(link.stream, body_bytes(req.body), true, mut out)?
+        }
+    } catch {
+        err => fail protocol_failure(err),
+    }
+    write_link(link.socket, out, limit)?
+    loop {
+        if std.mem.replace<Option<Head>>(mut link.head, .None) is .Some(head) {
+            return head
+        }
+        if link.ended {
+            fail http.RequestError.Transport { detail: "the response ended before its headers" }
+        }
+        advance(mut link, limit)?
+    }
+}
+
+priv fn read_link(mut link: H2Link, max_bytes: u64) -> http.ClientBodyChunk needs { http.Tls, std.sys.Clock } fails { http.RequestError } {
+    let limit: Limit = Limit.start(link.idle_ms, http.TimeoutPhase.Idle).sooner(link.total)
+    while link.taken == link.body.len() && !link.ended {
+        link.body = []
+        link.taken = 0u64
+        advance(mut link, limit)?
+    }
+    let end: u64 = std.num.min<u64>(link.taken.saturating_add(max_bytes), link.body.len())
+    let data: Vec<u8> = []
+    data.push_bytes(link.body.view_range(link.taken, end))
+    link.taken = end
+    http.ClientBodyChunk { data, done: link.ended && end == link.body.len() }
+}
+
+/// Reads until one event of the stream is applied, answering the server's own frames.
+priv fn advance(mut link: H2Link, limit: Limit) needs { http.Tls, std.sys.Clock } fails { http.RequestError } {
+    loop {
+        let out = std.bytes.Bytes.new()
+        let event: Result<Option<http.H2StreamEvent>, http.H2Error> = try link.conn.receive_stream(link.received.view_of(), mut link.at, mut out)
+        // The state machine's last frames go out even when it failed: they say why.
+        let written: Result<(), http.RequestError> = try write_link(link.socket, out, limit)
+        match move event {
+            .Err(err) => fail protocol_failure(err),
+            .Ok(.Some(event)) => {
+                (move written)?
+                apply_event(mut link, move event, limit)?
+                return
+            }
+            .Ok(.None) => (move written)?,
+        }
+        let left_ns: Option<u64> = limit.left_ns()?
+        let read: Option<Vec<u8>> = try { http.Tls.read_within(link.socket, READ_CHUNK_BYTES, left_ns)? } catch { err => fail tls_failure(err) }
+        let .Some(bytes) = move read else { fail http.RequestError.Timeout { phase: limit.phase } }
+        if bytes.is_empty() {
+            fail http.RequestError.Transport { detail: "the server closed the connection before the response ended" }
+        }
+        link.received = move bytes
+        link.at = 0u64
+    }
+}
+
+priv fn apply_event(mut link: H2Link, move event: http.H2StreamEvent, limit: Limit) needs { http.Tls, std.sys.Clock } fails { http.RequestError } {
+    match move event {
+        .Headers { stream: _, headers, end_stream } => {
+            link.head = .Some(response_head(headers)?)
+            link.ended = end_stream
+        }
+        .Data { stream, bytes, end_stream } => {
+            link.ended = end_stream
+            let out = std.bytes.Bytes.new()
+            try { link.conn.release_stream_capacity(stream, bytes.len(), mut out)? } catch {
+                err => fail protocol_failure(err),
+            }
+            link.body.push_bytes(bytes)
+            write_link(link.socket, out, limit)?
+        }
+        .Trailers { .. } => { link.ended = true }
+        .Informational { .. } => {}
+        .Reset { code, .. } => fail http.RequestError.Transport { detail: "the server reset the stream (HTTP/2 code ${code})" },
+        // The server still finishes the streams up to `last`.
+        .GoAway { last, code } => if last < link.stream {
+            fail http.RequestError.Transport { detail: "the server refused the stream (HTTP/2 code ${code})" }
+        },
+    }
+}
+
+priv fn write_link(socket: http.TlsStream, out: std.bytes.Bytes, limit: Limit) needs { http.Tls, std.sys.Clock } fails { http.RequestError } {
+    let sent: u64 = 0u64
+    while sent < out.len() {
+        let left_ns: Option<u64> = limit.left_ns()?
+        let step: Option<u64> = try { http.Tls.write_some_within(socket, out.view_range(sent, out.len()), left_ns)? } catch { err => fail tls_failure(err) }
+        let .Some(n) = step else { fail http.RequestError.Timeout { phase: limit.phase } }
+        sent = sent.saturating_add(n)
+    }
+}
+
+/// Headers HTTP/2 forbids because they describe an HTTP/1.1 connection (RFC 9113 section 8.2.2),
+/// and `host`, which is sent as `:authority`.
+priv fn is_connection_header(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" => true,
+        _ => false,
+    }
+}
+
+/// `req` as an HTTP/2 field section: pseudo-fields first, names in lower case.
+pub fn request_fields(req: http.ClientRequest) -> Vec<http.H2Field> fails { http.RequestError } {
+    let url: http.Url = try { http.parse_url(req.url)? } catch {
+        http.BadUrl { .. } => fail http.RequestError.InvalidUrl { detail: "it is not an https URL" },
+    }
+    let authority: str = match req.headers.get("host") {
+        .Some(host) => host,
+        .None => if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" },
+    }
+    let out: Vec<http.H2Field> = [
+        http.H2Field.new(":method", http.method_name(req.method)),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", authority),
+        http.H2Field.new(":path", url.target),
+    ]
+    for h in req.headers.entries() {
+        let name: str = std.text.ascii_lower_str(h.name)
+        if !is_connection_header(name) {
+            out.push(http.H2Field { name: std.bytes.of_str(name), value: h.value.clone(), never_index: name == "authorization" })
+        }
+    }
+    if !req.headers.contains("content-type") {
+        if req.body.default_content_type() is .Some(kind) {
+            out.push(http.H2Field.new("content-type", kind))
+        }
+    }
+    if !req.headers.contains("content-length") && (!req.body.is_empty() || req.method is .Post | .Put | .Patch) {
+        out.push(http.H2Field.new("content-length", "${req.body.len()}"))
+    }
+    out
+}
+
+priv fn body_bytes(body: http.ClientBody) -> Vec<u8> {
+    match body {
+        http.ClientBody.Bytes { data } => data.clone(),
+        http.ClientBody.Text { data } => std.bytes.of_str(data),
+        http.ClientBody.Json { data } => std.bytes.of_str(data),
+        http.ClientBody.Empty => [],
+    }
+}
+
+priv fn response_head(fields: Vec<http.H2Field>) -> Head fails { http.RequestError } {
+    let status: u16 = 0u16
+    let headers = http.ClientHeaders.new()
+    try {
+        for field in fields {
+            if field.named(":status") {
+                status = http.h2.parse_status_bytes(field.value.view_of()) ?? 0u16
+            } else {
+                headers.append_bytes(std.bytes.to_str(field.name.view_of())?, field.value.view_of())?
+            }
+        }
+    } catch {
+        _ => fail http.RequestError.Transport { detail: "the response headers are not valid" },
+    }
+    if status == 0u16 {
+        fail http.RequestError.Transport { detail: "the response has no status" }
+    }
+    Head { status, headers }
+}

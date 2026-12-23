@@ -1,0 +1,222 @@
+/// Sending an operation: attempts under one budget, retried by the policy, and the response
+/// decoded (Rust `Transport`).
+namespace crucible.client
+
+/// Sends operations for a generated client.
+pub struct Transport {
+    pub config: ClientConfig
+}
+
+pub fn Transport.new(move config: ClientConfig) -> Transport {
+    Transport { config }
+}
+
+priv const MODE_MESSAGE: str = "transport response mode does not match the operation"
+
+/// Bytes asked of the HTTP client per body read.
+pub const READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Sends `op` with `input`, the JSON of its input structure, and decodes its output.
+///
+/// The input's idempotency token is filled once when the operation models one and the caller
+/// left it out, so every attempt carries the same.
+pub fn Transport.send(t: Transport, op: Operation, input: std.json.Value, options: CallOptions)
+    -> Response
+    needs { Runtime }
+    fails { ClientError } {
+    let budget: Budget = Budget.start(t.config, options)?
+    let exchange: Exchange = run_attempts(t.config, op, input, budget, false)?
+    match move exchange {
+        .Buffered { metadata, body } => decode_output(op, metadata, body)?,
+        .Streaming { metadata: _, handle } => {
+            http.Call.close_body_quiet(move handle)
+            fail invalid(MODE_MESSAGE)
+        }
+    }
+}
+
+/// Opens `op`'s typed response stream under the ordinary authentication and retry rules. The
+/// call budget stays active until the stream ends or is closed.
+pub fn Transport.send_stream(t: Transport, op: Operation, input: std.json.Value, options: CallOptions)
+    -> ResponseStream
+    needs { Runtime }
+    fails { ClientError } {
+    open_stream(t, op, input, options, StreamFraming.Sse)?
+}
+
+/// Opens a newline-delimited JSON response: each line is an item, and the end of the body is
+/// the end of the stream.
+pub fn Transport.send_ndjson(t: Transport, op: Operation, input: std.json.Value, options: CallOptions)
+    -> ResponseStream
+    needs { Runtime }
+    fails { ClientError } {
+    open_stream(t, op, input, options, StreamFraming.Ndjson)?
+}
+
+priv fn open_stream(t: Transport, op: Operation, input: std.json.Value, options: CallOptions, framing: StreamFraming)
+    -> ResponseStream
+    needs { Runtime }
+    fails { ClientError } {
+    if t.config.max_stream_event_bytes < MIN_STREAM_EVENT_BYTES {
+        fail invalid("stream event byte limit must be at least 256")
+    }
+    let budget: Budget = Budget.start(t.config, options)?
+    let exchange: Exchange = run_attempts(t.config, op, input, budget, true)?
+    match move exchange {
+        .Streaming { metadata, handle } =>
+            ResponseStream.open(op, move metadata, move handle, budget, t.config.max_stream_event_bytes, framing)?,
+        .Buffered { .. } => fail invalid(MODE_MESSAGE),
+    }
+}
+
+/// A successful exchange: a whole body, or the open body of a stream.
+pub linear enum Exchange {
+    Buffered { metadata: ResponseMetadata, body: Vec<u8> },
+    Streaming { metadata: ResponseMetadata, handle: http.BodyHandle },
+}
+
+/// Why an attempt failed, and whether and when another may follow.
+priv struct AttemptFailure {
+    priv error: ClientError
+    priv retry: bool = false
+    priv selective: bool = false
+    priv retry_after_ns: Option<u64> = .None
+}
+
+priv fn run_attempts(c: ClientConfig, op: Operation, input: std.json.Value, budget: Budget, stream: bool)
+    -> Exchange
+    needs { Runtime }
+    fails { ClientError } {
+    budget.check()?
+    if op.descriptor.info.server_stream != stream {
+        fail invalid(MODE_MESSAGE)
+    }
+    let filled: std.json.Value = fill_idempotency_token(op, input)?
+    let prepared: PreparedRequest = prepare_request(op, c.endpoint, filled)?
+    let started_ns: u64 = std.sys.Clock.now()
+    let attempt: u32 = 1u32
+    loop {
+        let request: http.ClientRequest = attempt_request(c, op, prepared)?
+        budget.check()?
+        request.timeout = budget.attempt_timeout(c.attempt_timeout)
+        // A stream has no size of its own: its events, and an opening error, are bounded as
+        // they are read.
+        request.max_response_bytes = if stream { std.u64.MAX } else { c.max_response_bytes }
+        let outcome: Result<Exchange, AttemptFailure> = try exchange_once(c, op, request, budget, stream)
+        let failure: AttemptFailure = match move outcome {
+            .Ok(exchange) => return exchange,
+            .Err(failure) => move failure,
+        }
+        budget.check()?
+        if !failure.retry || attempt >= c.retry.max_attempts {
+            fail failure.error
+        }
+        let delay_ns: u64 = c.retry.delay_ns(attempt, random_word(), failure.retry_after_ns, failure.selective)
+        if c.retry.max_elapsed_ms is .Some(max) {
+            let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(started_ns)
+            if elapsed_ns.saturating_add(delay_ns) > schedule.ms(max) {
+                fail failure.error
+            }
+        }
+        budget.sleep(delay_ns)?
+        attempt += 1u32
+    }
+}
+
+/// One uniform word for jitter. Without randomness the backoff is its whole bound.
+priv fn random_word() -> u64 needs { std.sys.Random } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(8u64) ?? return std.u64.MAX
+    let word: u64 = 0u64
+    for b in bytes {
+        word = (word << 8u64) | b.to_u64()
+    }
+    word
+}
+
+priv fn wall_now() -> crucible.wire.Timestamp needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    let nanos: i64 = floor_mod(ns, 1_000_000_000i64)
+    crucible.wire.Timestamp { seconds: (ns - nanos) / 1_000_000_000i64, nanos: nanos.to_u32() }
+}
+
+/// `input` with the operation's idempotency token filled when it is absent or null.
+pub fn fill_idempotency_token(op: Operation, input: std.json.Value) -> std.json.Value needs { IdempotencyTokens } fails { ClientError } {
+    let .Some(name) = op.descriptor.info.idempotency_token else { return input.clone() }
+    match crucible.wire.json_get(input, name) {
+        .None | .Some(std.json.Value.Null) => {}
+        .Some(_) => return input.clone(),
+    }
+    let token: str = try { IdempotencyTokens.next()? } catch {
+        TokenError { message } => fail ClientError.Invalid { message: "idempotency token: ${message}" },
+    }
+    crucible.wire.with_member(input, name, crucible.wire.json_str(token))
+}
+
+priv fn attempt_over(error: ClientError) -> AttemptFailure {
+    AttemptFailure { error: error.clone() }
+}
+
+/// A transport fault is worth another attempt when the operation is safe to repeat; anything
+/// else the HTTP client reports would fail again.
+priv fn http_failure(e: http.ClientError, safe: bool) -> AttemptFailure {
+    let error: ClientError = from_http_error(e)
+    let retry: bool = safe && error is .Transport { .. }
+    AttemptFailure { error, retry }
+}
+
+priv fn exchange_once(c: ClientConfig, op: Operation, request: http.ClientRequest, budget: Budget, stream: bool)
+    -> Exchange
+    needs { http.Call, std.sys.Clock, Cancellation }
+    fails { AttemptFailure } {
+    let safe: bool = retry_safe(op.descriptor.info)
+    let opened: http.OpenedResponse = try { http.Call.open(request)? } catch { err => fail http_failure(err, safe) }
+    let (status, raw_headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let metadata: ResponseMetadata = response_metadata(status, wire_headers(raw_headers))
+    let success: bool = status >= 200u16 && status < 300u16
+    if stream && success {
+        return Exchange.Streaming { metadata, handle: move handle }
+    }
+    defer http.Call.close_body_quiet(move handle)
+    let limit: u64 = if stream { c.max_stream_event_bytes } else { c.max_response_bytes }
+    let limit_message: str = if stream { STREAM_ERROR_LIMIT_MESSAGE } else { RESPONSE_LIMIT_MESSAGE }
+    let body: Vec<u8> = []
+    loop {
+        try { budget.check()? } catch { err => fail attempt_over(err) }
+        let chunk: http.ClientBodyChunk = try { http.Call.read_body(mut handle, READ_CHUNK_BYTES)? } catch {
+            err => fail http_failure(err, safe),
+        }
+        if chunk.data.len() > limit.saturating_sub(body.len()) {
+            fail oversized_failure(c, op, metadata, safe, limit_message)
+        }
+        body.push_bytes(chunk.data)
+        if chunk.done {
+            break
+        }
+    }
+    if success {
+        return Exchange.Buffered { metadata, body }
+    }
+    let decoded: DecodedError = decode_error(op, metadata, body)
+    fail AttemptFailure {
+        retry: c.retry.retries_response(status, decoded.retry, safe),
+        selective: decoded.retry.selective,
+        retry_after_ns: parse_retry_after(metadata.headers, wall_now()),
+        error: decoded.error,
+    }
+}
+
+/// An error body too large to read still has a status. It is retried by the status alone,
+/// unless the error is one that needs its reason read first.
+priv fn oversized_failure(c: ClientConfig, op: Operation, metadata: ResponseMetadata, safe: bool, message: str) -> AttemptFailure needs { std.sys.Clock } {
+    let named: Option<str> = crucible.wire.response_error_name(metadata.headers, "")
+    let selective: bool = match op.classify(metadata.status, named) {
+        .Some(info) => info.retryable_reasons.is_some(),
+        .None => false,
+    }
+    let by_status = crucible.wire.RetryClassification { retryable: false, throttling: false, selective }
+    AttemptFailure {
+        error: undecoded(message),
+        retry: c.retry.retries_response(metadata.status, by_status, safe),
+        retry_after_ns: parse_retry_after(metadata.headers, wall_now()),
+    }
+}
