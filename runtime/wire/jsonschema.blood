@@ -73,8 +73,12 @@ priv fn add_pattern(mut patterns: Vec<SchemaPattern>, source: str) fails { Schem
     patterns.push(SchemaPattern { source: source.clone(), matcher: m })
 }
 
-priv fn is_number(v: std.json.Value) -> bool {
-    json_number_text(v).is_some()
+/// A schema's numeric bound: a number whose exponent fits `i64`.
+priv fn is_bound(v: std.json.Value) -> bool {
+    match exact_number(v) {
+        .Some(n) => n.overflow == 0i8,
+        .None => false,
+    }
 }
 
 priv fn is_count(v: std.json.Value) -> bool {
@@ -171,12 +175,12 @@ priv fn check_schema(root: std.json.Value, schema: std.json.Value, mut patterns:
                 } else if k == "not" || k == "items" || k == "additionalProperties" || k == "propertyNames" || k == "contains" || k == "if" || k == "then" || k == "else" {
                     check_schema(root, v, mut patterns, depth + 1u64)?
                 } else if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "exclusiveMaximum" {
-                    if !is_number(v) {
+                    if !is_bound(v) {
                         fail schema_err("a numeric bound must be a number")
                     }
                 } else if k == "multipleOf" {
                     let positive: bool = match json_number_text(v) {
-                        .Some(t) => !t.starts_with("-") && !(try { parse_big_decimal(t)?.is_zero() } catch { NumberError { .. } => true }),
+                        .Some(t) => is_bound(v) && !t.starts_with("-") && json_number_cmp(v, json_number("0")) == .Some(Ordering.Greater),
                         .None => false,
                     }
                     if !positive {
@@ -290,8 +294,10 @@ pub fn json_integral(v: std.json.Value) -> bool {
     if !as_float.is_finite() {
         return false
     }
-    let d: crucible.compat_pure.BigDecimal = try { parse_big_decimal(t)? } catch { NumberError { .. } => return false }
-    d.normalize().scale() <= 0i64
+    match exact_number(v) {
+        .Some(n) => n.digits.len() == 0u64 || (n.overflow == 0i8 && n.power >= 0i64),
+        .None => false,
+    }
 }
 
 priv fn json_type_matches(v: std.json.Value, t: str) -> bool {
@@ -315,39 +321,107 @@ priv fn child_path(path: Vec<str>, segment: str) -> Vec<str> {
     p
 }
 
-priv fn decimal_of(v: std.json.Value) -> Option<crucible.compat_pure.BigDecimal> {
-    let .Some(t) = json_number_text(v) else { return .None }
-    try { .Some(parse_big_decimal(t)?) } catch { NumberError { .. } => .None }
+/// A JSON number as `digits x 10^power` with no leading or trailing zeros in `digits` (empty
+/// for zero). `overflow` is the written exponent's overflow past `i64` (`1` up, `-1` down),
+/// in which case `power` only carries its sign.
+priv struct ExactNumber {
+    negative: bool
+    digits: str
+    power: i64
+    overflow: i8
 }
 
-/// Whether `a` is an integer multiple of `b` (b > 0), exactly; absurd scale gaps fall back to
-/// a float check.
-priv fn decimal_multiple(a: crucible.compat_pure.BigDecimal, b: crucible.compat_pure.BigDecimal) -> bool {
-    if a.is_zero() {
+priv fn exact_number(v: std.json.Value) -> Option<ExactNumber> {
+    let .Some(text) = json_number_text(v) else { return .None }
+    let parts: NumberParts = try { NumberParts.parse(text)? } catch { NumberError { .. } => return .None }
+    let sig: str = parts.significant()
+    let b: [u8] = sig
+    let end: u64 = b.len
+    while end > 0u64 && b[end - 1u64] == '0' {
+        end -= 1u64
+    }
+    let kept: view str = sig[0u64..end]
+    let trailing: u64 = b.len - end
+    // power = exponent - frac_len + trailing; the last two are bounded by the text length.
+    let shift: i64 = trailing.to_i64() - std.num.min(parts.frac_len, 0x3FFFFFFFFFFFFFFFu64).to_i64()
+    let overflow: i8 = parts.exponent_overflow
+    let power: i64 = try { parts.exponent.checked_add(shift)? } catch {
+        std.Overflow { .. } => {
+            overflow = if parts.exponent > 0i64 { 1i8 } else { -1i8 }
+            parts.exponent
+        }
+    }
+    .Some(ExactNumber { negative: parts.negative, digits: kept.to_owned(), power, overflow })
+}
+
+priv fn magnitude_cmp(a: ExactNumber, b: ExactNumber) -> Ordering {
+    if a.overflow != b.overflow {
+        return if a.overflow < b.overflow { Ordering.Less } else { Ordering.Greater }
+    }
+    // Position of the leading digit: len(digits) + power, saturating at the i64 ends.
+    let la: i64 = try { a.power.checked_add(a.digits.len().to_i64())? } catch { std.Overflow { .. } => 0x7FFFFFFFFFFFFFFFi64 }
+    let lb: i64 = try { b.power.checked_add(b.digits.len().to_i64())? } catch { std.Overflow { .. } => 0x7FFFFFFFFFFFFFFFi64 }
+    if la != lb {
+        return if la < lb { Ordering.Less } else { Ordering.Greater }
+    }
+    // Same leading position: compare digit by digit; without trailing zeros, the longer
+    // string with an equal prefix is the larger.
+    let c: Ordering = compare_bytes(a.digits, b.digits)
+    c
+}
+
+/// Exact order of two JSON numbers, whatever their exponents.
+pub fn json_number_cmp(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    let .Some(x) = exact_number(a) else { return .None }
+    let .Some(y) = exact_number(b) else { return .None }
+    let xz: bool = x.digits.len() == 0u64
+    let yz: bool = y.digits.len() == 0u64
+    if xz && yz {
+        return .Some(Ordering.Equal)
+    }
+    if xz {
+        return .Some(if y.negative { Ordering.Greater } else { Ordering.Less })
+    }
+    if yz {
+        return .Some(if x.negative { Ordering.Less } else { Ordering.Greater })
+    }
+    if x.negative != y.negative {
+        return .Some(if x.negative { Ordering.Less } else { Ordering.Greater })
+    }
+    let m: Ordering = magnitude_cmp(x, y)
+    if !x.negative {
+        return .Some(m)
+    }
+    .Some(if m == Ordering.Less { Ordering.Greater } else if m == Ordering.Greater { Ordering.Less } else { Ordering.Equal })
+}
+
+/// Whether `a` is an integer multiple of `b` (b > 0), exactly. With `a = da x 10^pa` and
+/// `b = db x 10^pb` (no trailing zeros): `pa < pb` never divides (`da` is not a multiple of
+/// ten), otherwise `db | da x 10^k`, where `k` past `bit_len(db)` adds nothing.
+pub fn json_multiple_of(a: std.json.Value, b: std.json.Value) -> bool {
+    let .Some(x) = exact_number(a) else { return false }
+    let .Some(y) = exact_number(b) else { return false }
+    if x.digits.len() == 0u64 {
         return true
     }
-    let x = a.normalize()
-    let y = b.normalize()
-    let sa: i64 = x.scale()
-    let sb: i64 = y.scale()
-    let gap: i64 = if sa > sb { sa - sb } else { sb - sa }
-    if gap > 20000i64 {
-        let fa: f64 = try { std.num.parse_f64(decimal_text(x))? } catch { std.Malformed { .. } => return false }
-        let fb: f64 = try { std.num.parse_f64(decimal_text(y))? } catch { std.Malformed { .. } => return false }
-        let q: f64 = fa / fb
-        return q.is_finite() && q == q.floor()
+    if y.digits.len() == 0u64 {
+        return false
     }
-    let ten = std.bigint.BigInt.from_u64(10u64)
-    let scale_up = std.bigint.BigInt.pow(ten, gap.to_u32())
-    if sb >= sa {
-        let num = x.unscaled().abs().mul(scale_up)
-        let r = try { num.rem(y.unscaled().abs())? } catch { std.DivByZero { .. } => return false }
-        r.is_zero()
+    if x.overflow < y.overflow || (x.overflow == y.overflow && x.power < y.power) {
+        return false
+    }
+    let da = try { std.bigint.BigInt.parse(x.digits)? } catch { std.Malformed { .. } => return false }
+    let db = try { std.bigint.BigInt.parse(y.digits)? } catch { std.Malformed { .. } => return false }
+    let cap: u64 = db.bit_len()
+    let gap: u64 = if x.overflow != y.overflow {
+        cap
     } else {
-        let den = y.unscaled().abs().mul(scale_up)
-        let r = try { x.unscaled().abs().rem(den)? } catch { std.DivByZero { .. } => return false }
-        r.is_zero()
+        let d: i64 = try { x.power.checked_sub(y.power)? } catch { std.Overflow { .. } => 0x7FFFFFFFFFFFFFFFi64 }
+        std.num.min(d.to_u64(), cap)
     }
+    let scaled = if gap == 0u64 { da } else { da.mul(std.bigint.BigInt.pow(std.bigint.BigInt.from_u64(10u64), gap.to_u32())) }
+    let r = try { scaled.rem(db)? } catch { std.DivByZero { .. } => return false }
+    r.is_zero()
 }
 
 /// The first failure of `instance` against the compiled schema, or `.None` when it is valid.
@@ -516,19 +590,25 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
     }
     // numbers
     if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "exclusiveMaximum" || k == "multipleOf" {
-        let .Some(x) = decimal_of(instance) else { return .None }
-        let .Some(bound) = decimal_of(v) else { return .None }
-        let c: Ordering = decimal_cmp(x, bound)
-        let ok: bool = if k == "minimum" {
-            c != Ordering.Less
-        } else if k == "maximum" {
-            c != Ordering.Greater
-        } else if k == "exclusiveMinimum" {
-            c == Ordering.Greater
-        } else if k == "exclusiveMaximum" {
-            c == Ordering.Less
+        let .Some(_x) = json_number_text(instance) else { return .None }
+        let ok: bool = if k == "multipleOf" {
+            json_multiple_of(instance, v)
         } else {
-            decimal_multiple(x, bound)
+            // A number no exact reading can order fails closed.
+            match json_number_cmp(instance, v) {
+                .Some(c) => {
+                    if k == "minimum" {
+                        c != Ordering.Less
+                    } else if k == "maximum" {
+                        c != Ordering.Greater
+                    } else if k == "exclusiveMinimum" {
+                        c == Ordering.Greater
+                    } else {
+                        c == Ordering.Less
+                    }
+                }
+                .None => false,
+            }
         }
         if !ok {
             return failure(path, k)
