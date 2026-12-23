@@ -1,0 +1,627 @@
+/// The role checks of docs/roles.md §6 (Rust `crucible_ir::validate::roles`): what holds of a
+/// lowered service's role catalogue, whichever front end declared it. Each finding names the
+/// declaration, entry or name it is about (`RoleSite`), which a front end maps back to its
+/// source.
+namespace crucible.ir
+
+/// Which list of a role a name is in.
+@derive(Copy, Eq, Show)
+pub enum RoleList {
+    At
+    Includes
+    Holders
+    AssignedBy
+}
+
+/// The entry's keyword.
+pub fn RoleList.keyword(l: RoleList) -> str {
+    match l {
+        .At => "at"
+        .Includes => "includes"
+        .Holders => "holders"
+        .AssignedBy => "assignedBy"
+    }
+}
+
+/// What a role finding is about.
+@derive(Eq, Show)
+pub enum RoleSite {
+    /// A scope's declaration, by symbol.
+    Scope(str)
+    /// A role's declaration, by symbol.
+    Role(str)
+    /// One name in a role's list: the role, the list, the name's index.
+    Name { role: str, list: RoleList, index: u64 }
+    /// One of a role's grants, by its index in `Role.grants`.
+    Grant { role: str, index: u64 }
+    /// A shape: the `principals`, `@roleTypes` or `@scopeTypes` enum.
+    Shape(ShapeId)
+    /// A permission, as `Resource$symbol`.
+    Permission(ShapeId)
+    /// An operation that says nothing about the bindings it may write (`roles.unassigned`).
+    Operation(ShapeId)
+    /// An operation's `assigns` clause, by the operation's id.
+    Assigns(ShapeId)
+}
+
+/// One problem with a service's roles.
+@derive(Eq)
+pub struct RoleFinding {
+    pub severity: FindingSeverity
+    /// `roles.unreachable-grant` and the like, stable for tooling.
+    pub code: str
+    pub site: RoleSite
+    pub message: str
+}
+
+/// `code: message`, as diagnostics print it.
+pub fn RoleFinding.text(f: RoleFinding) -> str {
+    "${f.code}: ${f.message}"
+}
+
+/// `site: severity: code: message` (Rust `Display`).
+pub fn RoleFinding.display(f: RoleFinding) -> str {
+    let site = match f.site {
+        .Scope(s) => "scope ${s}"
+        .Role(r) => "role ${r}"
+        .Name { role, .. } => "role ${role}"
+        .Grant { role, .. } => "role ${role}"
+        .Shape(id) => id.text()
+        .Permission(id) => id.text()
+        .Operation(id) => id.text()
+        .Assigns(id) => id.text()
+    }
+    "${site}: ${f.severity.label()}: ${f.text()}"
+}
+
+/// Every check of §6 against `service`'s roles and scopes, in catalogue order: scopes, then
+/// roles, then the enums, then `roles.ungranted`. A service without roles or scopes has none
+/// but the assignment checks.
+pub fn role_findings(service: Service) -> Vec<RoleFinding> {
+    let out: Vec<RoleFinding> = []
+    if service.roles.is_empty() && service.role_scopes.is_empty() && service.role_settings.is_default() {
+        role_assignments(service, false, mut out)
+        return out
+    }
+    role_scopes_check(service, mut out)
+    role_roles_check(service, mut out)
+    role_principals_check(service, mut out)
+    role_types_check(service, true, mut out)
+    role_types_check(service, false, mut out)
+    role_ungranted_check(service, mut out)
+    role_assignments(service, true, mut out)
+    out
+}
+
+priv fn role_error(mut out: Vec<RoleFinding>, code: str, site: RoleSite, message: str) {
+    out.push(RoleFinding { severity: .Error, code: code.clone(), site: site.clone(), message: message.clone() })
+}
+
+/// Whether a public declaration's references are checked against the client view: an internal
+/// service has no external contract.
+priv fn role_public(service: Service, internal: bool) -> bool {
+    !internal && !service.internal
+}
+
+/// `; its <what> are `a`, `b`` for a "did you mean" over `names`, or nothing.
+priv fn known_names(names: Vec<str>, what: str) -> str {
+    if names.is_empty() { return "" }
+    "; its ${what} are ${backticked(names)}"
+}
+
+priv fn role_values(what: str, entries: Vec<(str, str, RoleSite)>, mut out: Vec<RoleFinding>) {
+    let seen: StrMap<str> = StrMap.new()
+    for entry in entries {
+        let (symbol, value, site) = entry
+        if !permission_value_valid(value) {
+            role_error(mut out, "roles.value", site, "${rust_debug_str(value)} is not a ${what} value: write lowercase-led segments of letters and digits, joined by `:`, with single `-` inside a segment, such as \"graphReader\"")
+        }
+        let other: Option<str> = match seen.get(value) {
+            .Some(o) => .Some(o.to_owned())
+            .None => .None
+        }
+        seen.insert(value.clone(), symbol.clone())
+        if other is .Some(o) {
+            role_error(mut out, "roles.duplicate-value", site, "the ${what}s `${o}` and `${symbol}` both have the value ${rust_debug_str(value)}; stored bindings name a ${what} by its value, so each needs its own")
+        }
+    }
+}
+
+// ---- scopes ---------------------------------------------------------------------------------
+
+priv fn role_scopes_check(service: Service, mut out: Vec<RoleFinding>) {
+    let entries: Vec<(str, str, RoleSite)> = [(s.symbol.clone(), s.value.clone(), .Scope(s.symbol.clone())) for s in service.role_scopes]
+    role_values("scope", entries, mut out)
+    for scope in service.role_scopes {
+        let site: RoleSite = .Scope(scope.symbol.clone())
+        let .Some(resource) = scope.on.resource() else { continue }
+        match service.resources.get(resource) {
+            .None => role_error(mut out, "roles.scope", site, "`${scope.symbol}` is on `${resource.name}`, which is not a resource of the service; a scope is on a resource the service reaches, or on `service`")
+            .Some(r) => if r.internal && role_public(service, scope.internal) {
+                role_error(mut out, "roles.internal", site, "`${scope.symbol}` is on `${resource.name}`, which is internal, and is part of the external contract: make the scope `internal`")
+            }
+        }
+    }
+}
+
+// ---- roles ----------------------------------------------------------------------------------
+
+priv fn role_roles_check(service: Service, mut out: Vec<RoleFinding>) {
+    let entries: Vec<(str, str, RoleSite)> = [(r.symbol.clone(), r.value.clone(), .Role(r.symbol.clone())) for r in service.roles]
+    role_values("role", entries, mut out)
+    for role in service.roles {
+        role_check(service, role, mut out)
+    }
+}
+
+priv fn role_symbols(service: Service) -> Vec<str> {
+    [r.symbol.clone() for r in service.roles]
+}
+
+priv fn role_check(service: Service, role: Role, mut out: Vec<RoleFinding>) {
+    let public = role_public(service, role.internal)
+    if role.scopes.is_empty() {
+        role_error(mut out, "roles.at", .Role(role.symbol.clone()), "`${role.symbol}` binds at no scope: say where it is held, `at [scope, ..]`")
+    }
+    for index in 0..role.scopes.len() {
+        let symbol = role.scopes[index]
+        let site: RoleSite = .Name { role: role.symbol.clone(), list: .At, index }
+        match service.scope(symbol) {
+            .None => {
+                let names: Vec<str> = [s.symbol.clone() for s in service.role_scopes]
+                role_error(mut out, "roles.unknown-scope", site, "`${symbol}` is not a scope of the service${known_names(names, "scopes")}")
+            }
+            .Some(scope) => if scope.internal && public {
+                role_error(mut out, "roles.internal", site, "`${role.symbol}` binds at `${symbol}`, which is internal, and is part of the external contract: make the role `internal`, or the scope public")
+            }
+        }
+    }
+    for index in 0..role.includes.len() {
+        let symbol = role.includes[index]
+        if service.role(symbol).is_none() {
+            role_error(mut out, "roles.unknown-role", .Name { role: role.symbol.clone(), list: .Includes, index }, "`${symbol}` is not a role of the service${known_names(role_symbols(service), "roles")}")
+        }
+    }
+    if include_cycle(service, role) is .Some(cycle) {
+        let parts: Vec<str> = ["`${s}`" for s in cycle]
+        role_error(mut out, "roles.include-cycle", .Role(role.symbol.clone()), "`${role.symbol}` includes itself: ${std.text.join(parts, " includes ")}; inclusion is acyclic")
+    }
+    for index in 0..role.assigned_by.len() {
+        let symbol = role.assigned_by[index]
+        let site: RoleSite = .Name { role: role.symbol.clone(), list: .AssignedBy, index }
+        match service.role(symbol) {
+            .None => role_error(mut out, "roles.unknown-assigner", site, "`${symbol}` is not a role of the service, so no one could assign `${role.symbol}`${known_names(role_symbols(service), "roles")}")
+            .Some(assigner) => if assigner.internal && public {
+                role_error(mut out, "roles.internal", site, "`${role.symbol}` is assigned by `${symbol}`, which is internal, and is part of the external contract: a client would read the role as assignable by anyone; make the role `internal`, or `${symbol}` public")
+            }
+        }
+    }
+    role_holders(service, role, public, mut out)
+    role_grants(service, role, mut out)
+}
+
+priv fn role_holders(service: Service, role: Role, public: bool, mut out: Vec<RoleFinding>) {
+    if role.holders.is_empty() { return }
+    let .Some(principals) = service.role_settings.principals else {
+        role_error(mut out, "roles.unknown-holder", .Name { role: role.symbol.clone(), list: .Holders, index: 0 }, "`${role.symbol}` names holders, but the service names no principal kinds: add `principals <Enum>` to the service")
+        return
+    }
+    let values: Vec<(str, bool)> = []
+    let enum_internal = false
+    match service.shape(principals) {
+        .Some(.Enum(e)) => {
+            for v in e.values {
+                values.push((v.name.clone(), v.internal))
+            }
+            enum_internal = e.internal
+        }
+        .Some(.IntEnum(e)) => {
+            for v in e.values {
+                values.push((v.name.clone(), v.internal))
+            }
+            enum_internal = e.internal
+        }
+        // `roles.principals` reports it.
+        _ => return
+    }
+    for index in 0..role.holders.len() {
+        let holder = role.holders[index]
+        let site: RoleSite = .Name { role: role.symbol.clone(), list: .Holders, index }
+        let found: Option<bool> = .None
+        for v in values {
+            let (name, internal) = v
+            if found.is_none() && name == holder { found = .Some(internal) }
+        }
+        match found {
+            .None => {
+                let names: Vec<str> = []
+                for v in values {
+                    let (name, _) = v
+                    names.push(name.clone())
+                }
+                role_error(mut out, "roles.unknown-holder", site, "`${holder}` is not a value of `${principals.name}`${known_names(names, "values")}")
+            }
+            .Some(internal) => if public && (internal || enum_internal) {
+                role_error(mut out, "roles.internal", site, "`${role.symbol}` is held by `${holder}`, which is internal, and is part of the external contract: a client would read the role as held by every kind; make the role `internal`, or the value public")
+            }
+        }
+    }
+}
+
+priv fn role_grants(service: Service, role: Role, mut out: Vec<RoleFinding>) {
+    let reachable_scopes = false
+    for s in role.scopes {
+        if service.scope(s).is_some() { reachable_scopes = true }
+    }
+    for index in 0..role.grants.len() {
+        let grant = role.grants[index]
+        let site: RoleSite = .Grant { role: role.symbol.clone(), index }
+        let rname = grant.resource.name
+        let .Some(resource) = service.permissions.get(grant.resource) else {
+            role_error(mut out, "roles.grant", site, "`${rname}` declares no permissions, so a role cannot grant any on it")
+            continue
+        }
+        let (names, all) = match grant.permissions {
+            .Named(n) => (n.clone(), false)
+            .All { except } => (except.clone(), true)
+        }
+        if !all && names.is_empty() {
+            role_error(mut out, "roles.grant", site, "the grant on `${rname}` names no permission")
+        }
+        let seen = StrSet.new()
+        for symbol in names {
+            if !seen.insert(symbol.clone()) {
+                role_error(mut out, "roles.grant", site, "`${symbol}` is named twice")
+                continue
+            }
+            match resource.permission(symbol) {
+                .None => {
+                    let primaries: Vec<str> = []
+                    for p in resource.permissions {
+                        if p.alias_of.is_none() { primaries.push(p.symbol.clone()) }
+                    }
+                    role_error(mut out, "roles.grant", site, "`${rname}` declares no permission `${symbol}`${known_names(primaries, "permissions")}")
+                }
+                .Some(p) => {
+                    if p.alias_of is .Some(primary) {
+                        role_error(mut out, "roles.grant", site, "`${symbol}` is an alias; name its primary `${primary}`")
+                    } else if all && !in_star(p) {
+                        role_error(mut out, "roles.grant", site, "`*` does not include `${symbol}`, which is `@permissionOnly`, so excepting it changes nothing; remove it")
+                    }
+                }
+            }
+        }
+        if !grant.by_service && reachable_scopes && !role_reaches(service, role, grant.resource) {
+            role_error(mut out, "roles.unreachable-grant", site, "`${role.symbol}` grants permissions on `${rname}`, but none of its scopes (${std.text.join(role.scopes, ", ")}) covers a `${rname}`: bind it at a scope on `${rname}` or above it, or, if the service decides the grant through a relationship the resources do not have, write `grants ${rname} [..] by service`")
+        }
+    }
+    // An included role's grants are the including role's too, so its scopes must reach them:
+    // reported once per resource and included role, at the role.
+    if !reachable_scopes { return }
+    let own: Vec<ShapeId> = []
+    for g in role.grants {
+        if !g.by_service { own.push(g.resource.clone()) }
+    }
+    let reported: Vec<ShapeId> = []
+    let included = with_included(service, role)
+    for k in 1..included.len() {
+        let source = included[k]
+        for grant in source.grants {
+            if !grant.by_service {
+                let skip = ids_contain(own, grant.resource) || expand_grant(service, grant).is_empty() || role_reaches(service, role, grant.resource) || ids_contain(reported, grant.resource)
+                if !skip {
+                    reported.push(grant.resource.clone())
+                    let rname = grant.resource.name
+                    role_error(mut out, "roles.unreachable-grant", .Role(role.symbol.clone()), "`${role.symbol}` includes `${source.symbol}`, which grants permissions on `${rname}`, but none of `${role.symbol}`'s scopes (${std.text.join(role.scopes, ", ")}) covers a `${rname}`: bind it at a scope on `${rname}` or above it, or include a role that does not grant them (a grant the service decides through a relationship is written `grants ${rname} [..] by service`)")
+                }
+            }
+        }
+    }
+}
+
+// ---- principals and the linked wire enums ---------------------------------------------------
+
+priv fn role_principals_check(service: Service, mut out: Vec<RoleFinding>) {
+    let .Some(principals) = service.role_settings.principals else { return }
+    let is_enum = match service.shape(principals) {
+        .Some(.Enum(_)) => true
+        .Some(.IntEnum(_)) => true
+        _ => false
+    }
+    if !is_enum {
+        role_error(mut out, "roles.principals", .Shape(principals.clone()), "`principals` names `${principals.name}`, which is not an enum; it names the enum whose values `holders` lists")
+    }
+}
+
+/// `roles.types`: the `@roleTypes` (`roles`) or `@scopeTypes` enum, checked in both directions
+/// and in both views.
+priv fn role_types_check(service: Service, roles: bool, mut out: Vec<RoleFinding>) {
+    let shape_opt = if roles { service.role_settings.role_types } else { service.role_settings.scope_types }
+    let annotation = if roles { "@roleTypes" } else { "@scopeTypes" }
+    let what = if roles { "role" } else { "scope" }
+    let .Some(shape) = shape_opt else { return }
+    let site: RoleSite = .Shape(shape.clone())
+    let .Some(.Enum(e)) = service.shape(shape) else {
+        role_error(mut out, "roles.types", site, "`${annotation}` applies to a string enum")
+        return
+    }
+    // (symbol, value, internal) of each declared role or scope.
+    let declared: Vec<(str, str, bool)> = if roles {
+        [(r.symbol.clone(), r.value.clone(), r.internal) for r in service.roles]
+    } else {
+        [(s.symbol.clone(), s.value.clone(), s.internal) for s in service.role_scopes]
+    }
+    let public_enum = role_public(service, e.internal)
+    for value in e.values {
+        let found: Option<(str, bool)> = .None
+        for d in declared {
+            let (symbol, v, internal) = d
+            if found.is_none() && v == value.value { found = .Some((symbol.clone(), internal)) }
+        }
+        match found {
+            .None => {
+                let names: Vec<str> = []
+                for d in declared {
+                    let (_, v, _) = d
+                    names.push(rust_debug_str(v))
+                }
+                role_error(mut out, "roles.types", site, "${rust_debug_str(value.value)} is not the value of a ${what} of the service${known_names(names, "values")}")
+            }
+            .Some(f) => {
+                let (symbol, internal) = f
+                if internal && public_enum && !value.internal {
+                    role_error(mut out, "roles.types", site, "${rust_debug_str(value.value)} names the ${what} `${symbol}`, which is internal, and is part of the external contract: mark the value `internal`")
+                }
+            }
+        }
+    }
+    for d in declared {
+        let (symbol, value, internal) = d
+        let found: Option<bool> = .None
+        for v in e.values {
+            if found.is_none() && v.value == value { found = .Some(v.internal) }
+        }
+        match found {
+            .None => role_error(mut out, "roles.types", site, "the ${what} `${symbol}` has no value in `${shape.name}`; add one with the value ${rust_debug_str(value)}")
+            .Some(value_internal) => if value_internal && public_enum && role_public(service, internal) {
+                role_error(mut out, "roles.types", site, "the ${what} `${symbol}` is public, but its value ${rust_debug_str(value)} in `${shape.name}` is internal, so clients could not name it")
+            }
+        }
+    }
+}
+
+// ---- roles.ungranted ------------------------------------------------------------------------
+
+/// Orders (resource, permission) pairs as Rust's `BTreeMap<(&ShapeId, &str), _>` does.
+priv fn required_order(a: (ShapeId, str, str), b: (ShapeId, str, str)) -> std.Ordering {
+    let (ra, pa, _) = a
+    let (rb, pb, _) = b
+    match ShapeId.cmp(ra, rb) {
+        .Equal => pa.cmp(pb)
+        other => other
+    }
+}
+
+/// A permission an operation or channel requires that no role grants: no binding could ever
+/// satisfy it. Off with `custom` and `direct`.
+priv fn role_ungranted_check(service: Service, mut out: Vec<RoleFinding>) {
+    let settings = service.role_settings
+    if service.roles.is_empty() || settings.custom || settings.direct { return }
+    // (resource, permission, the first site requiring it).
+    let required: Vec<(ShapeId, str, str)> = []
+    let sites: Vec<(str, Vec<Requirement>)> = []
+    for op in service.operations {
+        sites.push((op.id.name.clone(), op.requirements.clauses()))
+    }
+    for channel in service.channels {
+        sites.push((channel.id.name.clone(), channel.requirements.clauses()))
+    }
+    for s in sites {
+        let (site, clauses) = s
+        for clause in clauses {
+            let known = false
+            for r in required {
+                let (resource, permission, _) = r
+                if resource == clause.resource && permission == clause.permission { known = true }
+            }
+            if !known { required.push((clause.resource.clone(), clause.permission.clone(), site.clone())) }
+        }
+    }
+    required.sort_by(|a, b| required_order(a, b))
+    for r in required {
+        let (resource, permission, site) = r
+        if !granted_by_any(service, resource, permission) {
+            role_error(mut out, "roles.ungranted", .Permission(resource.with_member(permission)), "no role grants `${permission}` on `${resource.name}`, which `${site}` requires, so no binding could satisfy it: grant it in a role; or say the service grants permissions outside roles, `roles [..] direct`, or lets customers define roles, `roles [..] custom`")
+        }
+    }
+}
+
+// ---- assigns and roles.unassigned (§4.5) ----------------------------------------------------
+
+/// The member path that first reaches a `role_types` value from `shape`, through structures,
+/// unions, lists and maps (keys and values); `.None` when none does.
+priv fn role_path(service: Service, shape: ShapeId, role_types: ShapeId, mut seen: IdSet, depth: u64) -> Option<Vec<str>> {
+    if shape == role_types { return .Some([]) }
+    if depth > MAX_DEPTH { return .None }
+    if !seen.insert(shape.clone()) { return .None }
+    let .Some(found) = service.shape(shape) else { return .None }
+    match found {
+        .List(list) => role_path(service, list.member.target, role_types, mut seen, depth + 1)
+        // A map carries roles in its keys as well as its values.
+        .Map(map) => match role_path(service, map.key.target, role_types, mut seen, depth + 1) {
+            .Some(p) => .Some(p)
+            .None => role_path(service, map.value.target, role_types, mut seen, depth + 1)
+        }
+        .Structure(s) => members_role_path(service, s.members, role_types, mut seen, depth)
+        .Union(s) => members_role_path(service, s.members, role_types, mut seen, depth)
+        _ => .None
+    }
+}
+
+priv fn members_role_path(service: Service, members: Vec<Member>, role_types: ShapeId, mut seen: IdSet, depth: u64) -> Option<Vec<str>> {
+    for member in members {
+        if role_path(service, member.target, role_types, mut seen, depth + 1) is .Some(path) {
+            let full: Vec<str> = [member.name.clone()]
+            for p in path {
+                full.push(p.clone())
+            }
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+/// The target of the input member `path` names, through structures and unions, never through
+/// a list or map: `(target, .None)`, or what is wrong with it.
+priv fn assigns_member_target(service: Service, op: Operation, path: Vec<str>) -> (Option<ShapeId>, Option<str>) {
+    let .Some(input) = op.input else { return (.None, .Some("`${op.name()}` has no input")) }
+    let current = input.clone()
+    for index in 0..path.len() {
+        let segment = path[index]
+        let prefix = path_text(path_prefix(path, index))
+        let found: Option<ShapeId> = match service.shape(current) {
+            .Some(.Structure(s)) => match s.member(segment) {
+                .Some(m) => .Some(m.target.clone())
+                .None => .None
+            }
+            .Some(.Union(s)) => match s.member(segment) {
+                .Some(m) => .Some(m.target.clone())
+                .None => .None
+            }
+            .Some(.List(_)) => return (.None, .Some("`${prefix}` is a list or map: name a member, never an element"))
+            .Some(.Map(_)) => return (.None, .Some("`${prefix}` is a list or map: name a member, never an element"))
+            _ => return (.None, .Some("`${prefix}` is not a structure or union"))
+        }
+        let .Some(target) = found else {
+            let problem = if index == 0 { "the input has no member `${segment}`" } else { "`${prefix}` has no member `${segment}`" }
+            return (.None, .Some(problem))
+        }
+        current = target
+    }
+    (.Some(current), .None)
+}
+
+/// Every operation that can change who holds a role says what it assigns, and what it says is
+/// well formed. `catalogue`: the service declares roles.
+priv fn role_assignments(service: Service, catalogue: bool, mut out: Vec<RoleFinding>) {
+    let role_types = service.role_settings.role_types
+    // The operations that write a resource holding role values, with the verb, the resource
+    // and the property; the first of each.
+    let writes: IdMap<(str, ShapeId, str)> = IdMap.new()
+    if role_types is .Some(rt) {
+        for entry in service.resources.entries {
+            let id = entry.key
+            let resource = entry.value
+            let property: Option<str> = .None
+            for p in resource.properties.entries {
+                if property.is_none() {
+                    let seen = IdSet.new()
+                    if role_path(service, p.value, rt, mut seen, 0) is .Some(path) {
+                        let full: Vec<str> = [p.key.clone()]
+                        for x in path {
+                            full.push(x.clone())
+                        }
+                        property = .Some(path_text(full))
+                    }
+                }
+            }
+            let .Some(prop) = property else { continue }
+            let lifecycle = resource.lifecycle
+            let verbs: Vec<(str, Option<ShapeId>)> = [("creates", lifecycle.create.clone()), ("puts", lifecycle.put.clone()), ("updates", lifecycle.update.clone()), ("deletes", lifecycle.delete.clone())]
+            for v in verbs {
+                let (verb, op) = v
+                if op is .Some(op_id) {
+                    if !writes.contains(op_id) { writes.insert(op_id.clone(), (verb.clone(), id.clone(), prop.clone())) }
+                }
+            }
+        }
+    }
+    for op in service.operations {
+        if op.assigns is .Some(assigns) {
+            role_assigns(service, op, assigns, catalogue, role_types, mut out)
+            continue
+        }
+        let carried: Option<Vec<str>> = match role_types {
+            .Some(rt) => match op.input {
+                .Some(input) => {
+                    let seen = IdSet.new()
+                    role_path(service, input, rt, mut seen, 0)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let cause: Option<str> = match carried {
+            .Some(path) => .Some("carries role values in its input (`${path_text(path)}`)")
+            .None => match writes.get(op.id) {
+                .Some(w) => {
+                    let (verb, resource, property) = w.to_owned()
+                    .Some("${verb} `${resource.name}`, whose `${property}` holds role values")
+                }
+                .None => .None
+            }
+        }
+        let .Some(cause) = cause else { continue }
+        role_error(mut out, "roles.unassigned", .Operation(op.id.clone()), "`${op.name()}` ${cause}, so it can change who holds a role: say what it assigns, `assigns <member> at <Resource>` for the roles its input grants or `assigns loaded at <Resource>` for stored roles it revokes (the handler checks them with `roles::assign`), or `assigns none because \"..\"` when it writes no binding")
+    }
+}
+
+priv fn role_assigns(service: Service, op: Operation, assigns: Assigns, catalogue: bool, role_types: Option<ShapeId>, mut out: Vec<RoleFinding>) {
+    let site: RoleSite = .Assigns(op.id.clone())
+    let (roles, at) = match assigns {
+        .None { reason, .. } => {
+            if reason.trim().is_empty() {
+                role_error(mut out, "roles.assigns", site, "`${op.name()}` says it assigns nothing with an empty reason; say why it writes no binding")
+            }
+            return
+        }
+        .Roles { roles, at, .. } => (roles.clone(), at.clone())
+    }
+    if !catalogue {
+        role_error(mut out, "roles.assigns", site, "`${op.name()}` assigns roles, but the service declares none: declare its roles, or remove the clause")
+        return
+    }
+    if roles is .Member(path) {
+        let (target, problem) = assigns_member_target(service, op, path)
+        let p = path_text(path)
+        match problem {
+            .Some(why) => role_error(mut out, "roles.assigns", site, "`${op.name()}` assigns `${p}`, but ${why}")
+            .None => match role_types {
+                .None => role_error(mut out, "roles.assigns", site, "`${op.name()}` assigns `${p}`, but the service links no wire enum of role values: mark it `@roleTypes`")
+                .Some(rt) => if target is .Some(t) {
+                    let element = match service.shape(t) {
+                        .Some(.List(list)) => list.member.target.clone()
+                        _ => t.clone()
+                    }
+                    if element != rt {
+                        role_error(mut out, "roles.assigns", site, "`${op.name()}` assigns `${p}`, a `${t.name}`; the roles assigned are a `${rt.name}` or a list of them")
+                    }
+                }
+            }
+        }
+    }
+    if !service.resources.contains(at.resource) {
+        role_error(mut out, "roles.assigns", site, "`${op.name()}` assigns at `${at.resource.name}`, which is not a resource of the service; name the resource the binding is made at or within")
+        return
+    }
+    let identifiers = resource_identifiers(service, at.resource)
+    if identifiers.len() != at.bindings.len() {
+        role_error(mut out, "roles.assigns", site, "`${at.resource.name}` has ${identifiers.len()} identifiers (${std.text.join(identifiers, ", ")}) and `${op.name()}` binds ${at.bindings.len()}; bind each exactly once")
+        return
+    }
+    let last = identifiers.len().saturating_sub(1)
+    for position in 0..identifiers.len() {
+        let identifier = identifiers[position]
+        match at.bindings[position] {
+            .All => if position != last {
+                role_error(mut out, "roles.assigns", site, "`*` binds only `${at.resource.name}`'s own identifier, never a parent; bind `${identifier}` from the input")
+            }
+            .Member(path) => {
+                let (_, problem) = assigns_member_target(service, op, path)
+                if problem is .Some(why) {
+                    role_error(mut out, "roles.assigns", site, "`${identifier}` of `${at.resource.name}` is bound to `${path_text(path)}`, but ${why}")
+                }
+            }
+        }
+    }
+}
