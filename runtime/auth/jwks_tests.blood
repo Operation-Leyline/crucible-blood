@@ -168,6 +168,27 @@ test "an outage serves stale keys, throttles fetches and is never a refusal" {
     }
 }
 
+test "an unknown key is an outage, not a refusal, after a fetch that failed" {
+    provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        serve([RSA_1_JWK])
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        assert verdict(auth, RS256_VALID) == "person"
+        assert verdict(auth, RS256_ROTATED) == "refused"
+        // The set is still fresh when the provider goes down.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/jwks", 500u16, "down")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert verdict(auth, RS256_ROTATED).contains("answered 500")
+        assert verdict(auth, RS256_ROTATED).contains("cooling down")
+        assert verdict(auth, RS256_VALID) == "person"
+        serve([RSA_2_JWK])
+        std.sys.Clock.Test.advance(std.time.seconds(30))
+        assert verdict(auth, RS256_ROTATED) == "person"
+    }
+}
+
 test "tokens that could not be accepted anyway never cause a fetch" {
     provide { http.Client.Stub(.empty()), JwksSource.Https, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.seconds(1500))
@@ -245,13 +266,15 @@ priv shareable service HeldCtrl {
 }
 
 /// A slow provider: each fetch waits to be let through.
-priv layer HeldSource: JwksSource, HeldCtrl {
+priv layer HeldSource: JwksSource, HeldCtrl needs { std.tasks.Tasks } {
     let begun: std.sync.Semaphore = std.sync.Semaphore.new(0)
     let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
     fn fetch(_url: str) -> Vec<u8> fails { JwksSourceError } {
         begun.release(1)
-        if !gate.acquire_timeout(1, std.time.seconds(20)) {
-            fail JwksSourceError { message: "the held fetch was never released" }
+        while !gate.try_acquire(1) {
+            try { std.tasks.sleep(std.time.millis(1))? } catch {
+                std.tasks.Cancelled { .. } => fail JwksSourceError { message: "the held fetch was cancelled" }
+            }
         }
         std.slice.to_vec("{\"keys\":[$RSA_1_JWK]}")
     }
@@ -287,5 +310,22 @@ test "while a fetch hangs, a stale key is served at once and a request without o
             let leader_said: str = std.tasks.Task.join_ok(move leader)
             assert leader_said == "person"
         }
+    }
+}
+
+test "a fetch cut short with its own request holds others off only for the floor" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, HeldSource, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        let auth = remote()?
+        defer JwtAuthenticator.close(move auth)
+        scope {
+            let leader = fork { verdict(auth, RS256_VALID) }
+            HeldCtrl.await_fetch()
+            std.tasks.Task.cancel(move leader)
+        }
+        assert verdict(auth, RS256_VALID).contains("cooling down")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        HeldCtrl.let_through(1)
+        assert verdict(auth, RS256_VALID) == "person"
     }
 }
