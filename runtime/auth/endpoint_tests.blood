@@ -1,0 +1,108 @@
+namespace crucible.auth
+
+test "an endpoint guard admits, refuses with a challenge and reports outages as 503" {
+    provide { NoFetch, ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, ExternalAuthenticator.None, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let keys = keys_with(ApiKeyPolicy.new("pgn_"))?
+        let chain = AuthenticatorChain.new()
+        chain.add_api_keys(move keys)
+        let guard = EndpointAuthenticator.new(move chain, crucible.wire.AuthScheme.Bearer)?
+        defer EndpointAuthenticator.close(move guard)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert outcome_text(guard.admit(bearer_headers(KEY))) == "key-1"
+        assert outcome_text(guard.admit(crucible.wire.Headers.new())) == "401 Bearer"
+        // Nothing here recognizes the value, so no credential was refused.
+        assert outcome_text(guard.admit(bearer_headers("junk"))) == "401 Bearer"
+        assert outcome_text(guard.admit(bearer_headers("pgn_unknown"))) == INVALID
+        ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        assert outcome_text(guard.admit(bearer_headers("pgn_new"))) == "503 -"
+    }
+}
+
+test "an endpoint guard needs an authenticator for its scheme" {
+    let problem: str = try {
+        EndpointAuthenticator.close(EndpointAuthenticator.new(AuthenticatorChain.new(), crucible.wire.AuthScheme.Bearer)?)
+        "built"
+    } catch { e => e.message() }
+    assert problem.contains("does not support")
+}
+
+priv const RESOURCE: str = "https://api.example/mcp"
+
+/// Why an MCP guard over a verifier reading `headers` does not build, or "built".
+priv fn mcp_config_problem(config: IssuerConfig, headers: Vec<str>, scope: str) -> str {
+    try {
+        let verifier = JwtAuthenticator.new(config, CacheSeed.fixed())?
+        let header_problem: str = try {
+            verifier.set_credential_headers(headers)?
+            ""
+        } catch { e => e.message() }
+        if !header_problem.is_empty() {
+            JwtAuthenticator.close(move verifier)
+            return header_problem
+        }
+        McpAuthenticator.close(McpAuthenticator.new(RESOURCE, move verifier, scope)?)
+        "built"
+    } catch { e => e.message() }
+}
+
+test "MCP requires an access policy, the Authorization header and a service-owned scope" {
+    let access = IssuerConfig.cognito_access("us-east-1", "us-east-1_pool", ["client"])
+    assert mcp_config_problem(access, ["Authorization"], "service/mcp") == "built"
+    let id = IssuerConfig.cognito("us-east-1", "us-east-1_pool", ["client"])
+    assert mcp_config_problem(id, ["authorization"], "service/mcp").contains("access-token authenticators")
+    assert mcp_config_problem(access, ["x-access-token"], "service/mcp").contains("Authorization-header")
+    assert mcp_config_problem(access, ["x-access-token", "authorization"], "service/mcp").contains("Authorization-header")
+    for scope in ["", "openid", "service/", "/mcp", "service/mcp read", "service/\"bad", "service/\\bad", "service/é"] {
+        assert mcp_config_problem(access, ["authorization"], scope).contains("service-owned")
+    }
+}
+
+/// An MCP guard trusting `issuer`'s access tokens for `client`.
+priv fn mcp_guard(issuer: TestTokenIssuer) -> McpAuthenticator fails { AuthError } {
+    let verifier = JwtAuthenticator.with_jwks(issuer.access_config(["client"]), issuer.jwks(), CacheSeed.fixed())?
+    McpAuthenticator.new(RESOURCE, move verifier, "service/mcp")?
+}
+
+test "MCP admits only tokens for its resource that hold its scope" {
+    provide { NoFetch, std.sys.Clock.Test } {
+        let issuer = TestTokenIssuer.new(ISSUER, "known")
+        let guard = mcp_guard(issuer)?
+        defer McpAuthenticator.close(move guard)
+        assert guard.resource() == RESOURCE
+        assert guard.authorization_servers() == [ISSUER]
+        assert guard.required_scopes() == ["service/mcp"]
+        let scoped = with_claim(issuer.access_claims("agent", "client", 0), "scope", "\"service/mcp\"")
+        let invalid: str = "401 Bearer error=\"invalid_token\", scope=\"service/mcp\""
+        for (audience, expected) in [
+            ("\"$RESOURCE\"", "agent"), ("[\"$RESOURCE\"]", "agent"), ("", invalid.clone()), ("\"other\"", invalid.clone()),
+            ("[\"$RESOURCE\",\"other\"]", invalid.clone()), ("[]", invalid.clone()), ("7", invalid.clone()),
+        ] {
+            let token: str = issuer.mint(with_claim(scoped, "aud", audience))?
+            assert outcome_text(guard.admit(bearer_headers(token))) == expected
+        }
+        let unscoped: str = issuer.mint(with_claim(issuer.access_claims("agent", "client", 0), "aud", "\"$RESOURCE\""))?
+        assert outcome_text(guard.admit(bearer_headers(unscoped))) == "403 Bearer error=\"insufficient_scope\", scope=\"service/mcp\""
+        assert outcome_text(guard.admit(crucible.wire.Headers.new())) == "401 Bearer scope=\"service/mcp\""
+        guard.allow_unbound_cognito_tokens()
+        assert outcome_text(guard.admit(bearer_headers(issuer.mint(scoped)?))) == "agent"
+        assert outcome_text(guard.admit(bearer_headers(issuer.mint(with_claim(scoped, "aud", "\"other\""))?))) == invalid
+    }
+}
+
+test "one issuer's outage does not stop another from accepting its token" {
+    provide { NoFetch, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1500))
+        let down_config = IssuerConfig.cognito_access("test", "pool", ["client"])
+        down_config.issuer = ISSUER
+        let up = TestTokenIssuer.new("https://second.example", "known")
+        let down = JwtAuthenticator.new(down_config, CacheSeed.fixed())?
+        let guard = McpAuthenticator.new(RESOURCE, move down, "service/mcp")?
+        defer McpAuthenticator.close(move guard)
+        let other = JwtAuthenticator.with_jwks(up.access_config(["client"]), up.jwks(), CacheSeed.fixed())?
+        guard.add_verifier(move other)?
+        guard.allow_unbound_cognito_tokens()
+        let claims = with_claim(up.access_claims("agent", "client", 1500), "scope", "\"service/mcp\"")
+        assert outcome_text(guard.admit(bearer_headers(up.mint(claims)?))) == "agent"
+        assert outcome_text(guard.admit(bearer_headers(RS256_ACCESS))) == "503 -"
+    }
+}

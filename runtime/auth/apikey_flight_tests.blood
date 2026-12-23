@@ -1,0 +1,379 @@
+/// Single flight, read limits and deadlines: requests that overlap on real threads.
+namespace crucible.auth
+
+/// Holds each reply until released: a slow store whose answer describes the row as it was when
+/// the read began.
+priv struct Gate {
+    priv records: std.Map<str, ApiKeyRecord>
+    priv hangs: Vec<str>
+    priv lookups: u64
+    priv running: u64
+    priv peak: u64
+}
+
+priv shareable service GateCtrl {
+    fn put(digest: str, record: ApiKeyRecord);
+    /// A read of `digest` never answers until it is cancelled.
+    fn hang(digest: str);
+    /// Undoes `hang` for later reads.
+    fn recover();
+    /// Waits until one more read has taken its snapshot.
+    fn await_entry();
+    /// Lets `reads` held replies out.
+    fn release(reads: u64);
+    fn gate_lookups() -> u64;
+    fn peak() -> u64;
+}
+
+priv layer GatedStore: ApiKeyStore, GateCtrl needs { std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<Gate>> = std.sync.Shared.new_mutex<Gate>(
+        Gate { records: std.Map.new<str, ApiKeyRecord>(), hangs: [], lookups: 0, running: 0, peak: 0 },
+    )
+    let entered: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn lookup(_store: str, digest: str) -> Option<ApiKeyRecord> fails { ApiKeyStoreError } {
+        let hung: bool = std.sync.Shared.with_mutex(state, { mut s =>
+            s.lookups += 1
+            s.running += 1
+            s.peak = std.num.max(s.peak, s.running)
+            s.hangs.contains(digest)
+        })
+        let snapshot: Option<ApiKeyRecord> = std.sync.Shared.with_mutex(state, { mut s => s.records.get_cloned(digest) })
+        entered.release(1)
+        let answered: bool = if hung { sleep_until_cancelled() } else { gate.acquire_timeout(1, std.time.seconds(20)) }
+        std.sync.Shared.with_mutex(state, { mut s => s.running -= 1 })
+        if !answered {
+            fail ApiKeyStoreError { message: "the held read was never released" }
+        }
+        snapshot
+    }
+    fn put(digest: str, record: ApiKeyRecord) {
+        std.sync.Shared.with_mutex(state, { mut s => s.records.insert(digest.clone(), record.clone()) })
+    }
+    fn hang(digest: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.hangs.push(digest.clone()) })
+    }
+    fn recover() {
+        std.sync.Shared.with_mutex(state, { mut s => s.hangs = [] })
+    }
+    fn await_entry() {
+        entered.acquire(1)
+    }
+    fn release(reads: u64) {
+        gate.release(reads)
+    }
+    fn gate_lookups() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.lookups })
+    }
+    fn peak() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.peak })
+    }
+}
+
+/// Never answers; false once cancelled.
+priv fn sleep_until_cancelled() -> bool needs { std.tasks.Tasks } {
+    loop {
+        try { std.tasks.sleep(std.time.millis(5))? } catch { std.tasks.Cancelled { .. } => return false }
+    }
+}
+
+/// How many joined flights have a follower waiting.
+priv fn followers(a: ApiKeyAuthenticator, digest: str) -> u64 {
+    a.cache.with({ mut c => match c.inflight.get_cloned(digest) {
+        .Some(slot) => c.flights[slot].followers,
+        .None => 0,
+    } })
+}
+
+/// Flight slots that are not in use.
+priv fn free_slots(a: ApiKeyAuthenticator) -> u64 {
+    a.cache.with({ mut c => c.free.len() })
+}
+
+priv fn await_followers(a: ApiKeyAuthenticator, digest: str, count: u64) needs { std.tasks.Tasks } {
+    while followers(a, digest) < count {
+        try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => return () }
+    }
+}
+
+test "concurrent misses for one key share one read" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        // No valid-key cache, so only single flight can explain one read.
+        policy.valid_ttl = std.time.seconds(0)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        let digest: str = api_key_digest(KEY)
+        GateCtrl.put(digest, active("key-1"))
+        scope {
+            let a = fork { check_key(auth, KEY) }
+            let b = fork { check_key(auth, KEY) }
+            let c = fork { check_key(auth, KEY) }
+            GateCtrl.await_entry()
+            await_followers(auth, digest, 2)
+            GateCtrl.release(1)
+            let a_said: str = std.tasks.Task.join_ok(move a)
+            let b_said: str = std.tasks.Task.join_ok(move b)
+            let c_said: str = std.tasks.Task.join_ok(move c)
+            assert a_said == "admitted" && b_said == "admitted" && c_said == "admitted"
+        }
+        assert GateCtrl.gate_lookups() == 1
+        assert free_slots(auth) == FLIGHT_SLOTS
+    }
+}
+
+test "store reads are bounded by the lookup limit" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.lookup_concurrency = 1
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        scope {
+            let a = fork { check_key(auth, "pgn_a") }
+            let b = fork { check_key(auth, "pgn_b") }
+            let c = fork { check_key(auth, "pgn_c") }
+            for _ in 0..3 {
+                GateCtrl.await_entry()
+                GateCtrl.release(1)
+            }
+            let a_said: str = std.tasks.Task.join_ok(move a)
+            let b_said: str = std.tasks.Task.join_ok(move b)
+            let c_said: str = std.tasks.Task.join_ok(move c)
+            assert a_said == "refused" && b_said == "refused" && c_said == "refused"
+        }
+        assert GateCtrl.peak() == 1 && GateCtrl.gate_lookups() == 3
+    }
+}
+
+test "a read in flight during a forget answers its request but is not cached" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let digest: str = api_key_digest(KEY)
+        GateCtrl.put(digest, active("key-1"))
+        scope {
+            let reader = fork { check_key(auth, KEY) }
+            GateCtrl.await_entry()
+            GateCtrl.put(digest, ApiKeyRecord.new("key-1", "workspace-1", ApiKeyState.Revoked))
+            auth.forget_credential(KEY)
+            // A later request starts a read of its own rather than joining the old one.
+            let later = fork { check_key(auth, KEY) }
+            GateCtrl.await_entry()
+            GateCtrl.release(2)
+            let reader_said: str = std.tasks.Task.join_ok(move reader)
+            let later_said: str = std.tasks.Task.join_ok(move later)
+            assert reader_said == "admitted" && later_said == "refused"
+        }
+        assert check_key(auth, KEY) == "refused"
+        assert GateCtrl.gate_lookups() == 2 && free_slots(auth) == FLIGHT_SLOTS
+    }
+}
+
+test "an answer older than the TTL is read again, not served" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let digest: str = api_key_digest(KEY)
+        GateCtrl.put(digest, active("key-1"))
+        scope {
+            let reader = fork { check_key(auth, KEY) }
+            GateCtrl.await_entry()
+            // Revoked while the reply, still saying active, is held for over an hour.
+            GateCtrl.put(digest, ApiKeyRecord.new("key-1", "workspace-1", ApiKeyState.Revoked))
+            advance(3800)
+            GateCtrl.release(2)
+            let reader_said: str = std.tasks.Task.join_ok(move reader)
+            assert reader_said == "refused"
+        }
+        assert GateCtrl.gate_lookups() == 2
+    }
+}
+
+test "a second answer older than the TTL is an outage" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        GateCtrl.put(api_key_digest(KEY), active("key-1"))
+        scope {
+            let reader = fork { check_key(auth, KEY) }
+            for _ in 0..2 {
+                GateCtrl.await_entry()
+                advance(3800)
+                GateCtrl.release(1)
+            }
+            let reader_said: str = std.tasks.Task.join_ok(move reader)
+            assert reader_said == "unavailable"
+        }
+        assert GateCtrl.gate_lookups() == 2
+    }
+}
+
+test "a hung read is an outage at its deadline, frees its slot and is not cached" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.lookup_concurrency = 1
+        policy.lookup_timeout = std.time.millis(200)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        GateCtrl.hang(api_key_digest("pgn_hangs"))
+        GateCtrl.put(api_key_digest(KEY), active("key-1"))
+        scope {
+            let hung = fork { check_key(auth, "pgn_hangs") }
+            GateCtrl.await_entry()
+            // Joined the hung read: told of the same outage.
+            let joined = fork { check_key(auth, "pgn_hangs") }
+            let hung_said: str = std.tasks.Task.join_ok(move hung)
+            let joined_said: str = std.tasks.Task.join_ok(move joined)
+            assert hung_said == "unavailable" && joined_said == "unavailable"
+        }
+        GateCtrl.release(1)
+        assert check_key(auth, KEY) == "admitted"
+        assert free_slots(auth) == FLIGHT_SLOTS
+    }
+}
+
+test "a request cancelled during its read leaves no flight, and those waiting on it read again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let digest: str = api_key_digest(KEY)
+        GateCtrl.put(digest, active("key-1"))
+        GateCtrl.hang(digest)
+        scope {
+            let leader = fork { check_key(auth, KEY) }
+            GateCtrl.await_entry()
+            let waiting = fork { check_key(auth, KEY) }
+            await_followers(auth, digest, 1)
+            GateCtrl.recover()
+            GateCtrl.release(1)
+            std.tasks.Task.cancel(move leader)
+            let waiting_said: str = std.tasks.Task.join_ok(move waiting)
+            assert waiting_said == "admitted"
+        }
+        assert GateCtrl.gate_lookups() == 2 && free_slots(auth) == FLIGHT_SLOTS
+    }
+}
+
+test "refresh-ahead has its own read slots, so misses cannot starve it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, GatedStore, ApiKeyUsageRecorder.Null, std.sys.Clock.Test } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.lookup_concurrency = 1
+        policy.lookup_timeout = std.time.seconds(2)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        GateCtrl.hang(api_key_digest("pgn_forged"))
+        GateCtrl.put(api_key_digest(KEY), active("key-1"))
+        GateCtrl.release(2)
+        assert check_key(auth, KEY) == "admitted"
+        GateCtrl.await_entry()
+        scope {
+            // A forged key's read holds the only slot for misses.
+            let flood = fork { check_key(auth, "pgn_forged") }
+            GateCtrl.await_entry()
+            advance(240)
+            assert check_key(auth, KEY) == "admitted"
+            assert auth.run_refreshes() == 1
+            assert GateCtrl.gate_lookups() == 3
+            let flood_said: str = std.tasks.Task.join_ok(move flood)
+            assert flood_said == "unavailable"
+        }
+    }
+}
+
+test "a follower that gives up leaves the flight whole" {
+    let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+    defer ApiKeyAuthenticator.close(move auth)
+    let answer = ReadAnswer { read_at: std.time.Timestamp { ns: 0 }, outcome: LookupOutcome.Refused }
+    auth.cache.with({ mut c =>
+        assert join_flight(mut c, "d") == FlightPlace.Leader(0)
+        assert join_flight(mut c, "d") == FlightPlace.Follower(0)
+        assert join_flight(mut c, "d") == FlightPlace.Follower(0)
+        assert abandon_flight(mut c, 0)
+        // Published to the one still waiting, which may no longer leave empty-handed.
+        assert finish_flight(mut c, "d", 0, .Some(answer.clone())) == 1
+        assert !abandon_flight(mut c, 0)
+        assert join_flight(mut c, "d") == FlightPlace.Leader(1)
+        assert follower_answer(mut c, 0).is_some()
+        assert finish_flight(mut c, "d", 1, .None) == 0
+        assert c.free.len() == FLIGHT_SLOTS
+    })
+}
+
+test "a request beyond the flight slots reads for itself" {
+    let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+    defer ApiKeyAuthenticator.close(move auth)
+    auth.cache.with({ mut c =>
+        for i in 0..FLIGHT_SLOTS {
+            assert join_flight(mut c, "d$i") is .Leader
+        }
+        assert join_flight(mut c, "one more") == FlightPlace.Alone
+        assert join_flight(mut c, "d0") is .Follower
+    })
+}
+
+/// Notes the uses it is given, or hangs.
+priv shareable service UseLog {
+    fn uses() -> Vec<str>;
+    fn hang_writes();
+}
+
+priv struct Uses {
+    priv seen: Vec<str>
+    priv hangs: bool
+}
+
+priv layer NotingRecorder: ApiKeyUsageRecorder, UseLog needs { std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<Uses>> = std.sync.Shared.new_mutex<Uses>(Uses { seen: [], hangs: false })
+    fn record_use(store: str, digest: str, record: ApiKeyRecord) {
+        let hangs: bool = std.sync.Shared.with_mutex(state, { mut s =>
+            s.seen.push("$store ${record.key_id} $digest")
+            s.hangs
+        })
+        if hangs {
+            let _ = sleep_until_cancelled()
+        }
+    }
+    fn uses() -> Vec<str> {
+        std.sync.Shared.with_mutex(state, { mut s => s.seen.clone() })
+    }
+    fn hang_writes() {
+        std.sync.Shared.with_mutex(state, { mut s => s.hangs = true })
+    }
+}
+
+test "a use is recorded once per resolution, and refusals are not uses" {
+    provide { ApiKeyStore.Memory, NotingRecorder, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.valid_ttl = std.time.seconds(0)
+        policy.record_usage = true
+        policy.store = "keys"
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        for _ in 0..3 {
+            assert check_key(auth, KEY) == "admitted"
+        }
+        assert UseLog.uses() == ["keys key-1 ${api_key_digest(KEY)}"]
+        advance(3599)
+        assert check_key(auth, KEY) == "admitted"
+        assert UseLog.uses().len() == 1
+        advance(1)
+        assert check_key(auth, KEY) == "admitted"
+        assert check_key(auth, "pgn_forged") == "refused"
+        assert UseLog.uses().len() == 2
+    }
+}
+
+test "a hung last-used write holds the request only until its deadline, and is not retried" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ApiKeyStore.Memory, NotingRecorder, std.sys.Clock.Test } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.record_usage = true
+        policy.last_used_timeout = std.time.millis(50)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        UseLog.hang_writes()
+        assert check_key(auth, KEY) == "admitted" && check_key(auth, KEY) == "admitted"
+        assert UseLog.uses().len() == 1
+    }
+}

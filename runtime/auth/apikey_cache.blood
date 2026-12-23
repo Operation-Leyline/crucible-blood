@@ -1,0 +1,305 @@
+/// An API-key authenticator's mutable state: cached answers, single flight and refresh-ahead.
+///
+/// Every function here is a pure step on the state under its lock, given the time. The store is
+/// never read while the lock is held.
+namespace crucible.auth
+
+/// How many keys the last-used throttle remembers. Forgetting one only means its next use is
+/// recorded early.
+priv const LAST_USED_CAPACITY: u64 = 10_000
+
+/// Store reads that can be shared at once. A request beyond it reads for itself.
+priv const FLIGHT_SLOTS: u64 = 1024
+
+/// Refresh-ahead reads that can wait at once. An entry not queued still ends at its TTL.
+priv const REFRESH_QUEUE: u64 = 1024
+
+/// What one store read found.
+priv enum LookupOutcome {
+    Valid { record: ApiKeyRecord },
+    Refused,
+    Unavailable { cause: crucible.wire.Error },
+}
+
+/// A read's result, and when the read started: that is what its age is measured from.
+priv struct ReadAnswer {
+    priv read_at: std.time.Timestamp
+    priv outcome: LookupOutcome
+}
+
+/// A valid key as read. A hit does not extend its life, so the TTL bounds how stale a
+/// revocation can be.
+priv struct CachedApiKey {
+    priv record: ApiKeyRecord
+    priv read_at: std.time.Timestamp
+}
+
+/// A digest refused without a read from `at` for `lasts` nanoseconds. The entry outlives its
+/// window so the next refusal of the same digest can double it.
+@derive(Copy)
+priv struct Refusal {
+    priv at: std.time.Timestamp
+    priv lasts: u64
+}
+
+/// One shared read. `followers` counts the requests waiting for it. A published read without an
+/// answer was cut short by its own request, and its followers read again.
+priv struct Flight {
+    priv followers: u64
+    priv published: bool
+    priv answer: Option<ReadAnswer>
+}
+
+/// Valid and refused keys live in separate LRUs, so a flood of forged keys can only evict other
+/// refusals.
+priv struct ApiKeyCache {
+    priv valid: BoundedLru<CachedApiKey>
+    priv refused: BoundedLru<Refusal>
+    priv used: BoundedLru<std.time.Timestamp>
+    /// Raised by every `forget`, so a read that started before a revocation cannot cache what it
+    /// read. One counter for all digests: a forget costs each read in flight at most one more.
+    priv epoch: u64
+    priv flights: Vec<Flight>
+    priv free: Vec<u64>
+    /// The flight reading each digest.
+    priv inflight: std.SecureMap<str, u64>
+    /// Digests queued for, or in, a refresh-ahead read, so a hit starts at most one.
+    priv refreshing: std.SecureMap<str, bool>
+    priv queue: Vec<str>
+}
+
+priv fn api_key_cache(p: ApiKeyPolicy, s: CacheSeed) -> ApiKeyCache fails { AuthError } {
+    let flights: Vec<Flight> = []
+    let free: Vec<u64> = []
+    for i in 0..FLIGHT_SLOTS {
+        flights.push(Flight { followers: 0, published: false, answer: .None })
+        free.push(FLIGHT_SLOTS - 1 - i)
+    }
+    ApiKeyCache {
+        valid: bounded_lru<CachedApiKey>(p.valid_capacity)?,
+        refused: bounded_lru<Refusal>(p.refused_capacity)?,
+        used: bounded_lru<std.time.Timestamp>(LAST_USED_CAPACITY)?,
+        epoch: 0,
+        flights,
+        free,
+        inflight: seeded_map<u64>(s),
+        refreshing: seeded_map<bool>(s),
+        queue: [],
+    }
+}
+
+/// The cached answer for `digest`, or `.None` when the store must be read. A hit near the end of
+/// its TTL queues one refresh.
+priv fn cached_outcome(mut c: ApiKeyCache, p: ApiKeyPolicy, key: str, digest: str, now: std.time.Timestamp) -> Option<LookupOutcome> {
+    if lru_get(mut c.valid, key) is .Some(hit) {
+        if within(now, hit.read_at, duration_ns(p.valid_ttl)) {
+            if record_admits(hit.record, now) {
+                if refresh_is_due(p, now, hit.read_at) {
+                    queue_refresh(mut c, digest)
+                }
+                return .Some(LookupOutcome.Valid(hit.record.clone()))
+            }
+            // The record's own expiry passed since it was read.
+            lru_remove(mut c.valid, key)
+            refuse(mut c.refused, key, now, duration_ns(p.refusal_ceiling))
+            return .Some(LookupOutcome.Refused)
+        }
+        lru_remove(mut c.valid, key)
+    }
+    if lru_get(mut c.refused, key) is .Some(r) && within(now, r.at, r.lasts) {
+        return .Some(LookupOutcome.Refused)
+    }
+    .None
+}
+
+/// Whether an entry read at `read_at` is in the last part of its TTL: the final fifth unless
+/// configured. Zero disables refresh-ahead.
+priv fn refresh_is_due(p: ApiKeyPolicy, now: std.time.Timestamp, read_at: std.time.Timestamp) -> bool {
+    let ttl: u64 = duration_ns(p.valid_ttl)
+    let window: u64 = match p.refresh_ahead {
+        .Some(d) => duration_ns(d),
+        .None => ttl / 5,
+    }
+    match wall_age(now, read_at) {
+        .Some(age) => window > 0 && age >= ttl.saturating_sub(window),
+        .None => false,
+    }
+}
+
+priv fn queue_refresh(mut c: ApiKeyCache, digest: str) {
+    if c.queue.len() >= REFRESH_QUEUE || c.refreshing.contains(digest) {
+        return
+    }
+    c.refreshing.insert(digest.clone(), true)
+    c.queue.push(digest.clone())
+}
+
+/// The next queued digest. Its claim lasts until `end_refresh`.
+priv fn take_refresh(mut c: ApiKeyCache) -> Option<str> {
+    c.queue.try_remove(0)
+}
+
+priv fn end_refresh(mut c: ApiKeyCache, digest: str) {
+    let _ = c.refreshing.remove(digest)
+}
+
+/// Whether the entry a queued refresh was for is still cached and still due: it may have been
+/// refreshed, evicted or revoked while the refresh waited.
+priv fn still_due(c: ApiKeyCache, p: ApiKeyPolicy, key: str, now: std.time.Timestamp) -> bool {
+    match lru_peek(c.valid, key) {
+        .Some(entry) => refresh_is_due(p, now, entry.read_at),
+        .None => false,
+    }
+}
+
+/// A zero duration caches nothing, which is how refusal caching is disabled.
+priv fn refuse(mut refused: BoundedLru<Refusal>, key: str, at: std.time.Timestamp, lasts: u64) {
+    if lasts == 0 {
+        lru_remove(mut refused, key)
+    } else {
+        lru_put(mut refused, key, Refusal { at, lasts })
+    }
+}
+
+/// Whether an answer read at `read_at` is past the valid TTL. With no valid-key cache there is
+/// no staleness bound to keep: the answer goes only to the requests that waited for it.
+priv fn too_old(p: ApiKeyPolicy, read_at: std.time.Timestamp, now: std.time.Timestamp) -> bool {
+    let ttl: u64 = duration_ns(p.valid_ttl)
+    match wall_age(now, read_at) {
+        .Some(age) => ttl > 0 && age >= ttl,
+        .None => false,
+    }
+}
+
+/// Applies a finished read to the caches and decides its outcome. A read that started before a
+/// `forget`, or whose answer is already too old, caches nothing; evicting stays safe.
+priv fn settle(
+    mut c: ApiKeyCache,
+    p: ApiKeyPolicy,
+    key: str,
+    epoch: u64,
+    read_at: std.time.Timestamp,
+    now: std.time.Timestamp,
+    found: Option<ApiKeyRecord>,
+) -> LookupOutcome {
+    let current: bool = c.epoch == epoch && !too_old(p, read_at, now)
+    if found is .Some(record) {
+        if record_admits(record, now) {
+            if !record_identifies(record) {
+                // A store mapping fault, not a verdict on the key: an outage, so the log shows it.
+                return LookupOutcome.Unavailable(crucible.wire.Error.internal(
+                    "API key store returned an active record with an empty key ID or tenant",
+                ))
+            }
+            if current {
+                lru_remove(mut c.refused, key)
+                if duration_ns(p.valid_ttl) > 0 {
+                    lru_put(mut c.valid, key, CachedApiKey { record: record.clone(), read_at })
+                }
+            }
+            return LookupOutcome.Valid(record.clone())
+        }
+    }
+    lru_remove(mut c.valid, key)
+    if current {
+        let ceiling: u64 = duration_ns(p.refusal_ceiling)
+        // A revoked, disabled or expired row will not come back: straight to the ceiling. An
+        // unknown digest backs off.
+        let lasts: u64 = if found.is_some() {
+            ceiling
+        } else {
+            match lru_peek(c.refused, key) {
+                .Some(previous) => std.num.min(previous.lasts.saturating_mul(2), ceiling),
+                .None => std.num.min(duration_ns(p.refusal_initial), ceiling),
+            }
+        }
+        refuse(mut c.refused, key, read_at, lasts)
+    }
+    LookupOutcome.Refused
+}
+
+/// Drops a digest everywhere. Later requests start a fresh read instead of joining one that
+/// began before the revocation.
+priv fn forget_digest(mut c: ApiKeyCache, key: str, digest: str) {
+    c.epoch = c.epoch.saturating_add(1)
+    lru_remove(mut c.valid, key)
+    lru_remove(mut c.refused, key)
+    let _ = c.inflight.remove(digest)
+}
+
+/// Whether a use is due to be recorded. It is marked before the write, so a failed one is not
+/// retried within the window.
+priv fn mark_used(mut c: ApiKeyCache, p: ApiKeyPolicy, key: str, now: std.time.Timestamp) -> bool {
+    let recent: bool = match lru_get(mut c.used, key) {
+        .Some(at) => within(now, at, duration_ns(p.last_used_resolution)),
+        .None => false,
+    }
+    if !recent {
+        lru_put(mut c.used, key, now)
+    }
+    !recent
+}
+
+/// A request's place in a digest's single-flight read.
+@derive(std.Eq, std.Show, Copy)
+priv enum FlightPlace {
+    /// It reads the store and publishes the answer.
+    Leader { slot: u64 },
+    /// It waits for the leader's answer.
+    Follower { slot: u64 },
+    /// Every slot is taken: it reads for itself.
+    Alone,
+}
+
+/// Joins the read in flight for `digest`, or starts one.
+priv fn join_flight(mut c: ApiKeyCache, digest: str) -> FlightPlace {
+    if c.inflight.get_cloned(digest) is .Some(slot) {
+        c.flights[slot].followers += 1
+        return FlightPlace.Follower(slot)
+    }
+    let .Some(slot) = c.free.try_pop() else { return FlightPlace.Alone }
+    c.inflight.insert(digest.clone(), slot)
+    FlightPlace.Leader(slot)
+}
+
+/// Publishes the leader's answer and returns how many followers to wake. The digest is detached
+/// first, so later requests start their own read.
+priv fn finish_flight(mut c: ApiKeyCache, digest: str, slot: u64, answer: Option<ReadAnswer>) -> u64 {
+    if c.inflight.get_cloned(digest) == .Some(slot) {
+        let _ = c.inflight.remove(digest)
+    }
+    let followers: u64 = c.flights[slot].followers
+    if followers == 0 {
+        c.free.push(slot)
+    } else {
+        c.flights[slot] = Flight { followers, published: true, answer: answer.clone() }
+    }
+    followers
+}
+
+/// A woken follower's answer. The last one frees the slot.
+priv fn follower_answer(mut c: ApiKeyCache, slot: u64) -> Option<ReadAnswer> {
+    let answer = c.flights[slot].answer.clone()
+    leave_flight(mut c, slot)
+    answer
+}
+
+/// Whether a follower whose wait ran out may leave. When the answer was published meanwhile it
+/// may not: its wake-up is already counted, so it must take that instead.
+priv fn abandon_flight(mut c: ApiKeyCache, slot: u64) -> bool {
+    if c.flights[slot].published {
+        return false
+    }
+    leave_flight(mut c, slot)
+    true
+}
+
+priv fn leave_flight(mut c: ApiKeyCache, slot: u64) {
+    let left: u64 = c.flights[slot].followers.saturating_sub(1)
+    if left == 0 && c.flights[slot].published {
+        c.flights[slot] = Flight { followers: 0, published: false, answer: .None }
+        c.free.push(slot)
+    } else {
+        c.flights[slot].followers = left
+    }
+}
