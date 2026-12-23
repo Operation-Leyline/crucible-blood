@@ -1,0 +1,565 @@
+/// `[Name]` cross-references in documentation Markdown (decision 80; Rust
+/// `crucible_ir::doc_links`).
+///
+/// A doc link is a CommonMark reference link that the comment itself does not define, whose
+/// label is a declaration's name, optionally with one of its members: `[CreateApiKey]`,
+/// `[City.name]`, the collapsed `[CreateApiKey][]` and the full `[the key call][CreateApiKey]`.
+/// A `[Name]: https://..` definition in the same comment makes `[Name]` an ordinary link. The
+/// front end resolves each label to an id once, into `Service.doc_links`; every renderer finds
+/// the same links with `doc_links_in`.
+///
+/// Rust finds links with pulldown-cmark's broken-link callback. `md` has no such hook, so
+/// `doc_links_in` scans the CommonMark subset that decides reference links: paragraphs and
+/// headings, fenced and indented code, code spans, escapes, inline links, images, nested
+/// brackets and link reference definitions. Raw HTML blocks are scanned as text.
+namespace crucible.ir
+
+/// One doc link in a documentation string. Spans are byte offsets, end exclusive.
+@derive(Copy, Eq, Show)
+pub struct DocLinkSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// One doc link in a documentation string.
+@derive(Eq, Show)
+pub struct DocLink {
+    /// The label as written: `CreateApiKey` or `City.name`.
+    pub label: str
+    /// The bytes of the whole link: `[City.name]`, `[City.name][]` or `[the city][City]`.
+    pub span: DocLinkSpan
+    /// The bytes of the label inside `span`.
+    pub label_span: DocLinkSpan
+    /// Whether the link has text of its own (`[the city][City]`), which a renderer shows
+    /// instead of the label.
+    pub full: bool
+}
+
+priv fn ascii_identifier(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return false }
+    }
+    true
+}
+
+/// The name and, for `Name.member`, the member a label names.
+pub fn doc_label_split(label: str) -> (str, Option<str>) {
+    let dot: Option<u64> = .None
+    for i in 0..label.len() {
+        if dot.is_none() && label.byte(i) == '.' { dot = .Some(i) }
+    }
+    match dot {
+        .Some(at) => (text_between(label, 0, at), .Some(text_between(label, at + 1, label.len())))
+        .None => (label.clone(), .None)
+    }
+}
+
+/// Whether `text` is a doc link label: a capitalised identifier, then optionally `.` and a
+/// member or enum value name.
+pub fn is_doc_label(text: str) -> bool {
+    let (name, member) = doc_label_split(text)
+    if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) || !ascii_identifier(name) { return false }
+    match member {
+        .Some(m) => ascii_identifier(m)
+        .None => true
+    }
+}
+
+/// `s[a..b]`, or empty when that is not a slice of `s`.
+priv fn text_between(s: str, a: u64, b: u64) -> str {
+    if a > b || b > s.len() || !s.is_char_boundary(a) || !s.is_char_boundary(b) { return "" }
+    let part: view str = s[a..b]
+    part.to_owned()
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn is_ascii_punct(c: u8) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+/// A label as CommonMark matches it: case-folded (ASCII), inner whitespace collapsed.
+priv fn normalize_label(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let space = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            space = true
+        } else {
+            if space && b.len() > 0 { b.push_byte(' ') }
+            space = false
+            b.push_byte(std.text.ascii_lower(c))
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// One line: its first byte, the byte after its content, and the byte after its terminator.
+@derive(Copy, Eq)
+priv struct MdLine {
+    priv start: u64
+    priv end: u64
+    priv next: u64
+}
+
+priv fn md_lines(s: str) -> Vec<MdLine> {
+    let out: Vec<MdLine> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() {
+            if start < s.len() { out.push(MdLine { start, end: s.len(), next: s.len() }) }
+            break
+        }
+        let c = s.byte(i)
+        if c == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(MdLine { start, end, next: i + 1 })
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// The line's indentation in columns, and the byte its content starts at.
+priv fn md_indent(s: str, line: MdLine) -> (u64, u64) {
+    let col: u64 = 0
+    let i = line.start
+    loop {
+        if i >= line.end { break }
+        let c = s.byte(i)
+        if c == ' ' {
+            col += 1
+        } else if c == '\t' {
+            col = col + 4 - col % 4
+        } else {
+            break
+        }
+        i += 1
+    }
+    (col, i)
+}
+
+/// The fence a line opens at `at`: its character and length.
+priv fn md_fence(s: str, at: u64, end: u64) -> Option<(u8, u64)> {
+    let c = byte_at(s, at)
+    if c != '`' && c != '~' { return .None }
+    let n: u64 = 0
+    loop {
+        if at + n >= end || s.byte(at + n) != c { break }
+        n += 1
+    }
+    if n < 3 { return .None }
+    if c == '`' {
+        for i in at + n..end {
+            if s.byte(i) == '`' { return .None }
+        }
+    }
+    .Some((c, n))
+}
+
+/// Whether the content at `at` starts a list item: a bullet or an ordered marker, then a space.
+priv fn md_list_marker(s: str, at: u64, end: u64) -> bool {
+    let c = byte_at(s, at)
+    if c == '-' || c == '*' || c == '+' {
+        let n = byte_at(s, at + 1)
+        return at + 1 >= end || n == ' ' || n == '\t'
+    }
+    let i = at
+    loop {
+        if i >= end || !std.text.is_ascii_digit(s.byte(i)) { break }
+        i += 1
+    }
+    if i == at || i - at > 9 { return false }
+    let d = byte_at(s, i)
+    if d != '.' && d != ')' { return false }
+    let n = byte_at(s, i + 1)
+    i + 1 >= end || n == ' ' || n == '\t'
+}
+
+/// The label a link reference definition at `at` defines: `[label]:`.
+priv fn md_definition(s: str, at: u64, end: u64) -> Option<str> {
+    if byte_at(s, at) != '[' { return .None }
+    let i = at + 1
+    loop {
+        if i >= end { return .None }
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '[' { return .None }
+        if c == ']' { break }
+        i += 1
+    }
+    if byte_at(s, i + 1) != ':' || i == at + 1 { return .None }
+    let label = text_between(s, at + 1, i)
+    if label.trim().is_empty() { return .None }
+    .Some(normalize_label(label))
+}
+
+/// The byte after the code span whose opening backtick run starts at `at`, or `.None` when the
+/// run closes nothing in `at..end`; and the run's length.
+priv fn md_code_span(s: str, at: u64, end: u64) -> (Option<u64>, u64) {
+    let n: u64 = 0
+    loop {
+        if at + n >= end || s.byte(at + n) != '`' { break }
+        n += 1
+    }
+    let i = at + n
+    loop {
+        if i >= end { return (.None, n) }
+        if s.byte(i) == '`' {
+            let m: u64 = 0
+            loop {
+                if i + m >= end || s.byte(i + m) != '`' { break }
+                m += 1
+            }
+            if m == n { return (.Some(i + m), n) }
+            i += m
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The `]` that closes the `[` at `at`, brackets nested, escapes and code spans skipped.
+priv fn md_close_bracket(s: str, at: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = at
+    loop {
+        if i >= end { return .None }
+        let c = s.byte(i)
+        if c == '\\' && is_ascii_punct(byte_at(s, i + 1)) && i + 1 < end {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let (after, n) = md_code_span(s, i, end)
+            i = match after {
+                .Some(a) => a
+                .None => i + n
+            }
+            continue
+        }
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+}
+
+/// The `)` that closes an inline link destination opened at `at`.
+priv fn md_close_paren(s: str, at: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..end {
+        let c = s.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The first and last offsets of `needle` in `hay[a..b]`.
+priv fn md_find(hay: str, a: u64, b: u64, needle: str, last: bool) -> Option<u64> {
+    if needle.is_empty() || b < a || b - a < needle.len() { return .None }
+    let found: Option<u64> = .None
+    for i in a..b - needle.len() + 1 {
+        let hit = true
+        for k in 0..needle.len() {
+            if hit && hay.byte(i + k) != needle.byte(k) { hit = false }
+        }
+        if hit && (last || found.is_none()) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn md_push_link(s: str, label: str, start: u64, end: u64, full: bool, mut out: Vec<DocLink>) {
+    if !is_doc_label(label) { return }
+    let .Some(at) = md_find(s, start, end, label, full) else { return }
+    out.push(DocLink { label: label.clone(), span: DocLinkSpan { start, end }, label_span: DocLinkSpan { start: at, end: at + label.len() }, full })
+}
+
+priv fn md_whitespace_only(s: str, a: u64, b: u64) -> bool {
+    for i in a..b {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    true
+}
+
+/// The doc links in the inline text `s[start..end]`.
+priv fn md_scan_inline(s: str, start: u64, end: u64, defined: StrSet, depth: u64, mut out: Vec<DocLink>) {
+    if depth > MAX_DEPTH { return }
+    let i = start
+    loop {
+        if i >= end { break }
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < end && is_ascii_punct(s.byte(i + 1)) {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let (after, n) = md_code_span(s, i, end)
+            i = match after {
+                .Some(a) => a
+                .None => i + n
+            }
+            continue
+        }
+        if c == '!' && byte_at(s, i + 1) == '[' && i + 1 < end {
+            // An image: its description and reference are not links.
+            let .Some(close) = md_close_bracket(s, i + 1, end) else {
+                i += 2
+                continue
+            }
+            let k = close + 1
+            i = if k < end && s.byte(k) == '[' {
+                match md_close_bracket(s, k, end) {
+                    .Some(m) => m + 1
+                    .None => k
+                }
+            } else if k < end && s.byte(k) == '(' {
+                match md_close_paren(s, k, end) {
+                    .Some(m) => m + 1
+                    .None => k
+                }
+            } else { k }
+            continue
+        }
+        if c != '[' {
+            i += 1
+            continue
+        }
+        let .Some(close) = md_close_bracket(s, i, end) else {
+            i += 1
+            continue
+        }
+        let k = close + 1
+        if k < end && s.byte(k) == '(' {
+            if md_close_paren(s, k, end) is .Some(m) {
+                i = m + 1
+                continue
+            }
+        }
+        if k < end && s.byte(k) == '[' {
+            let second = md_close_bracket(s, k, end)
+            if second is .Some(m) {
+                if m == k + 1 {
+                    // Collapsed: `[Label][]`.
+                    let label = text_between(s, i + 1, close)
+                    if !defined.contains(normalize_label(label)) { md_push_link(s, label, i, m + 1, false, mut out) }
+                    i = m + 1
+                    continue
+                }
+                if !md_whitespace_only(s, k + 1, m) {
+                    // Full: `[text][Label]`.
+                    let label = text_between(s, k + 1, m)
+                    if !defined.contains(normalize_label(label)) { md_push_link(s, label, i, m + 1, true, mut out) }
+                    i = m + 1
+                    continue
+                }
+            }
+        }
+        // Shortcut: `[Label]`, or brackets holding links of their own.
+        let nested = false
+        for x in i + 1..close {
+            if s.byte(x) == '[' { nested = true }
+        }
+        if nested {
+            md_scan_inline(s, i + 1, close, defined, depth + 1, mut out)
+        } else {
+            let label = text_between(s, i + 1, close)
+            if !defined.contains(normalize_label(label)) { md_push_link(s, label, i, close + 1, false, mut out) }
+        }
+        i = close + 1
+    }
+}
+
+/// Every doc link in `markdown`, in source order: the reference links the text does not define
+/// whose label `is_doc_label`. Links in code spans and blocks, inline links and images are not
+/// doc links.
+pub fn doc_links_in(markdown: str) -> Vec<DocLink> {
+    let lines = md_lines(markdown)
+    let defined = StrSet.new()
+    // Inline runs: `(start, end)` of each paragraph or heading.
+    let runs: Vec<(u64, u64)> = []
+    let fence: Option<(u8, u64)> = .None
+    let para: Option<(u64, u64)> = .None
+    for line in lines {
+        let (indent, content) = md_indent(markdown, line)
+        let blank = content >= line.end
+        if fence is .Some(open) {
+            let (fc, fl) = open
+            if indent < 4 && md_fence(markdown, content, line.end) is .Some(close) {
+                let (cc, cl) = close
+                if cc == fc && cl >= fl && md_whitespace_only(markdown, content + cl, line.end) { fence = .None }
+            }
+            continue
+        }
+        if blank {
+            if para is .Some(p) { runs.push(p) }
+            para = .None
+            continue
+        }
+        if indent >= 4 && para.is_none() { continue }
+        if indent < 4 {
+            if md_fence(markdown, content, line.end) is .Some(open) {
+                if para is .Some(p) { runs.push(p) }
+                para = .None
+                fence = .Some(open)
+                continue
+            }
+            if para.is_none() {
+                if md_definition(markdown, content, line.end) is .Some(label) {
+                    defined.insert(label)
+                    continue
+                }
+            }
+            if byte_at(markdown, content) == '#' {
+                if para is .Some(p) { runs.push(p) }
+                para = .None
+                runs.push((content, line.end))
+                continue
+            }
+            if md_list_marker(markdown, content, line.end) {
+                if para is .Some(p) { runs.push(p) }
+                para = .None
+            }
+        }
+        para = match para {
+            .Some(p) => {
+                let (a, _) = p
+                .Some((a, line.end))
+            }
+            .None => .Some((line.start, line.end))
+        }
+    }
+    if para is .Some(p) { runs.push(p) }
+    let out: Vec<DocLink> = []
+    for r in runs {
+        let (a, b) = r
+        md_scan_inline(markdown, a, b, defined, 0, mut out)
+    }
+    out.sort_by(|x, y| doc_link_order(x, y))
+    let unique: Vec<DocLink> = []
+    for l in out {
+        let dup = match unique.get_view(unique.len().saturating_sub(1)) {
+            .Some(last) => last == l
+            .None => false
+        }
+        if !dup { unique.push(l.clone()) }
+    }
+    unique
+}
+
+priv fn doc_link_order(a: DocLink, b: DocLink) -> std.Ordering {
+    if a.span.start < b.span.start { .Less } else if a.span.start > b.span.start { .Greater } else if a.span.end < b.span.end { .Less } else if a.span.end > b.span.end { .Greater } else { .Equal }
+}
+
+/// What a doc link names in a service, as `Service.doc_link` finds it.
+@derive(Eq, Show)
+pub enum DocTarget {
+    /// The service itself.
+    Service
+    Operation(ShapeId)
+    Resource(ShapeId)
+    /// A shape, by id: a structure, union, error, enum or other type.
+    Shape(ShapeId)
+    /// A member of a structure, union or error.
+    Member { shape: ShapeId, member: str }
+    /// A value of an enum or int enum, by its name.
+    EnumValue { shape: ShapeId, value: str }
+}
+
+/// The id the link resolves to: the shape, operation, resource or service, with the member or
+/// enum value for those.
+pub fn DocTarget.id(t: DocTarget, service: Service) -> ShapeId {
+    match t {
+        .Service => service.id.clone()
+        .Operation(id) => id.clone()
+        .Resource(id) => id.clone()
+        .Shape(id) => id.clone()
+        .Member { shape, member } => shape.with_member(member)
+        .EnumValue { shape, value } => shape.with_member(value)
+    }
+}
+
+/// What the doc link `label` names in this service, or `.None` when it names nothing here: a
+/// prelude type, a declaration the service does not reach, or one an audience projection
+/// removed.
+pub fn Service.doc_link(s: Service, label: str) -> Option<DocTarget> {
+    let .Some(id) = s.doc_links.get(label) else { return .None }
+    if id == s.id { return .Some(.Service) }
+    let root = id.root()
+    if id.member is .Some(member) {
+        let .Some(owner) = s.shapes.get(root) else { return .None }
+        return match owner {
+            .Structure(st) => if st.member(member).is_some() { .Some(.Member { shape: root.clone(), member: member.clone() }) } else { .None }
+            .Union(st) => if st.member(member).is_some() { .Some(.Member { shape: root.clone(), member: member.clone() }) } else { .None }
+            .Enum(e) => {
+                let found = false
+                for v in e.values {
+                    if v.name == member { found = true }
+                }
+                if found { .Some(.EnumValue { shape: root.clone(), value: member.clone() }) } else { .None }
+            }
+            .IntEnum(e) => {
+                let found = false
+                for v in e.values {
+                    if v.name == member { found = true }
+                }
+                if found { .Some(.EnumValue { shape: root.clone(), value: member.clone() }) } else { .None }
+            }
+            _ => .None
+        }
+    }
+    for op in s.operations {
+        if op.id == root { return .Some(.Operation(root.clone())) }
+    }
+    if s.resources.contains(root) { return .Some(.Resource(root.clone())) }
+    if !s.shapes.contains(root) || root.is_prelude() { return .None }
+    .Some(.Shape(root.clone()))
+}
+
+/// The operation an `[Operation.member]` label names, whose input or output holds the member
+/// `Service.doc_link` returns.
+pub fn Service.doc_link_operation(s: Service, label: str) -> Option<view Operation> {
+    let .Some(id) = s.doc_link_operations.get(label) else { return .None }
+    for i in 0..s.operations.len() {
+        if s.operations[i].id == id { return s.operations.get_view(i) }
+    }
+    .None
+}
+
+/// Drops the doc links whose target this service no longer has, as after an audience
+/// projection: they render as plain text, and the projected IR names no id it removed.
+pub fn Service.retain_doc_links(mut s: Service) {
+    let labels: Vec<str> = []
+    for label in s.doc_links.keys() {
+        if s.doc_link(label).is_none() { labels.push(label.clone()) }
+    }
+    for label in labels {
+        s.doc_links.entries.retain(|e| e.key != label)
+    }
+    let owners: Vec<str> = []
+    for label in s.doc_link_operations.keys() {
+        if !s.doc_links.contains(label) || s.doc_link_operation(label).is_none() { owners.push(label.clone()) }
+    }
+    for label in owners {
+        s.doc_link_operations.entries.retain(|e| e.key != label)
+    }
+}
