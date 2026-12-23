@@ -1,0 +1,256 @@
+/// Opaque page tokens' framing (Rust `crucible::page_tokens::token`), without the cipher:
+/// `p1.<key id>.<base64url-nopad(nonce ‖ ciphertext ‖ tag)>`, whose plaintext is the expiry
+/// (big-endian seconds) and the service's cursor and whose associated data is the format, key
+/// id and request binding. The XChaCha20-Poly1305 seal and the SHA-256 binding digest run in
+/// `crucible.compat_pure`; this module only frames bytes, with checked arithmetic and bounds.
+namespace crucible.wire
+
+/// The format; anything else is refused rather than read as this one.
+pub const PAGE_TOKEN_VERSION: str = "p1"
+pub const PAGE_TOKEN_NONCE: u64 = 24
+pub const PAGE_TOKEN_TAG: u64 = 16
+pub const PAGE_TOKEN_EXPIRY: u64 = 8
+
+/// The largest cursor a token carries.
+pub const PAGE_TOKEN_MAX_CURSOR: u64 = 4096
+
+/// The longest key id a page key may have.
+pub const PAGE_KEY_MAX_ID: u64 = 16
+
+/// The domain separator the request binding digest starts with.
+pub const PAGE_BINDING_DOMAIN: str = "crucible page token binding v1"
+
+/// The length of a token under a key id of `key_id` characters around a cursor of `cursor`
+/// bytes, or `.None` on overflow.
+pub fn page_token_length(key_id: u64, cursor: u64) -> Option<u64> {
+    try {
+        let payload: u64 = PAGE_TOKEN_NONCE.checked_add(PAGE_TOKEN_EXPIRY)?.checked_add(cursor)?.checked_add(PAGE_TOKEN_TAG)?
+        let chars: u64 = payload.checked_mul(4u64)?.checked_add(2u64)? / 3u64
+        .Some(PAGE_TOKEN_VERSION.len().checked_add(2u64)?.checked_add(key_id)?.checked_add(chars)?)
+    } catch { std.Overflow { .. } => .None }
+}
+
+/// The longest token any key writes (`PAGE_KEY_MAX_ID`, `PAGE_TOKEN_MAX_CURSOR`).
+pub fn page_token_max_length() -> u64 {
+    page_token_length(PAGE_KEY_MAX_ID, PAGE_TOKEN_MAX_CURSOR) ?? 0u64
+}
+
+/// The largest cursor, at most `PAGE_TOKEN_MAX_CURSOR`, whose token under a key id of `key_id`
+/// characters is at most `token` characters; `.None` when not even one byte fits.
+pub fn page_cursor_capacity(key_id: u64, token: u64) -> Option<u64> {
+    let fixed: u64 = PAGE_TOKEN_VERSION.len() + 2u64
+    let head: u64 = try { key_id.checked_add(fixed)? } catch { std.Overflow { .. } => return .None }
+    if token < head {
+        return .None
+    }
+    let payload: u64 = token - head
+    let bytes: u64 = payload / 4u64 * 3u64 + payload % 4u64 * 3u64 / 4u64
+    let overhead: u64 = PAGE_TOKEN_NONCE + PAGE_TOKEN_EXPIRY + PAGE_TOKEN_TAG
+    if bytes < overhead {
+        return .None
+    }
+    let cursor: u64 = bytes - overhead
+    if cursor < 1u64 {
+        return .None
+    }
+    .Some(std.num.min(cursor, PAGE_TOKEN_MAX_CURSOR))
+}
+
+/// The associated data: `p1 0 <id> 0 <binding>`.
+pub fn page_token_aad(key_id: str, binding: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let v: [u8] = PAGE_TOKEN_VERSION
+    for i in 0u64..v.len {
+        out.push(v[i])
+    }
+    out.push(0u8)
+    let id: [u8] = key_id
+    for i in 0u64..id.len {
+        out.push(id[i])
+    }
+    out.push(0u8)
+    for i in 0u64..binding.len {
+        out.push(binding[i])
+    }
+    out
+}
+
+/// The plaintext: the expiry, big-endian, then the cursor.
+pub fn page_token_plaintext(expires: u64, cursor: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(cursor.len + 8u64)
+    for k in 0u64..8u64 {
+        out.push(((expires >> ((7u64 - k) * 8u64)) & 0xFFu64).to_u8())
+    }
+    for i in 0u64..cursor.len {
+        out.push(cursor[i])
+    }
+    out
+}
+
+/// A plaintext's expiry and cursor, or `.None` when it is shorter than the expiry.
+pub fn page_token_open_plaintext(plain: [u8]) -> Option<(u64, Vec<u8>)> {
+    if plain.len < PAGE_TOKEN_EXPIRY {
+        return .None
+    }
+    let expires: u64 = 0u64
+    for k in 0u64..8u64 {
+        expires = (expires << 8u64) | plain[k].to_u64()
+    }
+    let cursor: Vec<u8> = Vec.with_capacity<u8>(plain.len - 8u64)
+    for i in 8u64..plain.len {
+        cursor.push(plain[i])
+    }
+    .Some((expires, cursor))
+}
+
+/// A token's text from its key id and sealed bytes (nonce, ciphertext, tag).
+pub fn page_token_text(key_id: str, sealed: [u8]) -> str {
+    let out: str = PAGE_TOKEN_VERSION.clone()
+    out.push(".")
+    out.push(key_id)
+    out.push(".")
+    out.push(std.enc.base64_str(sealed, std.enc.Base64.UrlNoPad))
+    out
+}
+
+/// A token read back into its key id, nonce and sealed bytes, before any key or cipher
+/// sees it.
+@derive(std.Eq, std.Show)
+pub struct PageTokenParts {
+    pub key_id: str
+    pub nonce: Vec<u8>
+    pub sealed: Vec<u8>
+}
+
+priv fn b64url_value(c: u8) -> Option<u8> {
+    if c >= 'A' && c <= 'Z' {
+        return .Some(c - 'A')
+    }
+    if c >= 'a' && c <= 'z' {
+        return .Some(c - 'a' + 26u8)
+    }
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0' + 52u8)
+    }
+    if c == '-' {
+        return .Some(62u8)
+    }
+    if c == '_' {
+        return .Some(63u8)
+    }
+    .None
+}
+
+/// Unpadded URL-safe base64 (Rust `URL_SAFE_NO_PAD`): no `=`, canonical trailing bits.
+pub fn decode_base64_url_nopad(text: [u8]) -> Option<Vec<u8>> {
+    let n: u64 = text.len
+    if n % 4u64 == 1u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 4u64 * 3u64 + 2u64)
+    let q: u64 = 0u64
+    while q < n {
+        let left: u64 = n - q
+        let .Some(a) = b64url_value(text[q]) else { return .None }
+        let .Some(b) = b64url_value(text[q + 1u64]) else { return .None }
+        if left == 2u64 {
+            if (b & 15u8) != 0u8 {
+                return .None
+            }
+            out.push((a << 2u8) | (b >> 4u8))
+            return .Some(out)
+        }
+        let .Some(c) = b64url_value(text[q + 2u64]) else { return .None }
+        if left == 3u64 {
+            if (c & 3u8) != 0u8 {
+                return .None
+            }
+            out.push((a << 2u8) | (b >> 4u8))
+            out.push(((b & 15u8) << 4u8) | (c >> 2u8))
+            return .Some(out)
+        }
+        let .Some(d) = b64url_value(text[q + 3u64]) else { return .None }
+        out.push((a << 2u8) | (b >> 4u8))
+        out.push(((b & 15u8) << 4u8) | (c >> 2u8))
+        out.push(((c & 3u8) << 6u8) | d)
+        q += 4u64
+    }
+    .Some(out)
+}
+
+/// Splits a token (at most `page_token_max_length()` characters) into its key id, nonce and
+/// sealed bytes; every malformed token is `.None`, without a reason a forger could use.
+pub fn page_token_parts(token: str) -> Option<PageTokenParts> {
+    let b: [u8] = token
+    if b.len > page_token_max_length() {
+        return .None
+    }
+    let first: u64 = 0u64
+    while first < b.len && b[first] != '.' {
+        first += 1u64
+    }
+    if first >= b.len {
+        return .None
+    }
+    let second: u64 = first + 1u64
+    while second < b.len && b[second] != '.' {
+        second += 1u64
+    }
+    if second >= b.len {
+        return .None
+    }
+    let version: view str = token[0u64..first]
+    if version.to_owned() != PAGE_TOKEN_VERSION {
+        return .None
+    }
+    let id: view str = token[first + 1u64..second]
+    let payload: [u8] = b[second + 1u64..b.len]
+    let .Some(bytes) = decode_base64_url_nopad(payload) else { return .None }
+    if bytes.len() < PAGE_TOKEN_NONCE + PAGE_TOKEN_TAG + PAGE_TOKEN_EXPIRY {
+        return .None
+    }
+    let nonce: Vec<u8> = Vec.with_capacity<u8>(PAGE_TOKEN_NONCE)
+    let sealed: Vec<u8> = Vec.with_capacity<u8>(bytes.len() - PAGE_TOKEN_NONCE)
+    for i in 0u64..bytes.len() {
+        let .Some(x) = bytes.get_cloned(i) else { break }
+        if i < PAGE_TOKEN_NONCE {
+            nonce.push(x)
+        } else {
+            sealed.push(x)
+        }
+    }
+    .Some(PageTokenParts { key_id: id.to_owned(), nonce, sealed })
+}
+
+priv fn push_part(mut out: Vec<u8>, part: [u8]) {
+    let n: u64 = part.len
+    for k in 0u64..8u64 {
+        out.push(((n >> ((7u64 - k) * 8u64)) & 0xFFu64).to_u8())
+    }
+    for i in 0u64..n {
+        out.push(part[i])
+    }
+}
+
+/// The bytes a token's request binding digests (SHA-256, in `crucible.compat_pure`): the
+/// domain, then the service, operation, caller and canonical input, each length-prefixed
+/// (u64 big-endian), then whether there is a caller.
+pub fn page_binding_preimage(service: str, operation: str, caller: Option<str>, input: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let domain: [u8] = PAGE_BINDING_DOMAIN
+    for i in 0u64..domain.len {
+        out.push(domain[i])
+    }
+    let s: [u8] = service
+    push_part(mut out, s)
+    let o: [u8] = operation
+    push_part(mut out, o)
+    let c: str = caller ?? ""
+    let cb: [u8] = c
+    push_part(mut out, cb)
+    let canonical: str = canonical_json(input)
+    let ib: [u8] = canonical
+    push_part(mut out, ib)
+    out.push(if caller.is_some() { 1u8 } else { 0u8 })
+    out
+}

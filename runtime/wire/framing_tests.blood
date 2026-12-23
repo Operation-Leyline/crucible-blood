@@ -1,0 +1,171 @@
+namespace crucible.wire
+
+/// Every event of `text` fed in chunks of `width` bytes, as "kind|data;" pairs, or "ERR:..".
+priv fn frames(text: [u8], width: u64, limit: u64) -> str {
+    let p: SseParser = SseParser.new(limit)
+    let out: str = ""
+    let result: Option<str> = try {
+        let start: u64 = 0u64
+        while start < text.len {
+            let end: u64 = std.num.min(start + width, text.len)
+            p.feed(text[start..end])
+            loop {
+                let .Some(e) = p.next()? else { break }
+                out.push(e.kind)
+                out.push("|")
+                out.push(std.text.from_utf8_lossy(e.data.view_of()))
+                out.push(";")
+            }
+            start = end
+        }
+        let _f = p.finish()?
+        .None
+    } catch { StreamError { message } => .Some(message) }
+    match result {
+        .Some(m) => {
+            let e: str = "ERR:"
+            e.push(m)
+            e
+        }
+        .None => out,
+    }
+}
+
+test "bom multiline and every line ending survive arbitrary chunks" {
+    let expected: str = "|{\"ready\":\n\"caf\u{e9}\u{1f30a}\"};crucible.complete|{};"
+    for ending in ["\n", "\r\n", "\r"] {
+        let text: str = std.text.replace("\u{feff}: heartbeat\nid: cursor\nretry: 1\ndata: {\"ready\":\ndata: \"caf\u{e9}\u{1f30a}\"}\n\nevent: crucible.complete\ndata: {}\n\n", "\n", ending)
+        let tb: [u8] = text
+        for width in 1u64..(tb.len + 1u64) {
+            assert frames(tb, width, 1024u64) == expected
+        }
+    }
+}
+
+test "limits include framing utf8 and crlf without collecting long lines" {
+    let frame: str = "data: {}\r\n\r\n"
+    let fb: [u8] = frame
+    assert frames(fb, 1u64, fb.len - 1u64).starts_with("ERR:")
+    assert frames(fb, 1u64, fb.len) == "|{};"
+    let p: SseParser = SseParser.new(256u64)
+    let big: Vec<u8> = Vec.new<u8>()
+    for _ in 0u64..100000u64 {
+        big.push('x')
+    }
+    p.feed(big.view_of())
+    let err: str = try { let _e = p.next()?
+        "none" } catch { StreamError { message } => message }
+    assert err.contains("limit")
+    assert p.line_len() == 256u64
+    assert p.remaining() == 100000u64 - 257u64
+}
+
+test "invalid and incomplete utf8 are rejected" {
+    for bytes in ["data: \u{ff}\n\n", "data: \u{e2}"] {
+        let raw: [u8] = bytes
+        // Re-encode the code point as the single raw byte the Rust test sends.
+        let v: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i < raw.len {
+            if raw[i] == 0xC3u8 && i + 1u64 < raw.len {
+                v.push(raw[i + 1u64] + 0x40u8)
+                i += 2u64
+            } else if raw[i] == 0xC2u8 && i + 1u64 < raw.len {
+                v.push(raw[i + 1u64])
+                i += 2u64
+            } else {
+                v.push(raw[i])
+                i += 1u64
+            }
+        }
+        for width in [1u64, 2u64, 4096u64] {
+            assert frames(v.view_of(), width, 256u64).contains("UTF-8")
+        }
+    }
+}
+
+test "bare cr dispatches before any following byte and split lf keeps frame bounds" {
+    let p: SseParser = SseParser.new(256u64)
+    p.feed("data: {}\r\r")
+    let e1: Option<SseEvent> = p.next()?
+    assert e1.is_some()
+    assert p.remaining() == 0u64
+    assert p.next()?.is_none()
+    p.feed("\ndata: {}\r\r")
+    assert p.next()?.is_some()
+    assert p.remaining() == 0u64
+    let q: SseParser = SseParser.new(10u64)
+    q.feed("data: {}\r\r")
+    assert q.next()?.is_some()
+    q.feed("\n")
+    let err: str = try { let _e = q.next()?
+        "none" } catch { StreamError { message } => message }
+    assert err.contains("limit")
+}
+
+test "server frames follow the profile" {
+    assert sse_item_frame("{\"a\":1}", 1024u64)? == "event: message\ndata: {\"a\":1}\n\n"
+    let over: bool = try { let _f = sse_item_frame("{\"a\":1}", 24u64)?
+        false } catch { StreamError { .. } => true }
+    assert over
+    assert sse_item_frame("{\"a\":1}", 30u64)? == "event: message\ndata: {\"a\":1}\n\n"
+    assert SSE_COMPLETE == "event: crucible.complete\ndata: {}\n\n"
+    assert sse_framework_error_frame(FrameworkError.Forbidden, 1024u64)? == "event: crucible.error\ndata: {\"type\":\"ForbiddenException\",\"status\":403,\"error\":{\"message\":\"access is forbidden\"}}\n\n"
+    let too: bool = try { let _f = sse_framework_error_frame(FrameworkError.Forbidden, 40u64)?
+        false } catch { StreamError { .. } => true }
+    assert too
+    assert sse_headers().get("crucible-stream") == .Some("1")
+}
+
+test "stream outcomes validate terminal events" {
+    let item = stream_outcome(SseEvent { kind: "", data: Blob.from_bytes("{\"a\":1}").bytes })?
+    assert item == StreamOutcome.Item { value: parse_json("{\"a\":1}")? }
+    for pair in [
+        ("", "null"),
+        ("message", " null "),
+        ("message", "{"),
+        ("crucible.complete", "{\"a\":1}"),
+        ("crucible.complete", "[]"),
+        ("crucible.error", "{\"type\":\"\",\"status\":500,\"error\":{}}"),
+        ("crucible.error", "{\"type\":\"E\",\"status\":399,\"error\":{}}"),
+        ("crucible.error", "{\"type\":\"E\",\"status\":600,\"error\":{}}"),
+        ("crucible.error", "{\"type\":\"E\",\"status\":500.5,\"error\":{}}"),
+        ("crucible.error", "{\"type\":\"E\",\"status\":500,\"error\":[]}"),
+        ("crucible.error", "[]"),
+        ("other", "{}"),
+        ("other", "nope"),
+    ] {
+        let (kind, data) = pair
+        let failed: bool = try { let _o = stream_outcome(SseEvent { kind: kind.clone(), data: Blob.from_bytes(data).bytes })?
+            false } catch { StreamError { .. } => true }
+        assert failed
+    }
+    assert stream_outcome(SseEvent { kind: "crucible.complete", data: Blob.from_bytes("{}").bytes })? == StreamOutcome.Complete
+    let f = stream_outcome(SseEvent { kind: "crucible.error", data: Blob.from_bytes("{\"type\":\"E\",\"status\":503,\"error\":{\"message\":\"m\"}}").bytes })?
+    match f {
+        StreamOutcome.Failure { name, status, error: _ } => assert name == "E" && status == 503u16,
+        _ => assert false,
+    }
+}
+
+test "ndjson lines are bounded json values" {
+    let p: NdjsonParser = NdjsonParser.new(64u64)
+    p.feed("{\"a\":1}\r\n\n[2]\n{\"b\"")
+    assert p.next()? == .Some(parse_json("{\"a\":1}")?)
+    assert p.next()? == .Some(parse_json("[2]")?)
+    assert p.next()?.is_none()
+    p.feed(":3}")
+    assert p.next()?.is_none()
+    assert p.finish()? == .Some(parse_json("{\"b\":3}")?)
+    assert ndjson_line(parse_json("{\"a\":[1]}")?) == "{\"a\":[1]}\n"
+    let q: NdjsonParser = NdjsonParser.new(4u64)
+    q.feed("[1,2,3]\n")
+    let long: bool = try { let _v = q.next()?
+        false } catch { StreamError { .. } => true }
+    assert long
+    let r: NdjsonParser = NdjsonParser.new(64u64)
+    r.feed("nope\n")
+    let bad: bool = try { let _v = r.next()?
+        false } catch { StreamError { .. } => true }
+    assert bad
+}

@@ -1,0 +1,1130 @@
+/// The package manifest, `crucible.toml`: its `[model]` table (decision 6) beside the policy
+/// keys `crucible-policy` reads, and the checks the Rust compiler applies to it
+/// (`crucible-lang` `package.rs`), with the same messages, spans and order.
+///
+/// ```toml
+/// [model]
+/// namespace = "example.service"
+/// sources = ["."]                 # directories holding `.cru` files
+/// imports = ["crucible.errors"]
+///
+/// [model.naming]
+/// input = "{Operation}Input"
+/// output = "{Operation}Output"
+/// ```
+///
+/// This package has no capabilities, so the host answers the filesystem questions the checks
+/// ask: `manifest_paths` lists every path the manifest names, and `PackageFacts` carries what
+/// the host found at each. Rust reads the manifest with `toml` 0.8 and `serde`; the checks
+/// here reproduce what that reader reports (`unknown field`, `invalid type`, `missing field`,
+/// `invalid length`) from a spanned tree built over the `toml` package's lossless CST. TOML
+/// syntax errors keep the `toml` package's wording, which differs from Rust's.
+namespace crucible.lang;
+
+/// The top-level policy keys `crucible-policy` reads beside `[model]`.
+pub const POLICY_KEYS: [str; 4] = ["schema_version", "rules", "compatibility", "exceptions"]
+
+/// The default naming patterns for an operation's input and output bodies.
+pub const DEFAULT_INPUT_PATTERN: str = "{Operation}Input"
+pub const DEFAULT_OUTPUT_PATTERN: str = "{Operation}Output"
+
+/// What the host found at one path the manifest names, relative to the package directory and
+/// spelled as the manifest writes it.
+pub struct PackageText {
+    /// A dependency's `path` as written.
+    pub path: str,
+    /// The text of `<path>/crucible.toml`.
+    pub text: str,
+}
+
+/// The filesystem facts the manifest checks need, gathered by the host for the paths
+/// `manifest_paths` returns. A path missing from every list does not exist.
+pub struct PackageFacts {
+    /// The package directory as diagnostics display it (Rust `Path::display`).
+    pub dir: str,
+    /// Paths, as written, that name directories.
+    pub directories: Vec<str>,
+    /// Paths, as written, that name regular files.
+    pub files: Vec<str>,
+    /// Paths, as written, that resolve outside the package directory through a symlink.
+    pub outside: Vec<str>,
+    /// Each readable dependency manifest, by the dependency's `path` as written.
+    pub manifests: Vec<PackageText>,
+}
+
+/// Facts for a package directory where nothing the manifest names exists.
+pub fn PackageFacts.empty(dir: str) -> PackageFacts {
+    PackageFacts { dir: dir.clone(), directories: [], files: [], outside: [], manifests: [] }
+}
+
+/// The naming patterns for operation bodies.
+@derive(Eq, std.Show)
+pub struct Naming {
+    pub input: str,
+    pub output: str,
+}
+
+/// One `[model.dependencies]` entry: a package's namespace and its directory.
+@derive(Eq, std.Show)
+pub struct Dependency {
+    pub name: str,
+    pub path: str,
+}
+
+/// A manifest's `[model]` table, with Rust's defaults filled in.
+@derive(Eq, std.Show)
+pub struct Manifest {
+    pub r#namespace: str,
+    /// Source directories; `["."]` when the manifest names none.
+    pub sources: Vec<str>,
+    pub imports: Vec<str>,
+    pub exports: Vec<str>,
+    pub naming: Naming,
+    /// Dependencies, sorted by name.
+    pub dependencies: Vec<Dependency>,
+    /// The frozen release's path, as written.
+    pub baseline: Option<str>,
+}
+
+// ── The spanned TOML tree ────────────────────────────────────────────────────────────────
+
+/// What a TOML value is, as `serde` sees it.
+@derive(Copy, Eq)
+priv enum TKind {
+    Str,
+    Int,
+    Float,
+    Bool,
+    DateTime,
+    Array,
+    Table,
+}
+
+/// One value. Tables and arrays list their children (`TEntry` and `TNode` ids, in insertion
+/// order); a table written by dotted keys or created by a deeper header has no span, as in
+/// `toml_edit`.
+priv struct TNode {
+    priv kind: TKind,
+    priv span: Span,
+    priv spanned: bool,
+    /// A string's value, or how `serde` displays an integer, float or boolean.
+    priv text: str,
+    priv kids: Vec<u64>,
+}
+
+/// One table member: its key, the key's span (with quotes) and its value.
+priv struct TEntry {
+    priv key: str,
+    priv key_span: Span,
+    priv node: u64,
+}
+
+priv struct TTree {
+    priv nodes: Vec<TNode>,
+    priv entries: Vec<TEntry>,
+}
+
+priv fn tree_add(mut t: TTree, kind: TKind, span: Span, spanned: bool, text: str) -> u64 {
+    t.nodes.push(TNode { kind, span, spanned, text: text.clone(), kids: [] })
+    t.nodes.len() - 1
+}
+
+/// The entry `key` in table `table`, if any.
+priv fn tree_find(t: TTree, table: u64, key: str) -> Option<u64> {
+    let kids = t.nodes[table].kids.len()
+    for i in 0..kids {
+        let e = t.nodes[table].kids[i]
+        if t.entries[e].key == key {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn tree_link(mut t: TTree, table: u64, key: str, key_span: Span, node: u64) {
+    t.entries.push(TEntry { key: key.clone(), key_span, node })
+    let e = t.entries.len() - 1
+    t.nodes[table].kids.push(e)
+}
+
+/// The table `key` names under `table`, made (without a span) when it does not exist yet. A
+/// path through an array of tables continues in its last table.
+priv fn tree_descend(mut t: TTree, table: u64, key: str, key_span: Span) -> u64 {
+    if tree_find(t, table, key) is .Some(e) {
+        let node = t.entries[e].node
+        if t.nodes[node].kind == .Array {
+            let n = t.nodes[node].kids.len()
+            if n > 0 {
+                return t.nodes[node].kids[n - 1]
+            }
+        }
+        return node
+    }
+    let made = tree_add(mut t, .Table, Span.zero(), false, "")
+    tree_link(mut t, table, key, key_span, made)
+    made
+}
+
+/// Rust's `Display` for an `f64` as `serde` quotes it (`WithDecimalPoint`): every digit
+/// written out, with `.0` when there is no fraction.
+priv fn float_display(v: f64, raw: str) -> str {
+    let shown = "${v}"
+    if shown == "NaN" || shown == "inf" || shown == "-inf" {
+        return shown
+    }
+    let b: [u8] = shown
+    let negative = b.len > 0 && b[0] == '-'
+    let digits = std.bytes.Bytes.new()
+    // Where the decimal point falls in `digits`.
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let i: u64 = if negative { 1 } else { 0 }
+    while i < b.len {
+        let c = b[i]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            let tail = slice_text(shown, i + 1, b.len)
+            exponent = std.num.parse_i64(tail) ?? 0
+            break
+        } else {
+            digits.push_byte(c)
+            if !seen_point {
+                point += 1
+            }
+        }
+        i += 1
+    }
+    point += exponent
+    let d: [u8] = digits.view_of()
+    // Leading zeros move the point; trailing zeros past it go.
+    let lo: u64 = 0
+    while lo < d.len && d[lo] == '0' {
+        lo += 1
+        point -= 1
+    }
+    let hi: u64 = d.len
+    while hi > lo && d[hi - 1] == '0' {
+        hi -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let zero = lo == hi
+    // `-0.0` keeps its sign; Blood may print it unsigned, so the literal decides.
+    if negative || (zero && raw.starts_with("-")) {
+        out.push_byte('-')
+    }
+    if zero {
+        out.push_str("0.0")
+        return out.to_str() ?? ""
+    }
+    let count: i64 = (hi - lo).to_i64()
+    if point <= 0 {
+        out.push_str("0.")
+        let z: i64 = 0
+        while z < 0 - point {
+            out.push_byte('0')
+            z += 1
+        }
+        out.push_bytes(d[lo..hi])
+    } else if point >= count {
+        out.push_bytes(d[lo..hi])
+        let z: i64 = count
+        while z < point {
+            out.push_byte('0')
+            z += 1
+        }
+        out.push_str(".0")
+    } else {
+        let at: u64 = lo + point.to_u64()
+        out.push_bytes(d[lo..at])
+        out.push_byte('.')
+        out.push_bytes(d[at..hi])
+    }
+    out.to_str() ?? ""
+}
+
+/// The value a scalar's source text spells, read by the `toml` package itself.
+priv fn scalar_node(mut t: TTree, raw: str, span: Span) -> u64 {
+    let doc = "v = ${raw}\n"
+    let parsed = (try toml.parse_with(doc, .V1_0)).ok()
+    let value: Option<toml.Value> = if parsed is .Some(root) { root.get("v") } else { .None }
+    let .Some(v) = value else {
+        return tree_add(mut t, .Str, span, true, raw)
+    }
+    match v {
+        .Str(s) => tree_add(mut t, .Str, span, true, s),
+        .Int(n) => tree_add(mut t, .Int, span, true, "${n}"),
+        .Float(f) => tree_add(mut t, .Float, span, true, float_display(f, raw)),
+        .Bool(b) => tree_add(mut t, .Bool, span, true, if b { "true" } else { "false" }),
+        .DateTime { .. } => tree_add(mut t, .DateTime, span, true, raw),
+        .Array(_) => tree_add(mut t, .Array, span, true, ""),
+        .Table(_) => tree_add(mut t, .Table, span, true, ""),
+    }
+}
+
+priv fn to_span(s: toml.Span) -> Span {
+    Span.new(s.start, s.end)
+}
+
+/// The tree node for one CST value.
+priv fn value_node(mut t: TTree, text: str, value: toml.CstValue, span: Span, depth: u64) -> u64 {
+    if depth > MAX_PARSE_DEPTH {
+        return tree_add(mut t, .Bool, span, true, "false")
+    }
+    match value {
+        .Scalar(sp) => scalar_node(mut t, slice_text(text, sp.start, sp.end), to_span(sp)),
+        .Array(arr) => {
+            let node = tree_add(mut t, .Array, to_span(arr.span), true, "")
+            for item in arr.items {
+                let kid = value_node(mut t, text, item.value, to_span(item.value_span), depth + 1)
+                t.nodes[node].kids.push(kid)
+            }
+            node
+        }
+        .InlineTable(table) => {
+            let node = tree_add(mut t, .Table, to_span(table.span), true, "")
+            for entry in table.entries {
+                put_entry(mut t, text, node, entry.keys, entry.value, to_span(entry.value_span), depth + 1)
+            }
+            node
+        }
+    }
+}
+
+/// `keys = value` inside `table`: dotted keys make tables without spans on the way.
+priv fn put_entry(mut t: TTree, text: str, table: u64, keys: Vec<toml.KeySegment>, value: toml.CstValue,
+                  span: Span, depth: u64) {
+    let n = keys.len()
+    if n == 0 {
+        return
+    }
+    let cur = table
+    for i in 0..n - 1 {
+        cur = tree_descend(mut t, cur, keys[i].name, to_span(keys[i].span))
+    }
+    let node = value_node(mut t, text, value, span, depth)
+    tree_link(mut t, cur, keys[n - 1].name, to_span(keys[n - 1].span), node)
+}
+
+/// Where a header's closing bracket ends: past the last key, blanks and `]` (or `]]`).
+priv fn header_end(text: str, keys: Vec<toml.KeySegment>, aot: bool) -> u64 {
+    let b: [u8] = text
+    let n = keys.len()
+    let at: u64 = if n > 0 { keys[n - 1].span.end } else { 0 }
+    while at < b.len && (b[at] == ' ' || b[at] == '\t') {
+        at += 1
+    }
+    let close: u64 = if aot { 2 } else { 1 }
+    if at + close > b.len { b.len } else { at + close }
+}
+
+/// The table a `[header]` or `[[header]]` section fills, and the array of tables it joins.
+priv fn open_section(mut t: TTree, text: str, section: toml.CstSection) -> (u64, Option<u64>) {
+    let keys = section.header_keys.len()
+    if keys == 0 {
+        return (0, .None)
+    }
+    let aot = section.kind == .ArrayTable
+    let start = section.header_indent_span.end
+    let span = Span.new(start, header_end(text, section.header_keys, aot))
+    let cur: u64 = 0
+    for i in 0..keys - 1 {
+        cur = tree_descend(mut t, cur, section.header_keys[i].name, to_span(section.header_keys[i].span))
+    }
+    let last = section.header_keys[keys - 1].name.clone()
+    let last_span = to_span(section.header_keys[keys - 1].span)
+    let found = tree_find(t, cur, last)
+    if aot {
+        let array: u64 = if found is .Some(e) {
+            t.entries[e].node
+        } else {
+            let made = tree_add(mut t, .Array, span, true, "")
+            tree_link(mut t, cur, last, last_span, made)
+            made
+        }
+        let table = tree_add(mut t, .Table, span, true, "")
+        t.nodes[array].kids.push(table)
+        return (table, .Some(array))
+    }
+    if found is .Some(e) {
+        // A deeper header made this table first; this header gives it its span.
+        let node = t.entries[e].node
+        t.nodes[node].spanned = true
+        t.nodes[node].span = span
+        return (node, .None)
+    }
+    let table = tree_add(mut t, .Table, span, true, "")
+    tree_link(mut t, cur, last, last_span, table)
+    (table, .None)
+}
+
+/// The spanned tree of a document the `toml` package already accepted.
+priv fn build_tree(text: str, doc: toml.CstDoc) -> TTree {
+    let t = TTree { nodes: [], entries: [] }
+    let _ = tree_add(mut t, .Table, Span.zero(), true, "")
+    for section in doc.sections {
+        let (table, array): (u64, Option<u64>) = if section.kind == .Root {
+            (0, .None)
+        } else {
+            open_section(mut t, text, section)
+        }
+        let last_end: u64 = 0
+        for item in section.items {
+            if item is .Entry(entry) {
+                put_entry(mut t, text, table, entry.keys, entry.value, to_span(entry.value_span), 1)
+                last_end = entry.value_span.end
+            }
+        }
+        // A header table's span runs from `[` to the end of its last value.
+        if section.kind != .Root && last_end > t.nodes[table].span.end {
+            t.nodes[table].span = Span.new(t.nodes[table].span.start, last_end)
+        }
+        // An array of tables spans from its first table to its last.
+        if array is .Some(a) {
+            t.nodes[a].span = Span.new(t.nodes[a].span.start, t.nodes[table].span.end)
+        }
+    }
+    t
+}
+
+/// `text` with a leading byte-order mark blanked to three spaces: Rust's reader skips the mark
+/// but counts its bytes in spans, and blanks keep every offset where it was.
+priv fn without_bom(text: str) -> str {
+    let b: [u8] = text
+    if b.len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        return "   ${slice_text(text, 3, b.len)}"
+    }
+    text.clone()
+}
+
+/// The document's tree, or the syntax error that stops it.
+priv fn read_tree(original: str) -> Result<TTree, Diagnostic> {
+    let text = without_bom(original)
+    let bytes: [u8] = text
+    let checked = try toml.check_with(text, .V1_0)
+    if checked is .Err(e) {
+        let at = if e.offset > bytes.len { bytes.len } else { e.offset }
+        let end = if at < bytes.len { at + utf8_width(bytes[at]) } else { at }
+        let end2 = if end > bytes.len { bytes.len } else { end }
+        return .Err(Diagnostic.error(Span.new(at, end2), e.msg))
+    }
+    let doc = try toml.parse_cst_bytes_with(bytes, .V1_0)
+    match doc {
+        .Ok(d) => .Ok(build_tree(text, d)),
+        .Err(e) => .Err(Diagnostic.error(Span.zero(), e.msg)),
+    }
+}
+
+// ── What `serde` reports ─────────────────────────────────────────────────────────────────
+
+/// The type each `[model]` field deserializes as in Rust.
+@derive(Copy, Eq)
+priv enum Want {
+    Str,
+    StrSeq,
+    Model,
+    Naming,
+    Baseline,
+    Map,
+    Any,
+}
+
+priv const MODEL_FIELDS: [str; 8] = [
+    "namespace", "sources", "imports", "exports", "naming", "language", "dependencies", "baseline",
+]
+
+/// Field `i` of a struct: its type and whether Rust wraps it in `toml::Spanned`.
+priv fn field_want(which: Want, i: u64) -> (Want, bool) {
+    match which {
+        .Model => {
+            if i == 0 {
+                (.Str, true)
+            } else if i <= 3 {
+                (.StrSeq, false)
+            } else if i == 4 {
+                (.Naming, false)
+            } else if i == 5 {
+                (.Any, true)
+            } else if i == 6 {
+                (.Map, true)
+            } else {
+                (.Baseline, false)
+            }
+        }
+        _ => (.Str, true),
+    }
+}
+
+priv fn field_count(which: Want) -> u64 {
+    match which {
+        .Model => 8,
+        .Naming => 2,
+        _ => 1,
+    }
+}
+
+priv fn field_name(which: Want, i: u64) -> str {
+    match which {
+        .Model => MODEL_FIELDS[i].clone(),
+        .Naming => if i == 0 { "input" } else { "output" },
+        _ => "path",
+    }
+}
+
+priv fn field_index(which: Want, key: str) -> Option<u64> {
+    let n = field_count(which)
+    for i in 0..n {
+        if field_name(which, i) == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn struct_name(which: Want) -> str {
+    match which {
+        .Model => "Model",
+        .Naming => "NamingTable",
+        _ => "Baseline",
+    }
+}
+
+/// `serde`'s list of the fields a struct has, after `unknown field`.
+priv fn expected_fields(which: Want) -> str {
+    match which {
+        .Model => "expected one of `namespace`, `sources`, `imports`, `exports`, `naming`, `language`, `dependencies`, `baseline`",
+        .Naming => "expected `input` or `output`",
+        _ => "expected `path`",
+    }
+}
+
+/// How `serde` names a value it did not expect.
+priv fn unexpected(n: TNode) -> str {
+    match n.kind {
+        .Str => "string ${rust_debug(n.text)}",
+        .Int => "integer `${n.text}`",
+        .Float => "floating point `${n.text}`",
+        .Bool => "boolean `${n.text}`",
+        .Array => "sequence",
+        _ => "map",
+    }
+}
+
+priv fn invalid_type(n: TNode, expected: str, at: Span) -> Option<Diagnostic> {
+    .Some(Diagnostic.error(at, "invalid type: ${unexpected(n)}, expected ${expected}"))
+}
+
+/// The first error Rust's reader reports for `node` read as `want`; `outer` is the span of the
+/// nearest enclosing value that has one, where an error inside a span-less table lands.
+priv fn de(t: TTree, node: u64, want: Want, spanned: bool, outer: Span, depth: u64) -> Option<Diagnostic> {
+    if depth > MAX_PARSE_DEPTH {
+        return .None
+    }
+    let n: view TNode = t.nodes[node]
+    let here = if n.spanned { n.span } else { outer }
+    if spanned && n.kind == .Table && !n.spanned {
+        // `toml::Spanned` over a dotted or implicit table reads its first key instead.
+        if n.kids.len() > 0 {
+            let e: view TEntry = t.entries[n.kids[0]]
+            return .Some(Diagnostic.error(e.key_span,
+                "invalid type: string ${rust_debug(e.key)}, expected a borrowed string"))
+        }
+    }
+    match want {
+        .Any => .None,
+        .Str => if n.kind == .Str { .None } else { invalid_type(n.to_owned(), "a string", here) },
+        .Map => if n.kind == .Table || n.kind == .DateTime { .None } else { invalid_type(n.to_owned(), "a map", here) },
+        .StrSeq => {
+            if n.kind != .Array {
+                return invalid_type(n.to_owned(), "a sequence", here)
+            }
+            for kid in n.kids {
+                if de(t, kid, .Str, true, here, depth + 1) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+            .None
+        }
+        _ => de_struct(t, node, want, here, depth),
+    }
+}
+
+/// `serde`'s derived struct reader: a table by key (unknown keys refused), an array by
+/// position, a date-time as its private one-key table.
+priv fn de_struct(t: TTree, node: u64, which: Want, here: Span, depth: u64) -> Option<Diagnostic> {
+    let n: view TNode = t.nodes[node]
+    let count = field_count(which)
+    if n.kind == .DateTime {
+        return .Some(Diagnostic.error(n.span,
+            "unknown field `$$__toml_private_datetime`, ${expected_fields(which)}"))
+    }
+    if n.kind == .Array {
+        let len = n.kids.len()
+        for i in 0..count {
+            if i >= len {
+                let plural = if count == 1 { "element" } else { "elements" }
+                return .Some(Diagnostic.error(n.span,
+                    "invalid length ${len}, expected struct ${struct_name(which)} with ${count} ${plural}"))
+            }
+            let (want, spanned) = field_want(which, i)
+            if de(t, n.kids[i], want, spanned, here, depth + 1) is .Some(d) {
+                return .Some(d)
+            }
+        }
+        return .None
+    }
+    if n.kind != .Table {
+        return invalid_type(n.to_owned(), "struct ${struct_name(which)}", here)
+    }
+    let has_path = false
+    for e in n.kids {
+        let entry: view TEntry = t.entries[e]
+        let .Some(i) = field_index(which, entry.key) else {
+            return .Some(Diagnostic.error(entry.key_span,
+                "unknown field `${entry.key}`, ${expected_fields(which)}"))
+        }
+        if which == .Baseline {
+            has_path = true
+        }
+        let (want, spanned) = field_want(which, i)
+        // An error inside a value without a span (a dotted table) lands on its key.
+        if de(t, entry.node, want, spanned, entry.key_span, depth + 1) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    if which == .Baseline && !has_path {
+        return .Some(Diagnostic.error(here, "missing field `path`"))
+    }
+    .None
+}
+
+// ── Reading fields ───────────────────────────────────────────────────────────────────────
+
+/// The node of `field` in a struct written as a table or, by position, as an array.
+priv fn field_node(t: TTree, node: u64, which: Want, field: str) -> Option<u64> {
+    let n: view TNode = t.nodes[node]
+    if n.kind == .Table {
+        if tree_find(t, node, field) is .Some(e) {
+            return .Some(t.entries[e].node)
+        }
+        return .None
+    }
+    if n.kind == .Array {
+        let .Some(i) = field_index(which, field) else { return .None }
+        return n.kids.get_cloned(i)
+    }
+    .None
+}
+
+/// The `model` value of the document root.
+priv fn model_node(t: TTree) -> Option<u64> {
+    if tree_find(t, 0, "model") is .Some(e) {
+        return .Some(t.entries[e].node)
+    }
+    .None
+}
+
+/// Where the document root's `model` key is written.
+priv fn model_key_span(t: TTree) -> Span {
+    if tree_find(t, 0, "model") is .Some(e) {
+        return t.entries[e].key_span
+    }
+    Span.zero()
+}
+
+/// The string items of a list field, with their nodes.
+priv fn list_items(t: TTree, model: u64, field: str) -> Vec<u64> {
+    let .Some(node) = field_node(t, model, .Model, field) else { return [] }
+    if t.nodes[node].kind != .Array {
+        return []
+    }
+    t.nodes[node].kids.clone()
+}
+
+/// The members of a table as `toml::Table` (a `BTreeMap`) iterates them: by key.
+priv fn sorted_entries(t: TTree, node: u64) -> Vec<u64> {
+    let ids: Vec<u64> = t.nodes[node].kids.clone()
+    let n = ids.len()
+    // Insertion sort by key bytes; tables in a manifest are small.
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && t.entries[ids[j - 1]].key > t.entries[ids[j]].key {
+            let a = ids[j - 1]
+            ids[j - 1] = ids[j]
+            ids[j] = a
+            j -= 1
+        }
+        i += 1
+    }
+    ids
+}
+
+// ── Paths ────────────────────────────────────────────────────────────────────────────────
+
+/// Why a `sources` entry or baseline path is not allowed, if it is not. Sources stay inside
+/// the package directory: the build reruns when that directory changes, so a source elsewhere
+/// would leave generated code stale without an error.
+pub fn path_escapes(path: str) -> Option<str> {
+    if path.starts_with("/") {
+        return .Some("must be a path relative to the package directory")
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            return .Some("must stay inside the package directory")
+        }
+    }
+    .None
+}
+
+/// `dir` joined with `path` as Rust's `Path::join` displays it on Unix.
+pub fn join_display(dir: str, path: str) -> str {
+    if path.starts_with("/") || dir.is_empty() {
+        return path.clone()
+    }
+    if dir.ends_with("/") {
+        return "${dir}${path}"
+    }
+    "${dir}/${path}"
+}
+
+/// The namespace a dependency's manifest declares in `[model]`, if it is a package.
+priv fn declared_namespace(text: str) -> Option<str> {
+    let parsed = (try toml.parse_with(without_bom(text), .V1_0)).ok()
+    let .Some(root) = parsed else { return .None }
+    let .Some(model) = root.get_table("model") else { return .None }
+    model.get_str("namespace")
+}
+
+/// Whether a manifest makes its directory a language package: it parses and has a `[model]`
+/// table. A policy-only `crucible.toml` is not a package (Rust `is_package`).
+pub fn is_package_manifest(text: str) -> bool {
+    let parsed = (try toml.parse_with(without_bom(text), .V1_0)).ok()
+    let .Some(root) = parsed else { return false }
+    root.get_table("model").is_some()
+}
+
+/// Every path the manifest names — sources, the baseline and dependency directories — in the
+/// order written, each once: what the host looks up to build `PackageFacts`.
+pub fn manifest_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tree = read_tree(text)
+    let .Ok(t) = tree else { return out }
+    let .Some(model) = model_node(t) else { return out }
+    for s in list_items(t, model, "sources") {
+        if t.nodes[s].kind == .Str && !out.contains(t.nodes[s].text) {
+            out.push(t.nodes[s].text.clone())
+        }
+    }
+    if field_node(t, model, .Model, "baseline") is .Some(b) {
+        if field_node(t, b, .Baseline, "path") is .Some(p) {
+            if t.nodes[p].kind == .Str && !out.contains(t.nodes[p].text) {
+                out.push(t.nodes[p].text.clone())
+            }
+        }
+    }
+    if field_node(t, model, .Model, "dependencies") is .Some(d) {
+        if t.nodes[d].kind == .Table {
+            for e in t.nodes[d].kids {
+                let entry = t.entries[e].node
+                if t.nodes[entry].kind == .Table && tree_find(t, entry, "path") is .Some(pe) {
+                    let p = t.entries[pe].node
+                    if t.nodes[p].kind == .Str && !out.contains(t.nodes[p].text) {
+                        out.push(t.nodes[p].text.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ── The checks ───────────────────────────────────────────────────────────────────────────
+
+/// The scalar value starting at byte `at` of `b`, and its width.
+priv fn decode_at(b: [u8], at: u64) -> (u32, u64) {
+    let w = utf8_width(b[at])
+    let end = if at + w > b.len { b.len } else { at + w }
+    let lead = b[at].to_u32()
+    let cp: u32 = if end - at == 1 {
+        lead
+    } else if end - at == 2 {
+        ((lead & 0x1F) << 6) | (b[at + 1].to_u32() & 0x3F)
+    } else if end - at == 3 {
+        ((lead & 0x0F) << 12) | ((b[at + 1].to_u32() & 0x3F) << 6) | (b[at + 2].to_u32() & 0x3F)
+    } else {
+        ((lead & 0x07) << 18) | ((b[at + 1].to_u32() & 0x3F) << 12) | ((b[at + 2].to_u32() & 0x3F) << 6)
+            | (b[at + 3].to_u32() & 0x3F)
+    }
+    (cp, end - at)
+}
+
+/// Past the Unicode whitespace from `at`, up to `end`.
+priv fn skip_whitespace(b: [u8], at: u64, end: u64) -> u64 {
+    let p = at
+    while p < end {
+        let (cp, w) = decode_at(b, p)
+        if !is_unicode_whitespace(cp) || w == 0 {
+            break
+        }
+        p += w
+    }
+    p
+}
+
+/// Where a top-level key or table is written: `key =`, `[key` or `[[key` at the start of a
+/// line. A key Rust cannot find this way (one written quoted) is reported at the start.
+pub fn top_level_key(text: str, key: str) -> Span {
+    let b: [u8] = text
+    let k: [u8] = key
+    let offset: u64 = 0
+    while offset < b.len {
+        let line_end = offset
+        while line_end < b.len && b[line_end] != '\n' {
+            line_end += 1
+        }
+        let end = if line_end < b.len { line_end + 1 } else { line_end }
+        let p = skip_whitespace(b, offset, end)
+        while p < end && b[p] == '[' {
+            p += 1
+        }
+        p = skip_whitespace(b, p, end)
+        if p + k.len < end {
+            let same = for i in 0..k.len {
+                if b[p + i] != k[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            let next = b[p + k.len]
+            if same && (next == ' ' || next == '=' || next == '.' || next == ']' || next == '\t') {
+                return Span.new(p, p + k.len)
+            }
+        }
+        offset = end
+    }
+    Span.zero()
+}
+
+/// Whether `text` is a shape ID with no member: `namespace#Name`, each part an identifier
+/// that starts with an ASCII letter or `_` (Rust `ShapeId::from_str` without `$member`).
+priv fn is_shape_root(text: str) -> bool {
+    let .Some(hash) = (try text.find("#")).ok() else { return false }
+    let space = slice_text(text, 0, hash)
+    let name = slice_text(text, hash + 1, text.len())
+    if name.contains("$") {
+        return false
+    }
+    for part in space.split(".") {
+        if !is_shape_identifier(part) {
+            return false
+        }
+    }
+    is_shape_identifier(name)
+}
+
+priv fn is_shape_identifier(part: str) -> bool {
+    let b: [u8] = part
+    if b.len == 0 {
+        return false
+    }
+    for i in 0..b.len {
+        let c = b[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !(letter || (i > 0 && c >= '0' && c <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+/// The facts' manifest text for a dependency `path`, if the host could read one.
+priv fn manifest_text(facts: PackageFacts, path: str) -> Option<str> {
+    for m in facts.manifests {
+        if m.path == path {
+            return .Some(m.text.clone())
+        }
+    }
+    .None
+}
+
+/// The `[model.dependencies]` table: each entry names a package by its namespace and points
+/// at its directory, `"org.standards" = { path = "../standards" }`. The package there must
+/// exist and declare that namespace.
+priv fn check_dependencies(mut out: Vec<Diagnostic>, t: TTree, text: str, deps: u64, header: Span,
+                           facts: PackageFacts) {
+    let range = t.nodes[deps].span
+    let inside = slice_text(text, range.start, range.end)
+    // A date-time reads as Rust's private one-key table.
+    let names: Vec<str> = []
+    let values: Vec<Option<u64>> = []
+    if t.nodes[deps].kind == .DateTime {
+        names.push("$$__toml_private_datetime")
+        values.push(.None)
+    } else {
+        for e in sorted_entries(t, deps) {
+            names.push(t.entries[e].key.clone())
+            values.push(.Some(t.entries[e].node))
+        }
+    }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let quoted = "\"${name}\""
+        let here: Span = if (try inside.find(quoted)).ok() is .Some(at) {
+            Span.new(range.start + at, range.start + at + quoted.len())
+        } else if (try inside.find(name)).ok() is .Some(at) {
+            Span.new(range.start + at, range.start + at + name.len())
+        } else {
+            header
+        }
+        if namespace_problem(name) is .Some(problem) {
+            out.push(Diagnostic.error(here, problem))
+            continue
+        }
+        let value = values[i] ?? 0
+        if t.nodes[value].kind != .Table {
+            out.push(Diagnostic.error(here,
+                "`${name}` is a dependency: write `\"${name}\" = { path = \"../${name}\" }`"))
+            continue
+        }
+        for e in sorted_entries(t, value) {
+            if t.entries[e].key != "path" {
+                out.push(Diagnostic.error(here,
+                    "unknown key `${t.entries[e].key}` in the dependency `${name}`; it has `path`"))
+                break
+            }
+        }
+        let path_node: Option<u64> = if tree_find(t, value, "path") is .Some(pe) { .Some(t.entries[pe].node) } else { .None }
+        let path: Option<str> = if path_node is .Some(p) && t.nodes[p].kind == .Str { .Some(t.nodes[p].text.clone()) } else { .None }
+        let .Some(path) = path else {
+            out.push(Diagnostic.error(here,
+                "the dependency `${name}` needs a `path` to its package directory"))
+            continue
+        }
+        let target = join_display(facts.dir, path)
+        let declared: Option<str> = if manifest_text(facts, path) is .Some(m) { declared_namespace(m) } else { .None }
+        if declared is .Some(other) {
+            if other != name {
+                out.push(Diagnostic.error(here,
+                    "`${target}` declares the namespace `${other}`, not `${name}`"))
+            }
+        } else {
+            out.push(Diagnostic.error(here,
+                "`${target}` is not a package: the dependency `${name}` needs a directory with a crucible.toml that has [model]"))
+        }
+    }
+}
+
+/// The problems in a manifest's text, each at the place it concerns: TOML syntax, unknown or
+/// mistyped `[model]` keys, a missing namespace, missing source directories, unknown imports
+/// and naming patterns without `{Operation}`. A manifest without `[model]` is a policy file:
+/// only its syntax and top-level keys are checked here (Rust `check_manifest`).
+pub fn check_manifest(text: str, facts: PackageFacts) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let read = read_tree(text)
+    let t = match read {
+        .Ok(tree) => tree,
+        .Err(d) => {
+            out.push(d)
+            return out
+        }
+    }
+    let model = model_node(t)
+    if model is .Some(m) {
+        if de(t, m, .Model, true, model_key_span(t), 0) is .Some(d) {
+            out.push(d)
+            return out
+        }
+    }
+    // Beside [model] are the policy keys; anything else is a typo that would be ignored.
+    for e in sorted_entries(t, 0) {
+        let key = t.entries[e].key.clone()
+        let policy = false
+        for k in POLICY_KEYS {
+            if k == key {
+                policy = true
+            }
+        }
+        if key != "model" && !policy {
+            out.push(Diagnostic.error(top_level_key(text, key),
+                "unknown key `${key}` in crucible.toml; it holds [model] and the policy keys schema_version, rules, compatibility, exceptions"))
+        }
+    }
+    let .Some(m) = model else { return out }
+    let header = t.nodes[m].span
+    if field_node(t, m, .Model, "namespace") is .Some(ns) {
+        if namespace_problem(t.nodes[ns].text) is .Some(problem) {
+            out.push(Diagnostic.error(t.nodes[ns].span, problem))
+        }
+    } else {
+        out.push(Diagnostic.error(header,
+            "[model] must name the package namespace: namespace = \"example.service\""))
+    }
+    if field_node(t, m, .Model, "language") is .Some(lang) {
+        if !(t.nodes[lang].kind == .Int && t.nodes[lang].text == "1") {
+            out.push(Diagnostic.error(t.nodes[lang].span,
+                "this compiler reads language version 1: language = 1"))
+        }
+    }
+    for root in list_items(t, m, "exports") {
+        let name = t.nodes[root].text.clone()
+        let absolute = if name.contains("#") { name.clone() } else { "exports#${name}" }
+        if !is_shape_root(absolute) {
+            out.push(Diagnostic.error(t.nodes[root].span,
+                "[model].exports: invalid shape root ${rust_debug(name)}; expected Name or namespace#Name"))
+        }
+    }
+    for source in list_items(t, m, "sources") {
+        let path = t.nodes[source].text.clone()
+        if path_escapes(path) is .Some(problem) {
+            out.push(Diagnostic.error(t.nodes[source].span, "`${path}` ${problem}"))
+        } else if !facts.directories.contains(path) {
+            out.push(Diagnostic.error(t.nodes[source].span,
+                "`${path}` is not a directory next to this manifest"))
+        }
+    }
+    let deps = field_node(t, m, .Model, "dependencies")
+    if deps is .Some(d) {
+        check_dependencies(mut out, t, text, d, header, facts)
+    }
+    if field_node(t, m, .Model, "baseline") is .Some(b) {
+        if field_node(t, b, .Baseline, "path") is .Some(p) {
+            let path = t.nodes[p].text.clone()
+            let at = t.nodes[p].span
+            let problem: Option<str> = if path_escapes(path) is .Some(why) {
+                .Some(why)
+            } else if facts.outside.contains(path) {
+                .Some("must stay inside the package directory")
+            } else {
+                .None
+            }
+            if problem is .Some(why) {
+                out.push(Diagnostic.error(at, "`${path}` ${why}"))
+            } else if !path.ends_with(".json") || !facts.files.contains(path) {
+                out.push(Diagnostic.error(at,
+                    "`${path}` is not a frozen release; `crucible freeze` writes one as `releases/<version>.json`"))
+            }
+        }
+    }
+    let dependency_names: Vec<str> = []
+    if deps is .Some(d) {
+        if t.nodes[d].kind == .DateTime {
+            dependency_names.push("$$__toml_private_datetime")
+        } else {
+            for e in t.nodes[d].kids {
+                dependency_names.push(t.entries[e].key.clone())
+            }
+        }
+    }
+    for import in list_items(t, m, "imports") {
+        let name = t.nodes[import].text.clone()
+        if !dependency_names.contains(name) && bundled_source(name).is_none() {
+            out.push(Diagnostic.error(t.nodes[import].span,
+                "unknown import `${name}`; the bundled packages are ${std.text.join(bundled_packages(), ", ")}, and a dependency is named in `[model.dependencies]`"))
+        }
+    }
+    if field_node(t, m, .Model, "naming") is .Some(naming) {
+        let input = field_node(t, naming, .Naming, "input")
+        let output = field_node(t, naming, .Naming, "output")
+        let patterns: Vec<u64> = []
+        if input is .Some(i) {
+            patterns.push(i)
+        }
+        if output is .Some(o) {
+            patterns.push(o)
+        }
+        for p in patterns {
+            let pattern = t.nodes[p].text.clone()
+            let name = pattern.replace("{Operation}", "Op")
+            if !pattern.contains("{Operation}") {
+                out.push(Diagnostic.error(t.nodes[p].span,
+                    "a naming pattern must contain {Operation}, such as \"{Operation}Input\""))
+            } else if !is_identifier(name) {
+                out.push(Diagnostic.error(t.nodes[p].span,
+                    "a naming pattern must make a name: letters, digits and `_` around {Operation}"))
+            }
+        }
+        // Equal patterns would give an operation's input and output one name.
+        let input_text = if input is .Some(i) { t.nodes[i].text.clone() } else { DEFAULT_INPUT_PATTERN }
+        let output_text = if output is .Some(o) { t.nodes[o].text.clone() } else { DEFAULT_OUTPUT_PATTERN }
+        if input_text == output_text {
+            let at = if output is .Some(o) {
+                t.nodes[o].span
+            } else if input is .Some(i) {
+                t.nodes[i].span
+            } else {
+                header
+            }
+            out.push(Diagnostic.error(at,
+                "the input and output naming patterns must differ, or both bodies get one name"))
+        }
+    }
+    out
+}
+
+/// The `[model]` table of a manifest `check_manifest` accepts, with Rust's defaults: sources
+/// `["."]`, no imports or exports, the default naming patterns. `None` when the manifest does
+/// not parse, has no `[model]`, or does not have the shape Rust reads.
+pub fn read_manifest(text: str) -> Option<Manifest> {
+    let .Ok(t) = read_tree(text) else { return .None }
+    let .Some(m) = model_node(t) else { return .None }
+    if de(t, m, .Model, true, model_key_span(t), 0).is_some() {
+        return .None
+    }
+    let .Some(ns) = field_node(t, m, .Model, "namespace") else { return .None }
+    let sources: Vec<str> = []
+    let imports: Vec<str> = []
+    let exports: Vec<str> = []
+    for s in list_items(t, m, "sources") {
+        sources.push(t.nodes[s].text.clone())
+    }
+    if field_node(t, m, .Model, "sources").is_none() {
+        sources.push(".")
+    }
+    for s in list_items(t, m, "imports") {
+        imports.push(t.nodes[s].text.clone())
+    }
+    for s in list_items(t, m, "exports") {
+        exports.push(t.nodes[s].text.clone())
+    }
+    let naming = Naming { input: DEFAULT_INPUT_PATTERN, output: DEFAULT_OUTPUT_PATTERN }
+    if field_node(t, m, .Model, "naming") is .Some(n) {
+        if field_node(t, n, .Naming, "input") is .Some(i) {
+            naming.input = t.nodes[i].text.clone()
+        }
+        if field_node(t, n, .Naming, "output") is .Some(o) {
+            naming.output = t.nodes[o].text.clone()
+        }
+    }
+    let dependencies: Vec<Dependency> = []
+    if field_node(t, m, .Model, "dependencies") is .Some(d) {
+        if t.nodes[d].kind == .Table {
+            for e in sorted_entries(t, d) {
+                let value = t.entries[e].node
+                if t.nodes[value].kind == .Table && tree_find(t, value, "path") is .Some(pe) {
+                    let p = t.entries[pe].node
+                    if t.nodes[p].kind == .Str {
+                        dependencies.push(Dependency { name: t.entries[e].key.clone(), path: t.nodes[p].text.clone() })
+                    }
+                }
+            }
+        }
+    }
+    let baseline: Option<str> = .None
+    if field_node(t, m, .Model, "baseline") is .Some(b) {
+        if field_node(t, b, .Baseline, "path") is .Some(p) {
+            baseline = .Some(t.nodes[p].text.clone())
+        }
+    }
+    .Some(Manifest {
+        r#namespace: t.nodes[ns].text.clone(),
+        sources,
+        imports,
+        exports,
+        naming,
+        dependencies,
+        baseline,
+    })
+}

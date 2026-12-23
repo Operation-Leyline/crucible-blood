@@ -1,0 +1,764 @@
+/// Timestamps on the wire (Rust `crucible-wire::time`, chrono 0.4.45 semantics): RFC 3339
+/// `date-time`, exact decimal epoch seconds, and IMF-fixdate HTTP dates.
+///
+/// A `Timestamp` is UTC seconds since the epoch plus nanoseconds; like chrono, `nanos` may be
+/// in `[1e9, 2e9)` to carry a leap second (`:60`) at second 59 of a minute. Every parser is a
+/// bounded byte scanner with checked arithmetic: malformed, huge or non-ASCII text fails,
+/// never traps.
+namespace crucible.wire
+
+/// An instant in UTC.
+@derive(Copy, std.Eq, std.Show)
+pub struct Timestamp {
+    pub seconds: i64
+    pub nanos: u32
+}
+
+/// The earliest year chrono represents (`NaiveDate::MIN`).
+pub const TIME_MIN_YEAR: i64 = -262143
+
+/// The latest year chrono represents (`NaiveDate::MAX`).
+pub const TIME_MAX_YEAR: i64 = 262142
+
+priv const NANOS_PER_SECOND: u32 = 1_000_000_000
+
+/// The message a text timestamp outside four-digit years gets.
+pub const TEXT_YEAR_MESSAGE: str = "timestamp text requires a year from 0000 through 9999"
+
+/// Why a timestamp could not be written.
+@derive(std.Eq, std.Show)
+pub struct TimeError {
+    pub message: str
+}
+
+/// Days from 1970-01-01 to the civil date `y-m-d` (proleptic Gregorian).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy: i64 = if m <= 2i64 { y - 1i64 } else { y }
+    let era: i64 = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe: i64 = yy - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// A civil date.
+@derive(std.Eq, std.Show)
+pub struct CivilDate {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+/// The civil date `days` after 1970-01-01.
+pub fn civil_from_days(days: i64) -> CivilDate {
+    let z: i64 = days + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    CivilDate { year: if m <= 2i64 { y + 1i64 } else { y }, month: m, day: d }
+}
+
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2i64 {
+        return if is_leap_year(y) { 29i64 } else { 28i64 }
+    }
+    if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        return 30i64
+    }
+    31i64
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if (a % b != 0i64) && ((a < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+/// The earliest representable second.
+pub fn time_min_seconds() -> i64 {
+    days_from_civil(TIME_MIN_YEAR, 1i64, 1i64) * 86400i64
+}
+
+/// The latest representable second.
+pub fn time_max_seconds() -> i64 {
+    days_from_civil(TIME_MAX_YEAR, 12i64, 31i64) * 86400i64 + 86399i64
+}
+
+/// A timestamp from epoch seconds and nanoseconds (`< 1e9`), or `.None` outside chrono's range
+/// (`DateTime::from_timestamp`).
+pub fn Timestamp.from_parts(seconds: i64, nanos: u32) -> Option<Timestamp> {
+    if nanos >= NANOS_PER_SECOND {
+        return .None
+    }
+    if seconds < time_min_seconds() || seconds > time_max_seconds() {
+        return .None
+    }
+    .Some(Timestamp { seconds, nanos })
+}
+
+/// The UTC civil year of `t`.
+pub fn Timestamp.year(t: Timestamp) -> i64 {
+    civil_from_days(floor_div(t.seconds, 86400i64)).year
+}
+
+/// Whether `t`'s UTC year has four digits (0000 through 9999).
+pub fn Timestamp.text_year_in_range(t: Timestamp) -> bool {
+    let y: i64 = t.year()
+    y >= 0i64 && y <= 9999i64
+}
+
+priv fn push_padded(mut out: str, v: i64, width: u64) {
+    let text: str = "$v"
+    let len: u64 = text.len()
+    if len < width {
+        for _ in len..width {
+            out.push("0")
+        }
+    }
+    out.push(text)
+}
+
+/// The fractional nanoseconds (`< 1e9`) and whether `t` is a leap second.
+priv fn sub_second(t: Timestamp) -> (u32, bool) {
+    if t.nanos >= NANOS_PER_SECOND {
+        (t.nanos - NANOS_PER_SECOND, true)
+    } else {
+        (t.nanos, false)
+    }
+}
+
+/// RFC 3339 text (`SecondsFormat::AutoSi`, `Z`), rejecting years outside 0000..9999.
+pub fn format_date_time(t: Timestamp) -> str fails { TimeError } {
+    if !t.text_year_in_range() {
+        fail TimeError { message: TEXT_YEAR_MESSAGE }
+    }
+    let days: i64 = floor_div(t.seconds, 86400i64)
+    let secs: i64 = floor_mod(t.seconds, 86400i64)
+    let date: CivilDate = civil_from_days(days)
+    let (frac, leap) = sub_second(t)
+    let out: str = ""
+    push_padded(mut out, date.year, 4u64)
+    out.push("-")
+    push_padded(mut out, date.month, 2u64)
+    out.push("-")
+    push_padded(mut out, date.day, 2u64)
+    out.push("T")
+    push_padded(mut out, secs / 3600i64, 2u64)
+    out.push(":")
+    push_padded(mut out, (secs % 3600i64) / 60i64, 2u64)
+    out.push(":")
+    let second: i64 = secs % 60i64 + (if leap { 1i64 } else { 0i64 })
+    push_padded(mut out, second, 2u64)
+    if frac != 0u32 {
+        out.push(".")
+        let f: i64 = frac.to_i64()
+        if frac % 1_000_000u32 == 0u32 {
+            push_padded(mut out, f / 1_000_000i64, 3u64)
+        } else if frac % 1_000u32 == 0u32 {
+            push_padded(mut out, f / 1_000i64, 6u64)
+        } else {
+            push_padded(mut out, f, 9u64)
+        }
+    }
+    out.push("Z")
+    out
+}
+
+priv fn digit_at(b: [u8], i: u64) -> Option<i64> {
+    if i >= b.len {
+        return .None
+    }
+    let c: u8 = b[i]
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_i64())
+    } else {
+        .None
+    }
+}
+
+priv fn two_digits(b: [u8], i: u64) -> Option<i64> {
+    let .Some(a) = digit_at(b, i) else { return .None }
+    let .Some(c) = digit_at(b, i + 1u64) else { return .None }
+    .Some(a * 10i64 + c)
+}
+
+priv fn byte_is(b: [u8], i: u64, want: u8) -> bool {
+    i < b.len && b[i] == want
+}
+
+/// chrono's RFC 3339 reader: `T`, `t` or a space between date and time, any number of
+/// fractional digits (past nine ignored), `Z`/`z` or `±HH:MM` (U+2212 minus allowed, under
+/// 24 hours), a leap second `:60`; the instant must fall in years 0000..9999 in UTC.
+pub fn parse_date_time(text: str) -> Option<Timestamp> {
+    let b: [u8] = text
+    let n: u64 = b.len
+    if n < 19u64 {
+        return .None
+    }
+    let .Some(y0) = two_digits(b, 0u64) else { return .None }
+    let .Some(y1) = two_digits(b, 2u64) else { return .None }
+    let year: i64 = y0 * 100i64 + y1
+    if !byte_is(b, 4u64, '-') {
+        return .None
+    }
+    let .Some(month) = two_digits(b, 5u64) else { return .None }
+    if !byte_is(b, 7u64, '-') {
+        return .None
+    }
+    let .Some(day) = two_digits(b, 8u64) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > days_in_month(year, month) {
+        return .None
+    }
+    if !(byte_is(b, 10u64, 'T') || byte_is(b, 10u64, 't') || byte_is(b, 10u64, ' ')) {
+        return .None
+    }
+    let .Some(hour) = two_digits(b, 11u64) else { return .None }
+    if !byte_is(b, 13u64, ':') {
+        return .None
+    }
+    let .Some(minute) = two_digits(b, 14u64) else { return .None }
+    if !byte_is(b, 16u64, ':') {
+        return .None
+    }
+    let .Some(second_raw) = two_digits(b, 17u64) else { return .None }
+    let second: i64 = second_raw
+    let nano: u64 = 0u64
+    if second_raw == 60i64 {
+        second = 59i64
+        nano = 1_000_000_000u64
+    }
+    let i: u64 = 19u64
+    if byte_is(b, 19u64, '.') {
+        i = 20u64
+        let frac: u64 = 0u64
+        let count: u64 = 0u64
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            if count < 9u64 {
+                frac = frac * 10u64 + (b[i] - '0').to_u64()
+                count += 1u64
+            }
+            i += 1u64
+        }
+        if count == 0u64 {
+            return .None
+        }
+        for _ in count..9u64 {
+            frac = frac * 10u64
+        }
+        nano += frac
+    }
+    if hour >= 24i64 || minute >= 60i64 || second >= 60i64 || nano >= 2_000_000_000u64 || (nano >= 1_000_000_000u64 && second != 59i64) {
+        return .None
+    }
+    // offset
+    if i >= n {
+        return .None
+    }
+    let offset: i64 = 0i64
+    if b[i] == 'Z' || b[i] == 'z' {
+        i += 1u64
+    } else {
+        let negative: bool = false
+        if b[i] == '+' {
+            i += 1u64
+        } else if b[i] == '-' {
+            negative = true
+            i += 1u64
+        } else if b[i] == 0xE2u8 && byte_is(b, i + 1u64, 0x88u8) && byte_is(b, i + 2u64, 0x92u8) {
+            negative = true
+            i += 3u64
+        } else {
+            return .None
+        }
+        let .Some(oh) = two_digits(b, i) else { return .None }
+        i += 2u64
+        if !byte_is(b, i, ':') {
+            return .None
+        }
+        i += 1u64
+        let .Some(m1) = digit_at(b, i) else { return .None }
+        let .Some(m2) = digit_at(b, i + 1u64) else { return .None }
+        if m1 > 5i64 {
+            return .None
+        }
+        i += 2u64
+        let total: i64 = oh * 3600i64 + (m1 * 10i64 + m2) * 60i64
+        if total >= 86400i64 {
+            return .None
+        }
+        offset = if negative { -total } else { total }
+    }
+    if i != n {
+        return .None
+    }
+    let local: i64 = days_from_civil(year, month, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    let t = Timestamp { seconds: local - offset, nanos: nano.to_u32() }
+    if !t.text_year_in_range() {
+        return .None
+    }
+    .Some(t)
+}
+
+/// Exact decimal epoch seconds with every fractional digit, trailing zeros removed.
+pub fn format_epoch_seconds(t: Timestamp) -> str {
+    let (frac0, leap) = sub_second(t)
+    let s: i64 = if leap { t.seconds + 1i64 } else { t.seconds }
+    let frac: u32 = frac0
+    let out: str = ""
+    let whole: i64 = s
+    let f: u32 = frac
+    if s < 0i64 && frac > 0u32 {
+        out.push("-")
+        whole = -(s + 1i64)
+        f = NANOS_PER_SECOND - frac
+    } else if s < 0i64 {
+        out.push("-")
+        whole = -s
+    }
+    out.push("$whole")
+    if f != 0u32 {
+        out.push(".")
+        let digits: str = ""
+        push_padded(mut digits, f.to_i64(), 9u64)
+        let db: [u8] = digits
+        let end: u64 = db.len
+        while end > 0u64 && db[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        out.push(digits[0u64..end])
+    }
+    out
+}
+
+/// Epoch seconds from JSON numeric text without a float: values outside chrono's range or
+/// finer than a nanosecond are refused; `-0` and any zero are the epoch.
+pub fn parse_epoch_seconds(text: str) -> Option<Timestamp> {
+    let parts: NumberParts = try { NumberParts.parse(text)? } catch { NumberError { .. } => return .None }
+    // Rust reads the exponent as `i32` before looking at the digits.
+    if parts.exponent_overflow != 0i8 || parts.exponent > 2147483647i64 || parts.exponent < -2147483648i64 {
+        return .None
+    }
+    let sig: str = parts.significant()
+    if sig.len() == 0u64 {
+        return Timestamp.from_parts(0i64, 0u32)
+    }
+    // nanos = sig * 10^(exponent + 9 - frac_len)
+    let frac_i: i64 = if parts.frac_len > 1_000_000i64.to_u64() { 1_000_000i64 } else { parts.frac_len.to_i64() }
+    let scale: Option<i64> = try {
+        let a: i64 = parts.exponent.checked_add(9i64)?
+        .Some(a.checked_sub(frac_i)?)
+    } catch { std.Overflow { .. } => .None }
+    let .Some(sc) = scale else { return .None }
+    let sb: [u8] = sig
+    let kept: u64 = sb.len
+    if sc < 0i64 {
+        let removed: u64 = (-sc).to_u64()
+        if removed > sb.len {
+            return .None
+        }
+        kept = sb.len - removed
+        for i in kept..sb.len {
+            if sb[i] != '0' {
+                return .None
+            }
+        }
+    }
+    // the nanosecond integer: sig[0..kept] followed by max(sc, 0) zeros
+    let zeros: u64 = if sc > 0i64 { sc.to_u64() } else { 0u64 }
+    let total_digits: u64 = kept.saturating_add(zeros)
+    if kept == 0u64 || total_digits > 22u64 {
+        return .None
+    }
+    let nano_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    nano_text.push_bytes(sb[0u64..kept])
+    for _ in 0u64..zeros {
+        nano_text.push_byte('0')
+    }
+    let all: str = try { nano_text.to_str()? } catch { std.Malformed { .. } => return .None }
+    let ab: [u8] = all
+    let len: u64 = ab.len
+    let sec_digits: u64 = if len > 9u64 { len - 9u64 } else { 0u64 }
+    let whole: u64 = 0u64
+    if sec_digits > 0u64 {
+        whole = try { std.num.parse_u64(all[0u64..sec_digits])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+    }
+    let frac: u64 = try { std.num.parse_u64(all[sec_digits..len])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if whole > 9_000_000_000_000_000u64 {
+        return .None
+    }
+    let w: i64 = whole.to_i64()
+    if parts.negative {
+        if frac == 0u64 {
+            return Timestamp.from_parts(-w, 0u32)
+        }
+        return Timestamp.from_parts(-w - 1i64, (1_000_000_000u64 - frac).to_u32())
+    }
+    Timestamp.from_parts(w, frac.to_u32())
+}
+
+priv fn weekday_name(days: i64) -> str {
+    // 1970-01-01 was a Thursday.
+    let w: i64 = floor_mod(days + 4i64, 7i64)
+    match w {
+        0i64 => "Sun",
+        1i64 => "Mon",
+        2i64 => "Tue",
+        3i64 => "Wed",
+        4i64 => "Thu",
+        5i64 => "Fri",
+        _ => "Sat",
+    }
+}
+
+priv fn month_name(m: i64) -> str {
+    match m {
+        1i64 => "Jan",
+        2i64 => "Feb",
+        3i64 => "Mar",
+        4i64 => "Apr",
+        5i64 => "May",
+        6i64 => "Jun",
+        7i64 => "Jul",
+        8i64 => "Aug",
+        9i64 => "Sep",
+        10i64 => "Oct",
+        11i64 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// IMF-fixdate text (`Tue, 29 Apr 2014 18:30:38 GMT`), rejecting years outside 0000..9999.
+pub fn format_http_date(t: Timestamp) -> str fails { TimeError } {
+    if !t.text_year_in_range() {
+        fail TimeError { message: TEXT_YEAR_MESSAGE }
+    }
+    let days: i64 = floor_div(t.seconds, 86400i64)
+    let secs: i64 = floor_mod(t.seconds, 86400i64)
+    let date: CivilDate = civil_from_days(days)
+    let (_frac, leap) = sub_second(t)
+    let out: str = weekday_name(days)
+    out.push(", ")
+    push_padded(mut out, date.day, 2u64)
+    out.push(" ")
+    out.push(month_name(date.month))
+    out.push(" ")
+    push_padded(mut out, date.year, 4u64)
+    out.push(" ")
+    push_padded(mut out, secs / 3600i64, 2u64)
+    out.push(":")
+    push_padded(mut out, (secs % 3600i64) / 60i64, 2u64)
+    out.push(":")
+    push_padded(mut out, secs % 60i64 + (if leap { 1i64 } else { 0i64 }), 2u64)
+    out.push(" GMT")
+    out
+}
+
+priv fn month_number(b: [u8], i: u64) -> Option<i64> {
+    if i + 3u64 > b.len {
+        return .None
+    }
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for m in 0u64..12u64 {
+        let nb: [u8] = names[m]
+        if b[i] == nb[0u64] && b[i + 1u64] == nb[1u64] && b[i + 2u64] == nb[2u64] {
+            return .Some((m + 1u64).to_i64())
+        }
+    }
+    .None
+}
+
+/// An IMF-fixdate, in its one spelling: exactly 29 ASCII bytes whose weekday, day, month and
+/// time re-format to the same text (chrono parse plus the Rust round-trip check).
+pub fn parse_http_date(text: str) -> Option<Timestamp> {
+    let b: [u8] = text
+    if b.len != 29u64 {
+        return .None
+    }
+    for i in 0u64..b.len {
+        if b[i] >= 0x80u8 {
+            return .None
+        }
+    }
+    let .Some(day) = two_digits(b, 5u64) else { return .None }
+    let .Some(month) = month_number(b, 8u64) else { return .None }
+    let .Some(y0) = two_digits(b, 12u64) else { return .None }
+    let .Some(y1) = two_digits(b, 14u64) else { return .None }
+    let year: i64 = y0 * 100i64 + y1
+    let .Some(hour) = two_digits(b, 17u64) else { return .None }
+    let .Some(minute) = two_digits(b, 20u64) else { return .None }
+    let .Some(second_raw) = two_digits(b, 23u64) else { return .None }
+    if month < 1i64 || day < 1i64 || day > days_in_month(year, month) {
+        return .None
+    }
+    if hour >= 24i64 || minute >= 60i64 || second_raw > 60i64 {
+        return .None
+    }
+    let leap: bool = second_raw == 60i64
+    let second: i64 = if leap { 59i64 } else { second_raw }
+    let seconds: i64 = days_from_civil(year, month, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    let t = Timestamp { seconds, nanos: if leap { NANOS_PER_SECOND } else { 0u32 } }
+    let again: str = try { format_http_date(t)? } catch { TimeError { .. } => return .None }
+    if again != text {
+        return .None
+    }
+    .Some(t)
+}
+
+/// Timestamp text in `format`: what a label, query parameter or header holds.
+pub fn parse_timestamp(text: str, format: TimestampFormat) -> Option<Timestamp> {
+    match format {
+        .DateTime => parse_date_time(text),
+        .EpochSeconds => parse_epoch_seconds(text),
+        .HttpDate => parse_http_date(text),
+    }
+}
+
+/// A timestamp as text in `format`; text dates require a UTC year from 0000 to 9999.
+pub fn format_timestamp(t: Timestamp, format: TimestampFormat) -> str fails { TimeError } {
+    match format {
+        .DateTime => format_date_time(t)?,
+        .EpochSeconds => format_epoch_seconds(t),
+        .HttpDate => format_http_date(t)?,
+    }
+}
+
+/// A timestamp's JSON value in any of its three formats: a number is epoch seconds; RFC 3339
+/// and HTTP-date text cannot be mistaken for each other.
+pub fn timestamp_from_json(v: std.json.Value) -> Option<Timestamp> {
+    match v {
+        std.json.Value.Number { value } => parse_epoch_seconds(value.text),
+        std.json.Value.Str { value } => {
+            let dt = parse_date_time(value)
+            if dt.is_some() {
+                return dt
+            }
+            parse_http_date(value)
+        }
+        _ => .None,
+    }
+}
+
+/// A timestamp as the JSON value of a member in `format`.
+pub fn timestamp_to_json(t: Timestamp, format: TimestampFormat) -> std.json.Value fails { TimeError } {
+    match format {
+        .EpochSeconds => json_number(format_epoch_seconds(t)),
+        _ => json_str(format_timestamp(t, format)?),
+    }
+}
+
+// --- chrono's relaxed reader: `DateTime<Utc>`'s own JSON form ------------------------------
+
+pub const CHRONO_OUT_OF_RANGE: str = "input is out of range"
+pub const CHRONO_INVALID: str = "input contains invalid characters"
+pub const CHRONO_TOO_SHORT: str = "premature end of input"
+pub const CHRONO_TOO_LONG: str = "trailing input"
+
+/// The first byte at or after `at` that does not start Unicode whitespace.
+pub fn skip_whitespace(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    loop {
+        if i >= s.len() || !s.is_char_boundary(i) {
+            return i
+        }
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) {
+            return i
+        }
+        i += d.len
+    }
+}
+
+/// chrono's `scan::number`: `min..=max` ASCII digits at `at`, checked into `i64`.
+priv fn scan_number(b: [u8], at: u64, min: u64, max: u64) -> (u64, i64) fails { TimeError } {
+    let n: u64 = b.len
+    if n - std.num.min(at, n) < min {
+        fail TimeError { message: CHRONO_TOO_SHORT }
+    }
+    let v: i64 = 0i64
+    let i: u64 = at
+    let count: u64 = 0u64
+    while i < n && count < max {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            if count < min {
+                fail TimeError { message: CHRONO_INVALID }
+            }
+            return (i, v)
+        }
+        v = try { v.checked_mul(10i64)?.checked_add((c - '0').to_i64())? } catch {
+            std.Overflow { .. } => fail TimeError { message: CHRONO_OUT_OF_RANGE },
+        }
+        i += 1u64
+        count += 1u64
+    }
+    (i, v)
+}
+
+priv fn scan_literal(b: [u8], at: u64, c: u8) -> u64 fails { TimeError } {
+    if at >= b.len {
+        fail TimeError { message: CHRONO_TOO_SHORT }
+    }
+    if b[at] != c {
+        fail TimeError { message: CHRONO_INVALID }
+    }
+    at + 1u64
+}
+
+/// `DateTime<Utc>` from its serde text (chrono's `FromStr`, `parse_rfc3339_relaxed`): any
+/// whitespace between items, 1–4 digit unsigned or any-digit signed years, 1–2 digit fields,
+/// optional fraction, `Z`, `UTC` or `±HH[:]MM` with any colons or spaces, trailing whitespace.
+/// Unlike `parse_date_time`, any year chrono represents is accepted.
+pub fn parse_date_time_relaxed(text: str) -> Timestamp fails { TimeError } {
+    let b: [u8] = text
+    let n: u64 = b.len
+    let i: u64 = skip_whitespace(text, 0u64)
+    let year: i64 = 0i64
+    if i < n && (b[i] == '-' || b[i] == '+') {
+        let negative: bool = b[i] == '-'
+        let (j, v) = scan_number(b, i + 1u64, 1u64, 0xFFFFFFFFFFFFFFFFu64)?
+        year = if negative { -v } else { v }
+        i = j
+    } else {
+        let (j, v) = scan_number(b, i, 1u64, 4u64)?
+        year = v
+        i = j
+    }
+    i = skip_whitespace(text, i)
+    i = scan_literal(b, i, '-')?
+    i = skip_whitespace(text, i)
+    let (j1, month) = scan_number(b, i, 1u64, 2u64)?
+    i = skip_whitespace(text, j1)
+    i = scan_literal(b, i, '-')?
+    i = skip_whitespace(text, i)
+    let (j2, day) = scan_number(b, i, 1u64, 2u64)?
+    i = j2
+    if i >= n {
+        fail TimeError { message: CHRONO_TOO_SHORT }
+    }
+    if !(b[i] == 'T' || b[i] == 't' || b[i] == ' ') {
+        fail TimeError { message: CHRONO_INVALID }
+    }
+    i = skip_whitespace(text, i + 1u64)
+    let (j3, hour) = scan_number(b, i, 1u64, 2u64)?
+    i = skip_whitespace(text, j3)
+    i = scan_literal(b, i, ':')?
+    i = skip_whitespace(text, i)
+    let (j4, minute) = scan_number(b, i, 1u64, 2u64)?
+    i = skip_whitespace(text, j4)
+    i = scan_literal(b, i, ':')?
+    i = skip_whitespace(text, i)
+    let (j5, second) = scan_number(b, i, 1u64, 2u64)?
+    i = j5
+    let nano: i64 = 0i64
+    if i < n && b[i] == '.' {
+        let start: u64 = i + 1u64
+        let (j6, v) = scan_number(b, start, 1u64, 9u64)?
+        let consumed: u64 = j6 - start
+        let scaled: i64 = v
+        for _ in consumed..9u64 {
+            scaled = scaled * 10i64
+        }
+        nano = scaled
+        i = j6
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            i += 1u64
+        }
+    }
+    i = skip_whitespace(text, i)
+    // the offset
+    let offset: i64 = 0i64
+    if n - std.num.min(i, n) >= 3u64 && ascii_lower(b[i]) == 'u' && ascii_lower(b[i + 1u64]) == 't' && ascii_lower(b[i + 2u64]) == 'c' {
+        i += 3u64
+    } else {
+        if i >= n {
+            fail TimeError { message: CHRONO_TOO_SHORT }
+        }
+        if b[i] == 'Z' || b[i] == 'z' {
+            i += 1u64
+        } else {
+            let negative: bool = false
+            if b[i] == '+' {
+                i += 1u64
+            } else if b[i] == '-' {
+                negative = true
+                i += 1u64
+            } else if b[i] == 0xE2u8 && byte_is(b, i + 1u64, 0x88u8) && byte_is(b, i + 2u64, 0x92u8) {
+                negative = true
+                i += 3u64
+            } else {
+                fail TimeError { message: CHRONO_INVALID }
+            }
+            if n - std.num.min(i, n) < 2u64 {
+                fail TimeError { message: CHRONO_TOO_SHORT }
+            }
+            let .Some(oh) = two_digits(b, i) else { fail TimeError { message: CHRONO_INVALID } }
+            i += 2u64
+            // any number of colons or whitespace
+            loop {
+                if i < n && b[i] == ':' {
+                    i += 1u64
+                    continue
+                }
+                let k: u64 = skip_whitespace(text, i)
+                if k == i {
+                    break
+                }
+                i = k
+            }
+            if n - std.num.min(i, n) < 2u64 {
+                fail TimeError { message: CHRONO_TOO_SHORT }
+            }
+            let m1: u8 = b[i]
+            let m2: u8 = b[i + 1u64]
+            if m2 < '0' || m2 > '9' || m1 < '0' || m1 > '9' {
+                fail TimeError { message: CHRONO_INVALID }
+            }
+            if m1 > '5' {
+                fail TimeError { message: CHRONO_OUT_OF_RANGE }
+            }
+            i += 2u64
+            let total: i64 = oh * 3600i64 + ((m1 - '0').to_i64() * 10i64 + (m2 - '0').to_i64()) * 60i64
+            offset = if negative { -total } else { total }
+        }
+    }
+    if skip_whitespace(text, i) != n {
+        fail TimeError { message: CHRONO_TOO_LONG }
+    }
+    // Parsed::set_* ranges, then the calendar.
+    if year < -2147483648i64 || year > 2147483647i64 || month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 || hour > 23i64 || minute > 59i64 || second > 60i64 {
+        fail TimeError { message: CHRONO_OUT_OF_RANGE }
+    }
+    if year < TIME_MIN_YEAR || year > TIME_MAX_YEAR || day > days_in_month(year, month) {
+        fail TimeError { message: CHRONO_OUT_OF_RANGE }
+    }
+    if offset <= -86400i64 || offset >= 86400i64 {
+        fail TimeError { message: CHRONO_OUT_OF_RANGE }
+    }
+    let leap: bool = second == 60i64
+    let local: i64 = days_from_civil(year, month, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + (if leap { 59i64 } else { second })
+    let utc: i64 = local - offset
+    if utc < time_min_seconds() || utc > time_max_seconds() {
+        fail TimeError { message: CHRONO_OUT_OF_RANGE }
+    }
+    let nanos: i64 = if leap { nano + 1_000_000_000i64 } else { nano }
+    Timestamp { seconds: utc, nanos: nanos.to_u32() }
+}

@@ -1,0 +1,346 @@
+/// The `.cru` formatter, byte-for-byte the Rust `crucible-lang/src/format.rs` (`crucible fmt`).
+///
+/// It is deliberately conservative: it re-indents lines by bracket depth, trims trailing
+/// whitespace, keeps at most one blank line in a row, drops blank lines at the start and end of
+/// the file and ends it with exactly one newline. Tokens within a line are left as written, so
+/// formatting never changes meaning, and running it twice gives the same text; the one exception
+/// is a deprecated spelling with the same meaning, `public` on an operation, which is written
+/// `anonymous`. A file that does not lex still gets its start and end trimmed.
+namespace crucible.lang
+
+/// How to indent one level: four spaces unless an editor asks otherwise.
+@derive(Eq, std.Show)
+pub struct FormatOptions {
+    pub indent: str
+}
+
+/// Four spaces per level.
+pub fn FormatOptions.standard() -> FormatOptions {
+    FormatOptions { indent: "    " }
+}
+
+/// The formatted source.
+pub fn format(source: str, options: FormatOptions) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in format_lines(source, options) {
+        out.push_str(line)
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `cp` has the Unicode `White_Space` property (Rust `char::is_whitespace`).
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
+        || cp == 0x205F || cp == 0x3000
+}
+
+/// The scalar value that ends at byte `end` of `b`, and where it starts.
+priv fn scalar_before(b: [u8], end: u64) -> (u32, u64) {
+    let start = end - 1
+    while start > 0 && (b[start] & 0xC0) == 0x80 && end - start < 4 {
+        start -= 1
+    }
+    let lead = b[start].to_u32()
+    let w = end - start
+    let cp: u32 = if w == 1 {
+        lead
+    } else if w == 2 {
+        ((lead & 0x1F) << 6) | (b[start + 1].to_u32() & 0x3F)
+    } else if w == 3 {
+        ((lead & 0x0F) << 12) | ((b[start + 1].to_u32() & 0x3F) << 6) | (b[start + 2].to_u32() & 0x3F)
+    } else {
+        ((lead & 0x07) << 18) | ((b[start + 1].to_u32() & 0x3F) << 12) | ((b[start + 2].to_u32() & 0x3F) << 6)
+            | (b[start + 3].to_u32() & 0x3F)
+    }
+    (cp, start)
+}
+
+/// The scalar value that starts at byte `start` of `b`, and where it ends.
+priv fn scalar_at(b: [u8], start: u64) -> (u32, u64) {
+    let lead = b[start].to_u32()
+    let w = utf8_width(b[start])
+    let end = if start + w > b.len { b.len } else { start + w }
+    let cp: u32 = if end - start == 1 {
+        lead
+    } else if end - start == 2 {
+        ((lead & 0x1F) << 6) | (b[start + 1].to_u32() & 0x3F)
+    } else if end - start == 3 {
+        ((lead & 0x0F) << 12) | ((b[start + 1].to_u32() & 0x3F) << 6) | (b[start + 2].to_u32() & 0x3F)
+    } else {
+        ((lead & 0x07) << 18) | ((b[start + 1].to_u32() & 0x3F) << 12) | ((b[start + 2].to_u32() & 0x3F) << 6)
+            | (b[start + 3].to_u32() & 0x3F)
+    }
+    (cp, end)
+}
+
+/// Where `b[start..end]` ends once trailing Unicode whitespace is trimmed.
+priv fn trim_end_at(b: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let (cp, at) = scalar_before(b, e)
+        if !is_unicode_whitespace(cp) || at < start {
+            break
+        }
+        e = at
+    }
+    e
+}
+
+/// Where `b[start..end]` starts once leading Unicode whitespace is trimmed.
+priv fn trim_start_at(b: [u8], start: u64, end: u64) -> u64 {
+    let s = start
+    while s < end {
+        let (cp, next) = scalar_at(b, s)
+        if !is_unicode_whitespace(cp) || next > end {
+            break
+        }
+        s = next
+    }
+    s
+}
+
+/// Where `b[start..end]` ends once trailing `\r` bytes are trimmed.
+priv fn trim_cr_at(b: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && b[e - 1] == '\r' {
+        e -= 1
+    }
+    e
+}
+
+/// Whether `source` contains `\r\n`.
+priv fn has_crlf(b: [u8]) -> bool {
+    for i in 1..b.len {
+        if b[i] == '\n' && b[i - 1] == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// The formatted text of each source line (the pieces of `source.split('\n')`), its line break
+/// included; a dropped blank line is empty. Concatenated they are `format`'s result, and a range
+/// of them formats just those lines, as an editor's "format selection" asks.
+///
+/// When the source does not lex, an unterminated string or a stray character makes bracket
+/// depth unreliable, so the lines are kept as written: only blank lines are tidied, dropped at
+/// the start and end and runs of them kept to one.
+pub fn format_lines(source: str, options: FormatOptions) -> Vec<str> {
+    let b: [u8] = source
+    let newline = if has_crlf(b) { "\r\n" } else { "\n" }
+    let lexed = lex(source)
+    let out: Vec<str> = if lexed.diagnostics.is_empty() {
+        reindent(source, lexed.tokens, options, newline)
+    } else {
+        let kept: Vec<str> = []
+        let start: u64 = 0
+        loop {
+            let end = start
+            while end < b.len && b[end] != '\n' {
+                end += 1
+            }
+            if trim_start_at(b, start, end) == end {
+                kept.push("")
+            } else {
+                let line = std.bytes.Bytes.new()
+                line.push_str(slice_text(source, start, trim_cr_at(b, start, end)))
+                line.push_str(newline)
+                kept.push(line.to_str() ?? "")
+            }
+            if end >= b.len {
+                break
+            }
+            start = end + 1
+        }
+        kept
+    }
+    // At most one blank line in a row, and none before the first line with content or after
+    // the last.
+    let first: u64 = out.len()
+    let last: u64 = 0
+    for i in 0..out.len() {
+        if out.get_view(i) is .Some(line) {
+            if !line.is_empty() {
+                if first == out.len() {
+                    first = i
+                }
+                last = i
+            }
+        }
+    }
+    if first < out.len() {
+        let previous_blank = false
+        for i in first..last {
+            let blank = (out.get_cloned(i) ?? "x").is_empty()
+            if blank {
+                if !previous_blank {
+                    let _ = out.replace(i, newline.clone()) ?? ""
+                }
+                previous_blank = true
+            } else {
+                previous_blank = false
+            }
+        }
+    }
+    out
+}
+
+/// Words that continue the previous line's clause: `every operation` then `where ...` on the
+/// next line, or `requires read` then `on Inbox` and `when has x`.
+priv fn is_continue_word(w: str) -> bool {
+    w == "where" || w == "and" || w == "or" || w == "because" || w == "by" || w == "on" || w == "when"
+}
+
+/// A line ending in one of these has more to come on the next line.
+priv fn ends_clause(source: str, t: Token) -> bool {
+    if t.kind == .Eq || t.kind == .Arrow || t.kind == .Colon {
+        return true
+    }
+    if t.kind == .Ident {
+        let w = t.span.text(source)
+        return w == "and" || w == "or" || w == "where"
+    }
+    false
+}
+
+/// A line starting with one of these continues the previous clause, unless the word is a
+/// member's or an enum value's name: `by: string` is a member called `by`, and `on = "on"`,
+/// or `on` alone, an enum value.
+priv fn starts_continuation(source: str, t: Token, next: Option<Token>) -> bool {
+    if t.kind == .Arrow || t.kind == .Eq || t.kind == .Dot {
+        return true
+    }
+    if t.kind == .Ident && is_continue_word(t.span.text(source)) {
+        let .Some(n) = next else { return false }
+        return !(n.kind == .Colon || n.kind == .Question || n.kind == .Eq || n.kind == .Comma || n.kind == .RBrace)
+    }
+    false
+}
+
+/// Where `public` is written as an operation's modifier, the deprecated spelling of
+/// `anonymous`, read from the parsed declarations rather than guessed from the tokens. The
+/// offsets are ascending.
+priv fn deprecated_modifiers(source: str) -> Vec<u64> {
+    let parsed = parse(source)
+    let out: Vec<u64> = []
+    for item in parsed.file.items {
+        if item.decl is .Operation(_) {
+            for m in item.modifiers {
+                if m.name == "public" && m.span.text(source) == "public" {
+                    out.push(m.span.start)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The source bytes `start..end` (the line's content), with each deprecated `public` in it
+/// written `anonymous`.
+priv fn respell(source: str, start: u64, end: u64, deprecated: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    let copied = start
+    for at in deprecated {
+        if at >= start && at < end && at >= copied && at + 6 <= end {
+            out.push_str(slice_text(source, copied, at))
+            out.push_str("anonymous")
+            copied = at + 6
+        }
+    }
+    out.push_str(slice_text(source, copied, end))
+    out.to_str() ?? ""
+}
+
+/// Each line re-indented by bracket depth, trailing whitespace trimmed; a blank line is empty
+/// here and `format_lines` decides which to keep.
+priv fn reindent(source: str, tokens: Vec<Token>, options: FormatOptions, newline: str) -> Vec<str> {
+    let b: [u8] = source
+    let significant: Vec<Token> = []
+    let doc_ends: Vec<u64> = []
+    for t in tokens {
+        if t.kind == .DocComment {
+            doc_ends.push(t.span.end)
+        }
+        if !t.kind.is_trivia() {
+            significant.push(t)
+        }
+    }
+    let deprecated = deprecated_modifiers(source)
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let next: u64 = 0
+    let doc_next: u64 = 0
+    let line_start: u64 = 0
+    // The last token of the previous line with code, and that line's level.
+    let has_previous = false
+    let previous = Token { kind: .End, span: Span.zero() }
+    let previous_level: u64 = 0
+    loop {
+        let line_end = line_start
+        while line_end < b.len && b[line_end] != '\n' {
+            line_end += 1
+        }
+        let first = next
+        while next < significant.len() {
+            let .Some(t) = significant.get_cloned(next) else { break }
+            if t.span.start >= line_end {
+                break
+            }
+            next += 1
+        }
+        // Trailing spaces in a doc comment are Markdown (two make a line break), so a line
+        // ending in one keeps them.
+        while doc_next < doc_ends.len() && (doc_ends.get_cloned(doc_next) ?? 0) < line_end {
+            doc_next += 1
+        }
+        let doc_ends_line = (doc_ends.get_cloned(doc_next) ?? std.u64.MAX) == line_end
+        let text_end = trim_cr_at(b, line_start, line_end)
+        let text_end = if doc_ends_line { text_end } else { trim_end_at(b, line_start, text_end) }
+        let content_start = trim_start_at(b, line_start, text_end)
+        let content = respell(source, content_start, text_end, deprecated)
+        if content.is_empty() {
+            out.push("")
+        } else {
+            let has_first = first < next
+            let first_token = significant.get_cloned(first) ?? Token { kind: .End, span: Span.zero() }
+            let closes_first = has_first && first_token.kind.closes() && first_token.span.start == content_start
+            let lowered: i64 = if closes_first { depth - 1 } else { depth }
+            let level: u64 = if lowered < 0 { 0 } else { lowered.to_u64() }
+            let second: Option<Token> = if first + 1 < next { significant.get_cloned(first + 1) } else { .None }
+            let continues_previous = !closes_first && has_previous && previous_level == level && ends_clause(source, previous)
+            let starts_next = has_first && starts_continuation(source, first_token, second)
+            let continued = continues_previous || starts_next
+            let formatted = std.bytes.Bytes.new()
+            let levels = if continued { level + 1 } else { level }
+            for _ in 0..levels {
+                formatted.push_str(options.indent)
+            }
+            formatted.push_str(content)
+            formatted.push_str(newline)
+            out.push(formatted.to_str() ?? "")
+            if has_first {
+                if significant.get_cloned(next - 1) is .Some(t) {
+                    previous = t
+                    has_previous = true
+                    previous_level = level
+                }
+            }
+        }
+        for i in first..next {
+            if significant.get_cloned(i) is .Some(t) {
+                if t.kind.opens() {
+                    depth += 1
+                } else if t.kind.closes() {
+                    depth -= 1
+                }
+            }
+        }
+        if line_end >= b.len {
+            break
+        }
+        line_start = line_end + 1
+    }
+    out
+}

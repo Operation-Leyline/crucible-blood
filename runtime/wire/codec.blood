@@ -1,0 +1,623 @@
+/// Typed reads of model values from JSON (Rust `crucible-wire::{codec, field, object}` and the
+/// server's `unreadable_at`).
+///
+/// Generated decoders walk a `std.json.Value` with these readers. Each reader fails with a
+/// `DecodeError` carrying serde's message (value-bearing, so `without_values` scrubs it the
+/// same way) and the path down to the failing value; `decode_rejection` turns that into the
+/// request's `Rejection`, hiding names below `@sensitive` members as Rust does.
+///
+/// Documented divergence: serde_json appends ` at line L column C` to messages it raises
+/// while reading bytes; `std.json.Value` keeps no positions, so these messages end without it.
+namespace crucible.wire
+
+/// One step of a decode path.
+@derive(std.Eq, std.Show)
+pub enum PathStep {
+    Member { name: str },
+    Index { index: u64 },
+    Key { key: str },
+}
+
+/// What kind of failure a decode is.
+@derive(Copy, std.Eq, std.Show)
+pub enum DecodeKind {
+    /// A value of the wrong kind or out of range.
+    Data,
+    /// A required member is absent (`missing field`).
+    Missing,
+    /// A strict structure was sent a member it does not define (`unknown field`).
+    Unknown,
+    /// The bytes are not JSON.
+    Syntax,
+}
+
+/// Why a value could not be read, and where.
+@derive(std.Eq, std.Show)
+pub struct DecodeError {
+    pub path: Vec<PathStep>
+    pub message: str
+    pub kind: DecodeKind
+}
+
+pub fn DecodeError.data(message: str) -> DecodeError {
+    DecodeError { path: Vec.new<PathStep>(), message: message.clone(), kind: DecodeKind.Data }
+}
+
+pub fn DecodeError.syntax(message: str) -> DecodeError {
+    DecodeError { path: Vec.new<PathStep>(), message: message.clone(), kind: DecodeKind.Syntax }
+}
+
+/// serde's `missing field` for `name`.
+pub fn DecodeError.missing(name: str) -> DecodeError {
+    let m: str = "missing field `"
+    m.push(name)
+    m.push("`")
+    DecodeError { path: Vec.new<PathStep>(), message: m, kind: DecodeKind.Missing }
+}
+
+/// serde's `unknown field` for `name`, listing the `known` fields.
+pub fn DecodeError.unknown(name: str, known: Vec<str>) -> DecodeError {
+    let m: str = "unknown field `"
+    m.push(name)
+    m.push("`, ")
+    m.push(expected_list(known, "there are no fields"))
+    DecodeError { path: Vec.new<PathStep>(), message: m, kind: DecodeKind.Unknown }
+}
+
+/// serde's `unknown variant` for `name`, listing the `known` variants.
+pub fn DecodeError.unknown_variant(name: str, known: Vec<str>) -> DecodeError {
+    let m: str = "unknown variant `"
+    m.push(name)
+    m.push("`, ")
+    m.push(expected_list(known, "there are no variants"))
+    DecodeError.data(m)
+}
+
+/// serde's `OneOf` text: `expected `a``, `expected `a` or `b``, `expected one of `a`, `b``.
+priv fn expected_list(known: Vec<str>, none: str) -> str {
+    let n: u64 = known.len()
+    if n == 0u64 {
+        return none.clone()
+    }
+    let out: str = "expected "
+    if n == 1u64 {
+        out.push("`")
+        out.push(known.get_cloned(0u64) ?? "")
+        out.push("`")
+        return out
+    }
+    if n == 2u64 {
+        out.push("`")
+        out.push(known.get_cloned(0u64) ?? "")
+        out.push("` or `")
+        out.push(known.get_cloned(1u64) ?? "")
+        out.push("`")
+        return out
+    }
+    out.push("one of ")
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("`")
+        out.push(known.get_cloned(i) ?? "")
+        out.push("`")
+    }
+    out
+}
+
+priv fn prepend(e: DecodeError, move step: PathStep) -> DecodeError {
+    let path: Vec<PathStep> = Vec.with_capacity<PathStep>(e.path.len() + 1u64)
+    path.push(move step)
+    for i in 0u64..e.path.len() {
+        let .Some(s) = e.path.get_cloned(i) else { break }
+        path.push(s)
+    }
+    DecodeError { path, message: e.message.clone(), kind: e.kind }
+}
+
+/// `e`, which happened inside member `name`.
+pub fn DecodeError.within_member(e: DecodeError, name: str) -> DecodeError {
+    prepend(e, PathStep.Member { name: name.clone() })
+}
+
+/// `e`, which happened inside list item `index`.
+pub fn DecodeError.within_index(e: DecodeError, index: u64) -> DecodeError {
+    prepend(e, PathStep.Index { index })
+}
+
+/// `e`, which happened inside map entry `key`.
+pub fn DecodeError.within_key(e: DecodeError, key: str) -> DecodeError {
+    prepend(e, PathStep.Key { key: key.clone() })
+}
+
+/// What serde_json calls an unexpected value: its kind and, for scalars, its text.
+pub fn unexpected_value(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => {
+            let m: str = "string \""
+            m.push(value)
+            m.push("\"")
+            m
+        }
+        _ => json_unexpected(v),
+    }
+}
+
+/// serde's `invalid type: <value>, expected <expected>`.
+pub fn invalid_type(v: std.json.Value, expected: str) -> DecodeError {
+    let m: str = "invalid type: "
+    m.push(unexpected_value(v))
+    m.push(", expected ")
+    m.push(expected)
+    DecodeError.data(m)
+}
+
+/// An omitted member, an explicit JSON null, or a modelled value.
+@derive(std.Eq, std.Show)
+pub enum Field<T> {
+    Absent,
+    Null,
+    Value { value: T },
+}
+
+pub fn Field.is_absent<T>(f: Field<T>) -> bool {
+    match f {
+        .Absent => true,
+        _ => false,
+    }
+}
+
+pub fn Field.is_null<T>(f: Field<T>) -> bool {
+    match f {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// Absent or null: what a protocol that omits null members leaves out.
+pub fn Field.is_unset<T>(f: Field<T>) -> bool {
+    match f {
+        .Value { value: _ } => false,
+        _ => true,
+    }
+}
+
+/// A JSON object's members, as a typed structure reads them.
+@derive(std.Eq)
+pub struct Members {
+    pub keys: buf<str>
+    pub values: buf<std.json.Value>
+}
+
+/// The members of `v`, which must be an object: Crucible JSON encodes a structure only as an
+/// object, never as serde's positional sequence.
+pub fn read_object(v: std.json.Value, expected: str) -> Members fails { DecodeError } {
+    match v {
+        std.json.Value.Object { keys, values } => Members { keys: keys.clone(), values: values.clone() },
+        _ => fail invalid_type(v, expected),
+    }
+}
+
+/// The number of members.
+pub fn Members.len(m: Members) -> u64 {
+    std.num.min(m.keys.len(), m.values.len())
+}
+
+/// Refuses a repeated member (serde's `duplicate field`) and, when `strict`, a member outside
+/// `known` (`unknown field`). The first offender in arrival order is reported.
+pub fn Members.check(m: Members, known: Vec<str>, strict: bool) fails { DecodeError } {
+    let n: u64 = m.len()
+    let order: Vec<u64> = sorted_key_order(m.keys, n)
+    let first_duplicate: Option<u64> = .None
+    for j in 1u64..order.len() {
+        let .Some(a) = order.get_cloned(j - 1u64) else { break }
+        let .Some(b) = order.get_cloned(j) else { break }
+        if m.keys.get(a) == m.keys.get(b) && known.contains(m.keys.get(b)) {
+            first_duplicate = match first_duplicate {
+                .Some(f) => if b < f { .Some(b) } else { .Some(f) },
+                .None => .Some(b),
+            }
+        }
+    }
+    for i in 0u64..n {
+        let k: str = m.keys.get(i)
+        if strict && !known.contains(k) {
+            match first_duplicate {
+                .Some(d) => {
+                    if d < i {
+                        let msg: str = "duplicate field `"
+                        msg.push(m.keys.get(d))
+                        msg.push("`")
+                        fail DecodeError.data(msg)
+                    }
+                }
+                .None => {}
+            }
+            fail DecodeError.unknown(k, known)
+        }
+    }
+    match first_duplicate {
+        .Some(d) => {
+            let msg: str = "duplicate field `"
+            msg.push(m.keys.get(d))
+            msg.push("`")
+            fail DecodeError.data(msg)
+        }
+        .None => {}
+    }
+}
+
+/// Member `name`: absent, explicit null, or its value.
+pub fn Members.field(m: Members, name: str) -> Field<std.json.Value> {
+    let n: u64 = m.len()
+    let found: Field<std.json.Value> = Field.Absent
+    for i in 0u64..n {
+        if m.keys.get(i) == name {
+            let v: std.json.Value = m.values.get(i)
+            found = match v {
+                std.json.Value.Null => Field.Null,
+                _ => Field.Value { value: v.clone() },
+            }
+        }
+    }
+    found
+}
+
+/// The value of required member `name` (null included), or `missing field`.
+pub fn Members.required(m: Members, name: str) -> std.json.Value fails { DecodeError } {
+    match m.field(name) {
+        .Absent => fail DecodeError.missing(name),
+        .Null => std.json.Value.Null,
+        .Value { value } => value,
+    }
+}
+
+/// The value of optional member `name`; absent and null are both `.None`.
+pub fn Members.optional(m: Members, name: str) -> Option<std.json.Value> {
+    match m.field(name) {
+        .Value { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A boolean.
+pub fn read_bool(v: std.json.Value) -> bool fails { DecodeError } {
+    match v {
+        std.json.Value.Bool { value } => value,
+        _ => fail invalid_type(v, "a boolean"),
+    }
+}
+
+/// A string.
+pub fn read_str(v: std.json.Value) -> str fails { DecodeError } {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        _ => fail invalid_type(v, "a string"),
+    }
+}
+
+/// Whether numeric text is an integer literal (no fraction, no exponent).
+priv fn integer_literal(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0u64..b.len {
+        if b[i] == '.' || b[i] == 'e' || b[i] == 'E' {
+            return false
+        }
+    }
+    true
+}
+
+/// A signed integer of `bits` (8, 16, 32 or 64) bits, as serde reads `i8`..`i64`: a
+/// fractional or exponent number is a float; an integer outside the type is out of range.
+pub fn read_integer(v: std.json.Value, bits: u64) -> i64 fails { DecodeError } {
+    let expected: str = "i$bits"
+    let .Some(text) = json_number_text(v) else { fail invalid_type(v, expected) }
+    if !integer_literal(text) {
+        let m: str = "invalid type: floating point `"
+        m.push(text)
+        m.push("`, expected ")
+        m.push(expected)
+        fail DecodeError.data(m)
+    }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = parsed else {
+        // Beyond i64 (and u64): serde_json reads the literal as a float.
+        let m: str = "invalid type: floating point `"
+        m.push(text)
+        m.push("`, expected ")
+        m.push(expected)
+        fail DecodeError.data(m)
+    }
+    let (lo, hi) = match bits {
+        8u64 => (-128i64, 127i64),
+        16u64 => (-32768i64, 32767i64),
+        32u64 => (-2147483648i64, 2147483647i64),
+        _ => (-9223372036854775807i64 - 1i64, 9223372036854775807i64),
+    }
+    if n < lo || n > hi {
+        let m: str = "invalid value: integer `"
+        m.push(text)
+        m.push("`, expected ")
+        m.push(expected)
+        fail DecodeError.data(m)
+    }
+    n
+}
+
+/// A double: any finite JSON number (an overflowing literal is `number out of range`).
+pub fn read_f64(v: std.json.Value) -> f64 fails { DecodeError } {
+    let .Some(text) = json_number_text(v) else { fail invalid_type(v, "f64") }
+    let x: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail DecodeError.data("number out of range") }
+    if !x.is_finite() {
+        fail DecodeError.data("number out of range")
+    }
+    x
+}
+
+/// A float (Rust `codec::FiniteFloat`): the double narrowed to `f32`, refused when that
+/// overflows.
+pub fn read_f32(v: std.json.Value) -> f32 fails { DecodeError } {
+    let .Some(_t) = json_number_text(v) else { fail invalid_type(v, "f32") }
+    let x: f64 = read_f64(v)?
+    let y: f32 = x.to_f32()
+    if !y.is_finite() {
+        fail DecodeError.data("number out of range")
+    }
+    y
+}
+
+/// A `bigInteger`: exact numeric text, at most `MAX_BIG_INTEGER_DIGITS` digits.
+pub fn read_big_integer(v: std.json.Value) -> BigInteger fails { DecodeError } {
+    let .Some(text) = json_number_text(v) else { fail invalid_type(v, "a number") }
+    try { BigInteger.parse(text)? } catch { NumberError { message } => fail DecodeError.data(message) }
+}
+
+/// A `bigDecimal`: exact numeric text.
+pub fn read_big_decimal(v: std.json.Value) -> crucible.compat_pure.BigDecimal fails { DecodeError } {
+    let .Some(text) = json_number_text(v) else { fail invalid_type(v, "a number") }
+    try { parse_big_decimal(text)? } catch { NumberError { message } => fail DecodeError.data(message) }
+}
+
+/// A timestamp in its JSON `format`: `date-time` is chrono's relaxed text, epoch seconds a
+/// number, an HTTP date its one IMF-fixdate spelling.
+pub fn read_timestamp(v: std.json.Value, format: TimestampFormat) -> Timestamp fails { DecodeError } {
+    match format {
+        .DateTime => {
+            let .Some(text) = json_as_str(v) else { fail invalid_type(v, "an RFC 3339 formatted date and time string") }
+            try { parse_date_time_relaxed(text)? } catch { TimeError { message } => fail DecodeError.data(message) }
+        }
+        .EpochSeconds => {
+            let .Some(text) = json_number_text(v) else { fail invalid_type(v, "a JSON number") }
+            let .Some(t) = parse_epoch_seconds(text) else { fail DecodeError.data("timestamp out of range or finer than nanoseconds") }
+            t
+        }
+        .HttpDate => {
+            let .Some(text) = json_as_str(v) else { fail invalid_type(v, "a string") }
+            let .Some(t) = parse_http_date(text) else { fail DecodeError.data("not an HTTP date") }
+            t
+        }
+    }
+}
+
+/// A timestamp's JSON value in `format` for writing; a text format outside years
+/// 0000..9999 fails.
+pub fn write_timestamp(t: Timestamp, format: TimestampFormat) -> std.json.Value fails { DecodeError } {
+    try { timestamp_to_json(t, format)? } catch { TimeError { message } => fail DecodeError.data(message) }
+}
+
+/// A blob: padded standard base64 text.
+pub fn read_blob(v: std.json.Value) -> Blob fails { DecodeError } {
+    try { blob_from_json(v)? } catch { TextError { message } => fail DecodeError.data(message) }
+}
+
+/// A document used as a dense collection element, which cannot itself be null.
+pub fn read_dense_document(v: std.json.Value) -> std.json.Value fails { DecodeError } {
+    match v {
+        std.json.Value.Null => fail DecodeError.data("dense collection elements cannot be null"),
+        _ => v.clone(),
+    }
+}
+
+/// A list's items (Rust `codec::List`): an array; `unique` refuses structurally equal items.
+pub fn read_list(v: std.json.Value, unique: bool) -> Vec<std.json.Value> fails { DecodeError } {
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.get(i).clone())
+            }
+            if unique && !values_unique(out.clone()) {
+                fail DecodeError.data("items must be unique")
+            }
+            out
+        }
+        _ => fail invalid_type(v, "an array"),
+    }
+}
+
+/// A map's entries (Rust `codec::Map` over a `BTreeMap`): an object, keys sorted bytewise,
+/// a repeated key's last value kept.
+pub fn read_map_entries(v: std.json.Value) -> Members fails { DecodeError } {
+    match v {
+        std.json.Value.Object { keys: _, values: _ } => {
+            let normalized: std.json.Value = match v {
+                std.json.Value.Object { keys, values } => {
+                    let n: u64 = std.num.min(keys.len(), values.len())
+                    let order: Vec<u64> = sorted_key_order(keys, n)
+                    let ks: buf<str> = std.buf.new<str>()
+                    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for j in 0u64..order.len() {
+                        let .Some(i) = order.get_cloned(j) else { break }
+                        let last: bool = match order.get_cloned(j + 1u64) {
+                            .Some(next) => keys.get(next) != keys.get(i),
+                            .None => true,
+                        }
+                        if last {
+                            ks.push(keys.get(i).clone())
+                            vs.push(values.get(i).clone())
+                        }
+                    }
+                    std.json.Value.Object { keys: ks, values: vs }
+                }
+                _ => v.clone(),
+            }
+            read_object(normalized, "an object")?
+        }
+        _ => fail invalid_type(v, "an object"),
+    }
+}
+
+/// A map keyed by request data, in a seeded `std.SecureMap` (HashDoS-safe); the caller passes
+/// the service's `SipKey`.
+pub fn read_secure_map(v: std.json.Value, key: std.crypto.SipKey) -> std.SecureMap<str, std.json.Value> fails { DecodeError } {
+    let entries: Members = read_map_entries(v)?
+    let m: std.SecureMap<str, std.json.Value> = crucible.compat_pure.secure_map_with_key_and_capacity<str, std.json.Value>(key, entries.len())
+    for i in 0u64..entries.len() {
+        m.insert(entries.keys.get(i).clone(), entries.values.get(i).clone())
+    }
+    m
+}
+
+/// A string enum's value: one of `values`, else serde's `unknown variant`.
+pub fn read_enum(v: std.json.Value, values: Vec<str>) -> str fails { DecodeError } {
+    let text: str = read_str(v)?
+    if !values.contains(text) {
+        fail DecodeError.unknown_variant(text, values)
+    }
+    text
+}
+
+/// An int enum's value: an `i32` that is one of `values`.
+pub fn read_int_enum(v: std.json.Value, values: Vec<i64>) -> i64 fails { DecodeError } {
+    let n: i64 = read_integer(v, 32u64)?
+    if !values.contains(n) {
+        fail DecodeError.data("unknown integer enum value")
+    }
+    n
+}
+
+/// A union (Rust `open.rs`): an object with exactly one member, whose name is returned with its
+/// value. `__type` is an unmodelled member a closed union refuses.
+pub fn read_union(v: std.json.Value, arms: Vec<str>) -> (str, std.json.Value) fails { DecodeError } {
+    let m: Members = read_object(v, "a union object with exactly one member")?
+    let n: u64 = m.len()
+    if n != 1u64 {
+        let msg: str = "invalid length $n, expected a union object with exactly one member"
+        fail DecodeError.data(msg)
+    }
+    let name: str = m.keys.get(0u64).clone()
+    if !arms.contains(name) {
+        fail DecodeError.unknown_variant(name, arms)
+    }
+    (name, m.values.get(0u64).clone())
+}
+
+/// The root input of a JSON body: an empty or JSON-whitespace-only body is `{}`; anything else
+/// must be exactly one JSON value.
+pub fn read_body(bytes: [u8]) -> std.json.Value fails { DecodeError } {
+    if empty_json_body(bytes) {
+        return std.json.object().finish()
+    }
+    try { parse_json(bytes)? } catch { std.json.Bad { .. } => fail DecodeError.syntax(json_syntax_message(bytes)) }
+}
+
+/// serde_json's message for bytes that are not one JSON value, without its position.
+pub fn json_syntax_message(bytes: [u8]) -> str {
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') {
+        i += 1u64
+    }
+    if i >= n {
+        return "EOF while parsing a value"
+    }
+    let c: u8 = bytes[i]
+    let starts_value: bool = c == '{' || c == '[' || c == '"' || c == 't' || c == 'f' || c == 'n' || c == '-' || (c >= '0' && c <= '9')
+    if !starts_value {
+        return "expected value"
+    }
+    "invalid JSON"
+}
+
+/// The request's rejection for a decode failure (Rust `unreadable_at`): an unknown member is
+/// `[key]`, never named; a missing member is named as the model names it; a syntax error has
+/// no path; otherwise the path names members, indexes and keys, hiding the names below a
+/// `@sensitive` member (`[key]`), and the message is scrubbed of request values.
+pub fn decode_rejection(e: DecodeError, members: Vec<MemberInfo>, redactions: Redactions) -> Rejection {
+    match e.kind {
+        .Unknown => return Rejection.malformed(HIDDEN_KEY, "is not a member of this structure"),
+        .Missing => {
+            let b: [u8] = e.message
+            let prefix: u64 = "missing field `".len()
+            let end: u64 = prefix
+            while end < b.len && b[end] != '`' {
+                end += 1u64
+            }
+            let name: view str = e.message[std.num.min(prefix, b.len)..end]
+            return Rejection.constraint(name.to_owned(), "is required")
+        }
+        .Syntax => return Rejection.malformed("", without_values(e.message)),
+        .Data => {}
+    }
+    let path: str = ""
+    let policy: u64 = REDACTION_PUBLIC
+    for depth in 0u64..e.path.len() {
+        let .Some(step) = e.path.get_cloned(depth) else { break }
+        let hidden: bool = policy == REDACTION_SENSITIVE && depth > 0u64
+        let text: str = match step {
+            .Index { index } => "$index",
+            .Member { name } => if hidden { HIDDEN_KEY } else { name.clone() },
+            .Key { key } => if hidden { HIDDEN_KEY } else { key.clone() },
+        }
+        policy = if depth == 0u64 {
+            match find_member(members, text) {
+                .Some(m) => m.redaction,
+                .None => REDACTION_PUBLIC,
+            }
+        } else {
+            next_policy(redactions, policy, step)
+        }
+        if depth > 0u64 {
+            path.push("/")
+        }
+        path.push(text)
+    }
+    Rejection.unreadable(path, without_values(e.message))
+}
+
+priv fn next_policy(r: Redactions, policy: u64, step: PathStep) -> u64 {
+    if policy == REDACTION_SENSITIVE {
+        return REDACTION_SENSITIVE
+    }
+    let .Some(node) = r.nodes.get_cloned(policy) else { return REDACTION_PUBLIC }
+    match node {
+        RedactionNode.Structure { members } => {
+            let key: str = match step {
+                .Member { name } => name.clone(),
+                .Key { key } => key.clone(),
+                .Index { index: _ } => return REDACTION_PUBLIC,
+            }
+            for i in 0u64..members.len() {
+                let .Some(m) = members.get_cloned(i) else { break }
+                if m.name == key {
+                    return m.node
+                }
+            }
+            REDACTION_PUBLIC
+        }
+        RedactionNode.List { item } => match step {
+            .Index { index: _ } => item,
+            _ => REDACTION_PUBLIC,
+        },
+        RedactionNode.Map { value } => match step {
+            .Index { index: _ } => REDACTION_PUBLIC,
+            _ => value,
+        },
+        RedactionNode.Sensitive => REDACTION_SENSITIVE,
+        RedactionNode.Public => REDACTION_PUBLIC,
+    }
+}
