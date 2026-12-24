@@ -1,0 +1,268 @@
+/// Decisions that race, and time that passes between a check and its write.
+namespace crucible.oauth
+
+/// Which reads of `RaceClock` wait, and for how many others.
+priv shareable service RaceCtrl {
+    /// The next `readers` clock reads return only once all of them have been made.
+    fn meet(readers: u64);
+    /// The next clock read waits for `resume`.
+    fn pause_next();
+    /// Waits until that read has been made.
+    fn await_pause();
+    fn resume();
+}
+
+@derive(Copy)
+priv struct RaceState {
+    priv expected: u64
+    priv arrived: u64
+    priv pausing: bool
+}
+
+/// Always time 100. In Rust these are barriers inside a test clock.
+priv layer RaceClock: std.sys.Clock, RaceCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<RaceState>> = std.sync.Shared.new_mutex<RaceState>(
+        RaceState { expected: 0, arrived: 0, pausing: false },
+    )
+    let met: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let paused: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let resumed: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn now() -> u64 {
+        100_000_000_000
+    }
+    fn wall() -> std.time.Timestamp {
+        let stop: bool = std.sync.Shared.with_mutex(state, { mut s =>
+            let was: bool = s.pausing
+            s.pausing = false
+            was
+        })
+        if stop {
+            paused.release(1)
+            resumed.acquire(1)
+        }
+        let place: u64 = std.sync.Shared.with_mutex(state, { mut s =>
+            if s.arrived < s.expected {
+                s.arrived += 1
+                s.arrived
+            } else {
+                0
+            }
+        })
+        let expected: u64 = std.sync.Shared.with_mutex(state, { mut s => s.expected })
+        if place > 0 {
+            if place == expected {
+                met.release(expected)
+            }
+            met.acquire(1)
+        }
+        std.time.Timestamp { ns: 100_000_000_000 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+    fn sleep(_d: std.time.Duration) {}
+    fn meet(readers: u64) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.expected = readers
+            s.arrived = 0
+        })
+    }
+    fn pause_next() {
+        std.sync.Shared.with_mutex(state, { mut s => s.pausing = true })
+    }
+    fn await_pause() {
+        paused.acquire(1)
+    }
+    fn resume() {
+        resumed.release(1)
+    }
+}
+
+test "a denial that loses to an approval cannot redirect" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        let f = fixture()?
+        let tx: str = f.start()?
+        provide { RaceClock } {
+            RaceCtrl.pause_next()
+            scope {
+                // The denial has loaded the transaction when it reads the clock.
+                let denial = fork { problem(try f.core.deny_transaction(tx)) }
+                RaceCtrl.await_pause()
+                let approved: str = problem(try f.core.approve_transaction(tx, approval([READ])))
+                RaceCtrl.resume()
+                let denied: str = std.tasks.Task.join_ok(move denial)
+                assert approved == "ok" && denied == "InvalidRequest"
+            }
+        }
+        assert MemoryOAuthStoreCtrl.counts().codes == 1
+    }
+}
+
+test "two approvals of one transaction have one winner" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        let f = fixture()?
+        let tx: str = f.start()?
+        provide { RaceClock } {
+            // Both read the live transaction before either can commit.
+            RaceCtrl.meet(2)
+            scope {
+                let a = fork { problem(try f.core.approve_transaction(tx, approval([READ]))) }
+                let b = fork { problem(try f.core.approve_transaction(tx, approval([READ]))) }
+                let results: Vec<str> = string_set([std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)])
+                assert results == ["InvalidRequest", "ok"]
+            }
+        }
+        assert problem(try f.core.inspect_transaction(tx)) == "InvalidRequest"
+        assert MemoryOAuthStoreCtrl.counts().codes == 1
+    }
+}
+
+test "two refreshes with one token revoke the winner too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        let f = fixture()?
+        let t = f.tokens()?
+        provide { RaceClock } {
+            RaceCtrl.meet(2)
+            scope {
+                let a = fork { problem(try f.refresh(t)) }
+                let b = fork { problem(try f.refresh(t)) }
+                let first: str = std.tasks.Task.join_ok(move a)
+                let second: str = std.tasks.Task.join_ok(move b)
+                // The winner may commit before or after the family is revoked.
+                assert first == "InvalidGrant" || second == "InvalidGrant"
+                assert first == "ok" || second == "ok"
+            }
+        }
+        // The winner's tokens exist, in a family that is over.
+        assert MemoryOAuthStoreCtrl.counts().refresh_tokens == 2
+        for grant in MemoryOAuthStoreCtrl.grants() {
+            assert grant.status == GrantStatus.Revoked && grant.revocation_reason == .Some("refresh_token_reuse")
+        }
+        assert !is_live(t)?
+    }
+}
+
+test "the response counts the time the store took" {
+    provide { FlowTest } {
+        for (seconds, left) in [(3u64, 297u64), (300u64, 0u64), (301u64, 0u64)] {
+            // A clock that reads 100 once, then later.
+            let f = fixture()?
+            let code: str = f.code([READ])?
+            let tokens = f.tokens()?
+            std.sys.Clock.Test.set_step(std.time.seconds(seconds.to_i64()))
+            let exchanged = f.core.exchange_code(f.exchange(code))?
+            std.sys.Clock.Test.set_step(std.time.seconds(0))
+            assert exchanged.expires_in == left
+            std.sys.Clock.Test.set_step(std.time.seconds(seconds.to_i64()))
+            let rotated = f.refresh(tokens)?
+            std.sys.Clock.Test.set_step(std.time.seconds(0))
+            assert rotated.expires_in == left
+            // The successor works even when its access token is already over.
+            for response in [f.refresh(exchanged)?, f.refresh(rotated)?] {
+                assert response.expires_in == 300 && is_live(response)?
+            }
+        }
+    }
+}
+
+test "a transaction that expires between inspection and decision is not decided" {
+    for approve in [true, false] {
+        provide { FlowTest } {
+            let f = fixture()?
+            let tx: str = f.start()?
+            pass(599)
+            // Live at the first read, over at the second.
+            std.sys.Clock.Test.set_step(std.time.seconds(1))
+            let result: str = if approve {
+                problem(try f.core.approve_transaction(tx, approval([READ])))
+            } else {
+                problem(try f.core.deny_transaction(tx))
+            }
+            assert result == "InvalidRequest"
+            assert MemoryOAuthStoreCtrl.counts().codes == 0
+        }
+    }
+}
+
+test "a family that expires while it is written is retired" {
+    for (idle, lifetime) in [(3u64, 900u64), (900u64, 3u64)] {
+        for rotate in [false, true] {
+            provide { FlowTest } {
+                let f = fixture()?
+                let config = flow_config()?
+                config.refresh_idle_ttl = idle
+                config.grant_ttl = lifetime
+                let core = OAuthCore.new(config)
+                let code: str = f.code([READ])?
+                let result: str = if rotate {
+                    let tokens = core.exchange_code(f.exchange(code))?
+                    std.sys.Clock.Test.set_step(std.time.seconds(3))
+                    problem(try core.refresh_token(refresh_of(tokens)))
+                } else {
+                    std.sys.Clock.Test.set_step(std.time.seconds(3))
+                    problem(try core.exchange_code(f.exchange(code)))
+                }
+                assert result == "InvalidGrant"
+                let grants: Vec<GrantRecord> = MemoryOAuthStoreCtrl.grants()
+                assert grants.len() == 1 && grants[0].status == GrantStatus.Revoked
+                assert grants[0].revocation_reason == .Some("expired_during_issuance")
+                let expected: u64 = if rotate { 2 } else { 1 }
+                assert MemoryOAuthStoreCtrl.counts().refresh_tokens == expected
+            }
+        }
+    }
+}
+
+priv shareable service RevokeCtrl {
+    fn revocations() -> u64;
+}
+
+/// The store in scope, except that it cannot revoke.
+priv layer RevokeDown: OAuthStore, RevokeCtrl needs { OAuthStore } {
+    let tried: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn revoke_grant(_id: str, _reason: str) fails { OAuthStoreError } {
+        std.sync.Shared.with_mutex(tried, { mut n => n += 1 })
+        fail OAuthStoreError.Unavailable
+    }
+    fn revocations() -> u64 {
+        std.sync.Shared.with_mutex(tried, { mut n => n })
+    }
+    fn put_client(client: ClientRecord) fails { OAuthStoreError } { OAuthStore.put_client(client)? }
+    fn get_client(id: str, now: u64) -> Option<ClientRecord> fails { OAuthStoreError } { OAuthStore.get_client(id, now)? }
+    fn put_transaction(tx: ConsentTransaction) fails { OAuthStoreError } { OAuthStore.put_transaction(tx)? }
+    fn get_transaction(hash: str) -> Option<ConsentTransaction> fails { OAuthStoreError } { OAuthStore.get_transaction(hash)? }
+    fn delete_transaction(hash: str, now: u64) -> bool fails { OAuthStoreError } { OAuthStore.delete_transaction(hash, now)? }
+    fn consume_transaction_and_put_code(hash: str, now: u64, code: AuthCodeRecord) -> bool fails { OAuthStoreError } {
+        OAuthStore.consume_transaction_and_put_code(hash, now, code)?
+    }
+    fn consume_auth_code(hash: str) -> Option<AuthCodeRecord> fails { OAuthStoreError } { OAuthStore.consume_auth_code(hash)? }
+    fn create_grant(grant: GrantRecord, refresh: RefreshTokenRecord, access: AccessTokenRecord) fails { OAuthStoreError } {
+        OAuthStore.create_grant(grant, refresh, access)?
+    }
+    fn lookup_refresh_token(hash: str, purpose: RefreshLookup) -> Option<RefreshTokenGrant> fails { OAuthStoreError } {
+        OAuthStore.lookup_refresh_token(hash, purpose)?
+    }
+    fn rotate_refresh_token(old_hash: str, now: u64, refresh: RefreshTokenRecord, access: AccessTokenRecord)
+        -> RotateOutcome fails { OAuthStoreError } {
+        OAuthStore.rotate_refresh_token(old_hash, now, refresh, access)?
+    }
+    fn lookup_active_access_token(hash: str, now: u64) -> Option<AccessTokenGrant> fails { OAuthStoreError } {
+        OAuthStore.lookup_active_access_token(hash, now)?
+    }
+    fn access_token_grant(hash: str) -> Option<GrantRecord> fails { OAuthStoreError } { OAuthStore.access_token_grant(hash)? }
+}
+
+test "an outage while retiring an expired family does not change the refusal" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let config = flow_config()?
+        config.refresh_idle_ttl = 3
+        let core = OAuthCore.new(config)
+        let code: str = f.code([READ])?
+        provide { RevokeDown } {
+            std.sys.Clock.Test.set_step(std.time.seconds(3))
+            assert problem(try core.exchange_code(f.exchange(code))) == "InvalidGrant"
+            assert RevokeCtrl.revocations() == 1
+        }
+    }
+}

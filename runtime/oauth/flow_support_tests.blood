@@ -1,0 +1,182 @@
+/// What the tests share: deterministic layers, a registered client, and its requests.
+namespace crucible.oauth
+
+// RFC 7636 Appendix B, independent of the implementation under test.
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+priv const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+priv const ISSUER: str = "https://issuer.example"
+priv const RESOURCE: str = "https://api.example/mcp"
+priv const CALLBACK: str = "http://127.0.0.1:4242/callback?k=v"
+priv const READ: str = "api/read"
+priv const WRITE: str = "api/write"
+/// Most characters of it need care in a query string.
+priv const STATE: str = "a&code=fake +%?#"
+priv const DAY: u64 = 86_400
+
+/// Different bytes on every call, the same in every run. `Random.Fixed` would repeat a token.
+pub layer CountingRandom: std.sys.Random {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            c += 1
+            c
+        })
+        counted_bytes(call, n)
+    }
+}
+
+priv fn counted_bytes(call: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block: u64 = 0
+    while out.len() < n {
+        let digest: [u8; 32] = crucible.compat_pure.sha256("$call/$block")
+        for i in 0..std.num.min(32u64, n - out.len()) {
+            out.push(digest[i])
+        }
+        block += 1
+    }
+    out
+}
+
+/// All that the core needs, with a clock the test sets.
+pub bundle FlowTest = {
+    CountingRandom, MemoryOAuthStore, DcrRateLimiter.Unlimited, std.sys.Clock.Test,
+}
+
+/// What `Fixture`'s methods use. The clock may be overridden around a call.
+pub bundle FlowEnv = { OAuthStore, std.sys.Clock, std.sys.Random }
+
+pub struct Fixture {
+    pub core: OAuthCore
+    pub client: ClientRecord
+}
+
+priv fn flow_config() -> OAuthConfig fails { OAuthSetupError } {
+    let config = OAuthConfig.new(ISSUER, "https://console.example/approve")?
+    config.resources = [RESOURCE]
+    config.scopes = [READ, WRITE]
+    config.dcr.client_ttl = config.grant_ttl + 600
+    config
+}
+
+priv fn registration() -> DcrRegistrationRequest {
+    DcrRegistrationRequest {
+        client_name: .Some("example"),
+        redirect_uris: ["http://127.0.0.1/callback?k=v"],
+    }
+}
+
+/// Moves the test clock on.
+priv fn pass(seconds: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(seconds.to_i64()))
+}
+
+/// A registered client, at time 100.
+priv fn fixture() -> Fixture
+    needs { FlowEnv, DcrRateLimiter, std.sys.Clock.TestControl }
+    fails { OAuthError, OAuthSetupError, OAuthStoreError }
+{
+    pass(100)
+    let core = OAuthCore.new(flow_config()?)
+    let registered = core.register_dcr(registration(), "key")?
+    let found = OAuthStore.get_client(registered.client_id, unix_now())?
+    let .Some(client) = found else { fail OAuthError.InvalidClient }
+    Fixture { core, client }
+}
+
+pub fn Fixture.request(f: Fixture) -> AuthorizeRequest {
+    AuthorizeRequest {
+        client_id: f.client.client_id.clone(),
+        response_type: "code",
+        redirect_uri: CALLBACK,
+        code_challenge_method: "S256",
+        code_challenge: CHALLENGE,
+        resource: RESOURCE,
+        scope: "$READ $WRITE",
+        state: .Some(STATE),
+    }
+}
+
+/// A pending transaction's ID.
+pub fn Fixture.start(f: Fixture) -> str needs { FlowEnv } fails { OAuthError } {
+    f.core.authorize_start(f.client, f.request())?.tx_id.expose().to_owned()
+}
+
+priv fn approval(scopes: Vec<str>) -> Approval {
+    Approval { subject: "user", approved_scopes: scopes.clone() }
+}
+
+/// An unused code, for a user who approved `scopes`.
+pub fn Fixture.code(f: Fixture, scopes: Vec<str>) -> str needs { FlowEnv } fails { OAuthError } {
+    let decided = f.core.approve_transaction(f.start()?, approval(scopes))?
+    url_param(decided.redirect_url, "code")
+}
+
+/// The matching token request for `code`.
+pub fn Fixture.exchange(f: Fixture, code: str) -> CodeExchange {
+    CodeExchange {
+        code: secret(code),
+        client_id: f.client.client_id.clone(),
+        redirect_uri: .Some(CALLBACK),
+        code_verifier: secret(VERIFIER),
+        resource: .Some(RESOURCE),
+    }
+}
+
+/// A new family with both scopes.
+pub fn Fixture.tokens(f: Fixture) -> TokenResponse needs { FlowEnv } fails { OAuthError } {
+    f.core.exchange_code(f.exchange(f.code([READ, WRITE])?))?
+}
+
+/// A plain refresh with `t`'s refresh token.
+priv fn refresh_of(t: TokenResponse) -> RefreshRequest {
+    RefreshRequest {
+        refresh_token: secret(t.refresh_token.expose().to_owned()),
+        client_id: .None,
+        scope: .None,
+        resource: .None,
+    }
+}
+
+pub fn Fixture.refresh(f: Fixture, t: TokenResponse) -> TokenResponse needs { FlowEnv } fails { OAuthError } {
+    f.core.refresh_token(refresh_of(t))?
+}
+
+/// Whether `t`'s access token is accepted now.
+priv fn is_live(t: TokenResponse) -> bool needs { OAuthStore, std.sys.Clock } fails { OAuthStoreError } {
+    OAuthStore.lookup_active_access_token(token_digest(t.access_token.expose()), unix_now())?.is_some()
+}
+
+/// The stored family of `t`.
+priv fn family_of(t: TokenResponse) -> RefreshTokenGrant needs { OAuthStore } fails { OAuthStoreError } {
+    let held = OAuthStore.lookup_refresh_token(token_digest(t.refresh_token.expose()), RefreshLookup.Inspect)?
+    held ?? fail OAuthStoreError.Internal
+}
+
+priv fn secret(text: str) -> std.Redacted<str> {
+    crucible.compat_pure.redact_str(text.clone())
+}
+
+/// The one value of `name` in `url`'s query, or a note that there is not exactly one.
+priv fn url_param(url: str, name: str) -> str {
+    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return "(no url)" }
+    let fields = try { parse_form(parsed.query ?? "")? } catch { e => return "($e)" }
+    form_value(fields, name) ?? "(absent)"
+}
+
+/// The name of a refused call's error, or "ok".
+priv fn problem<T>(move r: Result<T, OAuthError>) -> str {
+    match move r {
+        .Ok(_) => "ok",
+        .Err(e) => error_name(e),
+    }
+}
+
+priv fn error_name(e: OAuthError) -> str {
+    let (_, name) = split_at_first("$e", ".") ?? return "$e"
+    name
+}
+
+priv fn repeated(count: u64, text: str) -> Vec<str> {
+    Vec.filled<str>(count, text.clone())
+}

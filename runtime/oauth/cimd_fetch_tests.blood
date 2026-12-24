@@ -1,0 +1,263 @@
+/// Reading documents, and the transport that must never reach a private network.
+namespace crucible.oauth
+
+priv const DOCUMENT: str = "{\"client_id\":\"https://client.example/clients/metadata\",\"redirect_uris\":[\"https://client.example/cb\"]}"
+
+priv fn json_reply(body: str) -> http.ClientResponse {
+    response_with([("content-type", "application/json")], body)
+}
+
+/// How long the document in `response` may be cached, or `.None` when it is refused.
+priv fn read_age(response: http.ClientResponse) -> Option<u64> {
+    .Some(read_document(response, CLIENT_URL)?.max_age)
+}
+
+priv fn cache_age(values: Vec<str>) -> u64 {
+    cache_max_age(response_with(values.map { value => ("Cache-Control", value.clone()) }, "").headers)
+}
+
+test "a document needs status 200, one JSON content type, and at most 16 KiB" {
+    assert read_age(json_reply(DOCUMENT)) == .Some(3600)
+    let found = json_reply(DOCUMENT)
+    for status in [201u16, 204u16, 301u16, 302u16, 404u16, 500u16] {
+        found.status = status
+        assert read_age(found).is_none()
+    }
+    for media in ["application/json; charset=utf-8", "APPLICATION/JSON", " application/json ;x=y"] {
+        assert read_age(response_with([("Content-Type", media.clone())], DOCUMENT)).is_some()
+    }
+    for media in ["text/html", "", "application/jsonp", "application/problem+json", "application/json, text/html"] {
+        assert read_age(response_with([("content-type", media.clone())], DOCUMENT)).is_none()
+    }
+    assert read_age(response_with([], DOCUMENT)).is_none()
+    let twice: Vec<(str, str)> = [("content-type", "application/json"), ("Content-Type", "application/json")]
+    assert read_age(response_with(twice, DOCUMENT)).is_none()
+
+    let exact: str = "$DOCUMENT${" ".repeat(MAX_CIMD_DOCUMENT_BYTES - DOCUMENT.len())}"
+    assert read_age(json_reply(exact)).is_some() && read_age(json_reply("$exact ")).is_none()
+}
+
+test "a document must describe the public client it was fetched for" {
+    let id: str = "\"client_id\":\"$CLIENT_URL\""
+    let uris: str = "\"redirect_uris\":[\"https://client.example/cb\"]"
+    let good: Vec<str> = [
+        "{$id,$uris}",
+        "{$id,$uris,\"client_name\":\"Example\",\"token_endpoint_auth_method\":\"none\"}",
+        "{$id,$uris,\"client_name\":null,\"grant_types\":null,\"response_types\":[\"code\"],\"jwks\":{\"keys\":[]}}",
+        "{$id,$uris,\"extra\":1,\"extra\":2}",
+    ]
+    assert good.filter { body => read_age(json_reply(body)).is_none() } == []
+    let bad: Vec<str> = [
+        "",
+        "null",
+        "[]",
+        "{}",
+        "{$uris}",
+        "{$id}",
+        "{$id,$uris",
+        "{$id,$uris} x",
+        "{\"client_id\":\"https://client.example/other\",$uris}",
+        "{\"client_id\":\"$CLIENT_URL/\",$uris}",
+        "{\"client_id\":null,$uris}",
+        "{\"client_id\":1,$uris}",
+        "{$id,$id,$uris}",
+        "{$id,$uris,$uris}",
+        "{$id,$uris,\"client_name\":\"a\",\"client\\u005fname\":\"b\"}",
+        "{$id,$uris,\"token_endpoint_auth_method\":\"client_secret_basic\"}",
+        "{$id,$uris,\"token_endpoint_auth_method\":null}",
+        "{$id,$uris,\"client_name\":\"${"x".repeat(129)}\"}",
+        "{$id,$uris,\"client_name\":7}",
+        "{$id,$uris,\"grant_types\":[\"authorization_code\"]}",
+        "{$id,$uris,\"grant_types\":\"authorization_code\"}",
+        "{$id,$uris,\"response_types\":[\"token\"]}",
+        "{$id,\"redirect_uris\":[]}",
+        "{$id,\"redirect_uris\":null}",
+        "{$id,\"redirect_uris\":\"https://client.example/cb\"}",
+        "{$id,\"redirect_uris\":[1]}",
+        "{$id,\"redirect_uris\":[\"https://client.example/cb\",\"http://evil.example/cb\"]}",
+        "{$id,\"redirect_uris\":[${std.text.join(repeated(6, "\"https://client.example/cb\""), ",")}]}",
+        "{$id,$uris,\"deep\":${"[".repeat(5000)}${"]".repeat(5000)}}",
+    ]
+    assert bad.filter { body => read_age(json_reply(body)).is_some() } == []
+    let binary = json_reply(DOCUMENT)
+    binary.body = [0xFFu8, 0xFEu8]
+    assert read_age(binary).is_none()
+}
+
+test "max-age is the smallest one outside quoted extensions" {
+    let cases: Vec<(str, u64)> = [
+        ("", 3600),
+        ("no-cache", 3600),
+        ("public, MAX-AGE=701", 701),
+        ("max-age = 5", 5),
+        ("max-age=900, max-age=500", 500),
+        ("example=\"first,max-age=600,last\"", 3600),
+        ("x=\"quoted\\\",max-age=600,last\", max-age=\"720\"", 720),
+        ("max-age=+500", 3600),
+        ("max-age=-1", 3600),
+        ("max-age=", 3600),
+        ("max-age=1.5", 3600),
+        ("s-maxage=10", 3600),
+        ("max-age=18446744073709551616", std.u64.MAX),
+        ("x=\"never closed, max-age=9", 3600),
+    ]
+    for (value, expected) in cases {
+        assert cache_age([value.clone()]) == expected
+    }
+    assert cache_age([]) == 3600 && cache_age(["max-age=900", "public", "max-age=20"]) == 20
+    // A field that is not text is skipped up to its next comma outside quotes.
+    let headers = http.ClientHeaders.new()
+    headers.append_bytes("cache-control", b"example=\"\xff,max-age=999\", max-age=300")?
+    assert cache_max_age(headers) == 300
+}
+
+test "an address must be globally routed unicast" {
+    let refused: Vec<str> = [
+        "", "localhost", "8.8.8", "8.8.8.8 ", "[2606:4700:4700::1111]",
+        "0.1.2.3", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.1.2.3", "169.254.169.254", "172.16.0.1",
+        "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1", "198.18.0.1", "198.19.255.255",
+        "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::8.8.8.8", "fc00::1", "fd00::1", "fe80::1", "fec0::1", "ff00::1", "::ffff:169.254.169.254",
+        "::ffff:127.0.0.1", "::ffff:0:8.8.8.8", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "100::1", "2001::1", "2001:20::1",
+        "2001:1ff::1", "2001:db8::1", "2002:7f00:1::", "3fff::1", "4000::1", "5f00::1",
+    ]
+    assert refused.filter { address => is_public_address(address) } == []
+    let public: Vec<str> = [
+        "8.8.8.8", "1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0",
+        "192.0.1.1", "198.17.255.255", "198.20.0.0", "223.255.255.255", "2606:4700:4700::1111", "2001:200::1",
+        "2001:4860:4860::8888", "::ffff:8.8.8.8", "3fff:1000::1",
+    ]
+    assert public.filter { address => !is_public_address(address) } == []
+}
+
+/// Has the stub client answer a GET of `url`.
+priv fn stub_reply(url: str, status: u16, move reply: http.ClientResponse) needs { http.ClientStubCtrl } {
+    let http.ClientResponse { headers, body, .. } = move reply
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: url.clone() }, status, headers, body))
+}
+
+/// Resolves every name to `answer`, and remembers the names.
+priv shareable service LookupCtrl {
+    fn looked_up() -> Vec<str>;
+}
+
+priv layer FixedLookup(answer: Vec<str>): http.HostLookup, LookupCtrl {
+    let hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sync.Shared.with_mutex(hosts, { mut seen => seen.push(host.clone()) })
+        answer.clone()
+    }
+    fn looked_up() -> Vec<str> {
+        std.sync.Shared.with_mutex(hosts, { mut seen => seen.clone() })
+    }
+}
+
+/// The addresses a client may dial after `answer`, or the refused address.
+priv fn dialable(answer: Vec<str>) -> str {
+    provide { FixedLookup(answer.clone()) } {
+        provide { PublicHostLookup } {
+            try { std.text.join(http.HostLookup.resolve("client.example")?, " ") } catch {
+                http.FetchError.PrivateAddress { addr, .. } => "private $addr"
+                http.FetchError.NoAddress { .. } => "none"
+                e => "$e"
+            }
+        }
+    }
+}
+
+test "one address that is not public refuses the whole answer" {
+    assert dialable([]) == "none"
+    assert dialable(["8.8.8.8"]) == "8.8.8.8"
+    // Only the order changes: the dialler tries the first address, and speaks IPv4.
+    assert dialable(["2606:4700:4700::1111", "8.8.8.8", "1.1.1.1"]) == "8.8.8.8 1.1.1.1 2606:4700:4700::1111"
+    assert dialable(["8.8.8.8", "192.0.2.1"]) == "private 192.0.2.1"
+    assert dialable(["2606:4700:4700::1111", "::1", "8.8.8.8"]) == "private ::1"
+}
+
+/// Records each address that is dialled, and connects to none.
+priv shareable service DialCtrl {
+    fn dialled() -> Vec<str>;
+}
+
+priv layer DialSpy: std.sys.Net, DialCtrl {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(seen, { mut list => list.push("$addr") })
+        fail refused_io()
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(seen, { mut list => list.push("$addr") })
+        fail refused_io()
+    }
+    fn dialled() -> Vec<str> {
+        std.sync.Shared.with_mutex(seen, { mut list => list.clone() })
+    }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail refused_io() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail refused_io() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail refused_io() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail refused_io() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail refused_io() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { fail refused_io() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail refused_io() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail refused_io() }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail refused_io() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail refused_io() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail refused_io() }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail refused_io() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail refused_io() }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail refused_io() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail refused_io() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail refused_io() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+priv fn refused_io() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Denied, "refused by the test")
+}
+
+/// What the live transport looked up and dialled for `url`.
+priv fn dial_trace(url: str, answer: Vec<str>) -> str needs { std.sys.Poll, std.sys.Clock } {
+    provide { FixedLookup(answer.clone()), DialSpy, std.sys.TlsRoots.Empty, CountingRandom } {
+        let failed: bool = (try fetch_pinned(url)).is_err()
+        let hosts: str = std.text.join(LookupCtrl.looked_up(), " ")
+        "$failed [$hosts] [${std.text.join(DialCtrl.dialled(), " ")}]"
+    }
+}
+
+test "the live transport resolves once and dials only a checked address" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Test } {
+        assert dial_trace(CLIENT_URL, ["8.8.8.8"]) == "true [client.example] [8.8.8.8:443]"
+        assert dial_trace("https://client.example:8443/a", ["8.8.8.8"]) == "true [client.example] [8.8.8.8:8443]"
+        assert dial_trace(CLIENT_URL, ["8.8.8.8", "192.0.2.1"]) == "true [client.example] []"
+        assert dial_trace(CLIENT_URL, ["::ffff:169.254.169.254"]) == "true [client.example] []"
+        assert dial_trace(CLIENT_URL, []) == "true [client.example] []"
+        // Plain HTTP is refused before the lookup.
+        assert dial_trace("http://client.example/a", ["8.8.8.8"]) == "true [] []"
+    }
+}
+
+test "documents fetched over HTTP are read like any other, and redirects are not followed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest, http.Client.Stub(.empty()) } {
+        provide { CimdSource.FromClient } {
+            let p = CimdPolicy.allow_any_https_host()?
+            stub_reply(CLIENT_URL, 200u16, json_reply(DOCUMENT))
+            assert p.resolve(CLIENT_URL)? == metadata_client()
+            assert cached(CLIENT_URL)?.fresh_until == 3600
+            // The document's identity is its URL: a copy served elsewhere is another client's.
+            let copy: str = "https://evil.example/clients/metadata"
+            stub_reply(copy, 200u16, json_reply(DOCUMENT))
+            assert problem(try p.resolve(copy)) == "InvalidClient"
+            let moved: str = "https://client.example/moved"
+            stub_reply(moved, 302u16, response_with([("location", CLIENT_URL)], ""))
+            assert problem(try p.resolve(moved)) == "InvalidClient"
+            assert http.ClientStubCtrl.request_count() == 3
+            // An unanswered request is a failure like any other.
+            assert problem(try p.resolve("https://client.example/unknown")) == "InvalidClient"
+        }
+    }
+    provide { CimdSource.None } {
+        assert (try CimdSource.fetch(CLIENT_URL)).is_err()
+    }
+}

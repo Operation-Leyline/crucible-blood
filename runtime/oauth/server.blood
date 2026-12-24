@@ -1,0 +1,457 @@
+/// The HTTP endpoints of the authorization server.
+///
+/// The server owns no socket: a host passes each request it `owns` to `handle` and sends the
+/// response. Everything a response says about credentials is decided here, headers included.
+namespace crucible.oauth
+
+priv const JSON_MEDIA: str = "application/json"
+priv const FORM_MEDIA: str = "application/x-www-form-urlencoded"
+
+/// A request as the host received it. It holds credentials, so it does not print.
+pub struct OAuthHttpRequest {
+    pub method: str
+    /// The path as sent, without the query and not percent-decoded.
+    pub path: str
+    pub query: Option<str> = .None
+    /// For HTTP/2, the host adds `:authority` as `host`.
+    pub headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    /// Read at most `MAX_OAUTH_BODY_BYTES`, and answer a longer body with `refuse_body`.
+    pub body: Vec<u8> = []
+    /// The socket peer's IP address, never one a client can choose with a header.
+    pub peer: Option<str> = .None
+}
+
+impl std.Show for OAuthHttpRequest {
+    fn show(_x: Self, mut s: str) {
+        s.push("OAuthHttpRequest [redacted]")
+    }
+}
+
+/// The response to send. For HEAD the host sends the headers, with this body's length, only.
+@derive(std.Eq)
+pub struct OAuthHttpResponse {
+    pub status: u16
+    pub headers: crucible.wire.Headers
+    pub body: str
+}
+
+impl std.Show for OAuthHttpResponse {
+    fn show(x: Self, mut s: str) {
+        s.push("OAuthHttpResponse ${x.status} [redacted]")
+    }
+}
+
+/// What the server admits. Registration and metadata documents are opt-in.
+@derive(std.Eq, std.Show)
+pub struct OAuthServerOptions {
+    /// Exact `Host` values including any port, ignoring case. `.None` accepts every host.
+    pub allowed_hosts: Option<Vec<str>> = .None
+    /// Exact origins whose pages may submit POST requests.
+    pub allowed_origins: Vec<str> = []
+    /// Serves `/oauth/register`. Provide a `DcrRateLimiter`, or limit callers at the edge.
+    pub dcr: bool = false
+}
+
+/// The public-client OAuth endpoints.
+pub struct OAuthServer {
+    priv core: OAuthCore
+    priv options: OAuthServerOptions
+    /// Empty, or the one policy. An `Option` would copy its locks when matched.
+    priv cimd: Vec<CimdPolicy>
+    priv metadata: DiscoveryDocument
+}
+
+/// Checks the configuration, so a mistake is found at startup.
+pub fn OAuthServer.new(core: OAuthCore, options: OAuthServerOptions) -> OAuthServer fails { OAuthSetupError } {
+    let metadata = authorization_server_metadata(core.config(), options.dcr, false)?
+    OAuthServer {
+        core: core.clone(),
+        options: options.clone(),
+        cimd: Vec.new_linear<CimdPolicy>(),
+        metadata,
+    }
+}
+
+/// `new`, also accepting the client URLs `policy` allows. Provide a `CimdStore` and a
+/// `CimdSource`.
+pub fn OAuthServer.with_cimd(core: OAuthCore, options: OAuthServerOptions, move policy: CimdPolicy) -> OAuthServer fails { OAuthSetupError } {
+    let metadata = authorization_server_metadata(core.config(), options.dcr, true)?
+    let cimd: Vec<CimdPolicy> = Vec.new_linear<CimdPolicy>()
+    cimd.push_linear(move policy)
+    OAuthServer { core: core.clone(), options: options.clone(), cimd, metadata }
+}
+
+/// The core, for the authenticated console's decisions.
+pub fn OAuthServer.core(s: OAuthServer) -> OAuthCore {
+    s.core.clone()
+}
+
+/// Whether a path is one of the server's. Paths match exactly; route them before a catch-all.
+pub fn OAuthServer.owns(s: OAuthServer, path: str) -> bool {
+    path == AUTHORIZE_PATH
+        || path == TOKEN_PATH
+        || path == REVOKE_PATH
+        || path == s.metadata.path
+        || (s.options.dcr && path == REGISTER_PATH)
+}
+
+/// Answers a request, or returns `.None` for a path the server does not own.
+pub fn OAuthServer.handle(s: OAuthServer, r: OAuthHttpRequest)
+    -> Option<OAuthHttpResponse>
+    needs {
+        OAuthStore, CimdStore, CimdSource, DcrRateLimiter, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    if !s.owns(r.path) {
+        return .None
+    }
+    if host_is_allowed(s, r) && r.path == s.metadata.path && (r.method == "GET" || r.method == "HEAD") {
+        return .Some(discovery_response(s.metadata))
+    }
+    if admission_refusal(s, r) is .Some(refusal) {
+        return .Some(decorated(s, r, refusal))
+    }
+    let answer = try { answer_request(s, r)? } catch { e => error_response(e.status(), e) }
+    .Some(decorated(s, r, answer))
+}
+
+/// The answer when a request body is longer than `MAX_OAUTH_BODY_BYTES` or cannot be read.
+pub fn OAuthServer.refuse_body(s: OAuthServer, r: OAuthHttpRequest) -> OAuthHttpResponse {
+    let answer = admission_refusal(s, r) ?? error_response(400u16, OAuthError.InvalidRequest)
+    decorated(s, r, answer)
+}
+
+/// The answer when the host's own middleware refuses a request to one of these paths, in the
+/// form OAuth clients read.
+pub fn OAuthServer.refuse(s: OAuthServer, r: OAuthHttpRequest, e: crucible.wire.FrameworkError) -> OAuthHttpResponse {
+    let status: u16 = e.status()
+    let answer = if status < 500u16 {
+        error_response(status, OAuthError.InvalidRequest)
+    } else {
+        error_response(500u16, OAuthError.ServerError)
+    }
+    match e {
+        .Unauthenticated => answer.headers.set(crucible.auth.WWW_AUTHENTICATE, "Bearer"),
+        .MethodNotAllowed { allowed } => {
+            let value: str = std.text.join(allowed, ", ")
+            if crucible.wire.header_value_is_valid(value) {
+                answer.headers.set("allow", value)
+            }
+        }
+        _ => {}
+    }
+    decorated(s, r, answer)
+}
+
+/// Refuses a request on its method and headers, before its body counts for anything.
+priv fn admission_refusal(s: OAuthServer, r: OAuthHttpRequest) -> Option<OAuthHttpResponse> {
+    if !host_is_allowed(s, r) {
+        return .Some(empty_response(403u16))
+    }
+    if r.path == s.metadata.path {
+        return .Some(method_refusal("GET, HEAD"))
+    }
+    if r.path == AUTHORIZE_PATH {
+        return if r.method == "GET" { .None } else { .Some(method_refusal("GET")) }
+    }
+    if r.headers.contains("origin") {
+        if granted_origin(s, r).is_none() {
+            return .Some(empty_response(403u16))
+        }
+        if r.method == "OPTIONS" {
+            return .Some(preflight_response(r.headers))
+        }
+    }
+    if r.method != "POST" {
+        return .Some(
+            if r.method == "OPTIONS" && !s.options.allowed_origins.is_empty() {
+                empty_response(403u16)
+            } else {
+                method_refusal("POST")
+            },
+        )
+    }
+    let media: str = if r.path == REGISTER_PATH { JSON_MEDIA } else { FORM_MEDIA }
+    let sent: str = single_header(r.headers, "content-type") ?? ""
+    if sent.contains(",") || !crucible.wire.media_type_matches(sent, media) {
+        return .Some(json_response(415u16, crucible.wire.object_from(
+            ["error", "error_description"],
+            [crucible.wire.json_str("invalid_request"), crucible.wire.json_str("Expected Content-Type $media")],
+        )))
+    }
+    .None
+}
+
+priv fn host_is_allowed(s: OAuthServer, r: OAuthHttpRequest) -> bool {
+    let .Some(hosts) = s.options.allowed_hosts else { return true }
+    let .Some(host) = single_header(r.headers, "host") else { return false }
+    for allowed in hosts {
+        if crucible.wire.ascii_eq_ignore_case(allowed, host) {
+            return true
+        }
+    }
+    false
+}
+
+/// The origin to name in the response, when this is a POST endpoint and the request comes from
+/// an allowed page.
+priv fn granted_origin(s: OAuthServer, r: OAuthHttpRequest) -> Option<str> {
+    if !host_is_allowed(s, r) || r.path == AUTHORIZE_PATH || r.path == s.metadata.path {
+        return .None
+    }
+    let origin: str = single_header(r.headers, "origin")?
+    if s.options.allowed_origins.contains(origin) { .Some(origin) } else { .None }
+}
+
+/// The value of a header sent exactly once, as visible ASCII.
+priv fn single_header(h: crucible.wire.Headers, name: str) -> Option<str> {
+    let value: str = h.get_one(name)?
+    if crucible.wire.header_value_is_text(value) { .Some(value) } else { .None }
+}
+
+/// Only a form or JSON POST can be preflighted: `Content-Type` is the one header it needs.
+priv fn preflight_response(h: crucible.wire.Headers) -> OAuthHttpResponse {
+    if single_header(h, "access-control-request-method") != .Some("POST") {
+        return empty_response(403u16)
+    }
+    for list in h.get_all("access-control-request-headers") {
+        for name in list.split(",") {
+            if !crucible.wire.ascii_eq_ignore_case(crucible.wire.trim_text(name), "content-type") {
+                return empty_response(403u16)
+            }
+        }
+    }
+    let answer = empty_response(204u16)
+    answer.headers.set("access-control-allow-methods", "POST, OPTIONS")
+    answer.headers.set("access-control-allow-headers", "Content-Type")
+    answer.headers.set("access-control-max-age", "600")
+    answer
+}
+
+priv fn answer_request(s: OAuthServer, r: OAuthHttpRequest)
+    -> OAuthHttpResponse
+    needs {
+        OAuthStore, CimdStore, CimdSource, DcrRateLimiter, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { OAuthError }
+{
+    if r.path == AUTHORIZE_PATH {
+        return answer_authorize(s, r)?
+    }
+    if r.body.len() > MAX_OAUTH_BODY_BYTES {
+        fail OAuthError.InvalidRequest
+    }
+    if r.path == REGISTER_PATH {
+        return answer_register(s, r)?
+    }
+    let fields = parse_form(r.body)?
+    if r.path == REVOKE_PATH {
+        s.core.revoke(secret_value(fields, "token")?.expose().to_owned(), form_value(fields, "client_id"))?
+        return empty_response(200u16)
+    }
+    answer_token(s, r.headers, fields)?
+}
+
+/// Sends the browser on: to the console, or to a verified callback with an error.
+priv fn answer_authorize(s: OAuthServer, r: OAuthHttpRequest)
+    -> OAuthHttpResponse
+    needs { OAuthStore, CimdStore, CimdSource, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { OAuthError }
+{
+    let .Some(query) = r.query else { fail OAuthError.InvalidRequest }
+    let fields = parse_form(query)?
+    let .Some(id) = form_value(fields, "client_id") else { fail OAuthError.InvalidClient }
+    let client = find_client(s, id)?
+    let location: str = try { start_authorization(s.core, client, fields)? } catch {
+        e => refusal_location(s.core, client, id, fields, e)?
+    }
+    let answer = empty_response(302u16)
+    answer.headers.set("location", location)
+    answer.headers.set("referrer-policy", "no-referrer")
+    answer
+}
+
+/// The client `id` names: a URL when metadata documents are enabled, else a registered one.
+priv fn find_client(s: OAuthServer, id: str)
+    -> ClientRecord
+    needs { OAuthStore, CimdStore, CimdSource, std.sys.Clock, std.tasks.Tasks }
+    fails { OAuthError }
+{
+    if id.starts_with("https://") && Vec.len_linear(s.cimd) > 0 {
+        return s.cimd[0].resolve(id)?
+    }
+    if !id.starts_with(CLIENT_PREFIX) {
+        fail OAuthError.InvalidClient
+    }
+    let found = try { OAuthStore.get_client(id, unix_now())? } catch { e => fail e.oauth() }
+    let .Some(client) = found else { fail OAuthError.InvalidClient }
+    if client.kind != ClientKind.Dcr {
+        fail OAuthError.InvalidClient
+    }
+    client.clone()
+}
+
+priv fn start_authorization(core: OAuthCore, client: ClientRecord, fields: FormFields)
+    -> str
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    if form_value(fields, "response_mode") is .Some(mode) && mode != "query" {
+        fail OAuthError.InvalidRequest
+    }
+    let started = core.authorize_start(client, AuthorizeRequest {
+        client_id: required_value(fields, "client_id")?,
+        response_type: required_value(fields, "response_type")?,
+        redirect_uri: required_value(fields, "redirect_uri")?,
+        code_challenge_method: required_value(fields, "code_challenge_method")?,
+        code_challenge: required_value(fields, "code_challenge")?,
+        resource: required_value(fields, "resource")?,
+        scope: required_value(fields, "scope")?,
+        state: form_value(fields, "state"),
+    })?
+    started.redirect_url.clone()
+}
+
+/// The callback with `refused`, once the callback itself is verified. Otherwise the error is
+/// answered directly: redirecting to an unverified URI would make this an open redirector.
+priv fn refusal_location(core: OAuthCore, client: ClientRecord, id: str, fields: FormFields, refused: OAuthError)
+    -> str
+    needs { std.sys.Clock }
+    fails { OAuthError }
+{
+    let .Some(callback) = form_value(fields, "redirect_uri") else { fail OAuthError.InvalidRedirectUri }
+    check_callback(client, id, callback, unix_now())?
+    let state = form_value(fields, "state")
+    if state is .Some(text) && text.len() > MAX_STATE_BYTES {
+        fail OAuthError.InvalidRequest
+    }
+    callback_response(core, callback, "error", refused.code(), state) ?? fail OAuthError.InvalidRedirectUri
+}
+
+priv fn answer_register(s: OAuthServer, r: OAuthHttpRequest)
+    -> OAuthHttpResponse
+    needs { OAuthStore, DcrRateLimiter, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    let .Some(metadata) = read_client_metadata(r.body) else { fail OAuthError.InvalidClientMetadata }
+    let client = s.core.register_dcr(metadata.registration, r.peer ?? "unknown")?
+    let doc = std.json.object()
+    doc.push("client_id", crucible.wire.json_str(client.client_id))
+    doc.push("client_id_issued_at", crucible.wire.json_number("${client.client_id_issued_at}"))
+    if client.client_name is .Some(name) {
+        doc.push("client_name", crucible.wire.json_str(name))
+    }
+    doc.push("redirect_uris", json_texts(client.redirect_uris))
+    doc.push("token_endpoint_auth_method", crucible.wire.json_str("none"))
+    doc.push("grant_types", json_texts(["authorization_code", "refresh_token"]))
+    doc.push("response_types", json_texts(["code"]))
+    json_response(201u16, doc.finish())
+}
+
+priv fn answer_token(s: OAuthServer, headers: crucible.wire.Headers, fields: FormFields)
+    -> OAuthHttpResponse
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    let grant_type: str = required_value(fields, "grant_type")?
+    if grant_type != "authorization_code" && grant_type != "refresh_token" {
+        fail OAuthError.UnsupportedGrantType
+    }
+    let in_header: bool = headers.contains(crucible.auth.AUTHORIZATION)
+    let secret: bool = form_index(fields, "client_secret").is_some()
+    let assertion: bool = form_index(fields, "client_assertion").is_some()
+    if (in_header && (secret || assertion)) || (secret && assertion) {
+        fail OAuthError.InvalidRequest
+    }
+    if in_header {
+        return client_authentication_refusal(headers)?
+    }
+    if secret || assertion {
+        fail OAuthError.InvalidClient
+    }
+    let tokens = if grant_type == "authorization_code" {
+        s.core.exchange_code(CodeExchange {
+            code: secret_value(fields, "code")?,
+            client_id: required_value(fields, "client_id")?,
+            redirect_uri: form_value(fields, "redirect_uri"),
+            code_verifier: secret_value(fields, "code_verifier")?,
+            resource: form_value(fields, "resource"),
+        })?
+    } else {
+        s.core.refresh_token(RefreshRequest {
+            refresh_token: secret_value(fields, "refresh_token")?,
+            client_id: form_value(fields, "client_id"),
+            scope: form_value(fields, "scope"),
+            resource: form_value(fields, "resource"),
+        })?
+    }
+    json_response(200u16, crucible.wire.object_from(
+        ["access_token", "expires_in", "refresh_token", "scope", "token_type"],
+        [
+            crucible.wire.json_str(tokens.access_token.expose().to_owned()),
+            crucible.wire.json_number("${tokens.expires_in}"),
+            crucible.wire.json_str(tokens.refresh_token.expose().to_owned()),
+            crucible.wire.json_str(tokens.scope),
+            crucible.wire.json_str("Bearer"),
+        ],
+    ))
+}
+
+/// 401 for a client that authenticates with a header: only public clients exist here. RFC 6749
+/// section 5.2 asks for its scheme back; the credentials are never repeated.
+priv fn client_authentication_refusal(headers: crucible.wire.Headers) -> OAuthHttpResponse fails { OAuthError } {
+    let values: Vec<str> = headers.get_all(crucible.auth.AUTHORIZATION)
+    if values.len() != 1 || !values[0].contains(" ") || !crucible.wire.header_value_is_text(values[0]) {
+        fail OAuthError.InvalidRequest
+    }
+    let scheme: str = first_word(values[0])
+    if scheme.len() > 64 || !crucible.wire.header_name_is_valid(scheme) {
+        fail OAuthError.InvalidRequest
+    }
+    let answer = error_response(401u16, OAuthError.InvalidClient)
+    answer.headers.set(crucible.auth.WWW_AUTHENTICATE, "$scheme realm=\"oauth\"")
+    answer
+}
+
+/// Adds what every answer but the public metadata carries: no caching, and the allowed origin.
+priv fn decorated(s: OAuthServer, r: OAuthHttpRequest, move answer: OAuthHttpResponse) -> OAuthHttpResponse {
+    let out = answer
+    if granted_origin(s, r) is .Some(origin) {
+        out.headers.set("access-control-allow-origin", origin)
+        out.headers.push("vary", "Origin")
+    }
+    out.headers.set("cache-control", "no-store")
+    out.headers.set("pragma", "no-cache")
+    out
+}
+
+priv fn empty_response(status: u16) -> OAuthHttpResponse {
+    OAuthHttpResponse { status, headers: crucible.wire.Headers.new(), body: "" }
+}
+
+priv fn method_refusal(allow: str) -> OAuthHttpResponse {
+    let answer = empty_response(405u16)
+    answer.headers.set("allow", allow)
+    answer
+}
+
+priv fn json_response(status: u16, value: std.json.Value) -> OAuthHttpResponse {
+    let answer = empty_response(status)
+    answer.headers.set("content-type", JSON_MEDIA)
+    answer.body = crucible.wire.canonical_json(value)
+    answer
+}
+
+priv fn error_response(status: u16, e: OAuthError) -> OAuthHttpResponse {
+    json_response(status, crucible.wire.object_from(["error"], [crucible.wire.json_str(e.code())]))
+}
+
+/// A public document: any page may read it, and it may be cached.
+priv fn discovery_response(document: DiscoveryDocument) -> OAuthHttpResponse {
+    let answer = empty_response(200u16)
+    answer.headers.set("content-type", JSON_MEDIA)
+    answer.headers.set("cache-control", "public, max-age=3600")
+    answer.headers.set("access-control-allow-origin", "*")
+    answer.body = document.body.clone()
+    answer
+}

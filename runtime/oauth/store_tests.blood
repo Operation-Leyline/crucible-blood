@@ -1,0 +1,160 @@
+/// The memory store's invariants, and how an outage reaches the caller.
+namespace crucible.oauth
+
+priv fn negative(fresh_until: u64) -> CimdEntry {
+    CimdEntry { client: .None, fresh_until }
+}
+
+/// A store failure's name, or "ok".
+priv fn store_problem<T>(move r: Result<T, OAuthStoreError>) -> str {
+    match move r {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+}
+
+test "the metadata cache evicts at capacity and reclaims stale entries" {
+    provide { CountingRandom, MemoryOAuthStore } {
+        for i in 0..CIMD_CAPACITY + 1 {
+            let _ = CimdStore.put_cimd("$i", 0, negative(60 + i))?
+        }
+        assert MemoryOAuthStoreCtrl.counts().cimd == CIMD_CAPACITY
+        assert CimdStore.get_cimd("0")?.is_none() && CimdStore.get_cimd("1")?.is_some()
+        let _ = CimdStore.put_cimd("new", 2000, negative(2060))?
+        assert MemoryOAuthStoreCtrl.counts().cimd == 1
+    }
+}
+
+test "a cached success replaces a failure, never the reverse" {
+    provide { CountingRandom, MemoryOAuthStore } {
+        let good = CimdEntry { client: .Some(metadata_client()), fresh_until: 600 }
+        assert CimdStore.put_cimd("id", 0, negative(60))? == negative(60)
+        assert CimdStore.put_cimd("id", 1, good)? == good
+        assert CimdStore.put_cimd("id", 2, negative(62))? == good
+        // Another success does not replace a fresh one either; a stale one gives way.
+        let later = CimdEntry { client: .Some(metadata_client()), fresh_until: 900 }
+        assert CimdStore.put_cimd("id", 599, later)? == good
+        assert CimdStore.put_cimd("id", 600, negative(660))? == negative(660)
+        assert CimdStore.get_cimd("id")? == .Some(negative(660))
+    }
+}
+
+test "an insert never overwrites" {
+    provide { FlowTest } {
+        let f = fixture()?
+        assert store_problem(try OAuthStore.put_client(f.client)) == "OAuth store failure"
+        let tx: str = f.start()?
+        let pending = f.core.inspect_transaction(tx)?
+        assert store_problem(try OAuthStore.put_transaction(pending)) == "OAuth store failure"
+        let t = f.tokens()?
+        let held = family_of(t)?
+        let grant = held.grant
+        let access = AccessTokenRecord {
+            token_hash: token_digest("access"),
+            grant_id: grant.grant_id.clone(),
+            resource: RESOURCE,
+            scopes: [READ],
+            expires_at: 200,
+        }
+        // The refresh token exists already.
+        assert store_problem(try OAuthStore.create_grant(grant, held.token, access)) == "OAuth store failure"
+        // The tokens are new, but the family exists.
+        let refresh = held.token.clone()
+        refresh.token_hash = token_digest("refresh")
+        assert store_problem(try OAuthStore.create_grant(grant, refresh, access)) == "OAuth store failure"
+        let other = grant.clone()
+        other.grant_id = "ogr_other"
+        // The tokens belong to another family.
+        assert store_problem(try OAuthStore.create_grant(other, refresh, access)) == "OAuth store failure"
+        assert OAuthStore.lookup_active_access_token(token_digest("access"), 100)?.is_none()
+        let counts = MemoryOAuthStoreCtrl.counts()
+        assert counts.grants == 1 && counts.refresh_tokens == 1 && counts.access_tokens == 1
+    }
+}
+
+test "an inspection does not revoke, a redemption does" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let first = f.tokens()?
+        let next = f.refresh(first)?
+        let hash: str = token_digest(first.refresh_token.expose())
+        let _ = OAuthStore.lookup_refresh_token(hash, RefreshLookup.Inspect)?
+        assert is_live(next)?
+        let _ = OAuthStore.lookup_refresh_token(hash, RefreshLookup.Redeem)?
+        assert !is_live(next)?
+        OAuthStore.revoke_grant(family_of(first)?.grant.grant_id, "later")?
+        // The first reason is kept.
+        assert family_of(first)?.grant.revocation_reason == .Some("refresh_token_reuse")
+        assert store_problem(try OAuthStore.revoke_grant("unknown", "x")) == "ok"
+    }
+}
+
+test "a token of the wrong kind is refused without a store read, and an outage surfaces" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let code: str = f.code([READ])?
+        let tx: str = f.start()?
+        let t = f.tokens()?
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        assert problem(try f.core.inspect_transaction(code)) == "InvalidRequest"
+        assert problem(try f.core.revoke(code, .None)) == "ok"
+        for token in [t.access_token.expose().to_owned(), t.refresh_token.expose().to_owned()] {
+            assert problem(try f.core.revoke(token, .None)) == "TemporarilyUnavailable"
+        }
+        assert problem(try f.core.register_dcr(registration(), "key")) == "TemporarilyUnavailable"
+        assert problem(try f.core.authorize_start(f.client, f.request())) == "TemporarilyUnavailable"
+        assert problem(try f.core.approve_transaction(tx, approval([READ]))) == "TemporarilyUnavailable"
+        assert problem(try f.core.deny_transaction(tx)) == "TemporarilyUnavailable"
+        assert problem(try f.core.exchange_code(f.exchange(code))) == "TemporarilyUnavailable"
+        assert problem(try f.refresh(t)) == "TemporarilyUnavailable"
+        MemoryOAuthStoreCtrl.set_unavailable(false)
+        // None of those attempts spent anything.
+        assert problem(try f.core.exchange_code(f.exchange(code))) == "ok"
+        assert problem(try f.refresh(t)) == "ok"
+    }
+}
+
+test "the store without a metadata cache fails closed" {
+    provide { CimdStore.None } {
+        assert store_problem(try CimdStore.get_cimd("id")) == "OAuth store unavailable"
+        assert store_problem(try CimdStore.put_cimd("id", 0, negative(1))) == "OAuth store unavailable"
+    }
+}
+
+test "errors map to their codes and statuses" {
+    let cases: Vec<(OAuthError, str, u16)> = [
+        (OAuthError.InvalidRequest, "invalid_request", 400u16),
+        (OAuthError.InvalidClient, "invalid_client", 400u16),
+        (OAuthError.UnsupportedResponseType, "unsupported_response_type", 400u16),
+        (OAuthError.UnsupportedGrantType, "unsupported_grant_type", 400u16),
+        (OAuthError.InvalidGrant, "invalid_grant", 400u16),
+        (OAuthError.InvalidScope, "invalid_scope", 400u16),
+        (OAuthError.InvalidTarget, "invalid_target", 400u16),
+        (OAuthError.InvalidRedirectUri, "invalid_redirect_uri", 400u16),
+        (OAuthError.InvalidClientMetadata, "invalid_client_metadata", 400u16),
+        (OAuthError.RateLimited, "temporarily_unavailable", 429u16),
+        (OAuthError.TemporarilyUnavailable, "temporarily_unavailable", 503u16),
+        (OAuthError.ServerError, "server_error", 500u16),
+    ]
+    for (e, code, status) in cases {
+        assert e.code() == code && e.status() == status && e.message().ends_with(".")
+    }
+    assert OAuthStoreError.Unavailable.oauth() == OAuthError.TemporarilyUnavailable
+    assert OAuthStoreError.Internal.oauth() == OAuthError.ServerError
+}
+
+test "stored records survive JSON, with sorted scopes" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let tx = f.core.inspect_transaction(f.start()?)?
+        assert std.json.decode<ConsentTransaction>(std.json.encode(tx))? == tx
+        assert std.json.decode<ClientRecord>(std.json.encode(f.client))? == f.client
+        let t = f.tokens()?
+        let family = family_of(t)?
+        assert std.json.decode<GrantRecord>(std.json.encode(family.grant))? == family.grant
+        assert std.json.decode<RefreshTokenRecord>(std.json.encode(family.token))? == family.token
+        let entry = CimdEntry { client: .Some(metadata_client()), fresh_until: 600 }
+        assert std.json.decode<CimdEntry>(std.json.encode(entry))? == entry
+    }
+    assert string_set(["b", "a", "b", "B"]) == ["B", "a", "b"]
+}
