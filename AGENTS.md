@@ -83,7 +83,17 @@ To enable conflict-free parallel worktrees across agents, every PR owns **only i
 | `crucible.auth` | `runtime/auth` | host+net | Bearer chain, JWT/JWKS verifier + cache, API-key verifier + cache |
 | `crucible.oauth` | `runtime/oauth` | host+net | OAuth 2.1, PKCE, CIMD metadata, server & store |
 | `crucible.client` | `runtime/client` | host+net | HTTP/1.1+2 client transport, jittered retries, pagination, streaming |
+| `crucible.cli_rt` | `runtime/cli_runtime` | host+net | Runtime of a service CLI in Blood: arguments, profiles, credentials, output, completion. No generator targets it yet |
+| `crucible.test` | `runtime/test` | host+net | Test support for services and clients: conformance to the model, test issuer and API keys, authorization matrix, in-process harness, snapshots |
+| `crucible.codegen` | `codegen/core` | `[]` | What the CLI and the generators share: target registry, ownership manifest, output plan and drift, `crucible-sdk.toml` |
+| `crucible.codegen.common` | `codegen/common` | `[]` | What the generators share: naming, escaping, docs, wire descriptions, samples, JSON Schema, provenance |
+| `crucible.codegen.infra` | `codegen/infra` | `[]` | Provisioning bindings, for `cdk` and `terraform` |
+| `crucible.codegen.<target>` | `codegen/<target>` | `[]` | One generator each. Clients: `blood` (and server), `rust` (and server), `ts`, `python`, `go`, `java`, `kotlin`, `csharp`, `swift`, `dart`, `php`, `ruby`, `c`, `cpp`, `r`. Others: `openapi`, `jsonschema`, `docs`, `cli`, `cdk`, `terraform` |
 | `crucible.cli` | `apps/cli` | host+net | `crucible` executable (`check`, `compile`, `diff`, `fmt`, `generate`, `freeze`, `capabilities`, `sdk`, `new`, `scaffold`, `export-artifact`, `upgrade-guide`) |
+| `crucible.lsp` | `apps/lsp` | host+net | `crucible-lsp` executable: the language server for `.cru` files and `crucible.toml` |
+| `crucible.sdk.release` | `tools/sdk_release` | host+net | `crucible sdk`: packs, compares and publishes SDKs to npm, PyPI, Cargo and Git |
+
+`tools/parity` (Python) and `e2e` are not members of the workspace. Host packages differ in their exact `caps`: see each `package.blood`.
 
 ### Parallel-Worktree Rules
 - **Do not edit `workspace.blood` or `package.lock`** unless your task explicitly adds a new workspace package or external dependency.

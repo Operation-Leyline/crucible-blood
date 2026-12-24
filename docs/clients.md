@@ -1,0 +1,69 @@
+# Clients
+
+`crucible generate` writes a client package in 15 languages. For all but Blood, the files are those of Rust Crucible, so [its guides](https://github.com/Operation-Leyline/crucible/blob/main/docs/clients.md) apply. For example, for the [quick start](../README.md#quick-start)'s model:
+
+```sh
+crucible generate ts model --package-name hello-client --out ts-client
+crucible generate python model --package-name hello-client --module-name hello_client --out py-client
+```
+
+`crucible generate <language> --help` lists the options. Each package has a `README.md` with samples for its own operations. To release SDKs from `crucible-sdk.toml`, see [Releasing SDKs](https://github.com/Operation-Leyline/crucible/blob/main/docs/sdk-releases.md).
+
+## The Blood client
+
+```sh
+crucible generate blood model --client --out hello-sdk
+```
+
+The package is named after the service: `HelloService` becomes `hello_service_sdk`. Use its folder as a workspace member, or publish it in a Git repository and depend on it with a `source`. Its `README.md` lists the grants for a program that is only a client. The [quick start](../README.md#3-the-client) has a complete program.
+
+The layers a program provides decide how calls are made:
+
+| Layers | For |
+|---|---|
+| `http.Client.Host, http.Call.FromClient` | Services on the internet. Refuses cleartext and private addresses. |
+| `http.Client.Reactor(config), http.Call.FromClient` | Settings of your own, such as `allow_http` and `allow_private_ips` for a service on your machine or network. Also needs `std.sys.Host`, `std.tasks.PoolTasks` and `http.DnsLookup`. |
+| `http.Call.Loopback` | Tests against the service in the same process |
+| `http.Client.Stub(..), http.Call.FromClient` | Tests against planned answers |
+
+`crucible.client.Defaults` goes last. It has no credential, no interceptor and no cancellation. To replace one of these, nest a `provide`:
+
+```blood
+provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new(token)) } {
+    client.who_am_i()?
+}
+```
+
+A `TokenProvider` layer of your own can fetch and renew tokens. Things to know:
+
+- **There is no overall timeout by default**, as in Rust. Set one with `ClientConfig.new(endpoint).with_timeout_ms(10000)`.
+- **A call is tried up to three times**, as [the retry rules](https://github.com/Operation-Leyline/crucible/blob/main/docs/clients.md#http-retry-contract) allow.
+- **Only TLS 1.3 over IPv4 works.** Other hosts fail with `ClientError`.
+- **HTTPS needs the system's root certificates**, such as the `ca-certificates` package. An empty container has none.
+- **Enums and unions are open.** A value from a newer service arrives as `UnknownValue`.
+
+## Testing a service with its client
+
+[Writing a service](services.md#tests) has a test through `crucible.test.InProcess`, and [Authentication](auth.md#testing-with-tokens) one with tokens. Name the layers one by one to check every answer against the model as well. This fails when the service sends something the model does not allow:
+
+`service/contract_tests.blood`:
+
+```blood
+/// Every answer is held to the model.
+namespace tasks
+
+test "answers are what the model says" {
+    let contract = provide { std.sys.Host } { crucible.test.Contract.from_package("model")? }
+    provide {
+        crucible.test.TestClock(crucible.test.TEST_EPOCH), crucible.test.TestRandom(1),
+        TaskStore.Memory, Tasks, task_service.Dispatcher,
+        crucible.server.Core, crucible.server.App.JsonProtocol, std.test.RecordAsserts, crucible.test.Conforming(move contract),
+        crucible.server.HttpApp, http.Call.Loopback, crucible.client.Defaults,
+    } {
+        let client = task_service_sdk.TaskServiceClient.new(crucible.test.loopback_config())
+        let added = client.add_task(task_service_sdk.AddTaskInput { title: "Write the guide" })?
+        assert client.get_task(task_service_sdk.GetTaskInput { id: added.task.id.clone() })?.task == added.task
+    }
+}
+```
+
