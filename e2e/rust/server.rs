@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crucible_server_runtime_rust::mcp::McpConfig;
-use crucible_server_runtime_rust::{Crucible, Unversioned};
+use crucible_server_runtime_rust::{Crucible, Job, Unversioned, raw_before_fn};
 
 mod shop_model {
     include!(concat!(env!("OUT_DIR"), "/versioned.rs"));
@@ -19,6 +19,57 @@ mod shop_model {
             .api_version(unversioned)
             .build()
             .unwrap()
+    }
+}
+
+/// Answers what no operation does, for the tests of a host: `x-probe: target` with the path and
+/// query the service received, `text:N` with a JSON string of N bytes, and `bytes:N` with N
+/// bytes that are no text.
+fn probe(job: &mut Job) -> crucible_server_runtime_rust::Result<()> {
+    use axum::response::{IntoResponse, Response};
+    let Some(asked) = job.request().headers.get("x-probe") else {
+        return Ok(());
+    };
+    let asked = asked.to_str().expect("text").to_owned();
+    let size = || asked.split(':').next_back().and_then(|n| n.parse().ok()).unwrap_or(0usize);
+    let json = |body: Vec<u8>| -> Response { ([("content-type", "application/json")], body).into_response() };
+    let answer = if asked == "target" {
+        let target = job.request().uri.path_and_query().expect("a target").to_string();
+        ([("content-type", "text/plain")], target).into_response()
+    } else if asked.starts_with("text:") {
+        json(format!("\"{}\"", "x".repeat(size().saturating_sub(2))).into_bytes())
+    } else {
+        json(vec![0xff; size()])
+    };
+    job.respond(answer);
+    Ok(())
+}
+
+/// API Gateway's Management API, which notes in the hub's log what it was asked. A connection
+/// whose id starts with `gone` has closed.
+struct Management(Arc<weather_service::runner::Hub>);
+
+type Pushed<'a> = std::pin::Pin<
+    Box<dyn Future<Output = Result<(), crucible_server_runtime_rust::channels::PushError>> + Send + 'a>,
+>;
+
+impl crucible_server_runtime_rust::channels::ManagementApi for Management {
+    fn post_to_connection<'a>(&'a self, connection_id: &'a str, data: Vec<u8>) -> Pushed<'a> {
+        Box::pin(async move {
+            if connection_id.starts_with("gone") {
+                return Err(crucible_server_runtime_rust::channels::PushError::Gone);
+            }
+            let text = String::from_utf8(data).expect("a text message");
+            self.0.log.lock().expect("log").push(format!("posted {connection_id} {text}"));
+            Ok(())
+        })
+    }
+
+    fn delete_connection<'a>(&'a self, connection_id: &'a str) -> Pushed<'a> {
+        Box::pin(async move {
+            self.0.log.lock().expect("log").push(format!("deleted {connection_id}"));
+            Ok(())
+        })
     }
 }
 
@@ -63,8 +114,12 @@ fn runner() -> Crucible {
             answer
         }
     };
-    let service = builder(hub)
-        .tower_layer(axum::middleware::from_fn(report))
+    let mut service = builder(hub.clone()).tower_layer(axum::middleware::from_fn(report));
+    if std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some() {
+        let pusher = crucible_server_runtime_rust::channels::ManagementApiPusher(Management(hub));
+        service = service.channel_pusher(Arc::new(pusher));
+    }
+    let service = service
         .build()
         .expect("the runner service builds");
     let _ = built.set(service.clone());
@@ -75,6 +130,7 @@ fn service(name: &str) -> Crucible {
     match name {
         "weather" => {
             weather_service::builder(Arc::new(weather_service::MemoryCities::default()))
+                .middleware(raw_before_fn(probe))
                 .mcp(McpConfig::new())
                 .explorer(crucible_server_runtime_rust::explorer::Explorer::new(
                     weather_service::weather::DESCRIPTION,

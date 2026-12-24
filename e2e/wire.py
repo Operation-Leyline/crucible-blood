@@ -47,7 +47,7 @@ def exchange(address, raw, frames=()):
                 for number, frame in enumerate(frames):
                     # A server may skip what it was about to say once it is told to close.
                     if number and frame[0] == 0x88:
-                        got += link.recv(65536)
+                        got += awaited(link)
                     link.sendall(frame)
             while part := link.recv(65536):
                 got += part
@@ -55,6 +55,20 @@ def exchange(address, raw, frames=()):
             got += f"<{type(error).__name__}>".encode()
     head, _, rest = got.partition(b"\r\n\r\n")
     return head.decode("latin-1"), rest
+
+
+def awaited(link):
+    """What a server says up to its first text or close frame, or until it has been silent for a
+    second: a pong alone is not the answer yet."""
+    got = b""
+    link.settimeout(1)
+    try:
+        while b"\x81" not in got and b"\x88" not in got and (part := link.recv(65536)):
+            got += part
+    except TimeoutError:
+        pass
+    link.settimeout(PATIENCE)
+    return got
 
 
 def dechunked(rest):
@@ -367,11 +381,11 @@ KNOWN = {
         lambda rust, blood: rust is None and blood == "text/plain; charset=utf-8",
         "`pkg/http` writes a content type on every answer that may have a body, even an empty one",
     ),
-    r".*: body": (
+    r".*: (body|answer)": (
         lambda rust, blood: re.sub(r" at line \d+ column \d+", "", rust) == blood,
         "`std.json` does not say where in the text a value was, so a message does not either",
     ),
-    r"weather: .*: body ": (
+    r"(lambda )?weather: .*: body ": (
         lambda rust, blood: '"cannotParse"' in rust and '"message":"invalid JSON"' in blood,
         "`std.json` does not say what is wrong with text that is no JSON",
     ),
@@ -382,6 +396,34 @@ KNOWN = {
     r"weather: an expectation: .*": (
         lambda rust, blood: True,
         "`pkg/http` reads a body it was promised without `100 Continue` when it has arrived already",
+    ),
+    r"weather: a union (of nothing|of two|that is text): body": (
+        lambda rust, blood: re.sub(r'"message":"[^"]*"', "", rust) == re.sub(r'"message":"[^"]*"', "", blood),
+        "a union that is not one member is refused in the runtime's own words; serde's name its derived reader",
+    ),
+    r"lambda .*: an event .*: answer|lambda .*: invoke: an operation that is no text: answer": (
+        lambda rust, blood: '"errorMessage"' in rust and '"errorType":"Runtime.UnmarshalError"' in blood,
+        "an event of no known source fails the invocation in both; Rust names `lambda_http`'s own types",
+    ),
+    r"lambda weather: alb: the query .*%.* as received: body|lambda weather: alb: the query .*'(a b|a\+b)'.* as received: body": (
+        lambda rust, blood: rust.split("?")[0] == blood.split("?")[0],
+        "a load balancer passes a query as it was sent; `lambda_http` decodes the whole of it first, and so splits a value at its `%26`",
+    ),
+    r"lambda weather: alb: the query .*100%.*": (
+        lambda rust, blood: True,
+        "a broken escape from a load balancer is refused as it is over HTTP; `lambda_http` lets it through",
+    ),
+    r"lambda streaming: (Function URL|REST API): ping: headers.content-type": (
+        lambda rust, blood: rust == '"application/octet-stream"' and blood is None,
+        "`lambda_runtime` names the type of an answer that does not; Lambda gives a streamed one the same",
+    ),
+    r"lambda streaming: invoke: .*": (
+        lambda rust, blood: True,
+        "a function that streams still answers a direct invocation, whole; Rust's fails it",
+    ),
+    r"lambda runner: .*: headers.x-request-id": (
+        lambda rust, blood: rust is None and blood == '"event-request"',
+        "the tests' own layer about the hub answers before Rust's pipeline, and inside Blood's",
     ),
     r"runner: a broken key: .*": (
         lambda rust, blood: True,
@@ -402,9 +444,8 @@ KNOWN = {
 }
 
 
-def differences(name, rust, blood, known):
-    """Sends every case of service `name` to both addresses. Returns how many agreed, a line for
-    each part of an answer that did not, and which of `known` explained the rest."""
+def differences(name, rust, blood):
+    """Sends every case of service `name` to both addresses, and compares the answers."""
     # The weather service remembers: its cases are one story. The others' stand alone.
     workers = 1 if name == "weather" else 16
 
@@ -412,19 +453,25 @@ def differences(name, rust, blood, known):
         title, raw, frames = (*case, ())[:3]
         return title, answer(rust, raw, frames), answer(blood, raw, frames)
 
-    agreed, found, used = 0, [], set()
     with ThreadPoolExecutor(workers) as pool:
-        for title, theirs, ours in pool.map(both, list(CASES[name]())):
-            unknown = []
-            for part in sorted({*ours, *theirs}):
-                if ours.get(part) == theirs.get(part):
-                    continue
-                where = f"{name}: {title}: {part}"
-                reason = next((key for key, (holds, _) in known.items() if re.fullmatch(key.rstrip(), where) and holds(theirs.get(part), ours.get(part))), None)
-                if reason:
-                    used.add(reason)
-                else:
-                    unknown.append(f"{title}: {part}\n    Rust  {theirs.get(part)!r:.700}\n    Blood {ours.get(part)!r:.700}")
-            agreed += not unknown
-            found += unknown
+        return compare(name, pool.map(both, list(CASES[name]())))
+
+
+def compare(name, answers):
+    """Compares (title, Rust's answer, Blood's answer) part by part. Returns how many agreed, a
+    line for each part that did not, and which of `KNOWN` explained the rest."""
+    agreed, found, used = 0, [], set()
+    for title, theirs, ours in answers:
+        unknown = []
+        for part in sorted({*ours, *theirs}):
+            if ours.get(part) == theirs.get(part):
+                continue
+            where = f"{name}: {title}: {part}"
+            reason = next((key for key, (holds, _) in KNOWN.items() if re.fullmatch(key.rstrip(), where) and holds(theirs.get(part), ours.get(part))), None)
+            if reason:
+                used.add(reason)
+            else:
+                unknown.append(f"{title}: {part}\n    Rust  {theirs.get(part)!r:.700}\n    Blood {ours.get(part)!r:.700}")
+        agreed += not unknown
+        found += unknown
     return agreed, found, used

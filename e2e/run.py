@@ -15,13 +15,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORK = os.path.join(HERE, ".work")
 sys.path.insert(0, f"{REPO}/codegen/blood/e2e")
+import lambda_events  # noqa: E402
 import models  # noqa: E402  the model of each generated package
 import verify  # noqa: E402  the generator's own workspace, driver and manifests
+import wire  # noqa: E402
 
 SLOT = os.environ.get("BLOOD_SLOT", "").split()
 
@@ -135,7 +138,10 @@ def workspace(rust_repo):
     put(f"{work}/workspace.blood", re.sub(r'(?s)members: \[.*?\]', 'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]', root, count=1))
     if not os.path.isfile(f"{work}/package.lock"):
         shutil.copy(f"{REPO}/package.lock", work)
-        shutil.copytree(f"{WORK}/gen/.blood/pkgs", f"{work}/.blood/pkgs", dirs_exist_ok=True)
+        # Fetched packages are read-only and named by their content: one that is there is right.
+        for package in os.listdir(f"{WORK}/gen/.blood/pkgs"):
+            if not os.path.isdir(f"{work}/.blood/pkgs/{package}"):
+                shutil.copytree(f"{WORK}/gen/.blood/pkgs/{package}", f"{work}/.blood/pkgs/{package}")
         blood(work, "pkg", "fetch")
     blood(work, "pkg", "lock")
     return work
@@ -217,13 +223,16 @@ class Servers:
         self.running.append(process)
         return process
 
+    def start(self, program, name, **env):
+        """Starts `program NAME`, which logs to a file."""
+        with open(f"{WORK}/{os.path.basename(program)}-{name}.log", "w") as log:
+            return self.spawn([program, name], stdout=subprocess.PIPE, stderr=log, text=True, env={**os.environ, **env})
+
     def serve(self, program, name, **env):
         """Starts `program NAME` on a free local port, and returns its address."""
-        log = open(f"{WORK}/{os.path.basename(program)}-{name}.log", "w")
-        process = self.spawn([program, name], stdout=subprocess.PIPE, stderr=log, text=True, env={**os.environ, **env})
-        line = process.stdout.readline()
+        line = self.start(program, name, **env).stdout.readline()
         if not line.startswith("listening on "):
-            sys.exit(f"{program} {name} did not start: {line}{open(log.name).read()[-2000:]}")
+            sys.exit(f"{program} {name} did not start: {line}{open(f'{WORK}/{os.path.basename(program)}-{name}.log').read()[-2000:]}")
         return line.split()[-1]
 
     def run(self, command, cwd, timeout=1800, **env):
@@ -293,6 +302,8 @@ class Run:
         self.servers = Servers()
         self.tally = Tally()
         self.made = {}
+        # Which of the accepted differences from Rust some answer still showed.
+        self.reasons = set()
 
     def once(self, name, make):
         if name not in self.made:
@@ -399,12 +410,46 @@ def blood_client(run, side, program):
     blood_tests(run, f"Blood clients -> {side} services", "e2e/weather_client", **addresses)
 
 
+def compared(run, name, results):
+    """Tallies one comparison of the two servers' answers."""
+    agreed, found, used = results
+    run.reasons |= used
+    run.tally.add(f"{name}: answers of Rust and Blood compared", agreed, len(found), "\n".join(found))
+
+
+def same_answers(run):
+    """The same bytes to both servers over HTTP."""
+    pairs = [(name, run.servers.serve(run.rust_server(), name), run.servers.serve(run.blood_server(), name)) for name in wire.CASES]
+    with ThreadPoolExecutor(len(pairs)) as pool:
+        for (name, *_), results in zip(pairs, list(pool.map(lambda pair: wire.differences(*pair), pairs))):
+            compared(run, name, results)
+
+
+def paired(rust, blood):
+    """The answers to the same events side by side. A service that ended early left some out."""
+    nothing = ("no answer", {})
+    for i in range(max(len(rust), len(blood))):
+        title, theirs = rust[i] if i < len(rust) else nothing
+        yield title, theirs, (blood[i] if i < len(blood) else nothing)[1]
+
+
+def same_events(run):
+    """The same Lambda events to both, each started by a Runtime API of its own."""
+    programs = [run.rust_server(), run.blood_server()]
+    with ThreadPoolExecutor(2 * len(lambda_events.SUITES)) as pool:
+        started = {name: [pool.submit(lambda_events.answers, run.servers, program, name) for program in programs] for name in lambda_events.SUITES}
+        for name, (rust, blood) in started.items():
+            compared(run, name, wire.compare(name, paired(rust.result(), blood.result())))
+
+
 PAIRINGS = {
     "rust-blood": rust_to_blood,
     "ts-blood": ts_to_blood,
     "shop": shop,
     "blood-rust": lambda run: blood_client(run, "Rust", run.rust_server()),
     "blood-blood": lambda run: blood_client(run, "Blood", run.blood_server()),
+    "wire": same_answers,
+    "lambda": same_events,
 }
 
 
@@ -425,6 +470,9 @@ def main():
             PAIRINGS[name](run)
         finally:
             run.servers.stop()
+    if {"wire", "lambda"} <= set(args.pairings or PAIRINGS):
+        unused = [f"{key}: {why}" for key, (_, why) in wire.KNOWN.items() if key not in run.reasons]
+        run.tally.add("accepted differences from Rust that still show", len(run.reasons), len(unused), "\n".join(unused))
     say("")
     for pairing, passed, failed in run.tally.rows:
         say(f"{passed:4} passed {failed:3} failed  {pairing}")
