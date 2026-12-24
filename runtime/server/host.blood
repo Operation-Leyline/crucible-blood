@@ -1,0 +1,175 @@
+/// Hosting a service: a dedicated HTTP server (a container, a VM, a laptop) or AWS Lambda. The
+/// service is the same either way; `host_from_env` picks the host at startup, so moving between
+/// them is a deployment change.
+///
+/// ```
+/// pub fn main() fails { HostError, BuildError, std.os.Errno } {
+///     provide {
+///         std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Live,
+///         std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.Log.Null, log.Stderr(log.Stderr.Config {}),
+///         ChannelHub.Memory, Dispatcher.Weather, Core, App.JsonProtocol, HttpHost, LambdaRunner.None,
+///     } {
+///         host_from_env()?
+///     }
+/// }
+/// ```
+///
+/// The host serves cleartext HTTP/1.1: TLS ends at the load balancer or proxy in front, as
+/// `crucible.compat`'s audit notes have it.
+namespace crucible.server
+
+priv const HOST_TARGET: str = "crucible.server.host"
+
+/// Where a service runs.
+@derive(std.Eq, std.Show)
+pub enum Host {
+    /// Listen for HTTP on `address`: `0.0.0.0:8080`, `[::]:8080`.
+    Http { address: str },
+    /// Take events from the Lambda runtime. `streaming` answers with response streams, for a
+    /// Function URL or REST integration that has them on.
+    Lambda { streaming: bool },
+}
+
+/// Why a service could not be hosted.
+@derive(std.Eq, std.Show)
+pub struct HostError {
+    pub message: str
+}
+
+/// Runs the service on AWS Lambda, or anywhere else that hands it events. `crucible.lambda`
+/// provides it: it drives the same `App` that the HTTP host does.
+pub service LambdaRunner default LambdaRunner.None {
+    /// Serves events until the runtime stops.
+    fn run(streaming: bool) fails { HostError }
+}
+
+/// A service built without `crucible.lambda`.
+pub layer LambdaRunner.None: LambdaRunner {
+    fn run(_streaming: bool) fails { HostError } {
+        fail HostError { message: "the Lambda runtime started this process, but the service provides no LambdaRunner; provide crucible.lambda's" }
+    }
+}
+
+/// What `host_from_env` serves HTTP with. The empty lanes are `pkg/http`'s own streams and worker
+/// threads, which the service does not use.
+pub bundle HttpHost = { HttpExchange, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None }
+
+/// Lambda when the Lambda runtime started the process (`AWS_LAMBDA_RUNTIME_API` is set);
+/// otherwise HTTP on `CRUCIBLE_ADDR`, else `0.0.0.0:$PORT`, else `0.0.0.0:8080`.
+pub fn chosen_host() -> Host needs { std.sys.Env } fails { HostError } {
+    if std.sys.Env.var_bytes("AWS_LAMBDA_RUNTIME_API").is_some() {
+        return match std.sys.Env.var("CRUCIBLE_LAMBDA_RESPONSE_MODE") ?? "buffered" {
+            "buffered" => Host.Lambda { streaming: false },
+            "streaming" => Host.Lambda { streaming: true },
+            _ => fail HostError { message: "CRUCIBLE_LAMBDA_RESPONSE_MODE must be buffered or streaming" },
+        }
+    }
+    let address: str = match std.sys.Env.var("CRUCIBLE_ADDR") {
+        .Some(address) => address,
+        .None => "0.0.0.0:${std.sys.Env.var("PORT") ?? "8080"}",
+    }
+    parse_address(address)?
+    Host.Http { address }
+}
+
+priv fn parse_address(address: str) -> std.sys.SocketAddr fails { HostError } {
+    try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { at: _ } => fail HostError { message: "`$address` is not an address to listen on; write an IP address and a port, such as 0.0.0.0:8080" } }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct HostConfig {
+    /// Lets several processes listen on one port, which is how a service uses several cores.
+    pub reuseport: bool = false
+    /// The most connections open at once, not counting open channels.
+    pub max_connections: u64 = 10000u64
+    /// How long one request may take to arrive.
+    pub request_read_ms: u64 = 60000u64
+    /// The longest silence while one is arriving, so a client that never finishes its headers
+    /// cannot hold a connection.
+    pub read_progress_ms: u64 = 30000u64
+    pub write_ms: u64 = 30000u64
+    /// How long requests in flight may take once the host is told to stop.
+    pub drain_ms: u64 = 30000u64
+}
+
+/// Runs the service on the host the environment names. See `chosen_host`.
+pub fn host_from_env(config: HostConfig = HostConfig {}) needs { App, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, LambdaRunner, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log } fails { HostError } {
+    match chosen_host()? {
+        .Http { address } => serve_http(address, config)?,
+        .Lambda { streaming } => LambdaRunner.run(streaming)?,
+    }
+}
+
+/// Serves HTTP on `address` until SIGTERM or Ctrl-C, then finishes the requests in flight: what
+/// a container orchestrator expects when it replaces a task.
+pub fn serve_http(address: str, config: HostConfig = HostConfig {}) needs { App, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log } fails { HostError } {
+    let (server, handle): (http.BoundServer, http.ServerHandle) = bind_http(address, config)?
+    defer handle.release()
+    run_bound(move server)?
+}
+
+/// Listens on `address` without serving yet: to learn the port of `:0`, or to keep the handle
+/// that stops the server.
+pub fn bind_http(address: str, config: HostConfig = HostConfig {}) -> (http.BoundServer, http.ServerHandle) needs { App, std.sys.Net, std.Log } fails { HostError } {
+    let at: std.sys.SocketAddr = parse_address(address)?
+    let limits: AppLimits = App.limits()
+    let (listener, port): (std.os.Fd, u16) = try { listen_http(at, config)? } catch { std.sys.IoError { .. } => fail HostError { message: "cannot listen on $address" } }
+    let bound: u32 = match at.ip() {
+        .V4(ip) => ip.bits(),
+        _ => 0u32,
+    }
+    std.Log.log(.Info, HOST_TARGET, "crucible listening", [.Str("address", std.sys.SocketAddr.from_ip(at.ip(), port).text())])
+    http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: bound, port }, http_server_config(limits, config))
+}
+
+priv fn listen_http(at: std.sys.SocketAddr, config: HostConfig) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { reuse_port: config.reuseport, backlog: 1024i32 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port: u16 = std.sys.Net.local_port(fd)?
+    (move fd, port)
+}
+
+priv fn http_server_config(limits: AppLimits, config: HostConfig) -> http.ServerConfig {
+    http.ServerConfig {
+        config: http.Config {
+            // A declared length over the limit is refused by the pipeline, in the service's own
+            // words; `pkg/http`'s bare 413 is left for a chunked body that runs past it.
+            max_body: limits.body_limit.saturating_add(65536u64),
+            idle_ms: config.request_read_ms,
+            read_progress_ms: config.read_progress_ms,
+            write_ms: config.write_ms,
+            queue_at_cap: true,
+        },
+        max_conns: config.max_connections,
+        tick_ms: if limits.ticks { .Some(HOST_TICK_MS) } else { .None },
+        drain_ms: config.drain_ms,
+    }
+}
+
+/// Serves on a bound listener until SIGTERM or Ctrl-C, or until its handle stops it.
+pub fn run_bound(move server: http.BoundServer) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { HostError } {
+    let watching: Result<std.sys.SignalWatcher, HostError> = try { .Ok(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?) } catch {
+        std.sys.IoError { kind, .. } => .Err(HostError { message: "cannot watch for SIGTERM: ${kind.message()}" }),
+    }
+    match move watching {
+        .Err(error) => {
+            server.close()
+            fail error
+        }
+        .Ok(watcher) => {
+            defer close_watcher(move watcher)
+            try { server.run_on_signals(watcher)? } catch {
+                std.sys.IoError { kind, .. } => fail HostError { message: "the HTTP host failed: ${kind.message()}" },
+                _conflict => fail HostError { message: "the HTTP host failed: its routes conflict" },
+            }
+        }
+    }
+}
+
+priv fn close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        watcher.close()?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

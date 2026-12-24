@@ -1,0 +1,317 @@
+/// WebSocket channels: handshakes through the pipeline, and sessions without a socket.
+namespace crucible.server
+
+priv const CONNECT_CHAT: u32 = 1
+priv const CHAT: u32 = 9
+
+priv fn chat_info() -> crucible.wire.ChannelInfo {
+    crucible.wire.ChannelInfo {
+        id: "example.chat#Chat",
+        name: "Chat",
+        path: "/chat",
+        connect: "ConnectChat",
+        client_message: "Say",
+        server_message: "Said",
+    }
+}
+
+priv fn connect_chat_op() -> crucible.wire.OperationDescriptor {
+    let op = weather_operation("ConnectChat", "GET", [string_member("user", crucible.wire.Location.Query { name: "user" })], [])
+    op.info.path = [crucible.wire.Segment.Literal { text: "chat" }]
+    op.info.internal = true
+    op
+}
+
+/// What the handlers saw, in order.
+priv service Diary {
+    fn note(line: str)
+    fn lines() -> Vec<str>
+}
+
+priv layer Diary.Memory: Diary {
+    let held: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn note(line: str) {
+        held.with { mut v => v.push(line.clone()) }
+    }
+
+    fn lines() -> Vec<str> {
+        held.with { mut v => v.clone() }
+    }
+}
+
+/// The diary, for tests in other files.
+priv bundle Pages = { Diary.Memory }
+
+priv fn diary() -> str needs { Diary } {
+    join_with(Diary.lines(), "; ")
+}
+
+priv fn say(connection_id: str, text: str) -> str needs { Pusher } {
+    try {
+        send_message(connection_id, json_field("text", text), .None)?
+        "sent"
+    } catch { error => error.text() }
+}
+
+priv fn on_connect(ctx: RequestContext, user: str) -> Result<std.json.Value, Failure> needs { Pusher, Diary } {
+    let .Some(connection) = ctx.connection() else { return .Err(Failure.internal("no connection")) }
+    if user == "stranger" {
+        return .Err(Failure.Framework { error: crucible.wire.FrameworkError.Unauthenticated })
+    }
+    Diary.note("connect $user ${connection.id}")
+    if user == "greeted" {
+        Diary.note("welcome ${say(connection.id, "welcome")}")
+    }
+    .Ok(std.json.object().finish())
+}
+
+priv fn on_message(connection: Connection, text: str) -> ChannelReply needs { Pusher, Diary } {
+    let message: std.json.Value = try { crucible.wire.decode_message(text)? } catch { error => return ChannelReply.Refused { error } }
+    let .Some(said) = json_text_member(message, "text") else {
+        return ChannelReply.Refused { error: crucible.wire.message_invalid(crucible.wire.Rejection.constraint("text", "is required")) }
+    }
+    Diary.note("message $said")
+    match said {
+        "fail" => ChannelReply.Failed { failure: Failure.internal("the handler broke") },
+        "bye" => {
+            let closed: str = try {
+                Pusher.close(connection.id)?
+                "closed"
+            } catch { error => error.text() }
+            Diary.note(closed)
+            ChannelReply.Handled
+        }
+        _ => {
+            Diary.note(say(connection.id, "you said $said"))
+            ChannelReply.Handled
+        }
+    }
+}
+
+priv layer Dispatcher.Chat: Dispatcher needs { Pusher, Diary } {
+    fn service() -> crucible.wire.ServiceInfo {
+        crucible.wire.ServiceInfo {
+            id: "example.chat#ChatService",
+            version: "2026-10-01",
+            operations: [connect_chat_op().info],
+            errors: weather_errors(),
+            reject: .Some("ValidationError"),
+        }
+    }
+
+    fn routes(mut b: RouteTable) fails { RouteConflict } {
+        b.add_operation(CONNECT_CHAT, connect_chat_op())?
+        b.add_channel(CHAT, chat_info())?
+    }
+
+    fn dispatch(_route_id: u32, ctx: RequestContext, req: WireInput) -> WireOutput {
+        match on_connect(ctx, json_text_member(req.value, "user") ?? "") {
+            .Ok(value) => WireOutput.Output { value },
+            .Err(failure) => WireOutput.Failed { failure },
+        }
+    }
+
+    fn channel(_channel_id: u32, connection: Connection, event: ChannelEvent) -> ChannelReply {
+        match event {
+            .Message { text } => on_message(connection, text),
+            .Disconnect => {
+                Diary.note("disconnect ${say(connection.id, "too late")}")
+                ChannelReply.Handled
+            }
+        }
+    }
+}
+
+priv bundle ChatService = { Diary.Memory, ChannelHub.Memory, Pusher.Local, Dispatcher.Chat, Core, App.JsonProtocol }
+
+priv bundle ChatHost = { std.sys.Clock.Test, VariedRandom, ChatService, std.Log.Null }
+
+priv const MASK: [u8; 4] = [11u8, 22u8, 33u8, 44u8]
+
+/// A client's frame, masked as the protocol asks.
+priv fn client_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(fin, opcode, payload, .Some(MASK)).view_of().to_vec()
+}
+
+priv fn client_text(text: str) -> Vec<u8> {
+    client_frame(true, http.WS_OPCODE_TEXT, "{\"text\":\"$text\"}")
+}
+
+/// The server's frames, in words: `text ...`, `close 1000 reason`, `pong ...`.
+priv fn frames_of(bytes: Vec<u8>) -> str {
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    for _turn in 0u64..64u64 {
+        match http.ws_decode_frame(tail_of(bytes.view_of(), at), 1048576u64) {
+            .Frame { frame, consumed } => {
+                at += consumed
+                out.push(frame_words(frame))
+            }
+            .Incomplete => {
+                if at < bytes.len() {
+                    out.push("half a frame")
+                }
+                return join_with(out, "; ")
+            }
+            _ => {
+                out.push("not a frame")
+                return join_with(out, "; ")
+            }
+        }
+    }
+    "too many frames"
+}
+
+priv fn frame_words(frame: http.WsFrame) -> str {
+    if frame.masked {
+        return "a masked frame"
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        let high: u64 = (frame.payload.get_cloned(0u64) ?? 0u8).to_u64()
+        let low: u64 = (frame.payload.get_cloned(1u64) ?? 0u8).to_u64()
+        return "close ${high * 256u64 + low} ${text_of(tail_of(frame.payload.view_of(), 2u64)) ?? "?"}"
+    }
+    let name: str = if frame.opcode == http.WS_OPCODE_TEXT { "text" } else if frame.opcode == http.WS_OPCODE_PONG { "pong" } else { "opcode ${frame.opcode}" }
+    "$name ${text_of(frame.payload.view_of()) ?? "?"}"
+}
+
+priv fn connect_as(user: str) -> ChannelOpening needs { App, ChannelHub } {
+    ChannelHub.register("c-1")
+    App.connect(ServerRequest.new("GET", "/chat?user=$user"), "c-1")
+}
+
+priv fn session_for(opening: ChannelOpening) -> ChannelSession fails { std.NotFound } {
+    let .Some(connection) = opening.connection else { fail std.NotFound {} }
+    ChannelSession.new(connection)
+}
+
+test "a handshake runs the pipeline, and opens only when its handler accepts" {
+    provide { ChatHost } {
+        let opened: ChannelOpening = connect_as("ann")
+        let .Some(connection) = opened.connection else { return assert false }
+        assert connection.id == "c-1"
+        assert connection.channel == "Chat"
+        assert connection.channel_id == CHAT
+        assert connection.request_id == (opened.response.headers.get("x-request-id") ?? "")
+        let refused: ChannelOpening = connect_as("stranger")
+        assert refused.connection.is_none()
+        assert refused.response.status == 401u16
+        assert diary() == "connect ann c-1"
+    }
+}
+
+test "only a channel host reaches a connect operation" {
+    provide { ChatHost } {
+        assert App.limits().channels == ["/chat"]
+        assert App.limits().ticks
+        assert App.handle(ServerRequest.new("GET", "/chat?user=ann")).status == 500u16
+        assert diary() == ""
+        // A path that is no channel is an ordinary request.
+        let elsewhere: ChannelOpening = App.connect(ServerRequest.new("GET", "/nowhere"), "c-1")
+        assert elsewhere.connection.is_none()
+        assert elsewhere.response.status == 404u16
+    }
+}
+
+test "messages reach the handler in order, and its answers come back" {
+    provide { ChatHost } {
+        let s: ChannelSession = session_for(connect_as("greeted"))?
+        s.flush_outbox()
+        assert frames_of(s.take_output()) == "text {\"text\":\"welcome\"}"
+        let both: Vec<u8> = client_text("one")
+        both.push_bytes(client_text("two").view_of())
+        s.receive(both.view_of())
+        assert frames_of(s.take_output()) == "text {\"text\":\"you said one\"}; text {\"text\":\"you said two\"}"
+        assert !s.is_closing()
+        s.end()
+        s.end()
+        // Forgotten before the handler runs, and the handler runs once.
+        assert diary() == "connect greeted c-1; welcome sent; message one; sent; message two; sent; disconnect the connection is closed"
+        assert ChannelHub.len() == 0u64
+    }
+}
+
+test "a frame may arrive a byte at a time, and a message in fragments around a ping" {
+    provide { ChatHost } {
+        let s: ChannelSession = session_for(connect_as("ann"))?
+        for byte in client_text("slow") {
+            s.receive([byte])
+        }
+        assert frames_of(s.take_output()) == "text {\"text\":\"you said slow\"}"
+        s.receive(client_frame(false, http.WS_OPCODE_TEXT, "{\"text\":").view_of())
+        s.receive(client_frame(true, http.WS_OPCODE_PING, "are you there").view_of())
+        s.receive(client_frame(true, http.WS_OPCODE_PONG, "").view_of())
+        s.receive(client_frame(true, http.WS_OPCODE_CONTINUATION, "\"parts\"}").view_of())
+        assert frames_of(s.take_output()) == "pong are you there; text {\"text\":\"you said parts\"}"
+    }
+}
+
+test "what breaks the protocol or the model closes with the code that says so" {
+    let oversized: Vec<u8> = client_frame(true, http.WS_OPCODE_TEXT, "x".repeat(crucible.wire.MAX_MESSAGE_BYTES + 1u64))
+    let growing: Vec<u8> = client_frame(false, http.WS_OPCODE_TEXT, "x".repeat(crucible.wire.MAX_MESSAGE_BYTES))
+    growing.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, "x").view_of())
+    let nested: Vec<u8> = client_frame(false, http.WS_OPCODE_TEXT, "{")
+    nested.push_bytes(client_frame(true, http.WS_OPCODE_TEXT, "{}").view_of())
+    let split_utf8: Vec<u8> = client_frame(false, http.WS_OPCODE_TEXT, [255u8])
+    split_utf8.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, [254u8]).view_of())
+    let cases: Vec<(Vec<u8>, str)> = [
+        (http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{}", .None).view_of().to_vec(), "close 1002 protocol error"),
+        (client_frame(true, http.WS_OPCODE_CONTINUATION, "{}"), "close 1002 protocol error"),
+        (nested, "close 1002 protocol error"),
+        (client_frame(true, 3u8, "{}"), "close 1002 protocol error"),
+        (client_frame(false, http.WS_OPCODE_PING, "half"), "close 1002 protocol error"),
+        (client_frame(true, http.WS_OPCODE_PING, "x".repeat(126u64)), "close 1002 protocol error"),
+        (client_frame(true, http.WS_OPCODE_BINARY, "{}"), "close 1003 text messages only"),
+        // `pkg/http`'s decoder refuses a whole frame that is not UTF-8 as malformed.
+        (client_frame(true, http.WS_OPCODE_TEXT, [255u8, 254u8]), "close 1002 protocol error"),
+        (split_utf8, "close 1007 invalid message"),
+        (client_frame(true, http.WS_OPCODE_TEXT, "{\"text\":"), "close 1007 invalid message"),
+        (client_frame(true, http.WS_OPCODE_TEXT, "{}"), "close 1007 invalid message"),
+        (oversized, "close 1009 message too big"),
+        (growing, "close 1009 message too big"),
+        (client_text("fail"), "close 1011 internal error"),
+        (client_text("bye"), "close 1000 closed by the service"),
+        (client_frame(true, http.WS_OPCODE_CLOSE, [3u8, 232u8, 'o', 'k']), "close 1000 "),
+        (client_frame(true, http.WS_OPCODE_CLOSE, ""), "close 0 "),
+    ]
+    provide { ChatHost } {
+        for (bytes, want) in cases {
+            let s: ChannelSession = session_for(connect_as("ann"))?
+            let sent: Vec<u8> = bytes.clone()
+            // Nothing after the close is read or answered.
+            sent.push_bytes(client_text("after").view_of())
+            s.receive(sent.view_of())
+            let _ = try {
+                ChannelHub.send("c-1", Outbound.Text { text: "late" })?
+                true
+            } catch { PushError.Gone => false, PushError.Failed { reason: _ } => false }
+            s.flush_outbox()
+            let got: str = frames_of(s.take_output())
+            assert got == want
+            assert s.is_closing()
+            s.end()
+        }
+        assert !diary().contains("after")
+    }
+}
+
+test "a push finds its connection until it closes, and a full outbox fails at once" {
+    provide { ChatHost } {
+        assert say("nobody", "hello") == "the connection is closed"
+        ChannelHub.register("c-2")
+        assert say("c-2", "hello") == "sent"
+        let big: str = "x".repeat(100000u64)
+        let sent: u64 = 0u64
+        while sent < 200u64 && say("c-2", big) == "sent" {
+            sent += 1u64
+        }
+        assert sent == 83u64
+        assert say("c-2", big) == "the send failed: the connection's outbox is full"
+        assert ChannelHub.take("c-2").len() == 84u64
+        assert say("c-2", "again") == "sent"
+        assert say("c-2", "x".repeat(crucible.wire.MAX_MESSAGE_BYTES)).contains("131072")
+        ChannelHub.forget("c-2")
+        assert say("c-2", "gone") == "the connection is closed"
+    }
+}

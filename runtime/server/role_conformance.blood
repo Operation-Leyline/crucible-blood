@@ -1,0 +1,212 @@
+/// Proves that an existing Authorizer decides as `Authorizer.Roles` does, before a service
+/// switches: every role, scope, kind of principal, permission and shape of target a catalogue
+/// has, each over one binding.
+namespace crucible.server
+
+/// The Authorizer under test, as a service seeds it for a run.
+pub service ConformanceSubject {
+    /// Its verdicts for a principal of kind `kind` that holds exactly `bindings` (none, or
+    /// one), one per check.
+    fn decide(kind: Option<str>, bindings: Vec<RoleBinding>, checks: Vec<crucible.wire.Check>) -> Vec<Verdict> fails { AuthorizerUnavailable }
+}
+
+/// The role a run also binds, which no catalogue declares: one the model has since dropped,
+/// which grants nothing.
+pub const UNKNOWN_ROLE: str = "crucible.conformance.unknownRole"
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ConformanceOptions {
+    /// Compares only whether a check is allowed, not how a refusal reads.
+    pub allowed_only: bool = false
+    /// What the reference answers for a `by service` grant.
+    pub by_service: bool = false
+}
+
+/// One check the subject answered unlike the reference.
+@derive(std.Eq, std.Show)
+pub struct Disagreement {
+    pub kind: Option<str>
+    /// The principal's one binding; `.None` for a principal with none.
+    pub binding: Option<RoleBinding>
+    pub check: crucible.wire.Check
+    pub expected: Verdict
+    /// The subject's verdict, or its error.
+    pub actual: Result<Verdict, str>
+    /// The role grants the permission `by service`, so the expected verdict is the run's fixed
+    /// answer, which a relationship the service follows may rightly overrule.
+    pub by_service: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConformanceReport {
+    /// Checks compared.
+    pub cases: u64 = 0u64
+    pub disagreements: Vec<Disagreement> = []
+}
+
+pub fn ConformanceReport.is_clean(r: ConformanceReport) -> bool {
+    r.disagreements.is_empty()
+}
+
+/// The count, then the first disagreements, one per line.
+pub fn ConformanceReport.text(r: ConformanceReport) -> str {
+    let out: str = "${r.disagreements.len()} of ${r.cases} cases disagree"
+    for i in 0u64..r.disagreements.len() {
+        if i == 20u64 {
+            out.push("\n  ..")
+            break
+        }
+        let .Some(d) = r.disagreements.get_view(i) else { break }
+        let holder: str = match d.binding {
+            .Some(binding) => binding.text(),
+            .None => "no binding",
+        }
+        let got: str = match d.actual {
+            .Ok(verdict) => verdict_text(verdict),
+            .Err(message) => "an error ($message)",
+        }
+        out.push("\n  $holder: ${d.check.permission.value} on ${d.check.resource.text()}: expected ${verdict_text(d.expected)}, got $got")
+    }
+    out
+}
+
+/// The reference's source: one principal's fixed bindings and answers.
+priv layer BindingSource.Fixed(move kind: Option<str>, move held: Vec<RoleBinding>): BindingSource {
+    fn bindings(_principal: Principal, _root: Root, _fresh: bool) -> Vec<RoleBinding> fails { Unavailable } {
+        held.clone()
+    }
+
+    fn kind(_principal: Principal) -> Option<str> {
+        kind.clone()
+    }
+}
+
+priv layer ServiceGrants.Fixed(answer: bool): ServiceGrants {
+    fn decide(_principal: Principal, _grant: ByService) -> bool fails { Unavailable } {
+        answer
+    }
+
+    fn visible(_principal: Principal, _grant: ByService) -> Visibility fails { Unavailable } {
+        if answer { Visibility.All } else { Visibility.Only { ids: [] } }
+    }
+}
+
+/// Runs every case of `catalogue` against the subject.
+pub fn check_conformance(catalogue: RoleCatalogue, options: ConformanceOptions) -> ConformanceReport needs { ConformanceSubject } {
+    let checks: Vec<crucible.wire.Check> = every_check(catalogue)
+    let kinds: Vec<Option<str>> = []
+    for kind in catalogue.principals {
+        kinds.push(.Some(kind.clone()))
+    }
+    if kinds.is_empty() {
+        kinds.push(.None)
+    }
+    let report = ConformanceReport {}
+    for kind in kinds {
+        for bindings in every_seed(catalogue) {
+            compare_seed(catalogue, options, checks, kind, bindings, mut report)
+        }
+    }
+    report
+}
+
+priv fn every_seed(catalogue: RoleCatalogue) -> Vec<Vec<RoleBinding>> {
+    let roles: Vec<str> = []
+    for role in catalogue.roles {
+        roles.push(role.value.clone())
+    }
+    roles.push(UNKNOWN_ROLE.clone())
+    let seeds: Vec<Vec<RoleBinding>> = [[]]
+    for role in roles {
+        for scope in catalogue.scopes {
+            let identifiers: Vec<str> = []
+            for _name in scope.identifiers {
+                identifiers.push("a")
+            }
+            seeds.push([RoleBinding { role: role.clone(), scope: scope.value.clone(), identifiers }])
+        }
+    }
+    seeds
+}
+
+priv fn reference_rulings(catalogue: RoleCatalogue, options: ConformanceOptions, checks: Vec<crucible.wire.Check>, kind: Option<str>, bindings: Vec<RoleBinding>) -> Vec<Ruling> {
+    provide { BindingSource.Fixed(kind.clone(), bindings.clone()), ServiceGrants.Fixed(options.by_service), CustomRoles.None } {
+        try { explain_checks(catalogue, Principal { id: "conformance" }, checks, false)? } catch { Unavailable { message: _ } => [] }
+    }
+}
+
+priv fn compare_seed(catalogue: RoleCatalogue, options: ConformanceOptions, checks: Vec<crucible.wire.Check>, kind: Option<str>, bindings: Vec<RoleBinding>, mut report: ConformanceReport) needs { ConformanceSubject } {
+    let expected: Vec<Ruling> = reference_rulings(catalogue, options, checks, kind, bindings)
+    let actual: Result<Vec<Verdict>, str> = try { .Ok(ConformanceSubject.decide(kind, bindings, checks)?) } catch { AuthorizerUnavailable { message } => .Err(message) }
+    for i in 0u64..checks.len() {
+        let .Some(check) = checks.get_cloned(i) else { break }
+        let .Some(ruling) = expected.get_view(i) else { break }
+        let want: Verdict = normalized(options, check, ruling.verdict)
+        let got: Result<Verdict, str> = match actual {
+            .Err(message) => .Err(message.clone()),
+            .Ok(verdicts) => match verdicts.get_cloned(i) {
+                .Some(verdict) => .Ok(normalized(options, check, verdict)),
+                .None => .Err("${verdicts.len()} verdicts for ${checks.len()} checks"),
+            },
+        }
+        report.cases = report.cases.saturating_add(1u64)
+        if got == .Ok(want) {
+            continue
+        }
+        let binding: Option<RoleBinding> = bindings.get_cloned(0u64)
+        report.disagreements.push(Disagreement { kind: kind.clone(), binding, check, expected: want, actual: got, by_service: grants_by_service(catalogue, bindings, check) })
+    }
+}
+
+priv fn grants_by_service(catalogue: RoleCatalogue, bindings: Vec<RoleBinding>, check: crucible.wire.Check) -> bool {
+    for binding in bindings {
+        if catalogue.find_role(binding.role) is .Some(role) {
+            if catalogue.allows(role, check.permission) == Grant.ByService {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A verdict as a run compares it: a 404 that hides nothing is a 403, as `Permissions` has it.
+priv fn normalized(options: ConformanceOptions, check: crucible.wire.Check, verdict: Verdict) -> Verdict {
+    if verdict == Verdict.Hidden && (options.allowed_only || check.resource.binds_nothing()) { Verdict.Denied } else { verdict }
+}
+
+/// Each permission on each instance of its resource whose identifiers are `a` or `b`, and on
+/// every instance under each such parent.
+priv fn every_check(catalogue: RoleCatalogue) -> Vec<crucible.wire.Check> {
+    let out: Vec<crucible.wire.Check> = []
+    for permission in catalogue.permissions {
+        let resource: crucible.wire.ResourceInfo = permission.resource.clone()
+        let n: u64 = resource.identifiers.len()
+        for ids in identifier_vectors(n) {
+            out.push(crucible.wire.Check.handler(permission, crucible.wire.ResourceRef.new(resource, ids)))
+        }
+        for parents in identifier_vectors(n.saturating_sub(1u64)) {
+            out.push(crucible.wire.Check.handler(permission, crucible.wire.ResourceRef.all(resource, parents)))
+        }
+    }
+    out
+}
+
+/// A resource this deep would make a run of millions of cases; its deeper levels are not
+/// enumerated.
+priv const MAX_CONFORMANCE_DEPTH: u64 = 8
+
+priv fn identifier_vectors(count: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [[]]
+    for _level in 0u64..std.num.min(count, MAX_CONFORMANCE_DEPTH) {
+        let next: Vec<Vec<str>> = []
+        for prefix in out {
+            for id in ["a", "b"] {
+                let longer: Vec<str> = prefix.clone()
+                longer.push(id.clone())
+                next.push(longer)
+            }
+        }
+        out = next
+    }
+    out
+}

@@ -1,0 +1,247 @@
+/// What an implementation knows about its request besides the input.
+namespace crucible.server
+
+/// Who is asking, as an authentication middleware established it.
+@derive(std.Eq)
+pub struct Principal {
+    pub id: str
+    /// Who vouches for it: a token's `iss`. Ids are unique only within an issuer.
+    pub issuer: str = ""
+    /// The tenant its credential is bound to.
+    pub tenant: Option<str> = .None
+    /// How they proved it: `bearer`, `apiKey`.
+    pub scheme: str = "bearer"
+    pub scopes: Vec<str> = []
+    /// The verified claims, for a service's own rules.
+    pub claims: std.json.Value = std.json.Value.Null
+}
+
+/// A value an extension keeps for the rest of the request.
+@derive(std.Eq)
+priv struct Attribute {
+    name: str
+    value: std.json.Value
+}
+
+/// The mutable part of a request's context. It sits behind the context's lock, so a handler
+/// that only borrows the context can still add a header or commit its idempotency claim.
+priv struct ContextState {
+    headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    principal: Option<Principal> = .None
+    attributes: Vec<Attribute> = []
+    /// Middleware entered so far, so only those observe the completed request.
+    entered: Vec<str> = []
+    wants_snapshot: bool = false
+    input: Option<std.json.Value> = .None
+    settled: Settled = Settled {}
+    /// The connect handler accepted the handshake this request is.
+    accepted: bool = false
+    mcp: Option<McpCall> = .None
+    claim: IdempotencyClaim = IdempotencyClaim {}
+    page: PageSession = PageSession {}
+    permissions: PermissionSession = PermissionSession {}
+}
+
+/// How the request was answered, for its observers.
+@derive(std.Eq)
+priv struct Settled {
+    error: Option<str> = .None
+    cause: Option<str> = .None
+    output: Option<std.json.Value> = .None
+    error_fields: Option<std.json.Value> = .None
+    violations: Vec<crucible.wire.Violation> = []
+    /// The failure's class, for a stream whose status said success before it failed.
+    class: str = "fault"
+}
+
+/// One request's context. Handlers borrow it; the pipeline makes and closes it.
+///
+/// `now_ns`, `received_ns` and `deadline_ns` are `std.sys.Clock.now` readings.
+pub linear struct RequestContext {
+    /// The id the request goes by in the logs and in `x-request-id`: visible ASCII.
+    pub request_id: str
+    /// The release the request is served at; `.None` for a service that names none.
+    pub api_version: Option<str>
+    pub service: str
+    /// The operation serving the request; `.None` until one is chosen.
+    pub operation: Option<str>
+    pub head: RequestHead
+    pub received_ns: u64
+    /// When the request is stopped: the host's deadline less the reserve, or the service's own
+    /// budget, whichever is first.
+    pub deadline_ns: Option<u64>
+    /// The caller's trace, from `traceparent`.
+    pub trace: Option<std.log.SpanContext>
+    /// The caller's `x-correlation-id`, when it is visible ASCII of at most 128 bytes.
+    pub correlation_id: Option<str>
+    priv buffered_only: bool
+    priv protocol: ProtocolKind
+    priv state: std.sync.Mutex<ContextState>
+}
+
+/// A context outside the pipeline: for a test that calls a handler, or a host's own work.
+pub fn RequestContext.new(request_id: str) -> RequestContext {
+    open_context(request_id, RequestHead { method: "GET", path: "/" }, 0u64, .None)
+}
+
+priv fn open_context(request_id: str, head: RequestHead, received_ns: u64, deadline_ns: Option<u64>) -> RequestContext {
+    let trace: Option<std.log.SpanContext> = match head.headers.get_one("traceparent") {
+        .Some(text) => std.log.parse_traceparent(text),
+        .None => .None,
+    }
+    let correlation_id: Option<str> = match head.headers.get_one("x-correlation-id") {
+        .Some(text) => if request_id_is_valid(text) { .Some(text) } else { .None },
+        .None => .None,
+    }
+    RequestContext {
+        request_id: request_id.clone(),
+        api_version: .None,
+        service: "",
+        operation: .None,
+        head: head.clone(),
+        received_ns,
+        deadline_ns,
+        trace,
+        correlation_id,
+        buffered_only: false,
+        protocol: ProtocolKind.Json,
+        state: std.sync.Mutex.new(ContextState {}),
+    }
+}
+
+/// The context's end. Its state is dropped; nothing here is a secret.
+pub fn RequestContext.close(move ctx: RequestContext) {
+    let _ = close_context(move ctx)
+}
+
+priv fn close_context(move ctx: RequestContext) -> ContextState {
+    let RequestContext { request_id: _, api_version: _, service: _, operation: _, head: _, received_ns: _, deadline_ns: _, trace: _, correlation_id: _, buffered_only: _, protocol: _, state } = move ctx
+    std.sync.Mutex.into_inner(move state)
+}
+
+/// The longest request id taken from outside; a longer one is replaced.
+pub const MAX_REQUEST_ID: u64 = 128
+
+/// Whether `id` may name a request: visible ASCII, 1 to 128 bytes.
+pub fn request_id_is_valid(id: str) -> bool {
+    let b: [u8] = id
+    if b.len == 0u64 || b.len > MAX_REQUEST_ID {
+        return false
+    }
+    crucible.wire.header_value_is_text(id)
+}
+
+/// Sets a response header, whatever the outcome, replacing any of that name. A name or value a
+/// header cannot carry is dropped rather than sent broken.
+pub fn RequestContext.set_response_header(ctx: RequestContext, name: str, value: str) {
+    if !crucible.wire.header_name_is_valid(name) || !crucible.wire.header_value_is_valid(value) {
+        return
+    }
+    ctx.state.with { mut s => s.headers.set(name, value) }
+}
+
+/// Adds a response header beside any of the same name.
+pub fn RequestContext.add_response_header(ctx: RequestContext, name: str, value: str) {
+    if !crucible.wire.header_name_is_valid(name) || !crucible.wire.header_value_is_valid(value) {
+        return
+    }
+    ctx.state.with { mut s => s.headers.push(name, value) }
+}
+
+pub fn RequestContext.set_principal(ctx: RequestContext, principal: Principal) {
+    ctx.state.with { mut s => s.principal = .Some(principal.clone()) }
+}
+
+pub fn RequestContext.principal(ctx: RequestContext) -> Option<Principal> {
+    ctx.state.with { mut s => s.principal.clone() }
+}
+
+/// The caller's id, when a middleware established one.
+pub fn RequestContext.caller(ctx: RequestContext) -> Option<str> {
+    let .Some(principal) = ctx.principal() else { return .None }
+    .Some(principal.id)
+}
+
+/// Keeps `value` under `name` for the rest of the request.
+pub fn RequestContext.set_attribute(ctx: RequestContext, name: str, value: std.json.Value) {
+    ctx.state.with { mut s => set_attribute_in(mut s, name, value) }
+}
+
+priv fn set_attribute_in(mut s: ContextState, name: str, value: std.json.Value) {
+    let kept: Vec<Attribute> = []
+    for a in s.attributes {
+        if a.name != name {
+            kept.push(a.clone())
+        }
+    }
+    kept.push(Attribute { name: name.clone(), value: value.clone() })
+    s.attributes = kept
+}
+
+pub fn RequestContext.attribute(ctx: RequestContext, name: str) -> Option<std.json.Value> {
+    ctx.state.with { mut s => attribute_in(s, name) }
+}
+
+priv fn attribute_in(s: ContextState, name: str) -> Option<std.json.Value> {
+    for a in s.attributes {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+/// A request header's value.
+pub fn RequestContext.header(ctx: RequestContext, name: str) -> Option<str> {
+    ctx.head.headers.get(name)
+}
+
+/// The remaining time before the deadline, in nanoseconds; `.None` without one.
+pub fn RequestContext.remaining_ns(ctx: RequestContext) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(deadline) = ctx.deadline_ns else { return .None }
+    .Some(deadline.saturating_sub(std.sys.Clock.now()))
+}
+
+/// Notes that the middleware `name` runs for this request, so `Completion.entered_by` answers
+/// for it. A middleware that observes completed requests calls it first.
+pub fn RequestContext.enter(ctx: RequestContext, name: str) {
+    ctx.state.with { mut s => s.entered.push(name.clone()) }
+}
+
+/// Keeps a JSON copy of the input for the completed request's observers.
+pub fn RequestContext.snapshot_input(ctx: RequestContext) {
+    ctx.state.with { mut s => s.wants_snapshot = true }
+}
+
+priv fn keep_input(ctx: RequestContext, input: std.json.Value) {
+    ctx.state.with { mut s => keep_input_in(mut s, input) }
+}
+
+priv fn keep_input_in(mut s: ContextState, input: std.json.Value) {
+    if s.wants_snapshot && s.input.is_none() {
+        s.input = .Some(input.clone())
+    }
+}
+
+priv fn take_response_headers(ctx: RequestContext) -> crucible.wire.Headers {
+    ctx.state.with { mut s => take_headers_in(mut s) }
+}
+
+priv fn take_headers_in(mut s: ContextState) -> crucible.wire.Headers {
+    let out: crucible.wire.Headers = s.headers.clone()
+    s.headers = crucible.wire.Headers.new()
+    out
+}
+
+priv fn record_settled(ctx: RequestContext, settled: Settled) {
+    ctx.state.with { mut s => s.settled = settled.clone() }
+}
+
+/// Whether a middleware asked for the request's input and output.
+priv fn wants_snapshot(ctx: RequestContext) -> bool {
+    ctx.state.with { mut s => s.wants_snapshot }
+}
+
+priv fn mark_accepted(ctx: RequestContext) {
+    ctx.state.with { mut s => s.accepted = true }
+}

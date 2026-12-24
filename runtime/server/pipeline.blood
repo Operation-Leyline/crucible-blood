@@ -1,0 +1,376 @@
+/// The phases of a request, in the order the reference runtime runs them: release, protocol
+/// and route, operation middleware, body and input, conversion, interceptors, handler; then
+/// back out through conversion and encoding.
+namespace crucible.server
+
+/// The innermost transport stage.
+priv fn run_transport(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse needs { OperationAwareMiddleware, Dispatcher, ExceptionTranslator, VersionResolver, std.sys.Clock } {
+    let current_only: bool = ctx.protocol != ProtocolKind.Json
+    let signed: bool = sender_signed(spec, req.head)
+    let settled: Result<ServedVersion, Failure> = try { .Ok(settle_version(spec, mut ctx, current_only, signed)?) } catch { OpError { failure } => .Err(failure) }
+    let version: ServedVersion = match settled {
+        .Ok(v) => v,
+        .Err(failure) => return answer_failure(spec, ctx, .None, failure),
+    }
+    let table: Vec<ServedOperation> = release_table(spec, version.older)
+    match identify(spec, ctx, table, req) {
+        .Answered { response } => {
+            let out: ServerResponse = response
+            settle_response(ctx, mut out)
+            out
+        }
+        .Failed { failure } => answer_failure(spec, ctx, .None, failure),
+        .Chosen { index, call } => {
+            let .Some(op) = table.get_cloned(index) else {
+                return answer_failure(spec, ctx, .None, Failure.internal("protocol selected an unregistered operation"))
+            }
+            ctx.operation = .Some(op.descriptor.info.name.clone())
+            run_operation(spec, op, mut ctx, call)
+        }
+    }
+}
+
+/// What the claiming protocol made of the request.
+@derive(std.Eq)
+priv enum Identified {
+    Chosen { index: u64, call: OperationCall },
+    Failed { failure: Failure },
+    /// The protocol answered by itself: an MCP `ping`, say.
+    Answered { response: ServerResponse },
+}
+
+priv fn identify(spec: ServiceSpec, ctx: RequestContext, table: Vec<ServedOperation>, req: ServerRequest) -> Identified {
+    match ctx.protocol {
+        .Mcp => identify_mcp(spec, ctx, table, req),
+        .Invoke => {
+            if spec.config.invoke && req.head.kind is .Invocation { operation } {
+                if index_of(table, operation) is .Some(index) {
+                    return Identified.Chosen { index, call: OperationCall { request: req.clone() } }
+                }
+            }
+            Identified.Failed { failure: unknown_operation() }
+        }
+        .Json => {
+            if !spec.config.json {
+                return Identified.Failed { failure: unknown_operation() }
+            }
+            match find_route(table, spec.config.json_scope, req.head) {
+                .Found { route } => {
+                    let call = OperationCall { request: req.clone(), labels: route.labels, rejection: route.rejection }
+                    Identified.Chosen { index: route.index, call }
+                }
+                .NotAllowed { allowed } => {
+                    // A route the scope leaves out is not this protocol's to refuse.
+                    if spec.config.json_scope != Scope.Every && find_route(table, Scope.Every, req.head) is .Found { route: _ } {
+                        return Identified.Failed { failure: unknown_operation() }
+                    }
+                    Identified.Failed { failure: Failure.Framework { error: crucible.wire.FrameworkError.MethodNotAllowed { allowed } } }
+                }
+                .Unknown => Identified.Failed { failure: unknown_operation() },
+            }
+        }
+    }
+}
+
+priv fn unknown_operation() -> Failure {
+    Failure.Framework { error: crucible.wire.FrameworkError.UnknownOperation }
+}
+
+priv fn index_of(table: Vec<ServedOperation>, name: str) -> Option<u64> {
+    for i in 0u64..table.len() {
+        let .Some(op) = table.get_view(i) else { break }
+        if op.descriptor.info.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether the request is for an operation a third party signs: it names no release of this
+/// API, and is served at the current one.
+priv fn sender_signed(spec: ServiceSpec, head: RequestHead) -> bool {
+    if !spec.signed || head.headers.contains(spec.version_header) {
+        return false
+    }
+    let .Found { route } = find_route(spec.operations, spec.config.json_scope, head) else { return false }
+    let .Some(op) = spec.operations.get_view(route.index) else { return false }
+    op.descriptor.info.sender.is_some()
+}
+
+/// Runs a chosen operation and answers with what it gave.
+priv fn run_operation(spec: ServiceSpec, op: ServedOperation, mut ctx: RequestContext, call: OperationCall) -> ServerResponse needs { OperationAwareMiddleware, Dispatcher, ExceptionTranslator, std.sys.Clock } {
+    let output: WireOutput = OperationAwareMiddleware.handle(spec, op, mut ctx, call)
+    if output.is_success() && past_deadline(ctx) {
+        output = WireOutput.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
+    }
+    output = translated(spec, op, output)
+    if output is .Output { value } {
+        if wants_snapshot(ctx) {
+            record_settled(ctx, Settled { output: .Some(value.clone()) })
+        }
+        if !op.chain.is_empty() {
+            let converted: Result<std.json.Value, Failure> = try { .Ok(downgrade_output(op.chain, value)?) } catch { OpError { failure } => .Err(failure) }
+            output = match converted {
+                .Ok(older) => WireOutput.Output { value: older },
+                .Err(failure) => translated(spec, op, WireOutput.Failed { failure }),
+            }
+        }
+    }
+    match output {
+        .Failed { failure } => answer_failure(spec, ctx, .Some(op.clone()), failure),
+        .Answered { response } => {
+            let out: ServerResponse = response
+            settle_response(ctx, mut out)
+            out
+        }
+        .Output { value } => {
+            let done: Written = write_output(spec, ctx, op, value)
+            let response: ServerResponse = done.response
+            if done.broken is .Some(why) {
+                record_settled(ctx, Settled { error: .Some("InternalFailure"), cause: .Some(why) })
+            }
+            settle_response(ctx, mut response)
+            response
+        }
+        .Stream { cursor } => {
+            let response: ServerResponse = open_stream(ctx, op, cursor)
+            settle_response(ctx, mut response)
+            response
+        }
+    }
+}
+
+priv fn past_deadline(ctx: RequestContext) -> bool needs { std.sys.Clock } {
+    let .Some(deadline) = ctx.deadline_ns else { return false }
+    std.sys.Clock.now() >= deadline
+}
+
+/// The outcome with an internal failure put to the service's exception rules.
+priv fn translated(spec: ServiceSpec, op: ServedOperation, output: WireOutput) -> WireOutput needs { ExceptionTranslator } {
+    match output {
+        .Failed { failure } => WireOutput.Failed { failure: translate_failure(spec.service, .Some(op.declared.clone()), .Some(op.descriptor.info.name.clone()), failure) },
+        _ => output.clone(),
+    }
+}
+
+/// Reads, validates and converts the input, then runs the interceptors: the innermost
+/// operation stage.
+priv fn run_decoded(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, call: OperationCall) -> WireOutput needs { TypedInterceptor, Dispatcher, ExceptionTranslator, std.sys.Clock } {
+    if past_deadline(ctx) {
+        return WireOutput.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
+    }
+    let read: Result<std.json.Value, Failure> = try { .Ok(decode_input(spec, op, ctx, call)?) } catch { OpError { failure } => .Err(failure) }
+    let output: WireOutput = match read {
+        .Err(failure) => WireOutput.Failed { failure },
+        .Ok(input) => TypedInterceptor.around(spec, op, ctx, input),
+    }
+    translated(spec, op, output)
+}
+
+priv fn decode_input(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, call: OperationCall) -> std.json.Value needs { Dispatcher } fails { OpError } {
+    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
+    if call.request.body_length() > op.body_limit {
+        fail OpError { failure: Failure.rejected(body_too_large(op.body_limit)) }
+    }
+    if call.rejection is .Some(rejection) {
+        fail OpError { failure: Failure.rejected(rejection) }
+    }
+    let input: std.json.Value = match call.input {
+        .Some(value) => value.clone(),
+        .None => {
+            if ctx.protocol == ProtocolKind.Invoke {
+                read_whole_body(spec.service, info, call.request.body.view_of())?
+            } else {
+                read_json_input(spec.service, info, call)?
+            }
+        }
+    }
+    if !json_is_object(input) && info.input.len() > 0u64 {
+        let error: crucible.wire.DecodeError = crucible.wire.invalid_type(input, "a JSON object")
+        fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, info.input, spec.service.redactions) } }
+    }
+    if Dispatcher.check(op.route_id, input) is .Some(rejection) {
+        fail OpError { failure: Failure.Rejected { rejection } }
+    }
+    // Logged as the client sent it, which the operation's redactions describe.
+    keep_input(ctx, input)
+    if op.chain.is_empty() {
+        return input
+    }
+    let current: std.json.Value = upgrade_input(op.chain, input)?
+    if Dispatcher.check(op.serving_id, current) is .Some(rejection) {
+        fail OpError { failure: Failure.Rejected { rejection } }
+    }
+    current
+}
+
+priv fn body_too_large(limit: u64) -> crucible.wire.Rejection {
+    crucible.wire.Rejection.malformed("", "the body is larger than $limit bytes")
+}
+
+/// Calls the handler: the innermost interceptor stage.
+priv fn run_handler(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput needs { Dispatcher, ExceptionTranslator, std.sys.Clock } {
+    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
+    if past_deadline(ctx) {
+        return WireOutput.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
+    }
+    if info.server_stream {
+        if ctx.buffered_only {
+            return WireOutput.Failed { failure: Failure.internal("response streaming requires the Lambda streaming host") }
+        }
+        if ctx.protocol != ProtocolKind.Json {
+            return WireOutput.Failed { failure: Failure.internal("the selected protocol cannot serve response streams") }
+        }
+    }
+    let connects: bool = is_connect_operation(spec, info.name)
+    if connects && !ctx.head.is_handshake() {
+        return WireOutput.Failed { failure: Failure.internal("a channel connect did not come from a channel host") }
+    }
+    let output: WireOutput = Dispatcher.dispatch(op.serving_id, ctx, WireInput { value: input.clone(), version: ctx.api_version.clone() })
+    match output {
+        .Stream { cursor: _ } => {
+            if !info.server_stream {
+                output = WireOutput.Failed { failure: Failure.internal("${info.name} answered with a stream, which its model does not declare") }
+            }
+        }
+        .Output { value: _ } => {
+            if info.server_stream {
+                output = WireOutput.Failed { failure: Failure.internal("${info.name} answered with one output, but its model declares a stream") }
+            } else if connects {
+                mark_accepted(ctx)
+            }
+        }
+        _ => {}
+    }
+    translated(spec, op, output)
+}
+
+priv fn is_connect_operation(spec: ServiceSpec, name: str) -> bool {
+    for channel in spec.channels {
+        if channel.info.connect == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_output(spec: ServiceSpec, ctx: RequestContext, op: ServedOperation, value: std.json.Value) -> Written {
+    match ctx.protocol {
+        .Invoke => written(invoke_output_response(value)),
+        .Mcp => write_mcp_output(spec, ctx, op, value),
+        .Json => json_output_response(op.descriptor.info, value),
+    }
+}
+
+/// A failure in the terms it is answered in.
+@derive(std.Eq)
+priv struct SettledFailure {
+    failure: Failure
+    /// The errors the answer may name; `.None` when no operation was chosen.
+    declared: Option<Vec<str>>
+    /// It is the service's own not-found error.
+    designated: bool
+}
+
+/// Puts a failure in its final terms: a hidden resource as the service's own not-found error,
+/// and a modelled error as the release asked for knows it.
+priv fn settle_failure(spec: ServiceSpec, chain: Vec<Conversion>, declared: Option<Vec<str>>, failure: Failure) -> SettledFailure {
+    let settled: Failure = answer_not_found(spec, failure)
+    let designated: bool = is_designated(spec, settled)
+    let names: Option<Vec<str>> = declared.clone()
+    if settled is .Modelled { error } {
+        if !chain.is_empty() && resolve_failure(spec.service, declared, settled) is .Modelled { error: _ } {
+            let older: crucible.wire.ModelledErrorValue = downgrade_error(chain, error)
+            let known: Vec<str> = names ?? []
+            known.push(older.info.name.clone())
+            names = .Some(known)
+            settled = Failure.Modelled { error: older }
+        }
+    }
+    SettledFailure { failure: settled, declared: names, designated }
+}
+
+/// A failure's answer, in the envelope of the protocol the request came by.
+priv fn answer_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<ServedOperation>, failure: Failure) -> ServerResponse needs { Dispatcher, ExceptionTranslator } {
+    let declared: Option<Vec<str>> = .None
+    let chain: Vec<Conversion> = []
+    let raised: Failure = failure.clone()
+    match op {
+        .Some(served) => {
+            declared = .Some(served.declared.clone())
+            chain = served.chain.clone()
+        }
+        .None => raised = translate_failure(spec.service, .None, .None, raised),
+    }
+    let settled: SettledFailure = settle_failure(spec, chain, declared, raised)
+    record_settled(ctx, describe_failure(spec, settled))
+    let answer: ErrorAnswer = error_answer(spec.service, settled.declared, settled.failure, ctx.request_id)
+    let done: Written = match ctx.protocol {
+        .Invoke => written(invoke_answer_error(answer)),
+        .Mcp => write_mcp_failure(spec, ctx, op, settled, answer),
+        .Json => json_answer_error(answer),
+    }
+    if done.broken is .Some(why) {
+        record_settled(ctx, Settled { error: .Some("InternalFailure"), cause: .Some(why) })
+    }
+    let response: ServerResponse = done.response
+    settle_response(ctx, mut response)
+    challenge(spec, op, settled, mut response)
+    if settled.designated {
+        response.headers.set("cache-control", "no-store")
+    }
+    response
+}
+
+/// The service's designated not-found error is answered as the framework's is: never cached,
+/// so a hidden resource and a missing one cannot be told apart.
+priv fn is_designated(spec: ServiceSpec, failure: Failure) -> bool {
+    let .Modelled { error } = failure else { return false }
+    spec.service.not_found == .Some(error.info.name.clone())
+}
+
+/// A bearer operation's refusal says how to authenticate, whatever protocol wrote it.
+priv fn challenge(spec: ServiceSpec, op: Option<ServedOperation>, settled: SettledFailure, mut response: ServerResponse) {
+    let .Some(served) = op else { return }
+    let .Framework { error } = resolve_failure(spec.service, settled.declared, settled.failure) else { return }
+    if !served.bearer() || response.status != error.status() || response.headers.contains("www-authenticate") {
+        return
+    }
+    if error == crucible.wire.FrameworkError.Unauthenticated {
+        response.headers.push("www-authenticate", "Bearer")
+    } else if error == crucible.wire.FrameworkError.Forbidden {
+        response.headers.push("www-authenticate", "Bearer error=\"insufficient_scope\"")
+    }
+}
+
+/// What the service log needs to say about a failure.
+priv fn describe_failure(spec: ServiceSpec, settled: SettledFailure) -> Settled {
+    let resolution: Resolution = resolve_failure(spec.service, settled.declared, settled.failure)
+    let out = Settled { error: resolution_error_name(resolution), class: status_class(resolution_status(spec.service, resolution)) }
+    match resolution {
+        .Internal { error } => out.cause = .Some(error.error.chain()),
+        .Rejected { rejection } => out.violations = rejection.violations(),
+        .Modelled { error } => out.error_fields = .Some(error.members.clone()),
+        _ => {}
+    }
+    out
+}
+
+/// The headers every response gets: those the request's extensions asked for, and its id.
+/// An asked-for header replaces the response's own; repeated, it stays repeated.
+priv fn settle_response(ctx: RequestContext, mut response: ServerResponse) {
+    let pending: crucible.wire.Headers = take_response_headers(ctx)
+    let seen: Vec<str> = []
+    for f in pending.fields {
+        let name: str = crucible.wire.ascii_lowercase(f.name)
+        if seen.contains(name) {
+            response.headers.push(name, f.value)
+        } else {
+            response.headers.set(name, f.value)
+            seen.push(name)
+        }
+    }
+    if !response.headers.contains("x-request-id") {
+        response.headers.push("x-request-id", ctx.request_id)
+    }
+}

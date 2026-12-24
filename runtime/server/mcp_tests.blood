@@ -1,0 +1,163 @@
+/// The MCP endpoint: JSON-RPC framing, tools, and who is let in.
+namespace crucible.server
+
+priv fn rpc_request(body: str) -> ServerRequest {
+    ServerRequest.new("POST", "/mcp").with_json(body)
+}
+
+priv fn rpc(method: str, params: str) -> ServerResponse needs { App } {
+    App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}"))
+}
+
+priv fn mcp_weather() -> AppConfig {
+    AppConfig { mcp: .Some(McpConfig { allowed_origins: ["https://app.example"] }) }
+}
+
+test "a client initializes, lists the tools and calls one" {
+    provide { WeatherHost, App.With(mcp_weather()) } {
+        let hello: ServerResponse = rpc("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}")
+        assert hello.status == 200u16
+        assert hello.body_text() == "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"example.weather#Weather\",\"version\":\"2026-10-01\"}}}"
+        // An unknown revision is answered with the newest this server speaks.
+        assert rpc("initialize", "{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}").body_text().contains("\"protocolVersion\":\"2025-11-25\"")
+        assert rpc("ping", "{}").body_text() == "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}"
+        let list: str = rpc("tools/list", "{}").body_text()
+        assert list.contains("\"name\":\"get_city\"")
+        assert list.contains("\"inputSchema\"")
+        assert list.contains("\"readOnlyHint\":true")
+        let called: ServerResponse = rpc("tools/call", "{\"name\":\"get_city\",\"arguments\":{\"cityId\":\"paris\"}}")
+        assert called.status == 200u16
+        assert called.body_text().contains("\"structuredContent\":{\"etag\":\"\\\"v1\\\"\",\"name\":\"Paris\"}")
+        assert called.body_text().contains("\"isError\":false")
+        assert called.headers.get("x-handled-by") == .Some("cities")
+    }
+}
+
+test "a failed call is a tool error when the caller can act on it, and nothing leaks" {
+    provide { WeatherHost, App.With(mcp_weather()) } {
+        let missing: str = rpc("tools/call", "{\"name\":\"get_city\",\"arguments\":{\"cityId\":\"atlantis\"}}").body_text()
+        assert missing.contains("\"isError\":true")
+        assert missing.contains("no such city")
+        assert missing.contains("NotFoundError")
+        let broken: str = rpc("tools/call", "{\"name\":\"get_city\",\"arguments\":{\"cityId\":\"broken\"}}").body_text()
+        assert broken.contains("\"code\":-32603")
+        assert !broken.contains("connection refused")
+        for arguments in ["{}", "{\"cityId\":1}", "{\"cityId\":\"paris\",\"extra\":1}"] {
+            let refused: str = rpc("tools/call", "{\"name\":\"get_city\",\"arguments\":$arguments}").body_text()
+            assert refused.contains("\"code\":-32602")
+        }
+    }
+}
+
+test "malformed JSON-RPC is answered with its code" {
+    let cases: Vec<(str, str)> = [
+        ("{", "{\"error\":{\"code\":-32700,\"message\":\"Parse error\"},\"id\":null,"),
+        ("", "\"code\":-32700"),
+        ("[]", "\"code\":-32600"),
+        ("{\"id\":1,\"method\":\"ping\"}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":5}", "\"code\":-32600"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[]}", "\"code\":-32602"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"x\"}}", "\"code\":-32602"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nothing\"}}", "\"code\":-32602"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_city\",\"arguments\":[]}}", "\"code\":-32602"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", "\"code\":-32602"),
+        ("{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"resources/list\"}", "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":\"s\","),
+        ("{\"jsonrpc\":\"2.0\",\"id\":18446744073709551615,\"method\":\"ping\"}", "\"id\":18446744073709551615,\"jsonrpc\""),
+    ]
+    provide { WeatherHost, App.With(mcp_weather()) } {
+        for (body, want) in cases {
+            let answer: ServerResponse = App.handle(rpc_request(body))
+            assert answer.status == 200u16
+            let text: str = answer.body_text()
+            assert text.contains(want)
+        }
+        // A notification is taken without an answer, whatever its method.
+        let quiet: ServerResponse = App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+        assert quiet.status == 202u16
+        assert quiet.body_text() == ""
+        assert App.handle(rpc_request("[".repeat(50000u64))).body_text().contains("-32700")
+    }
+}
+
+test "the endpoint checks the method, media type, revision and origin first" {
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    provide { WeatherHost, App.With(mcp_weather()) } {
+        let read: ServerResponse = App.handle(ServerRequest.new("GET", "/mcp"))
+        assert read.status == 405u16
+        assert read.headers.get("allow") == .Some("POST")
+        assert App.handle(ServerRequest.new("POST", "/mcp").with_body(ping)).status == 415u16
+        assert App.handle(rpc_request(ping).with_header("mcp-protocol-version", "1999-01-01")).status == 400u16
+        assert App.handle(rpc_request(ping).with_header("mcp-protocol-version", "2025-06-18")).status == 200u16
+        assert App.handle(rpc_request(ping).with_header("origin", "https://evil.example")).status == 403u16
+        assert App.handle(rpc_request(ping).with_header("origin", "https://app.example")).status == 200u16
+        assert App.handle(rpc_request(ping).with_header("origin", "https://app.example").with_header("origin", "https://evil.example")).status == 403u16
+    }
+}
+
+/// Lets in the bearer of one token.
+priv layer EndpointGuard.Token: EndpointGuard {
+    fn guards(endpoint: str) -> bool {
+        endpoint == "mcp"
+    }
+
+    fn admit(_endpoint: str, head: RequestHead) -> EndpointAdmission {
+        if head.headers.get("authorization") == .Some("Bearer good") {
+            return EndpointAdmission.Admit
+        }
+        EndpointAdmission.Respond { response: ServerResponse.new(401u16) }
+    }
+}
+
+priv fn protected_mcp() -> AppConfig {
+    let authorization = McpAuthorization {
+        resource: "https://api.example/mcp",
+        authorization_servers: [],
+        required_scopes: ["weather.read"],
+    }
+    let server: AuthorizationServerMetadata = AuthorizationServerMetadata.cognito("https://login.example/pool", "auth.example")
+    AppConfig { mcp: .Some(McpConfig { authorization: .Some(authorization), authorization_server: .Some(server) }) }
+}
+
+priv bundle GuardedWeather = { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, ExceptionTranslator.None, VersionResolver.None, EndpointGuard.Token, Stages }
+
+test "a protected endpoint sends clients to its authorization server" {
+    provide { GuardedWeather, App.With(protected_mcp()) } {
+        let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+        let refused: ServerResponse = App.handle(ping)
+        assert refused.status == 401u16
+        assert refused.headers.get("www-authenticate") == .Some("Bearer resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\", scope=\"weather.read\"")
+        assert App.handle(ping.clone().with_header("authorization", "Bearer good")).status == 200u16
+        let resource: ServerResponse = App.handle(ServerRequest.new("GET", "/.well-known/oauth-protected-resource/mcp"))
+        assert resource.body_text() == "{\"authorization_servers\":[\"https://login.example/pool\"],\"bearer_methods_supported\":[\"header\"],\"resource\":\"https://api.example/mcp\",\"scopes_supported\":[\"weather.read\"]}"
+        let server: ServerResponse = App.handle(ServerRequest.new("GET", "/.well-known/oauth-authorization-server/pool"))
+        assert server.status == 200u16
+        assert server.body_text().contains("\"code_challenge_methods_supported\":[\"S256\"]")
+        assert server.headers.get("access-control-allow-origin") == .Some("*")
+        assert App.handle(ServerRequest.new("POST", "/.well-known/oauth-authorization-server/pool")).status == 405u16
+    }
+}
+
+test "an endpoint that claims protection it lacks refuses to start" {
+    let configs: Vec<(McpConfig, str)> = [
+        (McpConfig { guarded: true }, "no EndpointGuard guards `mcp`"),
+        (McpConfig { path: "mcp" }, "MCP path must be an absolute URL path"),
+        (McpConfig { authorization: .Some(McpAuthorization { resource: "http://api.example/mcp", authorization_servers: ["https://a.example"] }) }, "canonical HTTPS URL"),
+        (McpConfig { authorization: .Some(McpAuthorization { resource: "https://api.example/mcp", authorization_servers: [] }) }, "at least one issuer"),
+        (McpConfig { authorization: .Some(McpAuthorization { resource: "https://api.example/mcp", authorization_servers: ["https://a.example"], required_scopes: ["two words"] }) }, "RFC 6749 scope tokens"),
+    ]
+    for (config, want) in configs {
+        let why: str = try {
+            provide { WeatherHost, App.With(AppConfig { mcp: .Some(config.clone()) }) } {
+                "started"
+            }
+        } catch {
+            BuildError.Prepare { reason } => reason,
+            other => "${other}",
+        }
+        assert why.contains(want)
+    }
+}

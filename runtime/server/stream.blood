@@ -1,0 +1,188 @@
+/// Server streams: an operation's outputs one at a time, framed as SSE. The host pulls: each
+/// call produces one frame, or says there is nothing yet.
+namespace crucible.server
+
+/// One open stream. The host keeps it and hands it back to `App.pull`.
+@derive(std.Eq)
+pub struct StreamSession {
+    priv route_id: u32
+    priv operation: str
+    priv chain: Vec<Conversion>
+    priv declared: Vec<str>
+    priv request: StreamRequest
+    priv cursor: StreamCursor
+    priv received_ns: u64
+    priv last_item_ns: u64
+    priv last_beat_ns: u64
+    priv items: u64 = 0u64
+    priv bytes: u64 = 0u64
+    /// Set once production ended; the observers then hear of it once.
+    priv end: Option<StreamEnd> = .None
+    priv observed: bool = false
+    priv completion: Option<Completion> = .None
+}
+
+/// What one pull of a stream gave.
+@derive(std.Eq)
+pub enum StreamChunk {
+    Frame { bytes: Vec<u8> },
+    /// Nothing to send yet; pull again within this many milliseconds.
+    Wait { ms: u64 },
+    End,
+}
+
+/// How long a host waits before asking a quiet stream again.
+priv const STREAM_POLL_MS: u64 = 25
+
+priv fn open_stream(ctx: RequestContext, op: ServedOperation, cursor: StreamCursor) -> ServerResponse needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let session = StreamSession {
+        route_id: op.serving_id,
+        operation: op.descriptor.info.name.clone(),
+        chain: op.chain.clone(),
+        declared: op.declared.clone(),
+        request: StreamRequest { request_id: ctx.request_id.clone(), api_version: ctx.api_version.clone(), principal: ctx.principal(), deadline_ns: ctx.deadline_ns },
+        cursor: cursor.clone(),
+        received_ns: ctx.received_ns,
+        last_item_ns: now,
+        last_beat_ns: now,
+    }
+    let headers: crucible.wire.Headers = crucible.wire.sse_headers()
+    ServerResponse { status: op.descriptor.info.status, headers, body: ResponseBody.Stream { session } }
+}
+
+priv fn pull_stream(spec: ServiceSpec, mut s: StreamSession) -> StreamChunk needs { Dispatcher, ExceptionTranslator, Middleware, std.sys.Clock } {
+    if s.end.is_some() {
+        observe_stream(spec, mut s)
+        return StreamChunk.End
+    }
+    let options: StreamOptions = spec.config.stream
+    let now: u64 = std.sys.Clock.now()
+    if s.request.deadline_ns is .Some(deadline) {
+        if now >= deadline {
+            return end_stream(spec, mut s, .Some(deadline_exceeded(now.saturating_sub(s.received_ns))))
+        }
+    }
+    if options.idle_timeout_ms is .Some(ms) {
+        if now.saturating_sub(s.last_item_ns) >= ms_to_ns(ms) {
+            return end_stream(spec, mut s, .Some(Failure.internal("stream application idle timeout")))
+        }
+    }
+    match Dispatcher.pull(s.route_id, s.request, mut s.cursor) {
+        .End => end_stream(spec, mut s, .None),
+        .Failed { failure } => end_stream(spec, mut s, .Some(failure)),
+        .Item { value } => stream_item(spec, mut s, value, now),
+        .Wait => {
+            let .Some(ms) = options.heartbeat_ms else { return StreamChunk.Wait { ms: STREAM_POLL_MS } }
+            if now.saturating_sub(s.last_beat_ns) < ms_to_ns(ms) {
+                return StreamChunk.Wait { ms: STREAM_POLL_MS }
+            }
+            s.last_beat_ns = now
+            stream_frame(mut s, crucible.wire.SSE_HEARTBEAT)
+        }
+    }
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 {
+    ms.saturating_mul(1000000u64)
+}
+
+priv fn stream_frame(mut s: StreamSession, text: str) -> StreamChunk {
+    s.bytes = s.bytes.saturating_add(text.len())
+    StreamChunk.Frame { bytes: bytes_of(text) }
+}
+
+priv fn stream_item(spec: ServiceSpec, mut s: StreamSession, value: std.json.Value, now: u64) -> StreamChunk needs { Dispatcher, ExceptionTranslator } {
+    let limit: u64 = spec.config.stream.max_event_bytes
+    let framed: Result<str, Failure> = try { .Ok(item_frame(s.chain, value, limit)?) } catch { OpError { failure } => .Err(failure) }
+    match framed {
+        .Err(failure) => end_stream(spec, mut s, .Some(failure)),
+        .Ok(text) => {
+            if text.len() > limit {
+                return end_stream(spec, mut s, .Some(Failure.internal("stream item exceeds the byte limit")))
+            }
+            s.items = s.items.saturating_add(1u64)
+            s.cursor.position = s.items
+            s.last_item_ns = now
+            stream_frame(mut s, text)
+        }
+    }
+}
+
+priv fn item_frame(chain: Vec<Conversion>, value: std.json.Value, limit: u64) -> str needs { Dispatcher } fails { OpError } {
+    let item: std.json.Value = if chain.is_empty() { value.clone() } else { downgrade_output(chain, value)? }
+    try { crucible.wire.sse_item_frame(crucible.wire.json_text(item), limit)? } catch {
+        crucible.wire.StreamError { message } => fail OpError { failure: Failure.internal(message) },
+    }
+}
+
+/// Production ended: the frame that says so, `crucible.complete` or `crucible.error`.
+priv fn end_stream(spec: ServiceSpec, mut s: StreamSession, failure: Option<Failure>) -> StreamChunk needs { Dispatcher, ExceptionTranslator } {
+    let .Some(raised) = failure else {
+        s.end = .Some(StreamEnd.Completed)
+        return stream_frame(mut s, crucible.wire.SSE_COMPLETE)
+    }
+    s.end = .Some(StreamEnd.Failed)
+    let declared: Option<Vec<str>> = .Some(s.declared.clone())
+    let shown: Failure = translate_failure(spec.service, declared, .Some(s.operation.clone()), raised)
+    let settled: SettledFailure = settle_failure(spec, s.chain, declared, shown)
+    note_stream_failure(mut s, describe_failure(spec, settled))
+    let limit: u64 = spec.config.stream.max_event_bytes
+    let answer: ErrorAnswer = error_answer(spec.service, settled.declared, settled.failure, s.request.request_id)
+    let frame: Option<str> = error_frame(answer, limit)
+    match frame {
+        .Some(text) => stream_frame(mut s, text),
+        .None => {
+            let why = Settled { error: .Some("InternalFailure"), cause: .Some("terminal stream error is invalid or exceeds byte limit") }
+            note_stream_failure(mut s, why)
+            stream_frame(mut s, crucible.wire.SSE_INTERNAL_ERROR)
+        }
+    }
+}
+
+/// The error's terminal frame; `.None` when it does not fit.
+priv fn error_frame(answer: ErrorAnswer, limit: u64) -> Option<str> {
+    match answer {
+        .Modelled { error } => try { .Some(crucible.wire.sse_modelled_error_frame(error, limit)?) } catch { crucible.wire.StreamError { .. } => .None },
+        .Framework { error } => {
+            if error == crucible.wire.FrameworkError.InternalFailure {
+                return .Some(crucible.wire.SSE_INTERNAL_ERROR)
+            }
+            try { .Some(crucible.wire.sse_framework_error_frame(error, limit)?) } catch { crucible.wire.StreamError { .. } => .None }
+        }
+        // The response's head is already sent, so a refusal has nowhere to put its challenge.
+        .Refused { refusal: _ } => .Some(crucible.wire.SSE_INTERNAL_ERROR),
+    }
+}
+
+priv fn note_stream_failure(mut s: StreamSession, settled: Settled) {
+    let .Some(completion) = s.completion else { return }
+    let c: Completion = completion.clone()
+    c.error = settled.error.clone()
+    c.class = settled.class.clone()
+    c.cause = settled.cause.clone()
+    c.error_fields = settled.error_fields.clone()
+    c.violations = settled.violations.clone()
+    s.completion = .Some(c)
+}
+
+/// The client went away, or the host stopped: the stream is cancelled unless it had ended.
+priv fn abandon_stream(spec: ServiceSpec, mut s: StreamSession) needs { Middleware, std.sys.Clock } {
+    observe_stream(spec, mut s)
+}
+
+priv fn observe_stream(spec: ServiceSpec, mut s: StreamSession) needs { Middleware, std.sys.Clock } {
+    if s.observed {
+        return
+    }
+    s.observed = true
+    let .Some(base) = s.completion else { return }
+    let c: Completion = base.clone()
+    let end: StreamEnd = s.end ?? StreamEnd.Cancelled
+    c.stream = .Some(StreamCompletion { end, items: s.items, bytes: s.bytes })
+    if end == StreamEnd.Cancelled {
+        c.class = "cancelled"
+    }
+    c.latency_ns = std.sys.Clock.now().saturating_sub(s.received_ns)
+    Middleware.complete(spec, c)
+}
