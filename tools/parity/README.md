@@ -14,13 +14,11 @@ Compares the Blood `crucible` binary (`apps/cli`, `crucible.cli.main`) directly 
 ```sh
 # Fast Layer 1 smoke test on weather models
 python3 tools/parity/run_parity.py \
-  --rust-repo /home/orca/projects/crucible/crucible \
   --layer 1 \
   --filter weather
 
 # Run all 4 layers and write a JSON report
 python3 tools/parity/run_parity.py \
-  --rust-repo /home/orca/projects/crucible/crucible \
   --layer all \
   --json-report tools/parity/reports/parity.json
 
@@ -30,14 +28,14 @@ python3 tools/parity/run_parity.py --layer 4 --target rust --target scaffold --f
 
 # Strict CI mode (fails if any command is still unimplemented)
 python3 tools/parity/run_parity.py \
-  --rust-repo /home/orca/projects/crucible/crucible \
   --layer 1,2 \
   --strict
 ```
 
 ## Notes
 
-- **Read-only on Rust Crucible:** If `--rust-bin` is not supplied and no prebuilt binary exists under `<rust-repo>/target/`, the runner builds `crucible-cli` into `tools/parity/.cache/rust-target` (`CARGO_TARGET_DIR`) so the upstream Rust checkout is never modified or dirtied.
+- **The reference:** `reference.py` names the Rust commit everything here is compared with, and the checkout of it on the shared machine. The runner refuses a checkout at another commit, or with changed files; `--any-commit` compares with it all the same. To move the reference, change `COMMIT` there.
+- **Read-only on Rust Crucible:** If `--rust-bin` is not supplied, the runner builds `crucible-cli` into `tools/parity/.cache/rust-target` (`CARGO_TARGET_DIR`), so the Rust checkout is never modified, and keeps the binary as `tools/parity/.cache/crucible-rust-<commit>`.
 - **Blood binary:** If `--blood-bin` is not supplied, the runner builds `crucible.cli.main` into `tools/parity/.cache/crucible-blood`.
 - **Not yet implemented:** Commands that exit `2` with `"not yet implemented"` are tallied under `NotImpl`.
 
@@ -54,7 +52,7 @@ python3 tools/parity/run_parity.py \
 `sdk` (`layer4_sdk.py`) runs in a service repository made for each case. It covers every model with an SDK in each language, the SDK file and everything it can get wrong, and whole releases to bare Git repositories beside the service: plan, build, verify, publish, and what the next plan says after a change. Nothing uses the network: Git's configuration maps the channel URLs to those repositories, and `npm`, `node` and `python3` are scripts that write what a build would. Commits have fixed dates, so equal refs mean equal contents. Publishing to a Cargo registry is checked by the Rust repository's own fixture, which takes any binary:
 
 ```sh
-python3 /home/orca/projects/crucible/crucible/tools/test_cargo_sdk_release.py tools/parity/.cache/crucible-blood 0.10.1
+python3 <rust checkout>/tools/test_cargo_sdk_release.py tools/parity/.cache/crucible-blood 0.10.1
 ```
 
 A difference that is meant is listed in `KNOWN` with its reason and the pattern that explains it: with the pattern replaced on both sides, the case must match in full. Such cases are counted under `Skip`. The whole layer takes about two minutes on 16 processors; `--jobs` sets how many cases run at once.
