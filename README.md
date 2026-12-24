@@ -117,12 +117,11 @@ Package {
     entry: "hello.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "bc49d4da3156ac794ec9eadce7dd94d8603136d5", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "bc49d4da3156ac794ec9eadce7dd94d8603136d5", path: "runtime/wire" } }
-        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "bc49d4da3156ac794ec9eadce7dd94d8603136d5", path: "runtime/compat_pure" } }
+        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/wire" } }
+        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/compat_pure" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
-        Dep { name: "regex", source: .Blood }
     ]
 }
 ```
@@ -256,6 +255,7 @@ Two rules decide what your list looks like:
 | Page tokens are sealed with another cipher | Neither runtime opens the other's tokens. Callers in the middle of a list start again when a service moves. |
 | The HTTP host does not know its caller's address | The API explorer needs `remote` or a guard, and all OAuth client registrations count as one caller. |
 | A push to a channel whose queue is full fails at once | Rust waits up to five seconds. |
+| A few patterns behave differently | A model `pattern` that Rust refuses for its compiled size, such as `^.{1,20000}$`, works here. For MCP tools, Blood reads a pattern as the model does, where Rust refuses `a**` and reads `a++` another way. |
 | No `crucible-build` | Nothing generates code during the build. Run `crucible generate` and [check for stale files](docs/generated-code.md). |
 | `crucible new`, `crucible scaffold` and `crucible generate cli` write Rust | For a Blood service, start from the quick start above. |
 | No release, installer or package | Build from source, and depend on a commit. |

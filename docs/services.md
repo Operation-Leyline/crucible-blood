@@ -128,6 +128,7 @@ pub fn main() fails { crucible.server.HostError, crucible.server.BuildError, std
 - **A handler is a layer** that implements the operation's service. One layer can take several operations, as `Tasks` does, or each can have its own.
 - **Input is already decoded and checked** against the model. An empty title is answered with a `ValidationException` and never reaches `add_task`.
 - **A modelled error is a type you `fail` with.** The caller gets its status and members. To fail with something the model does not name, such as a store that is down, fail with `crucible.server.OpError { failure: crucible.server.Failure.internal("why") }`: the caller gets a 500 without the reason, and the service log gets the reason. Without `Middleware.ServiceLog` no failed request is logged.
+- **A model with a `pattern`** makes `Dispatcher` fail with `crucible.compat_pure.PatternRefused` too. Add it to the `fails` of `main`; the compiler asks for it.
 - **State is a service of your own** that the handlers `need`, such as `TaskStore`. Tests can then provide another layer for it.
 - `ctx` has the request id, headers, the caller and the deadline.
 
@@ -180,8 +181,8 @@ Add `"tasks-sdk"` to the members of `workspace.blood`, and this to `service/pack
 ```blood
     test_deps: [
         Dep { name: "task_service_sdk", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "bc49d4da3156ac794ec9eadce7dd94d8603136d5", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "bc49d4da3156ac794ec9eadce7dd94d8603136d5", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 ```
 
