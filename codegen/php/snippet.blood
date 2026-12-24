@@ -1,0 +1,287 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a PHP script a caller can
+/// run from a Composer project, with the autoloader, the client and its token, the input built
+/// with named arguments, the call, the output, and one modelled error caught by its class (Rust
+/// `crucible-codegen-php` `snippet.rs`).
+namespace crucible.codegen.php
+
+priv const INDENT: str = "    "
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// `i64`'s least value. PHP reads a literal's digits before it negates them, and these overflow.
+priv const LEAST_INTEGER: str = "-9223372036854775808"
+
+/// The script's first lines: Composer's autoloader loads every class, so the rest names them
+/// fully qualified, as the surface does.
+priv const PROLOGUE: str = "<?php\ndeclare(strict_types=1);\n\nrequire __DIR__ . '/vendor/autoload.php';\n\n"
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// `// text` on one line. `?>` would end PHP mode even inside a line comment, so it is split.
+priv fn comment(text: str) -> str {
+    "// ${crucible.codegen.common.comment_line(text).replace("?>", "? >")}\n"
+}
+
+/// The value as a PHP expression, nested values indented one level past `indent`.
+priv fn value_expr(p: PhpPackage, node: crucible.codegen.common.ValueNode, indent: str, depth: u64) -> str {
+    if depth > MAX_VALUE_DEPTH { return "null" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "null"
+        .Unit => "new ${runtime_name(p)}\\Unit()"
+        .Boolean(value) => "$value"
+        // A value the model's enum does not list: the open class keeps it.
+        .String(text) => if is_enum(p.service, node.target) { "new ${model_class(p, node.target)}(${text_literal(text)})" } else { text_literal(text) }
+        .Number { kind, text } => {
+            let number = number_expr(p, kind, text)
+            if is_int_enum(p.service, node.target) { "new ${model_class(p, node.target)}($number)" } else { number }
+        }
+        // `parse` reads RFC 3339 with a four-digit year from 0001.
+        .Timestamp(instant) => if instant.calendar() {
+            "${runtime_name(p)}\\Timestamp::parse(${text_literal(instant.rfc3339)})"
+        } else {
+            "new ${runtime_name(p)}\\Timestamp(${instant.seconds}, ${instant.nanos})"
+        }
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => "new ${runtime_name(p)}\\JsonValue(${document_expr(p, value, indent, depth + 1)})"
+        .Enum(value) => enum_expr(p, node.target, value.name)
+        .IntEnum(value) => enum_expr(p, node.target, value.name)
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items { out.push(value_expr(p, item, inner, depth + 1)) }
+            bracketed("[", out, "]", indent)
+        }
+        .Map(entries) => {
+            let out: Vec<str> = []
+            for entry in entries { out.push("${text_literal(key_text(entry.key))} => ${value_expr(p, entry.value, inner, depth + 1)}") }
+            bracketed("[", out, "]", indent)
+        }
+        .Structure(fields) => {
+            let out: Vec<str> = []
+            for field in with_defaults(p.service, node.target, fields) {
+                out.push("${field_name(field.member.name)}: ${value_expr(p, field.value, inner, depth + 1)}")
+            }
+            bracketed("new ${model_class(p, node.target)}(", out, ")", indent)
+        }
+        .Union(field) => {
+            let set = field.view()
+            "new ${model_class(p, node.target)}${variant(set.member.name)}(${value_expr(p, set.value, indent, depth + 1)})"
+        }
+    }
+}
+
+priv fn enum_expr(p: PhpPackage, id: crucible.ir.ShapeId, value: str) -> str {
+    let class = model_class(p, id)
+    "new $class($class::${enum_constant(value)})"
+}
+
+/// A map key as the wire carries it, an enum's too.
+priv fn key_text(key: crucible.codegen.common.ValueNode) -> str {
+    match key.kind {
+        .Enum(value) => value.value.clone()
+        .String(text) => text.clone()
+        _ => ""
+    }
+}
+
+priv fn is_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    match service.shape(id) {
+        .Some(shape) => shape is .Enum(_)
+        .None => false
+    }
+}
+
+priv fn is_int_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    match service.shape(id) {
+        .Some(shape) => shape is .IntEnum(_)
+        .None => false
+    }
+}
+
+/// `open` items `close`, one item per line with a trailing comma.
+priv fn bracketed(open: str, items: Vec<str>, close: str, indent: str) -> str {
+    if items.is_empty() { return "$open$close" }
+    let out = "$open\n"
+    for item in items { out.push("$indent$INDENT$item,\n") }
+    out.push("$indent$close")
+    out
+}
+
+/// The members a structure value sets, and each one it leaves out that the constructor still
+/// requires: a member with a modelled default is a required parameter, so an example that relies
+/// on the default gets it written out.
+priv fn with_defaults(service: crucible.ir.Service, id: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>) -> Vec<crucible.codegen.common.ValueField> {
+    let .Some(structure) = crucible.codegen.common.structure_of(service, .Some(id.clone())) else { return fields.clone() }
+    let out: Vec<crucible.codegen.common.ValueField> = []
+    for m in structure.members {
+        if fields.find_index({ field => field.member.name == m.name }) is .Some(i) {
+            out.push(crucible.codegen.common.ValueField { member: m.clone(), value: fields[i].value.clone() })
+        } else if m.default is .Some(default) && !m.optional_on_client() {
+            out.push(crucible.codegen.common.ValueField { member: m.clone(), value: crucible.codegen.common.member_value(service, m, default) })
+        }
+    }
+    out
+}
+
+priv fn number_expr(p: PhpPackage, kind: crucible.ir.SimpleKind, text: str) -> str {
+    match kind {
+        .BigInteger => "new ${runtime_name(p)}\\BigInteger(${text_literal(text)})"
+        .BigDecimal => "new ${runtime_name(p)}\\BigDecimal(${text_literal(text)})"
+        .Float | .Double => match text {
+            "NaN" => "NAN"
+            "Infinity" => "INF"
+            "-Infinity" => "-INF"
+            _ => text.clone()
+        }
+        _ => if text == LEAST_INTEGER { "PHP_INT_MIN" } else { text.clone() }
+    }
+}
+
+/// A binary string: plain text as written, other bytes as `\x` escapes.
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if plain_text(bytes) is .Some(text) { return text_literal(text) }
+    let out = std.text.Builder.new()
+    out.push_str("\"")
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '\\' || c == '"' || c == '$' { out.push_str("\\") }
+        if c >= 0x20 && c <= 0x7e {
+            out.push_scalar(c.to_u32())
+        } else {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+    out.push_str("\"")
+    out.finish()
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+/// A JSON value as `Runtime\JsonValue` takes it: an object as `Runtime\JsonObject`, since a PHP
+/// array is a list there, and a number beyond a PHP `int` as an exact `Runtime\JsonNumber`.
+priv fn document_expr(p: PhpPackage, document: std.json.Value, indent: str, depth: u64) -> str {
+    if depth > MAX_VALUE_DEPTH { return "null" }
+    let inner = "$indent$INDENT"
+    match document {
+        .Null => "null"
+        .Bool { value } => "$value"
+        .Number { value } => if is_php_integer(value.text) { value.text.clone() } else { "new ${runtime_name(p)}\\JsonNumber(${text_literal(crucible.ir.json_compact(.Number { value: value.clone() }))})" }
+        .Str { value } => text_literal(value)
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(document_expr(p, items[i], inner, depth + 1)) }
+            bracketed("[", out, "]", indent)
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { return "new ${runtime_name(p)}\\JsonObject()" }
+            let out: Vec<str> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                out.push("${text_literal(keys[i])} => ${document_expr(p, values[i], inner, depth + 1)}")
+            }
+            "new ${runtime_name(p)}\\JsonObject(${bracketed("[", out, "]", indent)})"
+        }
+    }
+}
+
+/// Whether a PHP integer literal holds the number exactly.
+priv fn is_php_integer(text: str) -> bool {
+    let value = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    text != LEAST_INTEGER && "$value" == text
+}
+
+/// The statement constructing the client with its token, for a snippet and the README. `getenv`
+/// returns `false` for an unset variable, which `?:` turns into the `null` the configuration
+/// takes.
+priv fn construct_statement(p: PhpPackage) -> str {
+    let client = class_name(p, client_name(p.service))
+    let config: Vec<str> = []
+    if p.opts.endpoint.is_none() { config.push("endpoint: getenv('${crucible.codegen.common.env_var(p.service, "ENDPOINT")}') ?: null") }
+    if crucible.codegen.common.has_bearer(p.service, p.service.auth) {
+        config.push("token: fn (): ?string => getenv('${crucible.codegen.common.env_var(p.service, "TOKEN")}') ?: null")
+    }
+    if config.is_empty() { return "$$client = new $client();" }
+    "$$client = new $client(${bracketed("new ${runtime_name(p)}\\ClientConfig(", config, ")", "")});"
+}
+
+/// The comment introducing the input: which example it comes from.
+priv fn provenance_comment(call: crucible.codegen.common.SnippetCall, input: crucible.codegen.common.ValueNode) -> str {
+    if input.kind is .Structure(fields) {
+        if fields.is_empty() { return "" }
+    }
+    match call.example {
+        .Some(title) => comment("Values from the model's example \"$title\".")
+        .None => comment("Sample values generated from the model's types and constraints.")
+    }
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(p: PhpPackage, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(p.service, op)
+    let method = operation_method(op)
+    let head = PROLOGUE.clone()
+    if crucible.codegen.common.added_headers_sentence(p.service, middleware) is .Some(sentence) { head.push(comment(sentence)) }
+    head.push("${construct_statement(p)}\n\n")
+    let argument = ""
+    if call.input is .Some(input) {
+        head.push("${provenance_comment(call, input)}$$input = ${value_expr(p, input, "", 0)};\n\n")
+        argument = "$$input"
+    }
+    let statements = call_statements(call, "$$client->$method($argument)")
+    let snippet = head.clone()
+    if call.error is .Some(error) {
+        snippet.push("try {\n")
+        for line in crucible.codegen.common.text_lines(statements) { snippet.push("$INDENT$line\n") }
+        let name = p.service.name_of(error.id)
+        snippet.push("} catch (${class_name(p, name)} $$error) {\n${INDENT}fwrite(STDERR, '$name (HTTP ' . $$error->metadata->status . '): ' . ${error_message(p.service, error)} . PHP_EOL);\n}\n")
+    } else {
+        snippet.push(statements)
+    }
+    let out = Snippets { call: snippet }
+    if call.pages is .Some(pages) {
+        let read: str = match pages.items {
+            .Some(items) => "$$page->${field_name(items.name)}"
+            .None => "$$page"
+        }
+        let paging = head.clone()
+        paging.push(comment("Each page is one response; the paginator sends `${field_name(pages.paginated.input_token)}` for the next."))
+        paging.push("foreach ($$client->${pages_method(method)}($argument) as $$page) {\n${INDENT}var_dump($read);\n}\n")
+        out.paginated = .Some(paging)
+    }
+    out
+}
+
+/// What a caught error prints. A required string concatenates; anything else, such as an optional
+/// member that may be `Runtime\Absent`, goes through `print_r`.
+priv fn error_message(service: crucible.ir.Service, error: crucible.codegen.common.ErrorCase) -> str {
+    let .Some(m) = error.read else { return "$$error->getMessage()" }
+    let value = "$$error->${field_name(m.name)}"
+    if !m.optional_on_client() && is_simple(service, m.target, .String) { value } else { "print_r($value, true)" }
+}
+
+/// The call and what reads its result.
+priv fn call_statements(call: crucible.codegen.common.SnippetCall, invoke: str) -> str {
+    if call.operation.response_mode == .ServerStream {
+        return "$$events = $invoke;\ntry {\n${INDENT}foreach ($$events as $$event) var_dump($$event);\n} finally {\n$INDENT$$events->close();\n}\n"
+    }
+    if call.output is .Some(output) {
+        if !output.members.is_empty() {
+            let out = "$$output = $invoke;\n"
+            for m in output.members { out.push("var_dump($$output->${field_name(m.name)});\n") }
+            return out
+        }
+    }
+    "$invoke;\n"
+}
