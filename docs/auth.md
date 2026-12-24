@@ -45,7 +45,7 @@ crucible generate blood model --out service/crucible_service.blood
 In `service/package.blood`, set `name` to `notes` and `entry` to `notes.main`, and add this line to `deps`:
 
 ```blood
-        Dep { name: "crucible.auth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crucible.auth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 `crucible.auth` is now a direct dependency, so remove its `Grant` from `workspace.blood`.
@@ -221,7 +221,7 @@ crucible generate blood model --out service/crucible_service.blood
 `service/package.blood` has the name `albums`, the entry `albums.main`, the `crucible.auth` line above and this one:
 
 ```blood
-        Dep { name: "crucible.oauth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/oauth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.oauth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/oauth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 In `workspace.blood`, remove the `Grant` of `crucible.auth` and add this one:

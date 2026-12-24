@@ -38,7 +38,7 @@ pub fn main() fails { crucible.server.HostError, crucible.server.BuildError, std
 Add this line to `deps` in `service/package.blood`. The `Grant` list stays as it is:
 
 ```blood
-        Dep { name: "crucible.lambda", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/lambda" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.lambda", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/lambda" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 ## Build for Amazon Linux
