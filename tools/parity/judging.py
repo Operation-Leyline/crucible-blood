@@ -164,7 +164,6 @@ TOML_ERROR = (
     r"(?:\n(?:expected|duplicate key|dotted key) [^\n{]*)?"
 )
 TOML_REASON = "each CLI words TOML syntax errors as its parser does"
-NO_HOST_LINK = r'\{"range": \{[^{}]*\{[^{}]*\}, [^{}]*\{[^{}]*\}\}, "target": "https?://[^"/]*@/[^"]*"\}'
 
 KNOWN = [
     Known("check", "policy *", TOML_REASON, rf"(?<=^policy\.toml: ){TOML_ERROR}$"),
@@ -175,20 +174,8 @@ KNOWN = [
         rf", column \d+$|^ +\| +\^+$|^{TOML_ERROR}$",
     ),
     Known(
-        "mutated models", "*", "Rust escapes every character without a shape in a value it quotes, and Blood control characters only",
-        r"\\u\{(?:2028|2029|feff)\}|[\u2028\u2029\ufeff]",
-    ),
-    Known(
         "sessions", "*", f"{TOML_REASON}, and may place them some characters apart",
         rf"(?:^crucible\.toml:\d+:\d+-\d+:\d+: |(?<=/m/crucible\.toml:)\d+:\d+: ){TOML_ERROR}(?= \{{)",
-    ),
-    Known(
-        "sessions", "*", "Blood links an address with a user and no host, and Rust does not",
-        rf', {NO_HOST_LINK}|(?<=\[)(?:{NO_HOST_LINK}(?:, )?)+', only="blood",
-    ),
-    Known(
-        "sessions", "*", "Blood gives an address with characters that need escaping as the model has it, and Rust escaped",
-        r'"target": "[^"]*(?:xn--|%[0-9A-F]{2}|[^\x21-\x7e]|@[^"/]*@)[^"]*"',
     ),
     Known(
         "sessions", "*", "the Rust server stops (a panic) when asked about a place after 🦀 in a manifest",
