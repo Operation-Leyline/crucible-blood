@@ -127,7 +127,7 @@ pub fn main() fails { crucible.server.HostError, crucible.server.BuildError, std
 
 - **A handler is a layer** that implements the operation's service. One layer can take several operations, as `Tasks` does, or each can have its own.
 - **Input is already decoded and checked** against the model. An empty title is answered with a `ValidationException` and never reaches `add_task`.
-- **A modelled error is a type you `fail` with.** The caller gets its status and members. To fail with something the model does not name, such as a store that is down, fail with `crucible.server.OpError { failure: crucible.server.Failure.internal("why") }`: the caller gets a 500 without the reason, and the log gets the reason.
+- **A modelled error is a type you `fail` with.** The caller gets its status and members. To fail with something the model does not name, such as a store that is down, fail with `crucible.server.OpError { failure: crucible.server.Failure.internal("why") }`: the caller gets a 500 without the reason, and the service log gets the reason. Without `Middleware.ServiceLog` no failed request is logged.
 - **State is a service of your own** that the handlers `need`, such as `TaskStore`. Tests can then provide another layer for it.
 - `ctx` has the request id, headers, the caller and the deadline.
 
@@ -159,7 +159,7 @@ All are in `crucible.server`. `AppConfig` has the limits: a body may have 10 MiB
 
 **One thread runs every handler.** While a handler works or waits, no other request is answered. Keep handlers short, give calls to other systems a timeout, and run [several processes](deployment.md#several-processes).
 
-**A deadline does not interrupt a handler.** It is checked before the handler starts. A long handler must look at the clock itself.
+**A deadline does not interrupt a handler.** It is checked before the handler starts, and again when it returns: a late answer becomes an error, although the work is done. A long handler asks `ctx.remaining_ns()` how long it has left.
 
 **A trap ends the process**, with every request in it. Traps come from `v[i]` out of range, from integer overflow, from division by zero and from slicing text inside a character. On anything a caller sent:
 
