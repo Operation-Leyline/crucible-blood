@@ -1,0 +1,295 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a file of top-level
+/// statements a caller can paste into a console project, with the client built from its token, the
+/// input as an object initializer, the awaited call, the output's properties, and one modelled
+/// error caught (Rust `crucible-codegen-csharp` `snippet.rs`).
+namespace crucible.codegen.csharp
+
+priv const INDENT: str = "    "
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// The longest list written on one line.
+priv const INLINE_WIDTH: u64 = 60
+
+/// Type names a model may share with a type the snippet's `using` lines (or a console project's
+/// implicit ones) bring in, or with one of the package's own root namespace: such a model is
+/// written `global::`-qualified, since a bare name would be ambiguous.
+priv const TAKEN: [str; 85] = [
+    "Action", "Array", "Attribute", "BigInteger", "Boolean", "Buffer", "Byte", "CancellationToken", "Char",
+    "Console", "Convert", "CultureInfo", "DateTime", "DateTimeOffset", "Decimal", "Delegate", "Dictionary",
+    "Directory", "Double", "Encoding", "Enum", "Enumerable", "Environment", "Exception", "File", "Func", "GC",
+    "Guid", "HashSet", "HttpClient", "HttpMethod", "Index", "Int32", "Int64", "JsonNode", "KeyValuePair", "Lazy",
+    "List", "Math", "Monitor", "Nullable", "Object", "Path", "Queue", "Random", "Range", "Single", "Stack",
+    "Stream", "String", "Task", "Thread", "TimeSpan", "Timeout", "Timer", "Tuple", "Type", "Uri", "ValueTask",
+    "Version", "ActivityTelemetryHook", "AdaptiveRateLimiter", "AttemptFinished", "AttemptStarted", "BigDecimal",
+    "Timestamp", "ClientConfig", "ClientRuntime", "CubicCalculator", "ModelFormat", "ModelRegistry",
+    "NetworkError", "OperationFinished", "OperationStarted", "Optional", "RetryMode", "RetryQuota",
+    "RetryStrategy", "ResponseStream", "ResponseMetadata", "StreamProtocolError", "ServiceError", "TelemetryHook",
+    "Unit", "UnknownUnion",
+]
+
+/// One `Name = value` of an object initializer.
+priv struct Assignment {
+    priv name: str
+    priv value: str
+}
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// Whether the package declares a model named `name`.
+priv fn has_model(service: crucible.ir.Service, name: str) -> bool {
+    service.shapes.entries.find_index({ e => !e.key.is_prelude() && service.name_of(e.key) == name }).is_some()
+}
+
+/// A model as the snippet writes it: its bare name after `using {ns}.Models;`, or
+/// `global::`-qualified where the name is taken.
+priv fn model_name(p: Package, id: crucible.ir.ShapeId) -> str {
+    let name = p.service.name_of(id)
+    if is_listed(TAKEN, name) || name == p.client { "global::${p.ns}.Models.${identifier(name)}" } else { identifier(name) }
+}
+
+/// A runtime type of the package's root namespace, qualified when a model shares its name.
+priv fn root_name(p: Package, name: str) -> str {
+    if has_model(p.service, name) { "global::${p.ns}.$name" } else { name.clone() }
+}
+
+/// The value as a C# expression, nested lines indented one level past `indent`, the indentation of
+/// the line it starts on. Records the `System` namespaces it uses in `usings`.
+priv fn value_expr(p: Package, node: crucible.codegen.common.ValueNode, indent: str, depth: u64, mut usings: crucible.ir.StrSet) -> str {
+    if depth > MAX_VALUE_DEPTH { return "null" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "null"
+        .Unit => "new ${root_name(p, "Unit")}()"
+        .Boolean(value) => "$value"
+        // A string of an enum is a value the open enum does not declare.
+        .String(text) => match p.service.shape(node.target) {
+            .Some(.Enum(_)) => "new ${model_name(p, node.target)}(${literal(text)})"
+            _ => literal(text)
+        }
+        .Number { kind, text } => number_expr(p, node.target, kind, text, mut usings)
+        // The package's own type keeps every digit; `DateTimeOffset` stops at 100 ns.
+        .Timestamp(instant) => {
+            let class = root_name(p, "Timestamp")
+            if instant.calendar() { "$class.Parse(${literal(instant.rfc3339)})" } else { "new $class(${instant.seconds}, ${instant.nanos})" }
+        }
+        .Blob(bytes) => blob_expr(bytes, mut usings)
+        .Document(value) => {
+            usings.insert("System.Text.Json.Nodes")
+            "JsonNode.Parse(${literal(crucible.ir.json_compact(value))})!"
+        }
+        .Enum(value) => "${model_name(p, node.target)}.${identifier(pascal(value.name))}"
+        .IntEnum(value) => "${model_name(p, node.target)}.${identifier(pascal(value.name))}"
+        .List(items) => {
+            let shown: Vec<str> = []
+            for item in items { shown.push(value_expr(p, item, inner, depth + 1, mut usings)) }
+            list_expr(shown, indent)
+        }
+        .Map(entries) => {
+            if entries.is_empty() { return "new()" }
+            let out = "new()\n$indent{\n"
+            for entry in entries {
+                let key = value_expr(p, entry.key, inner, depth + 1, mut usings)
+                out.push("$inner[$key] = ${value_expr(p, entry.value, inner, depth + 1, mut usings)},\n")
+            }
+            out.push("$indent}")
+            out
+        }
+        .Structure(fields) => {
+            let entries: Vec<Assignment> = []
+            for f in fields {
+                entries.push(Assignment { name: identifier(field(f.member.name)), value: value_expr(p, f.value, inner, depth + 1, mut usings) })
+            }
+            initializer(model_name(p, node.target), entries, indent)
+        }
+        .Union(arm) => {
+            let set = arm.view()
+            let entry = Assignment { name: identifier(field(set.member.name)), value: value_expr(p, set.value, inner, depth + 1, mut usings) }
+            initializer(model_name(p, node.target), [entry], indent)
+        }
+    }
+}
+
+priv fn number_expr(p: Package, target: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind, text: str, mut usings: crucible.ir.StrSet) -> str {
+    if p.service.shape(target) is .Some(.IntEnum(_)) { return "new ${model_name(p, target)}($text)" }
+    match kind {
+        .Float | .Double => {
+            let class = if kind == .Float { "float" } else { "double" }
+            match text {
+                "NaN" => "$class.NaN"
+                "Infinity" => "$class.PositiveInfinity"
+                "-Infinity" => "$class.NegativeInfinity"
+                // A double literal does not convert to `float` implicitly.
+                _ => if kind == .Float { "${text}f" } else { text.clone() }
+            }
+        }
+        .BigInteger => {
+            usings.insert("System.Globalization")
+            usings.insert("System.Numerics")
+            "BigInteger.Parse(${literal(text)}, CultureInfo.InvariantCulture)"
+        }
+        .BigDecimal => "new ${root_name(p, "BigDecimal")}(${literal(text)})"
+        _ => text.clone()
+    }
+}
+
+/// Bytes as the text they spell, or one by one.
+priv fn blob_expr(bytes: Vec<u8>, mut usings: crucible.ir.StrSet) -> str {
+    if plain_text(bytes) is .Some(text) {
+        usings.insert("System.Text")
+        return "Encoding.UTF8.GetBytes(${literal(text)})"
+    }
+    let out = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("0x")
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    "new byte[] { ${out.finish()} }"
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+/// A collection expression, on one line where it is short.
+priv fn list_expr(items: Vec<str>, indent: str) -> str {
+    let width: u64 = 0
+    let nested = false
+    for item in items {
+        width += item.len() + 2
+        if item.contains("\n") { nested = true }
+    }
+    if width <= INLINE_WIDTH && !nested { return "[${std.text.join(items, ", ")}]" }
+    let out = "[\n"
+    for item in items { out.push("$indent$INDENT$item,\n") }
+    out.push("$indent]")
+    out
+}
+
+/// `new Type { Name = value, ... }`, one member per line, or `new Type()`.
+priv fn initializer(class: str, entries: Vec<Assignment>, indent: str) -> str {
+    if entries.is_empty() { return "new $class()" }
+    let out = "new $class\n$indent{\n"
+    for entry in entries { out.push("$indent$INDENT${entry.name} = ${entry.value},\n") }
+    out.push("$indent}")
+    out
+}
+
+/// The statement constructing the client with its token, for a snippet and the README.
+priv fn construct_statement(p: Package) -> str {
+    let service = p.service
+    let settings = ""
+    if p.endpoint.is_none() {
+        settings.push("${INDENT}Endpoint = Environment.GetEnvironmentVariable(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))}),\n")
+    }
+    if crucible.codegen.common.has_bearer(service, service.auth) {
+        settings.push("${INDENT}Token = _ => ValueTask.FromResult(Environment.GetEnvironmentVariable(${literal(crucible.codegen.common.env_var(service, "TOKEN"))})),\n")
+    }
+    let config = root_name(p, "ClientConfig")
+    if settings.is_empty() { return "using var client = new ${p.client}(new $config());\n" }
+    "using var client = new ${p.client}(new $config\n{\n$settings});\n"
+}
+
+/// The input's declaration, introduced by which example its values come from, and the calls that
+/// clear what the value sets to null; nothing for an operation without input.
+priv fn input_statements(p: Package, call: crucible.codegen.common.SnippetCall, mut usings: crucible.ir.StrSet) -> str {
+    let .Some(node) = call.input else { return "" }
+    let out: str = match call.example {
+        .Some(title) => "// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "// Sample values generated from the model's types and constraints.\n"
+    }
+    let value = node.clone()
+    let clears = ""
+    if node.kind is .Structure(fields) {
+        if fields.is_empty() { out = "" }
+        if crucible.codegen.common.structure_of(p.service, .Some(node.target.clone())) is .Some(s) {
+            let methods = clear_methods(s, p.service.name_of(node.target))
+            let kept: Vec<crucible.codegen.common.ValueField> = []
+            for f in fields {
+                let cleared: Option<str> = .None
+                if f.value.kind is .Null && methods.get(f.member.name) is .Some(method) { cleared = .Some(method.to_owned()) }
+                match cleared {
+                    .Some(method) => clears.push("input.$method();\n")
+                    .None => kept.push(f.clone())
+                }
+            }
+            value.kind = .Structure(kept)
+        }
+    }
+    out.push("var input = ${value_expr(p, value, "", 0, mut usings)};\n$clears\n")
+    out
+}
+
+/// The `using` lines: the `System` namespaces the program uses, then the package's.
+priv fn using_lines(p: Package, usings: crucible.ir.StrSet) -> str {
+    let out = ""
+    for ns in usings.items { out.push("using $ns;\n") }
+    out.push("using ${p.ns};\nusing ${p.ns}.Models;\n")
+    out
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(p: Package, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(p.service, op)
+    let start: str = match crucible.codegen.common.added_headers_sentence(p.service, []) {
+        .Some(sentence) => "// ${crucible.codegen.common.comment_line(sentence)}\n"
+        .None => ""
+    }
+    start.push("${construct_statement(p)}\n")
+    // The program writes to `Console`, and may read `Environment`.
+    let usings = crucible.ir.StrSet.from_vec(["System"])
+    if start.contains("ValueTask.") { usings.insert("System.Threading.Tasks") }
+    start.push(input_statements(p, call, mut usings))
+    let argument = if call.input.is_some() { "input" } else { "" }
+    let head = "${using_lines(p, usings)}\n$start"
+
+    let paginated: Option<str> = .None
+    if pages_method(op) is .Some(walker) && call.pages is .Some(pages) {
+        let read: str = match pages.items {
+            .Some(items) => "page.${identifier(field(items.name))}"
+            .None => "page"
+        }
+        let out = head.clone()
+        out.push("// Each page is one response; the walker sends `${pages.paginated.input_token}` for the next.\n")
+        out.push("await foreach (var page in client.${identifier(walker)}($argument))\n{\n${INDENT}Console.WriteLine($read);\n}\n")
+        paginated = .Some(out)
+    }
+
+    let statements = call_statements(call, "await client.${identifier(async_method(op))}($argument)")
+    let out = head.clone()
+    match call.error {
+        .Some(error) => {
+            let message: str = match error.read {
+                .Some(m) => ": {error.${identifier(field(m.name))}}"
+                .None => ""
+            }
+            out.push("try\n{\n${crucible.codegen.common.indent_text(statements, INDENT)}}\ncatch (${model_name(p, error.id)} error)\n{\n")
+            out.push("${INDENT}Console.Error.WriteLine($$\"${p.service.name_of(error.id)} (HTTP {error.StatusCode})$message\");\n}\n")
+        }
+        .None => out.push(statements)
+    }
+    Snippets { call: out, paginated }
+}
+
+/// The call and what reads its result.
+priv fn call_statements(call: crucible.codegen.common.SnippetCall, invoke: str) -> str {
+    if streams(call.operation) {
+        return "await using var events = $invoke;\nConsole.WriteLine(events.Metadata.StatusCode);\nawait foreach (var value in events)\n{\n${INDENT}Console.WriteLine(value);\n}\n"
+    }
+    let reads = ""
+    if call.output is .Some(output) {
+        for m in output.members { reads.push("Console.WriteLine(output.${identifier(field(m.name))});\n") }
+    }
+    if reads.is_empty() { "$invoke;\n" } else { "var output = $invoke;\n$reads" }
+}

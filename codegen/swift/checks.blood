@@ -1,0 +1,131 @@
+/// What a model cannot be and still generate as Swift: every problem, as a diagnostic at its shape.
+namespace crucible.codegen.swift
+
+/// Cases a union's declaration already has, or that would shadow its members.
+priv const UNION_MEMBERS: [str; 6] = ["unknownVariant", "fromWire", "toWire", "description", "debugDescription", "customMirror"]
+
+/// Reports structures and aliases that contain themselves where Swift stores a value inline. A
+/// shape is reported only when it reaches itself, so an acyclic parent of a cycle is not blamed.
+priv fn check_recursion(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) {
+    let structures: crucible.ir.IdMap<Vec<crucible.ir.ShapeId>> = crucible.ir.IdMap.new()
+    let aliases: crucible.ir.IdMap<Vec<crucible.ir.ShapeId>> = crucible.ir.IdMap.new()
+    for entry in service.shapes.entries {
+        match entry.value {
+            .Structure(s) => {
+                let inline: Vec<crucible.ir.ShapeId> = [m.target.clone() for m in s.members if !m.optional_on_client()]
+                structures.insert(entry.key.clone(), inline)
+            }
+            .List(list) => {
+                aliases.insert(entry.key.clone(), [list.member.target.clone()])
+            }
+            .Map(map) => {
+                aliases.insert(entry.key.clone(), [map.value.target.clone()])
+            }
+            _ => {}
+        }
+    }
+    report_cycles(structures, "Swift cannot represent a cycle of required structure members", mut diagnostics)
+    report_cycles(aliases, "Swift cannot represent a cycle of list/map type aliases", mut diagnostics)
+}
+
+priv fn report_cycles(graph: crucible.ir.IdMap<Vec<crucible.ir.ShapeId>>, message: str, mut diagnostics: crucible.ir.Diagnostics) {
+    for entry in graph.entries {
+        if reaches(graph, entry.value, entry.key) { diagnostics.push(entry.key, message) }
+    }
+}
+
+/// Whether `goal` is one of `from` or of what they lead to.
+priv fn reaches(graph: crucible.ir.IdMap<Vec<crucible.ir.ShapeId>>, from: Vec<crucible.ir.ShapeId>, goal: crucible.ir.ShapeId) -> bool {
+    let queue = from.clone()
+    let seen = crucible.ir.IdSet.new()
+    let at: u64 = 0
+    while at < queue.len() {
+        let next = queue[at].clone()
+        at += 1
+        if next == goal { return true }
+        if !seen.insert(next.clone()) { continue }
+        if graph.get(next) is .Some(edges) {
+            for i in 0..edges.len() { queue.push(edges[i].clone()) }
+        }
+    }
+    false
+}
+
+/// Reports an error member that takes the name of the `docURL` accessor a service with `errorDocs`
+/// generates.
+priv fn check_error_docs(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) {
+    if service.error_docs_base.is_none() { return }
+    for entry in service.shapes.entries {
+        let .Structure(s) = entry.value else { continue }
+        if s.error.is_none() { continue }
+        for m in s.members {
+            if field(m.name) == "docURL" {
+                diagnostics.push(entry.key.with_member(m.name), "member collides with the configured Swift error docURL accessor")
+            }
+        }
+    }
+}
+
+/// Reports every model name the module cannot declare.
+priv fn check_models(p: Package, mut diagnostics: crucible.ir.Diagnostics) {
+    let names = crucible.ir.StrSet.from_vec(["Unit", "Models", "Swift", "Foundation", "Self", "Type", "Protocol", p.module.clone(), p.client.clone()])
+    for entry in p.service.shapes.entries {
+        let id = entry.key
+        if !is_modelled(id, entry.value) { continue }
+        let name = p.service.name_of(id)
+        if !is_name(name) || !names.insert(model_name(name)) { diagnostics.push(id, "invalid or colliding Swift model name") }
+        match entry.value {
+            .Structure(s) => check_structure(id, s, mut diagnostics)
+            .Union(s) => check_union(id, s, mut diagnostics)
+            .Enum(e) => {
+                let constants: Vec<str> = [enum_constant(v.name) for v in e.values]
+                check_constants(id, constants, mut diagnostics)
+            }
+            .IntEnum(e) => {
+                let constants: Vec<str> = [enum_constant(v.name) for v in e.values]
+                check_constants(id, constants, mut diagnostics)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_structure(id: crucible.ir.ShapeId, s: crucible.ir.StructureShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let members = crucible.ir.StrSet.new()
+    for m in s.members {
+        let name = field(m.name)
+        if !members.insert(name.clone()) || (has_presence(m) && !members.insert("${name}Presence")) {
+            diagnostics.push(id.with_member(m.name), "Swift member name collision")
+        }
+    }
+}
+
+priv fn check_union(id: crucible.ir.ShapeId, s: crucible.ir.StructureShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let members = crucible.ir.StrSet.new()
+    for name in UNION_MEMBERS { members.insert(name.clone()) }
+    for m in s.members {
+        if !members.insert(method(m.name)) { diagnostics.push(id.with_member(m.name), "Swift member name collision") }
+    }
+}
+
+priv fn check_constants(id: crucible.ir.ShapeId, constants: Vec<str>, mut diagnostics: crucible.ir.Diagnostics) {
+    let seen = crucible.ir.StrSet.from_vec(["rawValue", "fromWire", "toWire", "init", "self", "description", "debugDescription", "customMirror"])
+    for constant in constants {
+        if !is_name(constant) || !seen.insert(constant.clone()) { diagnostics.push(id, "invalid or colliding Swift enum constant name") }
+    }
+}
+
+/// Reports operations the transport cannot send, or whose methods the client cannot hold together.
+priv fn check_operations(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) {
+    let methods = crucible.ir.StrSet.from_vec(["init", "deinit", "close", "self"])
+    for op in service.operations {
+        let bodiless = op.method == "GET" || op.method == "HEAD"
+        if bodiless && (!op.request.body.is_empty() || op.request.payload.is_some()) {
+            diagnostics.push(op.id, "Swift URLSession transport cannot send a GET or HEAD body")
+        }
+        if !methods.insert(method(op.name())) { diagnostics.push(op.id, "Swift operation name collision") }
+        if pages_method(op) is .Some(pages) {
+            if !methods.insert(pages) { diagnostics.push(op.id, "Swift operation name collision") }
+        }
+    }
+}

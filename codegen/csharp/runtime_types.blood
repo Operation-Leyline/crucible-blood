@@ -1,0 +1,731 @@
+/// The C# runtime every package carries: the types a caller meets: responses, errors, optional members and exact values.
+/// Each constant is the text of a file of Rust Crucible 0.10.1's `crucible-codegen-csharp/runtime`,
+/// unchanged; `runtime.blood` specializes it per service.
+namespace crucible.codegen.csharp
+
+/// `ResponseStream.cs`.
+priv const SOURCE_RESPONSE_STREAM: str = r#"using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+/// <summary>A single-consumer asynchronous sequence owning its HTTP response. Dispose it even when abandoning it before enumeration.</summary>
+/// <typeparam name="T">The generated event type.</typeparam>
+public sealed class ResponseStream<T> : IAsyncEnumerable<T>, IAsyncEnumerator<T>, IAsyncDisposable
+{
+    private readonly HttpResponseMessage response;
+    private readonly Stream body;
+    private readonly CancellationTokenSource lifetime;
+    private readonly CancellationToken token;
+    private CancellationTokenRegistration lifetimeRegistration;
+    private CancellationTokenRegistration enumerationRegistration;
+    private readonly Func<JsonNode, T> decode;
+    private readonly Func<JsonObject, Exception> decodeError;
+    private readonly Action<Exception?> finish;
+    private readonly int limit;
+    private readonly byte[] buffer = new byte[4096];
+    private readonly List<byte> line = [];
+    private readonly List<string> data = [];
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private int offset, available, physical, reading, enumerated, disposed, reported;
+    private bool firstLine = true, skipLf, terminal, finished, betweenFrames;
+    private string eventName = "";
+    private Exception? terminalError;
+    // The first failure ends the stream: every later read rethrows it, as Go keeps Err.
+    // Captured once, so repeated rethrows do not keep extending its stack trace.
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure;
+    /// <summary>The opening HTTP metadata, available before the first read.</summary>
+    public ResponseMetadata Metadata { get; }
+    /// <summary>The last event returned by MoveNextAsync.</summary>
+    public T Current { get; private set; } = default!;
+
+    internal ResponseStream(HttpResponseMessage response, Stream body, CancellationTokenSource lifetime,
+        ResponseMetadata metadata, int limit, Func<JsonNode, T> decode, Func<JsonObject, Exception> decodeError, Action<Exception?> finish)
+    {
+        this.response = response; this.body = body; this.lifetime = lifetime; token = lifetime.Token;
+        Metadata = metadata; this.limit = limit; this.decode = decode; this.decodeError = decodeError; this.finish = finish;
+    }
+    // Called once the opening attempt is recorded, so the operation never ends before it.
+    internal void Activate()
+    {
+        // Disposing only the response releases the active lease while preserving a caller-owned pool.
+        // Cancellation or the deadline also ends the operation, even while the stream is idle.
+        lifetimeRegistration = token.Register(static value => {
+            var stream = (ResponseStream<T>)value!;
+            stream.response.Dispose(); stream.Report(new OperationCanceledException(stream.token));
+        }, this);
+    }
+    // Reports the operation's outcome to telemetry exactly once: null after a complete
+    // terminal and EOF, otherwise the failure the consumer observes or cancellation.
+    private void Report(Exception? error)
+    {
+        if (Interlocked.Exchange(ref reported, 1) == 0) finish(error);
+    }
+    /// <summary>Claims this stream's only consumer; the token remains active while idle.</summary>
+    /// <param name="cancellationToken">Additional cancellation for enumeration.</param>
+    /// <returns>This stream's enumerator.</returns>
+    public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref enumerated, 1) != 0) throw new InvalidOperationException("A response stream has one consumer");
+        enumerationRegistration = cancellationToken.Register(Cancel);
+        return this;
+    }
+    /// <summary>Cancels this stream and immediately releases its response. Idempotent.</summary>
+    public void Cancel()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        lifetime.Cancel(); response.Dispose();
+    }
+    /// <summary>Releases the response, including before the first read.</summary>
+    /// <returns>A completed disposal operation.</returns>
+    public ValueTask DisposeAsync()
+    {
+        Cancel(); enumerationRegistration.Dispose(); lifetimeRegistration.Dispose(); lifetime.Dispose();
+        Report(new OperationCanceledException(token));
+        return ValueTask.CompletedTask;
+    }
+    /// <summary>Reads one event on demand. Cancellation takes precedence over buffered events.</summary>
+    /// <returns>True for an item; false only after a complete terminal and EOF.</returns>
+    public async ValueTask<bool> MoveNextAsync()
+    {
+        if (Interlocked.Exchange(ref reading, 1) != 0) throw new InvalidOperationException("Concurrent stream reads are forbidden");
+        if (failure is { } failed)
+        {
+            // Never resume parsing the buffer of a released response, whose reads look like EOF.
+            Volatile.Write(ref reading, 0);
+            failed.Throw();
+        }
+        try
+        {
+            if (finished) return false;
+            token.ThrowIfCancellationRequested();
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var next = await ByteAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (next < 0)
+                {
+                    // Decode a partial line too, so a truncated UTF-8 scalar cannot escape validation.
+                    if (line.Count != 0) _ = Utf8.GetString(line.ToArray());
+                    if (!terminal) throw new StreamProtocolError("Stream ended without a terminal event");
+                    finished = true;
+                    response.Dispose();
+                    if (terminalError is not null) throw terminalError;
+                    Report(null);
+                    return false;
+                }
+                var b = (byte)next;
+                if (skipLf)
+                {
+                    skipLf = false;
+                    if (b == 10)
+                    {
+                        if (++physical > limit) throw new StreamProtocolError("Stream event exceeds byte limit");
+                        if (betweenFrames) { physical = 0; betweenFrames = false; }
+                        continue;
+                    }
+                }
+                if (betweenFrames) { physical = 0; betweenFrames = false; }
+                if (terminal) throw new StreamProtocolError("Bytes after terminal event");
+                if (++physical > limit) throw new StreamProtocolError("Stream event exceeds byte limit");
+                if (b is 10 or 13)
+                {
+                    skipLf = b == 13;
+                    var text = Utf8.GetString(line.ToArray()); line.Clear();
+                    if (firstLine) { if (text.StartsWith('\ufeff')) text = text[1..]; firstLine = false; }
+                    if (text.Length == 0)
+                    {
+                        if (skipLf) betweenFrames = true;
+                        else physical = 0;
+                        if (data.Count == 0)
+                        {
+                            if (eventName is not "" and not "message") throw new StreamProtocolError("Control event without data");
+                            eventName = ""; continue;
+                        }
+                        var value = ParseEvent(string.Join("\n", data)); data.Clear();
+                        var kind = eventName; eventName = "";
+                        if (kind is "" or "message")
+                        {
+                            if (value is null) throw new StreamProtocolError("Null stream item");
+                            Current = decode(value);
+                            token.ThrowIfCancellationRequested();
+                            return true;
+                        }
+                        if (kind == "crucible.complete")
+                        {
+                            if (value is not JsonObject complete || complete.Count != 0) throw new StreamProtocolError("Invalid complete terminal");
+                            terminal = true;
+                        }
+                        else if (kind == "crucible.error")
+                        {
+                            if (value is not JsonObject error) throw new StreamProtocolError("Invalid error terminal");
+                            terminalError = decodeError(error); terminal = true;
+                        }
+                        else throw new StreamProtocolError("Unknown stream control");
+                    }
+                    else if (!text.StartsWith(':'))
+                    {
+                        var colon = text.IndexOf(':');
+                        var field = colon < 0 ? text : text[..colon];
+                        var value = colon < 0 ? "" : text[(colon + 1)..];
+                        if (value.StartsWith(' ')) value = value[1..];
+                        if (field == "data") data.Add(value);
+                        else if (field == "event") eventName = value;
+                    }
+                }
+                else line.Add(b);
+            }
+        }
+        catch (Exception error)
+        {
+            response.Dispose();
+            // Cancellation takes precedence; other failures surface as the stream's error
+            // types. The caught exception is not chained into StreamProtocolError: decoder
+            // messages can quote response bytes, which protocol errors never disclose.
+            var thrown = token.IsCancellationRequested ? new OperationCanceledException(token)
+                : error is StreamProtocolError or ServiceError or OperationCanceledException ? error
+                : error is HttpRequestException or IOException ? new NetworkError(error.Message, error)
+                : new StreamProtocolError("Invalid stream encoding or modeled value");
+            failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(thrown);
+            Report(thrown);
+            if (ReferenceEquals(thrown, error)) throw;
+            throw thrown;
+        }
+        finally { Volatile.Write(ref reading, 0); }
+    }
+    private async ValueTask<int> ByteAsync()
+    {
+        if (offset == available)
+        {
+            available = await body.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false); offset = 0;
+            if (available == 0) return -1;
+        }
+        return buffer[offset++];
+    }
+    private static JsonNode? ParseEvent(string text)
+    {
+        // JsonNode defers duplicate-key checks until object access. Walk the whole
+        // document so duplicates in unknown variants and document fields also fail.
+        using var document = JsonDocument.Parse(text);
+        static void Check(JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Object)
+            {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (!names.Add(property.Name)) throw new StreamProtocolError("Duplicate JSON member");
+                    Check(property.Value);
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Array)
+                foreach (var value in element.EnumerateArray()) Check(value);
+        }
+        Check(document.RootElement);
+        return JsonNode.Parse(text);
+    }
+}
+"#
+
+/// `ResponseMetadata.cs`.
+priv const SOURCE_RESPONSE_METADATA: str = r#"using System.Collections.ObjectModel;
+
+/// <summary>HTTP metadata available as soon as a response stream opens.</summary>
+public sealed class ResponseMetadata
+{
+    /// <summary>The opening HTTP status.</summary>
+    public int StatusCode { get; }
+    /// <summary>The opening request identifier, when present.</summary>
+    public string? RequestId { get; }
+    /// <summary>The opening HTTP headers, with case-insensitive lookup.</summary>
+    public IReadOnlyDictionary<string, string> Headers { get; }
+    internal ResponseMetadata(int status, Dictionary<string, string> headers)
+    {
+        StatusCode = status; RequestId = headers.GetValueOrDefault("x-request-id");
+        Headers = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase));
+    }
+}
+"#
+
+/// `StreamProtocolError.cs`.
+priv const SOURCE_STREAM_PROTOCOL_ERROR: str = r#"/// <summary>Invalid or truncated Crucible response-stream framing or values.</summary>
+public sealed class StreamProtocolError : Exception
+{
+    /// <summary>Creates a protocol failure without disclosing response contents.</summary>
+    /// <param name="message">The protocol rule that failed.</param>
+    public StreamProtocolError(string message) : base(message) { }
+}
+"#
+
+/// `Optional.cs`.
+priv const SOURCE_OPTIONAL: str = r#"internal interface IOptional
+{
+    bool IsSet { get; }
+    bool IsNull { get; }
+    object? Untyped { get; }
+}
+
+/// <summary>Distinguishes omitted members from explicit null and a supplied value.</summary>
+public readonly struct Optional<T> : IOptional
+{
+    /// <summary>Whether the member was set, to a value or to an explicit null.</summary>
+    public bool IsSet { get; }
+    /// <summary>Whether the member was set to an explicit null.</summary>
+    public bool IsNull { get; }
+    /// <summary>The value; meaningful only when <see cref="IsSet"/> and not <see cref="IsNull"/>.</summary>
+    public T Value { get; }
+    object? IOptional.Untyped => IsNull ? null : Value;
+    private Optional(bool isNull, T value) { IsSet = true; IsNull = isNull; Value = value; }
+    /// <summary>An explicit null, which is sent as a JSON null.</summary>
+    public static Optional<T> Null => new(true, default!);
+    /// <summary>A present value.</summary>
+    /// <param name="value">The value; null becomes an explicit null.</param>
+    /// <returns>A set optional.</returns>
+    public static Optional<T> Of(T value) => new(value is null, value);
+    /// <summary>Wraps a value as a set optional.</summary>
+    /// <param name="value">The value.</param>
+    /// <returns>A set optional.</returns>
+    public static implicit operator Optional<T>(T value) => Of(value);
+    internal static Optional<T> FromWire(object? value) => value is null ? Null : Of((T)value);
+}
+"#
+
+/// `ModelFormat.cs`.
+priv const SOURCE_MODEL_FORMAT: str = r#"/// <summary>
+/// Renders generated model types as <c>TypeName(Member=value, ...)</c>, the way the AWS SDKs do.
+/// Unset optional members are omitted, an explicit null prints as <c>null</c>, and collections render
+/// their elements recursively. Members marked sensitive are never printed: generated code routes
+/// them through <see cref="Redact"/>.
+/// </summary>
+public static class ModelFormat
+{
+    /// <summary>Printed in place of the value of a sensitive member.</summary>
+    public const string Redacted = "*** Sensitive Data Redacted ***";
+
+    private sealed class Omit { public static readonly Omit Instance = new(); }
+
+    /// <summary>Marks a member to be left out of the output.</summary>
+    /// <param name="value">A value that may be null.</param>
+    /// <returns>The value, or a marker that omits it when it is null.</returns>
+    public static object? Optional(object? value) => value ?? Omit.Instance;
+
+    /// <summary>Hides a sensitive member's value while preserving whether it is set.</summary>
+    /// <param name="value">The member's value or its presence wrapper.</param>
+    /// <returns>An unset presence unchanged, otherwise the redaction marker.</returns>
+    public static object? Redact(object? value) => value is IOptional { IsSet: false } ? value : Redacted;
+
+    /// <summary>Formats a model from its members, in declaration order.</summary>
+    /// <param name="type">The model's type name.</param>
+    /// <param name="members">Member name and value pairs; an unset presence is skipped.</param>
+    /// <returns><c>type(Name=value, ...)</c>.</returns>
+    public static string Format(string type, params (string Name, object? Value)[] members)
+    {
+        var text = new System.Text.StringBuilder(type).Append('(');
+        var first = true;
+        foreach (var (name, raw) in members)
+        {
+            var value = raw;
+            if (value is IOptional optional)
+            {
+                if (!optional.IsSet) continue;
+                value = optional.Untyped;
+            }
+            if (ReferenceEquals(value, Omit.Instance)) continue;
+            if (!first) text.Append(", ");
+            first = false;
+            text.Append(name).Append('=');
+            Append(text, value);
+        }
+        return text.Append(')').ToString();
+    }
+
+    private static void Append(System.Text.StringBuilder text, object? value)
+    {
+        switch (value)
+        {
+            case null: text.Append("null"); break;
+            case string s: text.Append(s); break;
+            case byte[] bytes: text.Append("byte[").Append(bytes.Length).Append(']'); break;
+            case System.Collections.IDictionary map:
+                text.Append('{');
+                var firstEntry = true;
+                foreach (System.Collections.DictionaryEntry entry in map)
+                {
+                    if (!firstEntry) text.Append(", ");
+                    firstEntry = false;
+                    Append(text, entry.Key);
+                    text.Append('=');
+                    Append(text, entry.Value);
+                }
+                text.Append('}');
+                break;
+            case System.Collections.IEnumerable items:
+                text.Append('[');
+                var firstItem = true;
+                foreach (var item in items)
+                {
+                    if (!firstItem) text.Append(", ");
+                    firstItem = false;
+                    Append(text, item);
+                }
+                text.Append(']');
+                break;
+            case IFormattable formattable: text.Append(formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)); break;
+            default: text.Append(value); break;
+        }
+    }
+}
+"#
+
+/// `ServiceError.cs`.
+priv const SOURCE_SERVICE_ERROR: str = r#"/// <summary>An error response from the service. Modeled errors derive from the service exception, which derives from this class; the details of the response are available here.</summary>
+public class ServiceError : Exception
+{
+    private string message = "Service request failed";
+    /// <summary>The error message from the response.</summary>
+    public override string Message => message;
+    /// <summary>The error code as it appeared on the wire.</summary>
+    public string ErrorName { get; private set; } = "UnknownError";
+    /// <summary>The HTTP status code of the response.</summary>
+    public int StatusCode { get; private set; }
+    /// <summary>The request id the service reported, if any.</summary>
+    public string? RequestId { get; private set; }
+    /// <summary>The response headers.</summary>
+    public IReadOnlyDictionary<string, string> Headers { get; private set; } = new Dictionary<string, string>();
+    /// <summary>Whether the client treats the error as retryable.</summary>
+    public bool Retryable { get; private set; }
+    /// <summary>Whether the client treats the error as throttling.</summary>
+    public bool Throttling { get; private set; }
+    // BEGIN ERROR DOCUMENTATION
+    /// <summary>Static documentation for the modeled error code and its known reason, or null for an unknown identity.</summary>
+    public string? DocUrl { get; internal set; }
+    // END ERROR DOCUMENTATION
+    internal void Initialize(string name, string text, int status, string? requestId,
+        Dictionary<string, string> headers, bool retryable, bool throttling)
+    {
+        ErrorName = name; message = text; StatusCode = status; RequestId = requestId;
+        Headers = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(headers);
+        Retryable = retryable; Throttling = throttling;
+    }
+}
+"#
+
+/// `ServiceException.cs`.
+priv const SOURCE_SERVICE_EXCEPTION: str = r#"/// <summary>
+/// Base type of every error response a service call raises. Modeled errors derive from it, and an error
+/// the model does not describe is thrown as this class itself, so catching it handles all of a service's
+/// failures; <see cref="NetworkError"/> signals that no response arrived.
+/// </summary>
+public class ServiceException : ServiceError {}
+"#
+
+/// `NetworkError.cs`.
+priv const SOURCE_NETWORK_ERROR: str = r#"/// <summary>The HTTP transport failed before a response arrived (connection, TLS or timeout); see the inner exception.</summary>
+/// <param name="message">A description of the failure.</param>
+/// <param name="inner">The underlying exception.</param>
+public sealed class NetworkError(string message, Exception inner) : Exception(message, inner);
+"#
+
+/// `UnknownUnion.cs`.
+priv const SOURCE_UNKNOWN_UNION: str = r#"/// <summary>
+/// A union variant this client does not know, preserved so a newer service response round-trips.
+/// The payload is never printed by <see cref="ToString"/>, since it may be sensitive.
+/// </summary>
+/// <param name="Name">The wire name of the unrecognized variant.</param>
+/// <param name="Value">The variant's raw JSON value.</param>
+public sealed record UnknownUnion(string Name, global::System.Text.Json.Nodes.JsonNode? Value)
+{
+    /// <inheritdoc/>
+    public override string ToString() => ModelFormat.Format("UnknownUnion", ("Name", Name), ("Value", ModelFormat.Redacted));
+}
+"#
+
+/// `Unit.cs`.
+priv const SOURCE_UNIT: str = r#"/// <summary>The empty input or output of an operation that declares none.</summary>
+public sealed record Unit;
+"#
+
+/// `BigDecimal.cs`.
+priv const SOURCE_BIG_DECIMAL: str = r#"using System.Globalization;
+using System.Numerics;
+using System.Text.RegularExpressions;
+
+/// <summary>An exact JSON decimal. The original decimal text is preserved.</summary>
+public readonly struct BigDecimal : IEquatable<BigDecimal>, IComparable<BigDecimal>
+{
+    private readonly string? text;
+    private static readonly Regex Syntax = new(@"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    /// <summary>Parses a decimal number without losing precision.</summary>
+    /// <param name="value">The decimal text, such as <c>12.50</c>.</param>
+    public BigDecimal(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (!Syntax.IsMatch(value)) throw new FormatException("Invalid JSON decimal");
+        text = value;
+    }
+
+    /// <inheritdoc/>
+    public override string ToString() => text ?? "0";
+
+    internal (BigInteger Coefficient, BigInteger Exponent) Normalize()
+    {
+        var value = ToString();
+        int marker = value.IndexOfAny(['e', 'E']);
+        var exponent = marker < 0 ? BigInteger.Zero : BigInteger.Parse(value[(marker + 1)..], CultureInfo.InvariantCulture);
+        var digits = marker < 0 ? value : value[..marker];
+        int dot = digits.IndexOf('.');
+        if (dot >= 0) { exponent -= digits.Length - dot - 1; digits = digits.Remove(dot, 1); }
+        var coefficient = BigInteger.Parse(digits, CultureInfo.InvariantCulture);
+        if (coefficient.IsZero) return (BigInteger.Zero, BigInteger.Zero);
+        while (coefficient % 10 == 0) { coefficient /= 10; exponent += 1; }
+        return (coefficient, exponent);
+    }
+
+    /// <summary>Compares numerically, ignoring trailing zeros.</summary>
+    /// <param name="other">The other value.</param>
+    /// <returns>True when the numbers are equal.</returns>
+    public bool Equals(BigDecimal other) => Normalize() == other.Normalize();
+    /// <summary>Orders by numeric value.</summary>
+    /// <param name="other">The other value.</param>
+    /// <returns>A negative, zero or positive number.</returns>
+    public int CompareTo(BigDecimal other)
+    {
+        var (a, ae) = Normalize(); var (b, be) = other.Normalize();
+        if (a.Sign != b.Sign) return a.Sign.CompareTo(b.Sign);
+        if (a.IsZero) return 0;
+        var left = BigInteger.Abs(a).ToString(CultureInfo.InvariantCulture);
+        var right = BigInteger.Abs(b).ToString(CultureInfo.InvariantCulture);
+        int magnitude = (ae + left.Length).CompareTo(be + right.Length);
+        if (magnitude != 0) return a.Sign * magnitude;
+        return a.Sign * string.CompareOrdinal(left.PadRight(Math.Max(left.Length, right.Length), '0'), right.PadRight(Math.Max(left.Length, right.Length), '0'));
+    }
+    /// <inheritdoc/>
+    public override bool Equals(object? value) => value is BigDecimal other && Equals(other);
+    /// <inheritdoc/>
+    public override int GetHashCode() => Normalize().GetHashCode();
+    /// <summary>Numeric equality.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when equal.</returns>
+    public static bool operator ==(BigDecimal left, BigDecimal right) => left.Equals(right);
+    /// <summary>Numeric inequality.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when not equal.</returns>
+    public static bool operator !=(BigDecimal left, BigDecimal right) => !left.Equals(right);
+}
+"#
+
+/// `Timestamp.cs`.
+priv const SOURCE_TIMESTAMP: str = r#"using System.Globalization;
+using System.Numerics;
+using System.Text.RegularExpressions;
+
+/// <summary>An instant to the nanosecond: whole seconds since the Unix epoch and a nonnegative fraction of a second.</summary>
+/// <remarks>
+/// <see cref="DateTimeOffset"/> counts 100-nanosecond ticks, so a wire timestamp with eight or nine
+/// fractional digits does not fit it. This type keeps every digit. Converting from a
+/// <see cref="DateTimeOffset"/> is exact (implicit); converting to one is explicit and lossy: it rounds
+/// toward the past to a whole tick and fails outside years 1 through 9999.
+/// </remarks>
+public readonly struct Timestamp : IEquatable<Timestamp>, IComparable<Timestamp>, IComparable
+{
+    private const long NanosPerSecond = 1_000_000_000;
+    private const long MinTextSeconds = -62_167_219_200; // 0000-01-01T00:00:00Z
+    private const long MaxTextSeconds = 253_402_300_799; // 9999-12-31T23:59:59Z
+    private static readonly Regex DateTimeSyntax = new(
+        @"\A([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))?\z",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    /// <summary>Creates a timestamp from exact parts.</summary>
+    /// <param name="seconds">Whole seconds since 1970-01-01T00:00:00Z; negative before it.</param>
+    /// <param name="nanoseconds">The fraction of a second, from 0 to 999999999.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="nanoseconds"/> is outside its range.</exception>
+    public Timestamp(long seconds, int nanoseconds = 0)
+    {
+        if (nanoseconds < 0 || nanoseconds >= NanosPerSecond) throw new ArgumentOutOfRangeException(nameof(nanoseconds), "Nanoseconds must be from 0 to 999999999");
+        Seconds = seconds;
+        Nanoseconds = nanoseconds;
+    }
+
+    /// <summary>Whole seconds since the Unix epoch, rounded toward the past.</summary>
+    public long Seconds { get; }
+    /// <summary>The fraction of a second in nanoseconds, from 0 to 999999999.</summary>
+    public int Nanoseconds { get; }
+
+    /// <summary>The same instant as <paramref name="value"/>, exactly.</summary>
+    /// <param name="value">The date and time; its offset is not kept.</param>
+    /// <returns>The timestamp.</returns>
+    public static Timestamp FromDateTimeOffset(DateTimeOffset value)
+    {
+        var ticks = value.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks;
+        var seconds = Math.DivRem(ticks, TimeSpan.TicksPerSecond, out var remainder);
+        if (remainder < 0) { seconds--; remainder += TimeSpan.TicksPerSecond; }
+        return new Timestamp(seconds, checked((int)(remainder * 100)));
+    }
+
+    /// <summary>The same instant as a <see cref="DateTimeOffset"/> in UTC, with digits finer than 100 nanoseconds dropped (toward the past).</summary>
+    /// <returns>The date and time.</returns>
+    /// <exception cref="OverflowException">The instant is outside years 1 through 9999.</exception>
+    public DateTimeOffset ToDateTimeOffset()
+    {
+        var ticks = checked(Seconds * TimeSpan.TicksPerSecond + Nanoseconds / 100);
+        try { return new DateTimeOffset(checked(DateTimeOffset.UnixEpoch.UtcTicks + ticks), TimeSpan.Zero); }
+        catch (ArgumentOutOfRangeException) { throw new OverflowException("Timestamp is outside the range of DateTimeOffset"); }
+    }
+
+    /// <summary>Converts exactly.</summary>
+    /// <param name="value">The date and time.</param>
+    public static implicit operator Timestamp(DateTimeOffset value) => FromDateTimeOffset(value);
+    /// <summary>Converts with the loss <see cref="ToDateTimeOffset"/> describes.</summary>
+    /// <param name="value">The timestamp.</param>
+    public static explicit operator DateTimeOffset(Timestamp value) => value.ToDateTimeOffset();
+
+    /// <summary>Reads an RFC 3339 <c>date-time</c> with up to nine fractional digits. Text without an offset is UTC.</summary>
+    /// <param name="text">The text, such as <c>2026-03-04T05:06:07.123456789Z</c>.</param>
+    /// <returns>The timestamp.</returns>
+    /// <exception cref="FormatException">The text is not a valid date-time, its UTC instant is outside years 0000 through 9999, or its fraction has a nonzero digit past the ninth.</exception>
+    public static Timestamp Parse(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var match = DateTimeSyntax.Match(text);
+        if (!match.Success) throw new FormatException("Invalid date-time");
+        int Part(int group) => int.Parse(match.Groups[group].Value, CultureInfo.InvariantCulture);
+        int year = Part(1), month = Part(2), day = Part(3), hour = Part(4), minute = Part(5), second = Part(6);
+        if (month is < 1 or > 12 || day < 1 || day > DaysInMonth(year, month) || hour > 23 || minute > 59 || second > 59)
+            throw new FormatException("Invalid date-time components");
+        var fraction = match.Groups[7].Value;
+        if (fraction.Length > 9 && fraction[9..].Trim('0').Length != 0) throw new FormatException("Timestamp exceeds nanosecond precision");
+        var nanoseconds = int.Parse(fraction.PadRight(9, '0')[..9], CultureInfo.InvariantCulture);
+        long offset = 0;
+        if (match.Groups[9].Success)
+        {
+            int offsetHours = Part(10), offsetMinutes = Part(11);
+            if (offsetHours > 23 || offsetMinutes > 59) throw new FormatException("Invalid date-time offset");
+            offset = (offsetHours * 3600L + offsetMinutes * 60L) * (match.Groups[9].Value == "-" ? -1 : 1);
+        }
+        var seconds = DaysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
+        // The offset can carry the UTC instant out of years 0000 through 9999, which the wire has no text for.
+        if (seconds < MinTextSeconds || seconds > MaxTextSeconds) throw new FormatException("Text timestamps require years 0000 through 9999 in UTC");
+        return new Timestamp(seconds, nanoseconds);
+    }
+
+    /// <summary>Reads epoch seconds as an exact decimal, never through a binary float.</summary>
+    /// <param name="value">The number, for example <c>1772600767.123456789</c>.</param>
+    /// <returns>The timestamp.</returns>
+    /// <exception cref="FormatException">The number is finer than a nanosecond.</exception>
+    /// <exception cref="OverflowException">The number is outside the range of a 64-bit second count.</exception>
+    public static Timestamp FromEpoch(BigDecimal value)
+    {
+        var (coefficient, exponent) = value.Normalize();
+        if (coefficient.IsZero) return new Timestamp(0);
+        if (exponent < -9) throw new FormatException("Timestamp exceeds nanosecond precision");
+        if (exponent > 40) throw new OverflowException("Timestamp is out of range");
+        var total = coefficient * BigInteger.Pow(10, (int)exponent + 9);
+        var seconds = BigInteger.DivRem(total, NanosPerSecond, out var remainder);
+        if (remainder.Sign < 0) { seconds -= 1; remainder += NanosPerSecond; }
+        if (seconds < long.MinValue || seconds > long.MaxValue) throw new OverflowException("Timestamp is out of range");
+        return new Timestamp((long)seconds, (int)remainder);
+    }
+
+    /// <summary>Epoch seconds as an exact decimal: <c>1772600767.123456789</c>, or <c>1772600767</c> when whole.</summary>
+    /// <returns>The number.</returns>
+    public BigDecimal ToEpoch() => new(EpochText());
+
+    internal string EpochText()
+    {
+        var total = (BigInteger)Seconds * NanosPerSecond + Nanoseconds;
+        var magnitude = BigInteger.Abs(total);
+        var whole = BigInteger.DivRem(magnitude, NanosPerSecond, out var fraction);
+        var text = (total.Sign < 0 ? "-" : "") + whole.ToString(CultureInfo.InvariantCulture);
+        return fraction.IsZero ? text : text + "." + ((int)fraction).ToString("D9", CultureInfo.InvariantCulture).TrimEnd('0');
+    }
+
+    /// <summary>RFC 3339 in UTC with the fraction trimmed of trailing zeros (up to nine digits), for the wire's four-digit years.</summary>
+    /// <returns>The text.</returns>
+    /// <exception cref="FormatException">The instant is outside years 0000 through 9999.</exception>
+    public string ToDateTimeString()
+    {
+        if (Seconds < MinTextSeconds || Seconds > MaxTextSeconds) throw new FormatException("Text timestamps require years 0000 through 9999");
+        var days = Math.DivRem(Seconds, 86400, out var rest);
+        if (rest < 0) { days--; rest += 86400; }
+        var (year, month, day) = CivilFromDays(days);
+        var text = string.Create(CultureInfo.InvariantCulture, $"{year:D4}-{month:D2}-{day:D2}T{rest / 3600:D2}:{rest / 60 % 60:D2}:{rest % 60:D2}");
+        return Nanoseconds == 0 ? text + "Z" : text + "." + Nanoseconds.ToString("D9", CultureInfo.InvariantCulture).TrimEnd('0') + "Z";
+    }
+
+    /// <summary>The <c>date-time</c> text, or <c>seconds.nanoseconds</c> when the year is outside 0000 through 9999.</summary>
+    /// <returns>The text.</returns>
+    public override string ToString() =>
+        Seconds < MinTextSeconds || Seconds > MaxTextSeconds ? EpochText() : ToDateTimeString();
+
+    /// <inheritdoc/>
+    public bool Equals(Timestamp other) => Seconds == other.Seconds && Nanoseconds == other.Nanoseconds;
+    /// <inheritdoc/>
+    public override bool Equals(object? value) => value is Timestamp other && Equals(other);
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine(Seconds, Nanoseconds);
+    /// <inheritdoc/>
+    public int CompareTo(Timestamp other) => Seconds != other.Seconds ? Seconds.CompareTo(other.Seconds) : Nanoseconds.CompareTo(other.Nanoseconds);
+    /// <inheritdoc/>
+    public int CompareTo(object? value) => value is null ? 1 : value is Timestamp other ? CompareTo(other) : throw new ArgumentException("Object must be a Timestamp", nameof(value));
+    /// <summary>Equality of instants.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when equal.</returns>
+    public static bool operator ==(Timestamp left, Timestamp right) => left.Equals(right);
+    /// <summary>Inequality of instants.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when not equal.</returns>
+    public static bool operator !=(Timestamp left, Timestamp right) => !left.Equals(right);
+    /// <summary>Whether the left instant is earlier.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when earlier.</returns>
+    public static bool operator <(Timestamp left, Timestamp right) => left.CompareTo(right) < 0;
+    /// <summary>Whether the left instant is later.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when later.</returns>
+    public static bool operator >(Timestamp left, Timestamp right) => left.CompareTo(right) > 0;
+    /// <summary>Whether the left instant is not later.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when not later.</returns>
+    public static bool operator <=(Timestamp left, Timestamp right) => left.CompareTo(right) <= 0;
+    /// <summary>Whether the left instant is not earlier.</summary>
+    /// <param name="left">The left value.</param>
+    /// <param name="right">The right value.</param>
+    /// <returns>True when not earlier.</returns>
+    public static bool operator >=(Timestamp left, Timestamp right) => left.CompareTo(right) >= 0;
+
+    private static int DaysInMonth(int year, int month) =>
+        month == 2 ? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28) : month is 4 or 6 or 9 or 11 ? 30 : 31;
+
+    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm), valid for year 0 as well.
+    private static long DaysFromCivil(long year, int month, int day)
+    {
+        if (month <= 2) year--;
+        var era = (year >= 0 ? year : year - 399) / 400;
+        var yearOfEra = year - era * 400;
+        var dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        var dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+        return era * 146097 + dayOfEra - 719468;
+    }
+
+    private static (long Year, int Month, int Day) CivilFromDays(long days)
+    {
+        days += 719468;
+        var era = (days >= 0 ? days : days - 146096) / 146097;
+        var dayOfEra = days - era * 146097;
+        var yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+        var dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+        var shifted = (5 * dayOfYear + 2) / 153;
+        var day = (int)(dayOfYear - (153 * shifted + 2) / 5 + 1);
+        var month = (int)(shifted < 10 ? shifted + 3 : shifted - 9);
+        return (yearOfEra + era * 400 + (month <= 2 ? 1 : 0), month, day);
+    }
+}
+"#

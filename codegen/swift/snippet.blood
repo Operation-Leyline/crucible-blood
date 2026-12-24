@@ -1,0 +1,274 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a `main.swift` a caller
+/// can paste, with the package's imports, the client built with its token, the input as a
+/// memberwise initializer, the awaited call, the output, and one modelled error caught by its type
+/// (Rust `crucible-codegen-swift` `snippet.rs`).
+namespace crucible.codegen.swift
+
+priv const INDENT: str = "    "
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// An enum constant or union arm as an implicit member, `.clear`: every value sits where its type
+/// is known, and leaving the type out avoids a model name Foundation also declares (`Expression`).
+/// Behind an optional, `.none` and `.some` would name `Optional`'s cases, so those take their type.
+priv fn case_expr(p: Package, id: crucible.ir.ShapeId, name: str) -> str {
+    let owner = if name == "none" || name == "some" { caller_type(p, id) } else { "" }
+    "$owner.${escape(name)}"
+}
+
+/// The value as a Swift expression, nested values indented one level past `indent`. Sets `throws`
+/// when it calls a throwing initializer (`Timestamp`, `BigInteger`, `BigDecimal`), so the statement
+/// needs `try`.
+priv fn value_expr(p: Package, node: crucible.codegen.common.ValueNode, indent: str, depth: u64, mut throws: bool) -> str {
+    if depth > MAX_VALUE_DEPTH { return "nil" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "nil"
+        // A unit arm's payload is `Unit?`; `.init()` names the module's `Unit` there without
+        // colliding with Foundation's, or with a client class named like the module.
+        .Unit => ".init()"
+        .Boolean(value) => "$value"
+        // A value the enum does not list is kept through `rawValue`.
+        .String(text) => match p.service.shape(node.target) {
+            .Some(.Enum(_)) => ".init(rawValue: ${literal(text)})"
+            _ => literal(text)
+        }
+        .Number { kind, text } => match p.service.shape(node.target) {
+            .Some(.IntEnum(_)) => ".init(rawValue: $text)"
+            _ => number_expr(kind, text, mut throws)
+        }
+        .Timestamp(instant) => {
+            throws = true
+            let nanos = if instant.nanos == 0 { "" } else { ", nanoseconds: ${instant.nanos}" }
+            // The comment says which instant the epoch seconds are.
+            "Timestamp(seconds: ${instant.seconds}$nanos /* ${instant.rfc3339} */)"
+        }
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => "JSONValue${document_expr(value, indent, depth)}"
+        .Enum(value) => case_expr(p, node.target, enum_constant(value.name))
+        .IntEnum(value) => case_expr(p, node.target, enum_constant(value.name))
+        .List(items) => {
+            if items.is_empty() { return "[]" }
+            let out = "[\n"
+            for item in items { out.push("$inner${value_expr(p, item, inner, depth + 1, mut throws)},\n") }
+            out.push("$indent]")
+            out
+        }
+        .Map(entries) => {
+            if entries.is_empty() { return "[:]" }
+            let out = "[\n"
+            for entry in entries {
+                let key = value_expr(p, entry.key, inner, depth + 1, mut throws)
+                out.push("$inner$key: ${value_expr(p, entry.value, inner, depth + 1, mut throws)},\n")
+            }
+            out.push("$indent]")
+            out
+        }
+        .Structure(fields) => structure_expr(p, node.target, fields, indent, depth, mut throws)
+        .Union(arm) => {
+            let set = arm.view()
+            "${case_expr(p, node.target, method(set.member.name))}(${value_expr(p, set.value, indent, depth + 1, mut throws)})"
+        }
+    }
+}
+
+priv fn number_expr(kind: crucible.ir.SimpleKind, text: str, mut throws: bool) -> str {
+    match kind {
+        .BigInteger | .BigDecimal => {
+            throws = true
+            let class = if kind == .BigInteger { "BigInteger" } else { "BigDecimal" }
+            "$class(${literal(text)})"
+        }
+        .Float | .Double => {
+            let class = if kind == .Float { "Float" } else { "Double" }
+            match text {
+                "NaN" => "$class.nan"
+                "Infinity" => "$class.infinity"
+                "-Infinity" => "-$class.infinity"
+                _ => text.clone()
+            }
+        }
+        _ => text.clone()
+    }
+}
+
+/// The memberwise initializer, its labels in model order: a member with a presence takes
+/// `nil`-able values and `.null` through its `Presence` label; every other member is a required
+/// label, a defaulted one included, so a value leaving it out gets its default.
+priv fn structure_expr(p: Package, id: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>, indent: str, depth: u64, mut throws: bool) -> str {
+    let name = caller_type(p, id)
+    let inner = "$indent$INDENT"
+    let arguments: Vec<str> = []
+    if crucible.codegen.common.structure_of(p.service, .Some(id.clone())) is .Some(s) {
+        for m in s.members {
+            let label = field(m.name)
+            if fields.find_index({ f => f.member.name == m.name }) is .Some(at) {
+                if !(fields[at].value.kind is .Null) {
+                    arguments.push("$inner${escape(label)}: ${value_expr(p, fields[at].value, inner, depth + 1, mut throws)}")
+                } else if has_presence(m) {
+                    arguments.push("$inner${escape("${label}Presence")}: .null")
+                }
+            } else if !has_presence(m) && m.default is .Some(default) {
+                let node = crucible.codegen.common.member_value(p.service, m, default)
+                arguments.push("$inner${escape(label)}: ${value_expr(p, node, inner, depth + 1, mut throws)}")
+            }
+        }
+    }
+    // No trailing comma: argument lists take one only from Swift 6.1.
+    if arguments.is_empty() { "$name()" } else { "$name(\n${std.text.join(arguments, ",\n")}\n$indent)" }
+}
+
+/// Bytes as the text they spell, or one by one.
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if bytes.is_empty() { return "Data()" }
+    if plain_text(bytes) is .Some(text) { return "Data(${literal(text)}.utf8)" }
+    let out = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("0x")
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    "Data([${out.finish()}])"
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+/// A document as `JSONValue` cases, after its type (or in a context that names it):
+/// `.object(["a": .number("1")])`.
+priv fn document_expr(value: std.json.Value, indent: str, depth: u64) -> str {
+    if depth > MAX_VALUE_DEPTH { return ".null" }
+    let inner = "$indent$INDENT"
+    match value {
+        .Null => ".null"
+        .Bool { value: flag } => ".bool($flag)"
+        .Number { .. } => ".number(${literal(crucible.ir.json_compact(value))})"
+        .Str { value: text } => ".string(${literal(text)})"
+        .List { items } => {
+            if items.len() == 0 { return ".array([])" }
+            let out = ".array([\n"
+            for i in 0..items.len() { out.push("$inner${document_expr(items[i], inner, depth + 1)},\n") }
+            out.push("$indent])")
+            out
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { return ".object([:])" }
+            let out = ".object([\n"
+            for i in 0..keys.len() { out.push("$inner${literal(keys[i])}: ${document_expr(values[i], inner, depth + 1)},\n") }
+            out.push("$indent])")
+            out
+        }
+    }
+}
+
+/// `ProcessInfo.processInfo.environment["NAME"]`: a snippet reads its endpoint and token from the
+/// environment, never from its source.
+priv fn environment(service: crucible.ir.Service, suffix: str) -> str {
+    "ProcessInfo.processInfo.environment[${literal(crucible.codegen.common.env_var(service, suffix))}]"
+}
+
+/// The statement constructing the client with its token, for a snippet and the README.
+priv fn construct_statement(p: Package) -> str {
+    let service = p.service
+    let config: Vec<str> = []
+    if p.endpoint.is_none() { config.push("endpoint: ${environment(service, "ENDPOINT")}") }
+    // A closure: the client asks for the token on every attempt.
+    if crucible.codegen.common.has_bearer(service, service.auth) { config.push("token: { ${environment(service, "TOKEN")} }") }
+    match config.len() {
+        0 => "let client = try ${p.client}()"
+        1 => "let client = try ${p.client}(ClientConfig(${config[0]}))"
+        _ => "let client = try ${p.client}(ClientConfig(\n$INDENT${std.text.join(config, ",\n$INDENT")}\n))"
+    }
+}
+
+/// `let input = ...`, introduced by which example its values come from; nothing for an operation
+/// without input, whose method defaults it.
+priv fn input_statement(p: Package, call: crucible.codegen.common.SnippetCall) -> str {
+    let .Some(node) = call.input else { return "" }
+    let provenance: str = match call.example {
+        .Some(title) => "// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "// Sample values generated from the model's types and constraints.\n"
+    }
+    if node.kind is .Structure(fields) {
+        if fields.is_empty() { provenance = "" }
+    }
+    let throws = false
+    let value = value_expr(p, node, "", 0, mut throws)
+    let attempt = if throws { "try " } else { "" }
+    "${provenance}let input = $attempt$value\n\n"
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(p: Package, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(p.service, op)
+    let head = "import Foundation\nimport ${p.module}\n\n"
+    if crucible.codegen.common.added_headers_sentence(p.service, []) is .Some(sentence) {
+        head.push("// ${crucible.codegen.common.comment_line(sentence)}\n")
+    }
+    head.push("${construct_statement(p)}\n\n${input_statement(p, call)}")
+    let argument = if call.input.is_some() { "input" } else { "" }
+
+    let paginated: Option<str> = .None
+    if pages_method(op) is .Some(paginator) && call.pages is .Some(pages) {
+        let read: str = match pages.items {
+            .Some(items) => "page.${escape(field(items.name))}"
+            .None => "page"
+        }
+        let out = head.clone()
+        out.push("// Each page is one response; the paginator sends `${pages.paginated.input_token}` for the next.\n")
+        out.push("for try await page in try client.${escape(paginator)}($argument) {\n${INDENT}print($read)\n}\nclient.close()\n")
+        paginated = .Some(out)
+    }
+
+    let statements = call_statements(call, "try await client.${escape(method(op.name()))}($argument)")
+    let out = head.clone()
+    match call.error {
+        .Some(error) => {
+            let name = caller_type(p, error.id)
+            let message: str = match error.read {
+                .Some(m) => {
+                    let read = "error.${escape(field(m.name))}"
+                    if has_presence(m) { ", String(describing: $read)" } else { ", $read" }
+                }
+                .None => ""
+            }
+            // Other errors propagate: top-level code may throw.
+            out.push("do {\n${crucible.codegen.common.indent_text(statements, INDENT)}} catch let error as $name {\n")
+            out.push("${INDENT}print(\"$name (HTTP \\(error.metadata.status)):\"$message)\n}\n")
+        }
+        .None => out.push(statements)
+    }
+    out.push("client.close()\n")
+    Snippets { call: out, paginated }
+}
+
+/// The call and what reads its result.
+priv fn call_statements(call: crucible.codegen.common.SnippetCall, invoke: str) -> str {
+    let reads = ""
+    if call.output is .Some(output) {
+        for m in output.members {
+            let name = escape(field(m.name))
+            let shown = bare(name)
+            if has_presence(m) {
+                reads.push("if let $name = output.$name { print(\"$shown:\", $name) }\n")
+            } else {
+                reads.push("print(\"$shown:\", output.$name)\n")
+            }
+        }
+    }
+    // Without a member there is nothing to read: the output is `Unit` or empty.
+    if reads.is_empty() { "_ = $invoke\n" } else { "let output = $invoke\n$reads" }
+}
