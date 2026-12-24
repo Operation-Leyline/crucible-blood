@@ -272,3 +272,7 @@ blood test
 ```
 
 [`tools/parity`](tools/parity/README.md) compares this CLI with Rust's, and [`e2e`](e2e/README.md) runs the servers and clients of both against each other.
+
+## License
+
+crucible-blood is licensed under the [Apache License, Version 2.0](LICENSE).
