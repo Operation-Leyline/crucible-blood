@@ -1,0 +1,244 @@
+/// An editor for the session tests: drives a `Server` through message bodies, as the wire carries
+/// them, over an in-memory disk (Rust `tests/protocol.rs`, `Client`).
+namespace crucible.lsp
+
+/// An editor with a server of its own. Every reply is read as JSON.
+pub struct Editor {
+    pub server: Server
+    pub out: Outbox
+    pub next_id: u64
+    /// What the server answered `initialize` with.
+    pub capabilities: std.json.Value
+    /// Messages the server sent that no call has taken.
+    pub inbox: Vec<std.json.Value>
+}
+
+priv fn parsed_json(text: str) -> std.json.Value {
+    std.json.decode_value_bytes(text, 128) catch { std.json.Bad { .. } => .Null }
+}
+
+/// The value at `path`: members and indexes separated by `.`; null when it is not there.
+priv fn pick(value: std.json.Value, path: str) -> std.json.Value {
+    let found: std.json.Value = value.clone()
+    for step in path.split(".") {
+        let next: std.json.Value = .Null
+        if decimal(step) is .Some(i) {
+            next = found.at(i) catch { std.NotFound { .. } => .Null }
+        } else {
+            next = found.get(step) catch { std.NotFound { .. } => .Null }
+        }
+        found = next
+    }
+    found
+}
+
+priv fn text_at(value: std.json.Value, path: str) -> str {
+    match pick(value, path) {
+        .Str { value: text } => text.clone(),
+        other => std.json.encode(other),
+    }
+}
+
+priv fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while (try value.at(i)).ok() is .Some(item) {
+        out.push(item)
+        i += 1
+    }
+    out
+}
+
+/// The text of `path` in every item of a list.
+priv fn texts_at(value: std.json.Value, path: str) -> Vec<str> {
+    [text_at(item, path) for item in items_of(value)]
+}
+
+pub fn Editor.start() -> Editor needs { std.sys.Fs } {
+    Editor.start_with("{\"capabilities\":{}}")
+}
+
+pub fn Editor.start_with(params: str) -> Editor needs { std.sys.Fs } {
+    let e = Editor { server: Server.new(), out: Outbox.new(), next_id: 0, capabilities: .Null, inbox: [] }
+    let reply = e.request("initialize", params)
+    e.capabilities = pick(reply, "capabilities")
+    e.notify("initialized", "{}")
+    e
+}
+
+/// A workspace folder whose client reports changes on disk.
+pub fn Editor.start_in(root: str) -> Editor needs { std.sys.Fs } {
+    Editor.start_with("{\"rootUri\":\"file://${root}\",\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}")
+}
+
+/// Takes what the server has said into the inbox.
+pub fn Editor.collect(mut e: Editor) {
+    for message in e.out.messages {
+        e.inbox.push(parsed_json(message))
+    }
+    e.out.messages = []
+}
+
+pub fn Editor.send(mut e: Editor, body: str) needs { std.sys.Fs } {
+    e.server.receive(body, mut e.out)
+    e.collect()
+}
+
+pub fn Editor.notify(mut e: Editor, method: str, params: str) needs { std.sys.Fs } {
+    e.send("{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params}}")
+}
+
+/// The whole reply to a request.
+pub fn Editor.respond(mut e: Editor, method: str, params: str) -> std.json.Value needs { std.sys.Fs } {
+    e.next_id += 1
+    let id = "${e.next_id}"
+    e.send("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}")
+    let reply: std.json.Value = .Null
+    let kept: Vec<std.json.Value> = []
+    for message in e.inbox {
+        if text_at(message, "id") == id && pick(message, "method") == .Null {
+            reply = message.clone()
+        } else {
+            kept.push(message.clone())
+        }
+    }
+    e.inbox = kept
+    reply
+}
+
+pub fn Editor.request(mut e: Editor, method: str, params: str) -> std.json.Value needs { std.sys.Fs } {
+    pick(e.respond(method, params), "result")
+}
+
+/// The message a request is refused with.
+pub fn Editor.refusal(mut e: Editor, method: str, params: str) -> str needs { std.sys.Fs } {
+    text_at(e.respond(method, params), "error.message")
+}
+
+/// Lets the server settle its edits, as it does when the editor falls quiet, and answers the
+/// last diagnostics published for `uri`; null when there were none.
+pub fn Editor.diagnostics(mut e: Editor, uri: str) -> std.json.Value needs { std.sys.Fs } {
+    e.server.settle(mut e.out)
+    e.collect()
+    let last: std.json.Value = .Null
+    let kept: Vec<std.json.Value> = []
+    for message in e.inbox {
+        if text_at(message, "method") == "textDocument/publishDiagnostics" && text_at(message, "params.uri") == uri {
+            last = pick(message, "params.diagnostics")
+        } else {
+            kept.push(message.clone())
+        }
+    }
+    e.inbox = kept
+    last
+}
+
+/// Runs the background work to its end.
+pub fn Editor.rest(mut e: Editor) needs { std.sys.Fs } {
+    e.server.settle(mut e.out)
+    while !e.server.is_idle() {
+        e.server.idle(mut e.out)
+    }
+    e.collect()
+}
+
+pub fn Editor.open(mut e: Editor, uri: str, text: str) needs { std.sys.Fs } {
+    e.notify("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"crucible\",\"version\":1,\"text\":${std.json.encode(text)}}}")
+}
+
+pub fn Editor.change(mut e: Editor, uri: str, text: str) needs { std.sys.Fs } {
+    e.notify("textDocument/didChange", "{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"text\":${std.json.encode(text)}}]}")
+}
+
+/// Reports a change on disk: 1 created, 2 changed, 3 deleted.
+pub fn Editor.disk_changed(mut e: Editor, path: str, kind: u32) needs { std.sys.Fs } {
+    e.notify("workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\"file://${path}\",\"type\":${kind}}]}")
+}
+
+/// The names of the workspace symbols `query` finds, the background work done.
+pub fn Editor.symbols(mut e: Editor, query: str) -> Vec<str> needs { std.sys.Fs } {
+    e.rest()
+    texts_at(e.request("workspace/symbol", "{\"query\":\"${query}\"}"), "name")
+}
+
+/// The namespaces of the workspace symbols named `name`.
+pub fn Editor.containers(mut e: Editor, name: str) -> Vec<str> needs { std.sys.Fs } {
+    e.rest()
+    let found = e.request("workspace/symbol", "{\"query\":\"${name}\"}")
+    [text_at(symbol, "containerName") for symbol in items_of(found) if text_at(symbol, "name") == name]
+}
+
+/// `shutdown` and `exit`, as an editor ends a session; the exit code.
+pub fn Editor.stop(mut e: Editor) -> u8 needs { std.sys.Fs } {
+    let _ = e.request("shutdown", "null")
+    e.notify("exit", "null")
+    e.server.exit_code ?? 255
+}
+
+/// The JSON position of the `nth` occurrence of `word`, moved `by` columns.
+priv fn position_json(text: str, word: str, nth: u64, by: u64) -> str {
+    let from: u64 = 0
+    for _ in 0..nth {
+        from = (std.text.find_from(text, word, from) ?? 0) + word.len()
+    }
+    let place = Lines.new(text).position((std.text.find_from(text, word, from) ?? 0))
+    std.json.encode(Position { line: place.line, character: place.character + by.to_u32() })
+}
+
+/// The parameters of a request about a document.
+priv fn about(uri: str) -> str {
+    "{\"textDocument\":{\"uri\":\"${uri}\"}}"
+}
+
+/// The parameters of a request about a place in a document, with `more` members after.
+priv fn place_params(uri: str, position: str, more: str) -> str {
+    "{\"textDocument\":{\"uri\":\"${uri}\"},\"position\":${position}${more}}"
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } {
+    let is_written = try {
+        std.sys.Fs.make_dir_all(parent_path(path) ?? "/")?
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert is_written
+}
+
+/// Removes the file or the directory `path` with all in it.
+priv fn remove_path(path: str) needs { std.sys.Fs } {
+    let is_gone = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert is_gone
+}
+
+/// How often a text is said in the messages of a list of diagnostics.
+priv fn mentions(diagnostics: std.json.Value, text: str) -> u64 {
+    let n: u64 = 0
+    for message in texts_at(diagnostics, "message") {
+        if message.contains(text) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The first of `diagnostics` whose `code` is `code`; null when there is none.
+priv fn coded(diagnostics: std.json.Value, code: str) -> std.json.Value {
+    for d in items_of(diagnostics) {
+        if text_at(d, "code") == code {
+            return d.clone()
+        }
+    }
+    .Null
+}
+
+priv fn code_action_params(uri: str, diagnostics: Vec<std.json.Value>) -> str {
+    let range = if diagnostics.is_empty() { "{}" } else { std.json.encode(pick(diagnostics[0], "range")) }
+    "{\"textDocument\":{\"uri\":\"${uri}\"},\"range\":${range},\"context\":{\"diagnostics\":${std.json.encode(diagnostics)}}}"
+}

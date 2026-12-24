@@ -1,0 +1,243 @@
+/// The compiled packages: each open document's package, and every package found in the
+/// workspace, as of its last compilation (Rust `server.rs`, `Unit` and `compile_unit`).
+namespace crucible.lsp
+
+/// The latest compilation of one package, or of one file outside any.
+pub struct PackageUnit {
+    pub compiled: crucible.lang.Compiled
+    pub index: Index
+    /// How many of the compiled files are the unit's own; the rest are imports.
+    pub own: u64
+    /// A file outside any package, or a package that did not load: problems with the package
+    /// itself, such as having no service, do not apply.
+    pub standalone: bool
+    /// Why the package could not be read, if it could not.
+    pub load_error: Option<str>
+    /// How often each declaration is referred to in the unit's own files.
+    pub usages: crucible.ir.StrMap<u64>
+    /// The policy's findings, the breaking changes since the baseline and the older releases'
+    /// problems, at the names they concern.
+    pub findings: Vec<PolicyFinding>
+    /// Problems with no place in the sources: shown on the manifest's `[model.baseline]`.
+    pub notes: Vec<PackageNote>
+}
+
+/// What a unit was compared against last, by a digest of everything the comparison reads, so an
+/// edit elsewhere does not project every older release again.
+pub struct KnownReleases {
+    pub digest: str
+    pub placed: Placed
+}
+
+/// The unit of a document nothing has compiled yet: it declares nothing.
+pub fn PackageUnit.empty() -> PackageUnit {
+    let unit = PackageUnit.of(crucible.lang.Package.new("local", []), .None)
+    unit.standalone = true
+    unit
+}
+
+/// `package`, compiled and indexed, with no policy applied.
+pub fn PackageUnit.of(package: crucible.lang.Package, load_error: Option<str>) -> PackageUnit {
+    let own = package.files.len()
+    let compiled = crucible.lang.compile(package, .None)
+    let index = Index.new(compiled.parsed)
+    let usages = crucible.ir.StrMap.new<u64>()
+    for file in 0..own {
+        if compiled.parsed.get_view(file) is .Some(parsed) && compiled.sources.files.get_view(file) is .Some(source) {
+            count_references(parsed, source.text, index, mut usages)
+        }
+    }
+    PackageUnit {
+        compiled,
+        index,
+        own,
+        standalone: load_error.is_some(),
+        load_error: load_error.clone(),
+        usages,
+        findings: [],
+        notes: [],
+    }
+}
+
+/// The unit's own file `path` names, which is `cleaned`.
+pub fn PackageUnit.file_index(unit: PackageUnit, path: str) -> Option<u64> {
+    for file in 0..unit.own {
+        if unit.compiled.sources.files.get_view(file) is .Some(source) && cleaned(source.path) == path {
+            return .Some(file)
+        }
+    }
+    .None
+}
+
+/// Whether one of the unit's own files is `dir` or below it.
+pub fn PackageUnit.has_file_within(unit: PackageUnit, dir: str) -> bool {
+    for file in 0..unit.own {
+        if unit.compiled.sources.files.get_view(file) is .Some(source) && is_within(cleaned(source.path), dir) {
+            return true
+        }
+    }
+    false
+}
+
+/// One document open in a unit being compiled.
+pub struct OpenFile {
+    pub uri: str
+    pub path: Option<str>
+    pub kind: DocumentKind
+    pub text: str
+}
+
+/// Compiles the unit `key` from the disk with the documents `open` in it laid over, and applies
+/// its policy and releases, taking those from `known` when nothing they read changed.
+priv fn compile_unit(key: str, open: Vec<OpenFile>, mut known: crucible.ir.StrMap<KnownReleases>) -> PackageUnit needs { std.sys.Fs } {
+    let standalone = !is_dir(key)
+    let manifest: Option<str> = .None
+    let overlays: Vec<crucible.lang.SourceFile> = []
+    // The open files as a package of their own, for one that does not load.
+    let alone: Vec<crucible.lang.SourceFile> = []
+    for d in open {
+        if d.kind == .Manifest {
+            if manifest.is_none() {
+                manifest = .Some(d.text.clone())
+            }
+            continue
+        }
+        alone.push(crucible.lang.SourceFile { path: d.path.clone() ?? d.uri.clone(), text: d.text.clone() })
+        if d.path is .Some(path) {
+            overlays.push(crucible.lang.SourceFile { path: path.clone(), text: d.text.clone() })
+        }
+    }
+    let load_error: Option<str> = .None
+    let package = if standalone {
+        crucible.lang.Package.new("local", alone)
+    } else {
+        match load_from(key, manifest, overlays) {
+            .Ok(loaded) => loaded,
+            // Still check the open files on their own, so a broken manifest does not hide every
+            // other problem.
+            .Err(error) => {
+                load_error = .Some(error)
+                crucible.lang.Package.new("local", alone)
+            }
+        }
+    }
+    let unit = PackageUnit.of(package, load_error)
+    if standalone {
+        unit.standalone = true
+    }
+    // The policy the build applies: the package manifest's, or one above it. A policy that does
+    // not parse shows in the manifest instead.
+    let policy_dir: Option<str> = if standalone { parent_path(key) } else { .Some(key.clone()) }
+    let source: Option<str> = .None
+    if policy_dir is .Some(dir) {
+        source = policy_source(dir, manifest)
+    }
+    let config = crucible.policy.Config {}
+    if source is .Some(text) {
+        match read_config(text) {
+            .Some(declared) => {
+                config = declared
+                unit.findings = policy_findings(unit.compiled, unit.own, config)
+            }
+            .None => source = .None,
+        }
+    }
+    // Only a package with a baseline has releases to be checked against.
+    if package.releases.is_none() {
+        return unit
+    }
+    let digest = release_digest(package, source ?? "")
+    let placed = Placed { findings: [], notes: [] }
+    let is_known = false
+    if known.get(key) is .Some(last) && last.digest == digest {
+        placed = last.placed.clone()
+        is_known = true
+    }
+    if !is_known {
+        placed = release_findings(package, unit.compiled, unit.own, config)
+        known.insert(key.clone(), KnownReleases { digest, placed: placed.clone() })
+    }
+    for f in placed.findings {
+        unit.findings.push(f.clone())
+    }
+    unit.notes = placed.notes.clone()
+    unit
+}
+
+priv fn read_config(text: str) -> Option<crucible.policy.Config> {
+    (try crucible.policy.Config.parse(text)).ok()
+}
+
+/// The package in `dir`, its manifest the open one's text or the disk's.
+priv fn load_from(dir: str, manifest: Option<str>, overlays: Vec<crucible.lang.SourceFile>) -> Result<crucible.lang.Package, str> needs { std.sys.Fs } {
+    if manifest is .Some(text) {
+        return load_package(dir, text, overlays)
+    }
+    let path = crucible.lang.join_display(dir, "crucible.toml")
+    match read_file(path) {
+        .Ok(text) => load_package(dir, text, overlays),
+        .Err(error) => .Err("cannot read ${path}: ${error}"),
+    }
+}
+
+/// Adds `text` with its length, so two lists of texts never spell the same bytes.
+priv fn add_part(mut into: std.bytes.Bytes, text: str) {
+    into.push_str("${text.len()}:")
+    into.push_str(text)
+}
+
+priv fn add_parts(mut into: std.bytes.Bytes, texts: Vec<str>) {
+    into.push_str("${texts.len()};")
+    for text in texts {
+        add_part(mut into, text)
+    }
+}
+
+priv fn add_sources(mut into: std.bytes.Bytes, files: Vec<crucible.lang.SourceFile>) {
+    into.push_str("${files.len()};")
+    for file in files {
+        add_part(mut into, file.path)
+        add_part(mut into, file.text)
+    }
+}
+
+priv fn add_file_text(mut into: std.bytes.Bytes, text: crucible.lang.FileText) {
+    match text {
+        .Text(t) => {
+            into.push_byte('t')
+            add_part(mut into, t)
+        }
+        .Missing => into.push_byte('m'),
+        .Unreadable(why) => {
+            into.push_byte('u')
+            add_part(mut into, why)
+        }
+    }
+}
+
+/// A digest of all the guard and the older releases are checked from: the package, as compiled,
+/// its policy, and every file of the releases directory by its content.
+priv fn release_digest(package: crucible.lang.Package, policy: str) -> str {
+    let all = std.bytes.Bytes.new()
+    add_part(mut all, package.r#namespace)
+    add_part(mut all, package.naming.input)
+    add_part(mut all, package.naming.output)
+    add_parts(mut all, package.imports)
+    add_parts(mut all, package.exports)
+    add_sources(mut all, package.files)
+    for d in package.dependencies {
+        add_part(mut all, d.r#namespace)
+        add_parts(mut all, d.imports)
+        add_sources(mut all, d.files)
+    }
+    add_part(mut all, policy)
+    add_part(mut all, package.baseline ?? "")
+    if package.releases is .Some(store) {
+        add_file_text(mut all, store.lock)
+        for file in store.files {
+            add_part(mut all, file.name)
+            add_file_text(mut all, file.text)
+        }
+    }
+    crucible.compat_pure.sha256_hex(all.view_of())
+}

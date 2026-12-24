@@ -1,0 +1,718 @@
+/// Hover: what the word under the caret means. A keyword, built-in type or built-in annotation
+/// explains itself from `word_rows`; a declaration, or a name that refers to one, shows its whole
+/// shape with its constraints; a member shows its type, whether it is required, its default and
+/// every constraint that applies to it. Code goes in fenced blocks, so an editor highlights it as
+/// Crucible; prose stays outside (Rust `crucible-lsp/src/hover.rs`).
+namespace crucible.lsp
+
+/// The files a hover can draw declarations from: the open one, whose unsaved text wins, then
+/// every file of the package, imports included.
+pub struct Model {
+    pub parsed: crucible.lang.Parsed
+    pub package: [crucible.lang.Parsed]
+}
+
+/// The row for `word` in `context`.
+priv fn word_row_for(word: str, context: str) -> Option<WordRow> {
+    for row in word_rows() {
+        if row.word == word && (row.contexts.is_empty() || row.contexts.contains(context)) {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+/// What a keyword means here, and an example.
+priv fn explained(word: str, context: str) -> Option<str> {
+    if word_row_for(word, context) is .Some(row) { .Some(explain(row)) } else { .None }
+}
+
+priv fn explain(row: WordRow) -> str {
+    "**${code(row.word)}**\n\n${row.about}\n\n${fence(row.example)}"
+}
+
+/// A hover: the bytes it is about, and Markdown.
+@derive(Eq, std.Show)
+pub struct HoverText {
+    pub start: u64
+    pub end: u64
+    pub markdown: str
+}
+
+/// The hover for the identifier at `offset` in `parsed`. `package` is every file of the package,
+/// imports included.
+priv fn hover(parsed: crucible.lang.Parsed, text: str, index: Index, package: [crucible.lang.Parsed], offset: u64) -> Option<HoverText> {
+    let model = Model { parsed: parsed.clone(), package }
+    if star_at(parsed, offset) is .Some(star) {
+        let .Some(markdown) = star_text(model, star.start) else { return .None }
+        return .Some(HoverText { start: star.start, end: star.end, markdown })
+    }
+    let .Some(word) = ident_at(parsed, text, offset) else { return .None }
+    let .Some(markdown) = word_text(model, index, word) else { return .None }
+    .Some(HoverText { start: word.start, end: word.end, markdown })
+}
+
+/// What `word`, an identifier of the open file, means.
+priv fn word_text(model: Model, index: Index, word: Word) -> Option<str> {
+    let shade: Option<Shade> = .None
+    for h in highlights(model.parsed, index) {
+        if h.start == word.start {
+            shade = .Some(Shade { role: h.role, modifiers: h.modifiers })
+            break
+        }
+    }
+    let .Some(found) = shade else { return .None }
+    match found.role {
+        .Keyword => {
+            let .Some(context) = word_context(model.parsed, word.start) else { return .None }
+            explained(word.name, context)
+        }
+        .Decorator => {
+            if model.item(word.name) is .Some(item) {
+                if item.decl is .Metadata(_) {
+                    return .Some(declaration_text(model, item))
+                }
+            }
+            // `@name` is an annotation: one that is not built in explains nothing, rather than
+            // what the bare word means elsewhere. A bare decorator is a key a metadata
+            // declaration names.
+            if annotated(model.parsed, word.start) {
+                return explained("@${word.name}", "")
+            }
+            let .Some(context) = word_context(model.parsed, word.start) else { return .None }
+            explained(word.name, context)
+        }
+        .Property => member_text(model, word.start),
+        .Type | .Struct | .Enum | .Class | .Interface | .Function => {
+            if found.role == .Type && (found.modifiers & MOD_DEFAULT_LIBRARY) != 0 {
+                return explained(word.name, "type")
+            }
+            let .Some(item) = model.item(word.name) else { return .None }
+            .Some(declaration_text(model, item))
+        }
+        .EnumMember | .Parameter | .String | .Number | .Comment => .None,
+    }
+}
+
+/// The byte range of the `$*` whose `$` or `*` covers `offset`.
+priv fn star_at(parsed: crucible.lang.Parsed, offset: u64) -> Option<crucible.lang.Span> {
+    let dollar: Option<u64> = .None
+    for token in parsed.tokens {
+        if token.kind.is_trivia() {
+            continue
+        }
+        if token.kind == .Star && dollar is .Some(start) {
+            if start <= offset && offset <= token.span.end {
+                return .Some(crucible.lang.Span.new(start, token.span.end))
+            }
+        }
+        dollar = if token.kind == .Dollar { .Some(token.span.start) } else { .None }
+    }
+    .None
+}
+
+/// Whether the identifier starting at `start` follows an `@`.
+priv fn annotated(parsed: crucible.lang.Parsed, start: u64) -> bool {
+    let at = first_token_from(parsed.tokens, start)
+    at > 0 && parsed.tokens[at - 1].kind == .At
+}
+
+/// Where the keyword starting at `start` is: `declaration` for the word that starts a
+/// declaration, `example` inside an operation's example, and otherwise the kind of declaration
+/// around it.
+priv fn word_context(parsed: crucible.lang.Parsed, start: u64) -> Option<str> {
+    for item in parsed.file.items {
+        if item.span.start <= start && start < item.span.end {
+            return .Some(if starts_declaration(parsed, item, start) { "declaration" } else { decl_context(item.decl, start) })
+        }
+    }
+    .None
+}
+
+/// Whether the word at `start` is the one that declares `item`: the first after its annotations
+/// and modifiers.
+priv fn starts_declaration(parsed: crucible.lang.Parsed, item: crucible.lang.Item, start: u64) -> bool {
+    let after = item.span.start
+    if !item.modifiers.is_empty() {
+        after = item.modifiers[item.modifiers.len() - 1].span.end
+    } else if !item.annotations.is_empty() {
+        after = item.annotations[item.annotations.len() - 1].span.end
+    }
+    let i = first_token_from(parsed.tokens, after)
+    while i < parsed.tokens.len() {
+        if parsed.tokens[i].kind == .Ident {
+            return parsed.tokens[i].span.start == start
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn decl_context(decl: crucible.lang.Decl, start: u64) -> str {
+    match decl {
+        .Service(_) => "service",
+        .Protocol(_) => "protocol",
+        .Resource(_) => "resource",
+        .Operation(o) => {
+            for entry in o.entries {
+                if entry is .Example(example) {
+                    if example.span.start <= start && start < example.span.end {
+                        return "example"
+                    }
+                }
+            }
+            "operation"
+        }
+        .Channel(_) => "channel",
+        .Template(_) => "template",
+        .Structure(_) => "structure",
+        .Union(_) => "union",
+        .Error(_) => "error",
+        .Enum(_) => "enum",
+        .Scalar(_) => "scalar",
+        .List(_) => "list",
+        .Map(_) => "map",
+        .Metadata(_) => "metadata",
+        .Rule(_) => "rule",
+        .Except(_) => "except",
+        .Migration(_) => "migration",
+        .Conversion(_) => "conversion",
+        .Scope(_) => "scope",
+        .Role(_) => "role",
+    }
+}
+
+// ---- declarations ----------------------------------------------------------
+
+/// The declaration named `name`.
+pub fn Model.item(model: Model, name: str) -> Option<crucible.lang.Item> {
+    let found = item_in(model.parsed, name)
+    for i in 0..model.package.len {
+        if found.is_some() {
+            break
+        }
+        found = item_in(model.package[i], name)
+    }
+    found
+}
+
+priv fn item_in(parsed: crucible.lang.Parsed, name: str) -> Option<crucible.lang.Item> {
+    for item in parsed.file.items {
+        if declares(item.decl, name) {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// A declaration's hover: its source form, what it is, its documentation and the types it is
+/// made of.
+priv fn declaration_text(model: Model, item: crucible.lang.Item) -> str {
+    let out: Vec<str> = [fence(render_item(item))]
+    push_summary(mut out, model, item)
+    if item.doc is .Some(doc) {
+        out.push(documentation(doc.text))
+    }
+    push_elements(mut out, model, item.decl)
+    paragraphs(out)
+}
+
+/// The item, key and value types of a list or map.
+priv fn push_elements(mut out: Vec<str>, model: Model, decl: crucible.lang.Decl) {
+    match decl {
+        .List(l) => push_related(mut out, model, "Items", l.member.name),
+        .Map(m) => {
+            push_related(mut out, model, "Keys", m.key.name)
+            push_related(mut out, model, "Values", m.value.name)
+        }
+        _ => {}
+    }
+}
+
+/// Plain sentences about a declaration that its source form leaves to the reader: what its items
+/// are, what its constraints allow.
+priv fn push_summary(mut out: Vec<str>, model: Model, item: crucible.lang.Item) {
+    match item.decl {
+        .List(l) => {
+            out.push("A list of ${code(l.member.name)} (${model.kind_of(l.member.name)}).")
+            push_constraints(mut out, [], l.constraints, "", .Items)
+        }
+        .Map(m) => {
+            out.push("A map from ${code(m.key.name)} (${model.kind_of(m.key.name)}) to ${code(m.value.name)} (${model.kind_of(m.value.name)}).")
+            push_constraints(mut out, [], m.constraints, "", .Entries)
+        }
+        .Scalar(s) => push_constraints(mut out, [], s.constraints, "", unit_of_kind(s.kind.name)),
+        .Enum(e) => {
+            let base: str = if e.base is .Some(b) { b.name.clone() } else { "string" }
+            let count = e.values.len()
+            out.push("A${if base == "integer" { "n" } else { "" }} $base enum with $count value${if count == 1 { "" } else { "s" }}.")
+        }
+        .Structure(s) => {
+            if s.resource is .Some(resource) {
+                let names: Vec<str> = [code(resource.name)]
+                for other in s.also {
+                    names.push(code(other.name))
+                }
+                out.push(if names.len() == 1 {
+                    "A view of resource ${names[0]}: its `$$members` bind the resource's identifiers and properties."
+                } else {
+                    "A view of resources ${std.text.join(names, ", ")}: its `$$members` bind their identifiers and properties, which each must declare identically."
+                })
+            }
+        }
+        .Error(e) => out.push(std.text.join(error_facts(e), " ")),
+        .Operation(o) => {
+            if o.attachment is .Some(a) {
+                out.push("Attached to resource ${code(a.resource.name)} with the ${code(a.role.name)} role${if a.collection { ", on its collection" } else { "" }}.")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What an error's status and retry clauses mean.
+priv fn error_facts(error: crucible.lang.ErrorDecl) -> Vec<str> {
+    let facts: Vec<str> = []
+    for entry in error.entries {
+        match entry {
+            .Status(status) => {
+                let fault = if status.text.starts_with("4") {
+                    ", a client fault"
+                } else if status.text.starts_with("5") {
+                    ", a server fault"
+                } else {
+                    ""
+                }
+                facts.push("Sent with status ${status.text}$fault.")
+            }
+            .Retryable { throttling, reasons, .. } => {
+                if reasons is .Some(list) {
+                    facts.push("Retryable${if throttling { " as throttling" } else { "" }} for reasons [${names(list, ", ")}].")
+                } else {
+                    facts.push(if throttling { "Retryable; it means throttling, so clients back off first." } else { "Retryable." })
+                }
+            }
+            .Member(_) => {}
+        }
+    }
+    facts
+}
+
+/// A type a declaration or member is made of, shown in full when the package declares it.
+priv fn push_related(mut out: Vec<str>, model: Model, label: str, name: str) {
+    let .Some(item) = model.item(name) else { return }
+    out.push("**$label:** ${code(name)}, ${with_article(model.kind_of(name))}")
+    out.push(fence(render_item(item)))
+    push_summary(mut out, model, item)
+}
+
+/// What kind of type `name` is: `structure`, `string`, `built-in` ...
+pub fn Model.kind_of(model: Model, name: str) -> str {
+    if among(BUILTIN_TYPES, name) {
+        return "built-in"
+    }
+    let .Some(item) = model.item(name) else { return "not declared" }
+    if describe(item.decl) is .Some(d) { d.keyword.clone() } else { "" }
+}
+
+/// `a structure`, `an enum`, `built-in`.
+priv fn with_article(kind: str) -> str {
+    if kind == "built-in" || kind == "not declared" {
+        return kind.clone()
+    }
+    // `a union`: only these vowels take `an` among the kinds.
+    let vowel = kind.starts_with("a") || kind.starts_with("e") || kind.starts_with("i") || kind.starts_with("o")
+    "${if vowel { "an" } else { "a" }} $kind"
+}
+
+/// The constraints declared on a type, if it is one that has any.
+priv fn constraints_of(model: Model, name: str) -> Vec<crucible.lang.Constraint> {
+    let .Some(item) = model.item(name) else { return [] }
+    match item.decl {
+        .Scalar(s) => s.constraints.clone(),
+        .List(l) => l.constraints.clone(),
+        .Map(m) => m.constraints.clone(),
+        _ => [],
+    }
+}
+
+// ---- members ---------------------------------------------------------------
+
+/// A member found by its name, with what holds it.
+pub struct FoundMember {
+    pub member: crucible.lang.Member
+    /// `` structure `City` ``, `` the input of `GetCity` ``.
+    pub container: str
+    /// The resource its `$members` draw from; empty when there is none.
+    pub resource: str
+    pub in_union: bool
+    /// A `for` view's or an output's member: a representation of the resource, where a
+    /// property's own `?` applies and an identifier takes its `as` spelling.
+    pub representation: bool
+    /// A member of a `structure .. for` view, the only place `$*` expands.
+    pub view_member: bool
+}
+
+/// The member of `members` whose name, alias or `$*` starts at `start`.
+priv fn member_named_at(members: Vec<crucible.lang.Member>, start: u64) -> Option<crucible.lang.Member> {
+    for member in members {
+        let here: bool = match member.kind {
+            .Field { name, .. } => name.span.start == start,
+            .Elided { name, alias, .. } => {
+                let aliased = if alias is .Some(a) { a.span.start == start } else { false }
+                name.span.start == start || aliased
+            }
+            .All(span) => span.start == start,
+            .Include(_) => false,
+        }
+        if here {
+            return .Some(member.clone())
+        }
+    }
+    .None
+}
+
+/// The member whose name starts at `start`, in any member list of `parsed`.
+priv fn find_member(parsed: crucible.lang.Parsed, start: u64) -> Option<FoundMember> {
+    for item in parsed.file.items {
+        match item.decl {
+            .Structure(s) => {
+                if member_named_at(s.members, start) is .Some(member) {
+                    let resource: str = if s.resource is .Some(r) { r.name.clone() } else { "" }
+                    let viewing = s.resource.is_some()
+                    return .Some(FoundMember { member, container: "structure ${code(s.name.name)}", resource, in_union: false, representation: viewing, view_member: viewing })
+                }
+            }
+            .Union(u) => {
+                if member_named_at(u.members, start) is .Some(member) {
+                    return .Some(FoundMember { member, container: "union ${code(u.name.name)}", resource: "", in_union: true, representation: false, view_member: false })
+                }
+            }
+            .Error(e) => {
+                if member_named_at(error_members(e), start) is .Some(member) {
+                    return .Some(FoundMember { member, container: "error ${code(e.name.name)}", resource: "", in_union: false, representation: false, view_member: false })
+                }
+            }
+            .Operation(o) => {
+                let resource: str = if o.attachment is .Some(a) { a.resource.name.clone() } else { "" }
+                if body_member(o.entries, start, code(o.name.name), resource) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .Template(t) => {
+                if body_member(t.entries, start, "template ${code(t.role.name)}", "") is .Some(found) {
+                    found.representation = false
+                    return .Some(found)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The member whose name starts at `start` in one of `owner`'s bodies.
+priv fn body_member(entries: Vec<crucible.lang.OpEntry>, start: u64, owner: str, resource: str) -> Option<FoundMember> {
+    for entry in entries {
+        if entry is .Body(body) {
+            if member_named_at(body.members, start) is .Some(member) {
+                let part = if body.kind == .Input { "input" } else { "output" }
+                return .Some(FoundMember {
+                    member,
+                    container: "the $part of $owner",
+                    resource: resource.clone(),
+                    in_union: false,
+                    representation: body.kind == .Output,
+                    view_member: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// The hover for the member or resource entry whose name starts at `start` in the open file.
+priv fn member_text(model: Model, start: u64) -> Option<str> {
+    for item in model.parsed.file.items {
+        if item.decl is .Resource(resource) {
+            for entry in resource.entries {
+                if entry.name.span.start == start {
+                    return .Some(entry_text(model, resource.name.name, entry))
+                }
+            }
+        }
+    }
+    let .Some(found) = find_member(model.parsed, start) else { return .None }
+    let out: Vec<str> = [fence(render_member(found.member))]
+    match found.member.kind {
+        .Field { optional, ty, default, .. } => {
+            out.push(if found.in_union {
+                if ty.is_some() { "A member of ${found.container}." } else { "A member of ${found.container}; it carries nothing." }
+            } else if default is .Some(value) {
+                "A member of ${found.container}, defaulting to ${code(render_value(value))} when omitted."
+            } else if optional {
+                "An optional member of ${found.container}."
+            } else {
+                "A required member of ${found.container}."
+            })
+            if ty is .Some(t) {
+                push_type_constraints(mut out, model, t)
+            }
+            if found.member.doc is .Some(doc) {
+                out.push(documentation(doc.text))
+            }
+            if ty is .Some(t) {
+                push_type_sections(mut out, model, t.name.name)
+            }
+        }
+        .Elided { name, alias, optional } => push_elided(mut out, model, found, name.name, alias.is_some(), optional),
+        .Include(_) | .All(_) => return .None,
+    }
+    .Some(paragraphs(out))
+}
+
+/// What a `$member` binds.
+priv fn push_elided(mut out: Vec<str>, model: Model, found: FoundMember, name: str, aliased: bool, optional: bool) {
+    let bound = resource_entry(resources_in(model.parsed, model.package), found.resource, name)
+    let .Some(owned) = bound else {
+        out.push("${if optional { "An optional" } else { "A required" }} member of ${found.container}, bound to ${code(name)} of its resource.")
+        if found.member.doc is .Some(doc) {
+            out.push(documentation(doc.text))
+        }
+        return
+    }
+    let entry = owned.entry
+    // In a representation a property's own `?` applies too.
+    let loosened = found.representation && entry.kind == .Property && entry.optional
+    let presence = if optional || loosened { "An optional" } else { "A required" }
+    let written = mutability(entry)
+    let keyword: str = if written.is_empty() { "" } else { "${code(written)} " }
+    let kind = if entry.kind == .Id { "identifier" } else { "property" }
+    out.push("$presence member of ${found.container}, bound to $keyword$kind ${code(name)} of resource ${code(owned.owner)}: ${code(render_type(entry.ty))}.")
+    if found.representation && found.resource == owned.owner && !aliased && entry.kind == .Id && entry.alias is .Some(spelled) {
+        out.push("Named ${code(spelled.name)} here: ${code(owned.owner)}'s spelling of the identifier in its views and outputs.")
+    }
+    push_type_constraints(mut out, model, entry.ty)
+    if found.member.doc is .Some(doc) {
+        out.push(documentation(doc.text))
+    } else if entry.doc is .Some(doc) {
+        out.push(documentation(doc.text))
+    }
+    push_type_sections(mut out, model, entry.ty.name.name)
+}
+
+/// `$*` at `start`: what it means, and what it includes here.
+priv fn star_text(model: Model, start: u64) -> Option<str> {
+    let .Some(found) = find_member(model.parsed, start) else { return .None }
+    let .Some(meaning) = explained("$$*", "structure") else { return .None }
+    let out: Vec<str> = [meaning]
+    let resources = resources_in(model.parsed, model.package)
+    let of: str = if found.view_member { found.resource.clone() } else { "" }
+    let .Some(resource) = resources.get(of) else {
+        out.push("Here it is in ${found.container}, which is not a `for` view, so it includes nothing.")
+        return .Some(paragraphs(out))
+    }
+    let lines: Vec<str> = []
+    for kind in [crucible.lang.ResourceEntryKind.Id, crucible.lang.ResourceEntryKind.Property] {
+        for entry in resource.entries {
+            if entry.kind == kind && star_includes(entry) && !entry.name.is_missing() {
+                let shown: str = if entry.alias is .Some(alias) { alias.name.clone() } else { entry.name.name.clone() }
+                lines.push("$shown${if entry.optional { "?" } else { "" }}: ${render_type(entry.ty)}")
+            }
+        }
+    }
+    if lines.is_empty() {
+        out.push("Here it includes nothing: resource ${code(resource.name.name)} declares no identifier or readable property.")
+    } else {
+        out.push("Here it includes, from resource ${code(resource.name.name)}:")
+        out.push(fence(std.text.join(lines, "\n")))
+    }
+    .Some(paragraphs(out))
+}
+
+/// A resource's identifier or property.
+priv fn entry_text(model: Model, resource: str, entry: crucible.lang.ResourceEntry) -> str {
+    let out: Vec<str> = [fence(render_entry(entry))]
+    if entry.kind == .Id {
+        out.push("An identifier of resource ${code(resource)}.")
+        if entry.alias is .Some(alias) {
+            out.push("Shown as ${code(alias.name)} in ${code(resource)}'s own views and outputs; inputs bind it as ${code(entry.name.name)}.")
+        }
+    } else {
+        let written = mutability(entry)
+        let lifecycle = if written == "readonly" {
+            ", assigned by the service"
+        } else if written == "immutable" {
+            ", set by `creates` or `puts` and fixed afterwards"
+        } else if written == "writeonly" {
+            ", written by inputs and never returned"
+        } else if written == "immutable writeonly" {
+            ", set once at creation and never returned"
+        } else {
+            ", set at creation and changed by `updates`"
+        }
+        out.push("${if entry.optional { "An optional" } else { "A required" }} property of resource ${code(resource)}$lifecycle.")
+    }
+    push_type_constraints(mut out, model, entry.ty)
+    if entry.doc is .Some(doc) {
+        out.push(documentation(doc.text))
+    }
+    push_type_sections(mut out, model, entry.ty.name.name)
+    paragraphs(out)
+}
+
+/// A property's mutability keywords, or nothing for read-write.
+priv fn mutability(entry: crucible.lang.ResourceEntry) -> str {
+    if has_modifier(entry, "readonly") {
+        return "readonly"
+    }
+    let immutable = has_modifier(entry, "immutable")
+    if has_modifier(entry, "writeonly") {
+        if immutable { "immutable writeonly" } else { "writeonly" }
+    } else {
+        if immutable { "immutable" } else { "" }
+    }
+}
+
+/// A member's type in full, and the item, key and value types of a list or map.
+priv fn push_type_sections(mut out: Vec<str>, model: Model, name: str) {
+    push_related(mut out, model, "Type", name)
+    if model.item(name) is .Some(item) {
+        push_elements(mut out, model, item.decl)
+    }
+}
+
+// ---- constraints -----------------------------------------------------------
+
+/// What a `length` counts.
+@derive(Copy, Eq, std.Show)
+pub enum Unit {
+    Items
+    Entries
+    Characters
+    Bytes
+    Nothing
+}
+
+/// `n` of the unit: singular only for one exact count, as in `at most 1 item`, not `0 to 1
+/// items`.
+priv fn counted(unit: Unit, number: str, single: bool) -> str {
+    let one = single && number == "1"
+    match unit {
+        .Items => "$number ${if one { "item" } else { "items" }}",
+        .Entries => "$number ${if one { "entry" } else { "entries" }}",
+        .Characters => "$number ${if one { "character" } else { "characters" }}",
+        .Bytes => "$number ${if one { "byte" } else { "bytes" }}",
+        .Nothing => number.clone(),
+    }
+}
+
+priv fn unit_of_kind(kind: str) -> Unit {
+    if kind == "string" { .Characters } else if kind == "blob" { .Bytes } else { .Nothing }
+}
+
+/// What a `length` on `name` counts.
+priv fn unit_of(model: Model, name: str) -> Unit {
+    if among(BUILTIN_TYPES, name) {
+        return unit_of_kind(name)
+    }
+    let .Some(item) = model.item(name) else { return .Nothing }
+    match item.decl {
+        .Scalar(s) => unit_of_kind(s.kind.name),
+        .List(_) => .Items,
+        .Map(_) => .Entries,
+        _ => .Nothing,
+    }
+}
+
+/// The constraints that apply to a member of type `ty`: the member's own laid over its type's,
+/// each replacing the type's of its name.
+priv fn push_type_constraints(mut out: Vec<str>, model: Model, ty: crucible.lang.TypeRef) {
+    let name = ty.name.name
+    push_constraints(mut out, ty.constraints, constraints_of(model, name), name, unit_of(model, name))
+}
+
+priv fn constraint_of(constraints: Vec<crucible.lang.Constraint>, name: str) -> Option<crucible.lang.Constraint> {
+    for c in constraints {
+        if c.name.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// One sentence listing what constraints allow. `own` are a member's, `inherited` its type's
+/// (`ty`, empty when there is no member); a member's constraint replaces its type's of the same
+/// name, as the IR's effective constraints do.
+priv fn push_constraints(mut out: Vec<str>, own: Vec<crucible.lang.Constraint>, inherited: Vec<crucible.lang.Constraint>, ty: str, unit: Unit) {
+    let both = !own.is_empty() && !inherited.is_empty()
+    let from: str = if ty.is_empty() { "" } else { " from ${code(ty)}" }
+    let parts: Vec<str> = []
+    for c in inherited {
+        if constraint_of(own, c.name.name) is .Some(replacing) {
+            parts.push("${constraint_words(replacing, unit)} (the member's, replacing ${code(render_constraint(c))}$from)")
+        } else if both && !ty.is_empty() {
+            parts.push("${constraint_words(c, unit)} (from ${code(ty)})")
+        } else {
+            parts.push(constraint_words(c, unit))
+        }
+    }
+    for c in own {
+        if constraint_of(inherited, c.name.name).is_none() {
+            parts.push("${constraint_words(c, unit)}${if both { " (the member's)" } else { "" }}")
+        }
+    }
+    if !parts.is_empty() {
+        out.push("Constraints${if own.is_empty() { from } else { "" }}: ${std.text.join(parts, "; ")}.")
+    }
+}
+
+/// A constraint in words: `1 to 64 characters`, `matches ^[a-z]+$`.
+priv fn constraint_words(constraint: crucible.lang.Constraint, unit: Unit) -> str {
+    let name = constraint.name.name
+    match constraint.value {
+        .Range { min, max } => {
+            if name == "length" {
+                return "${if unit == .Nothing { "length " } else { "" }}${bounds(min, max, unit)}"
+            }
+            if name == "range" {
+                let text = bounds(min, max, .Nothing)
+                return if min.is_some() && max.is_some() && !text.starts_with("exactly") { "$text, inclusive" } else { text }
+            }
+        }
+        .Flag => {
+            if name == "unique" {
+                return "no duplicate items"
+            }
+        }
+        .Value(value) => {
+            match value {
+                .Str(s) => {
+                    if name == "pattern" {
+                        return "matches ${code(s.value)}"
+                    }
+                    if name == "mediaType" {
+                        return "media type ${code(s.value)}"
+                    }
+                }
+                .Ident(i) => {
+                    if name == "format" {
+                        return "written as ${code(i.name)}"
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    code(render_constraint(constraint))
+}
+
+priv fn bounds(min: Option<crucible.lang.NumLit>, max: Option<crucible.lang.NumLit>, unit: Unit) -> str {
+    if min is .Some(low) {
+        if max is .Some(high) {
+            return if low.text == high.text { "exactly ${counted(unit, low.text, true)}" } else { "${low.text} to ${counted(unit, high.text, false)}" }
+        }
+        return "at least ${counted(unit, low.text, true)}"
+    }
+    if max is .Some(high) { "at most ${counted(unit, high.text, true)}" } else { "any" }
+}

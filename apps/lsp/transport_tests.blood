@@ -1,0 +1,147 @@
+/// The framing and the envelopes, from bytes in memory.
+namespace crucible.lsp
+
+priv fn frames_of(pieces: Vec<str>) -> Vec<Frame> {
+    let reader = FrameReader.new()
+    let out: Vec<Frame> = []
+    for piece in pieces {
+        reader.push(piece)
+        loop {
+            let frame = reader.next()
+            if frame == .Pending {
+                break
+            }
+            let broken = frame is .Broken(_)
+            out.push(frame)
+            if broken {
+                break
+            }
+        }
+    }
+    out
+}
+
+test "transport: messages are read whole, however they arrive" {
+    let wire = "${framed("{}")}${framed("{\"é\":1}")}"
+    assert wire.starts_with("Content-Length: 2\r\n\r\n{}Content-Length: 8\r\n\r\n")
+    let expected: Vec<Frame> = [.Body("{}"), .Body("{\"é\":1}")]
+    assert frames_of([wire.clone()]) == expected
+    // One byte at a time, a multi-byte character split too.
+    let reader = FrameReader.new()
+    let found: Vec<Frame> = []
+    let b: [u8] = wire
+    for i in 0..b.len {
+        reader.push(b[i..i + 1])
+        let frame = reader.next()
+        if frame != .Pending {
+            found.push(frame)
+        }
+    }
+    assert found == expected
+    assert !reader.is_partial()
+}
+
+test "transport: other headers, case and bare line feeds are accepted" {
+    assert frames_of(["content-length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}"]) == [Frame.Body("{}")]
+    assert frames_of(["Content-Length:2\n\n{}"]) == [Frame.Body("{}")]
+    assert frames_of(["Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"]) == [Frame.Body("{}")]
+}
+
+test "transport: a malformed header breaks the stream without a trap" {
+    for header in ["Content-Type: x", "Content-Length", ": 3", "Content-Length: -1", "Content-Length: 1e3", "Content-Length: ",
+        "Content-Length: 99999999999999999999999999", "Content-Length: 2\r\nContent-Length: 3"] {
+        let found = frames_of(["${header}\r\n\r\n{}"])
+        assert found.len() == 1
+        assert found[0] is .Broken(_)
+    }
+    // A blank line first is a header block without a length.
+    assert frames_of(["x\r\n\r\n"])[0] is .Broken(_)
+}
+
+test "transport: sizes are bounded before the bytes are kept" {
+    let small = FrameReader.with_limit(4)
+    small.push("Content-Length: 5\r\n\r\n")
+    assert small.next() == .Broken("a message of 5 bytes; the most is 4")
+    let endless = FrameReader.new()
+    endless.push(std.text.repeat("x", MAX_HEADER_BYTES + 1))
+    assert endless.next() is .Broken(_)
+}
+
+test "transport: a truncated message is pending, and known to be partial" {
+    let reader = FrameReader.new()
+    reader.push("Content-Length: 10\r\n\r\n{\"a\"")
+    assert reader.next() == .Pending
+    assert reader.is_partial()
+}
+
+test "transport: a body that is not UTF-8 leaves the next message readable" {
+    let reader = FrameReader.new()
+    reader.push("Content-Length: 2\r\n\r\n")
+    reader.push(b"\xFF\xFE")
+    reader.push(framed("{}"))
+    assert reader.next() == .NotText
+    assert reader.next() == .Body("{}")
+}
+
+test "transport: envelopes are told apart" {
+    assert read_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":{\"a\":[1]}}") == .Request { id: jsonrpc.Id.int(1), method: "m", params: "{\"a\":[1]}" }
+    assert read_message("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"shutdown\",\"params\":null}") == .Request { id: jsonrpc.Id.str("x"), method: "shutdown", params: "null" }
+    assert read_message("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") == .Notification { method: "exit", params: "null" }
+    assert read_message("{\"jsonrpc\":\"2.0\",\"id\":\"crucible-register-watchers\",\"result\":null}") == .Response
+}
+
+test "transport: what is no message is answered, never fatal" {
+    for body in ["", "{", "[1,", "{\"id\":1,}", "nul", "\"\\ud800\""] {
+        assert read_message(body) is .Invalid { code: -32700, .. }
+    }
+    for body in ["[]", "1", "null", "{}", "{\"id\":1}", "{\"id\":{},\"method\":\"m\"}", "{\"id\":1.5,\"method\":\"m\"}", "{\"method\":3}"] {
+        assert read_message(body) is .Invalid { code: -32600, .. }
+    }
+    // Deeper than any reader follows.
+    let deep = "${std.text.repeat("[", 100000)}${std.text.repeat("]", 100000)}"
+    assert read_message(deep) is .Invalid { .. }
+}
+
+test "transport: answers are single JSON messages" {
+    assert result_message(jsonrpc.Id.str("a\"b"), "null") == "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"result\":null}"
+    assert error_message(jsonrpc.Id.int(7), INVALID_PARAMS, "no \"x\"") == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"no \\\"x\\\"\"},\"id\":7}"
+    assert notification_message("exit", "{}") == "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}"
+}
+
+test "uri: file URIs and paths" {
+    assert path_of("file:///a/b%20c/%C3%A9.cru") == .Some("/a/b c/é.cru")
+    assert path_of("file://localhost/a/./b//c.cru") == .Some("/a/b/c.cru")
+    assert path_of("file:/a/../b.cru") == .Some("/b.cru")
+    assert path_of("FILE:///a%zz") == .Some("/a%zz")
+    for uri in ["untitled:one.cru", "file://host/a.cru", "file:a.cru", "", "file:///%FF", "https://a/b"] {
+        assert path_of(uri) == .None
+    }
+    assert uri_of_path("/a/b c/é#%.cru") == .Some("file:///a/b%20c/%C3%A9%23%25.cru")
+    assert uri_of_path("/") == .Some("file:///")
+    assert uri_of_path("a.cru") == .None
+}
+
+test "uri: paths are compared part by part" {
+    assert is_within("/a/b/c", "/a/b") && is_within("/a/b", "/a/b") && is_within("/a", "/")
+    assert !is_within("/a/bc", "/a/b") && !is_within("/a", "/a/b")
+    assert ancestors("/a/b/c.cru") == ["/a/b", "/a", "/"]
+    assert file_name("/a/b.cru") == "b.cru" && file_name("/") == ""
+    assert extension("/a/b.cru") == "cru" && extension("/a/.cru") == "" && extension("/a.b/c") == ""
+    assert path_cmp("/a/b/c", "/a/b-d") == .Less
+}
+
+test "uri: web addresses are written as an editor opens them" {
+    let cases: Vec<(str, str)> = [
+        ("https://Example.com", "https://example.com/"),
+        ("HTTP://a.b:80/x?q={1}#`f`", "http://a.b/x?q={1}#`f`"),
+        ("https://a.b:8443/{x}/é", "https://a.b:8443/%7Bx%7D/%C3%A9"),
+        ("https://a.b/x/../y/./z/..", "https://a.b/y/"),
+        ("https://a.b\\c", "https://a.b/c"),
+        ("https://a.b//c", "https://a.b//c"),
+        ("https://a.b?q", "https://a.b/?q"),
+    ]
+    for (written, target) in cases {
+        assert web_url(written) == .Some(target.clone())
+    }
+    assert web_url("https://").is_none() && web_url("https://:80/").is_none() && web_url("ftp://a/b").is_none() && web_url("").is_none()
+}

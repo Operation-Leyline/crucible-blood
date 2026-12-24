@@ -1,0 +1,385 @@
+/// Editor sessions about a package's releases, its doc links, and the positions and messages a
+/// client may send (Rust `tests/protocol.rs`, and what it leaves to the libraries it uses).
+namespace crucible.lsp
+
+/// Freezes the package in `dir` as it is on disk, as `crucible freeze` does.
+priv fn freeze_package(dir: str) needs { std.sys.Fs } {
+    let text = read_file("${dir}/crucible.toml").ok() ?? ""
+    let .Ok(package) = load_package(dir, text, []) else { return }
+    let .Some(service) = crucible.lang.compile(package, .None).service else { return }
+    let store = load_release_store("${dir}/releases")
+    let .Ok(plan) = crucible.lang.plan_freeze(store, service, "test") else { return }
+    write_file("${dir}/releases/${plan.name}", plan.text)
+    write_file("${dir}/releases/${crucible.lang.RELEASE_LOCK}", plan.lock_text)
+}
+
+test "session: breaking changes against the baseline show as you type" {
+    provide { std.sys.MemFs } {
+        write_package()
+        freeze_package("/w")
+        write_file("/w/crucible.toml", "${MANIFEST}\n[model.baseline]\npath = \"releases/1.json\"\n")
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+        // Moving the route breaks old clients: shown at the operation's name.
+        let moved = SERVICE.replace("\"/items/{id}\"", "\"/things/{id}\"")
+        e.change(SERVICE_URI, moved)
+        let breaking = coded(e.diagnostics(SERVICE_URI), "compatibility.http")
+        assert text_at(breaking, "severity") == "1"
+        assert text_at(breaking, "message").starts_with("breaking change since 1:")
+        assert std.json.encode(pick(breaking, "range.start")) == position_json(moved, "GetItem {", 0, 0)
+    }
+}
+
+priv const REUSED_MANIFEST: str = "[model]\nnamespace = \"example.reused\"\n\n[model.baseline]\npath = \"releases/v2.json\"\n"
+
+/// `v1` of a service whose `v2` renames an output member and whose `v3` gives another its old
+/// name, which a `v1` request would also mean.
+priv fn reused_model(version: str, members: str, migrations: str) -> str {
+    "service Shop {\n    version \"${version}\"\n    protocol json\n    operations [GetItem]\n}\n\nreadonly operation GetItem {\n    http GET \"/items/{id}\"\n    input { id: string }\n    output {\n${members}    }\n}\n${migrations}"
+}
+
+priv const REUSED_URI: str = "file:///v/shop.cru"
+
+priv fn write_reused() -> str needs { std.sys.Fs } {
+    let to_v2 = "\nmigration \"v2\" from \"v1\" {\n    rename GetItem.output.name -> title\n}\n"
+    write_file("/v/crucible.toml", "[model]\nnamespace = \"example.reused\"\n")
+    write_file("/v/shop.cru", reused_model("v1", "        name: string\n", ""))
+    freeze_package("/v")
+    write_file("/v/crucible.toml", REUSED_MANIFEST.replace("v2.json", "v1.json"))
+    write_file("/v/shop.cru", reused_model("v2", "        title: string\n", to_v2))
+    freeze_package("/v")
+    write_file("/v/crucible.toml", REUSED_MANIFEST)
+    let text = reused_model("v3", "        title: string\n        /// A nickname, new in v3.\n        name?: string\n", "${to_v2}\nmigration \"v3\" from \"v2\" {}\n")
+    write_file("/v/shop.cru", text)
+    text
+}
+
+test "session: a name an older release still uses shows at the new declaration" {
+    provide { std.sys.MemFs } {
+        let text = write_reused()
+        let e = Editor.start()
+        e.open(REUSED_URI, text)
+        let reused = coded(e.diagnostics(REUSED_URI), "versions")
+        assert text_at(reused, "severity") == "1"
+        assert text_at(reused, "message").starts_with("`GetItemOutput.name` is the older name of `GetItemOutput.title`, which release \"v1\" still uses")
+        assert std.json.encode(pick(reused, "range.start")) == position_json(text, "name?: string", 0, 0)
+        // Another name frees it.
+        e.change(REUSED_URI, text.replace("name?: string", "nickname?: string"))
+        assert !among(texts_at(e.diagnostics(REUSED_URI), "severity"), "1")
+    }
+}
+
+test "session: the versions check follows naming edits and rewritten releases" {
+    provide { std.sys.MemFs } {
+        let text = write_reused()
+        let manifest = "file:///v/crucible.toml"
+        let reused = "`GetItemOutput.name` is the older name"
+        let e = Editor.start()
+        e.open(REUSED_URI, text)
+        assert mentions(e.diagnostics(REUSED_URI), reused) == 1
+        let before = e.server.known.entries[0].value.digest.clone()
+
+        // Only the manifest changes: the output structure is named otherwise, so the step that
+        // names it no longer resolves.
+        e.open(manifest, REUSED_MANIFEST)
+        e.change(manifest, REUSED_MANIFEST.replace("[model.baseline]", "[model.naming]\noutput = \"{Operation}Result\"\n\n[model.baseline]"))
+        let renamed = e.diagnostics(REUSED_URI)
+        assert mentions(renamed, reused) == 0
+        assert mentions(renamed, "`rename GetItem.output.name -> title` names example.reused#GetItemOutput") == 1
+        assert e.server.known.entries[0].value.digest != before
+        e.change(manifest, REUSED_MANIFEST)
+        assert mentions(e.diagnostics(REUSED_URI), reused) == 1
+        assert e.server.known.entries[0].value.digest == before
+
+        // A release rewritten in place: the lock no longer matches it, which the manifest shows.
+        let frozen = read_file("/v/releases/v2.json").ok() ?? ""
+        write_file("/v/releases/v2.json", frozen.replace("\"title\"", "\"titlf\""))
+        e.change(REUSED_URI, "${text}\n")
+        let shown = e.diagnostics(manifest)
+        assert mentions(shown, "changed after it was frozen") == 1
+        // At the table that names the baseline.
+        assert text_at(shown, "0.range.start.line") == "3"
+    }
+}
+
+priv const LINKED_SERVICE: str = r#"service Shop {
+    version "1"
+    protocol json
+    operations [GetItem]
+}
+
+/// Reads an [Item] by [GetItem.id]; see [Item.name], [Item][] and
+/// [the item][Item]. Not `[Item]` in code.
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: string }
+    output { item?: Item }
+}
+"#
+
+priv const LINKED_TYPES: str = "/// An item; [GetItem] returns it.\nstructure Item {\n    name: string\n}\n"
+
+/// `text` with the edits of one document applied, last first.
+priv fn edited(text: str, edits: std.json.Value) -> str {
+    let changes = std.json.decode<Vec<TextEdit>>(std.json.encode(edits)) catch { std.json.Bad { .. } => [] }
+    changes.sort_by(|a, b| b.range.start.cmp(a.range.start))
+    let out = text.clone()
+    for change in changes {
+        out = spliced(out, change.range, change.new_text)
+    }
+    out
+}
+
+test "session: doc links navigate, find references and rename" {
+    provide { std.sys.MemFs } {
+        write_file("/d/crucible.toml", "[model]\nnamespace = \"example.shop\"\n")
+        write_file("/d/service.cru", LINKED_SERVICE)
+        write_file("/d/types.cru", LINKED_TYPES)
+        let service = "file:///d/service.cru"
+        let types = "file:///d/types.cru"
+        let e = Editor.start()
+        e.open(service, LINKED_SERVICE)
+        assert std.json.encode(e.diagnostics(service)) == "[]"
+
+        // `[Item]` goes to the structure in the other file, `[Item.name]`'s member part to the
+        // member, `[GetItem.id]`'s to the input member, and the text of `[the item][Item]`
+        // navigates like its label.
+        let item = "{\"line\":1,\"character\":10}"
+        let member = "{\"line\":2,\"character\":4}"
+        let input = position_json(LINKED_SERVICE, "id: string", 0, 0)
+        let cases: Vec<(str, u64, str, str)> = [
+            ("[Item]", 1, types.clone(), item.clone()),
+            ("Item.name", 5, types.clone(), member),
+            ("Item.name", 1, types.clone(), item.clone()),
+            ("GetItem.id", 8, service.clone(), input.clone()),
+            ("[the item][Item]", 3, types.clone(), item.clone()),
+        ]
+        for (word, by, uri, start) in cases {
+            let found = e.request("textDocument/definition", place_params(service, position_json(LINKED_SERVICE, word, 0, by), ""))
+            assert text_at(found, "uri") == uri
+            assert std.json.encode(pick(found, "range.start")) == start
+        }
+        // A bracket in a code span is not a link.
+        assert e.request("textDocument/definition", place_params(service, position_json(LINKED_SERVICE, "`[Item]`", 0, 3), "")) == .Null
+
+        // References from the declaration include every doc link to it, across the package, and
+        // not the code span; and the same from a link.
+        let context = ",\"context\":{\"includeDeclaration\":false}"
+        e.open(types, LINKED_TYPES)
+        let references = e.request("textDocument/references", place_params(types, position_json(LINKED_TYPES, "Item", 1, 0), context))
+        let want: Vec<str> = [
+            position_json(LINKED_SERVICE, "[Item]", 0, 1),
+            position_json(LINKED_SERVICE, "[Item.name]", 0, 1),
+            position_json(LINKED_SERVICE, "[Item][]", 0, 1),
+            position_json(LINKED_SERVICE, "[the item][Item]", 0, 11),
+            position_json(LINKED_SERVICE, "item?: Item", 0, 7),
+        ]
+        let starts: Vec<str> = [std.json.encode(pick(r, "range.start")) for r in items_of(references)]
+        assert starts == want
+        for place in [position_json(LINKED_SERVICE, "[Item][]", 0, 1), position_json(LINKED_SERVICE, "[the item][Item]", 0, 3)] {
+            assert e.request("textDocument/references", place_params(service, place, context)) == references
+        }
+
+        // Renaming rewrites the labels, the name part of `[Item.name]` too, and leaves the code
+        // span alone.
+        let label = position_json(LINKED_SERVICE, "[the item][Item]", 0, 12)
+        let prepared = e.request("textDocument/prepareRename", place_params(service, position_json(LINKED_SERVICE, "Item.name", 0, 2), ""))
+        assert text_at(prepared, "placeholder") == "Item"
+        let edit = pick(e.request("textDocument/rename", place_params(service, label, ",\"newName\":\"Thing\"")), "changes")
+        let changed = edited(LINKED_SERVICE, edit.get(service) ?? .Null)
+        assert changed.contains("/// Reads an [Thing] by [GetItem.id]; see [Thing.name], [Thing][] and\n/// [the item][Thing]. Not `[Item]` in code.")
+        assert changed.contains("output { item?: Thing }")
+        assert edited(LINKED_TYPES, edit.get(types) ?? .Null) == "/// An item; [GetItem] returns it.\nstructure Thing {\n    name: string\n}\n"
+        // A doc link names a capitalised declaration, so a lowercase name is refused rather than
+        // turning the links into prose.
+        assert e.refusal("textDocument/rename", place_params(service, label, ",\"newName\":\"item\"")).contains("would be prose")
+    }
+}
+
+test "session: positions count UTF-16 units" {
+    provide { std.sys.MemFs } {
+        // `é` is one unit of two bytes, `漢` one of three, `😀` two of four.
+        let text = "/// é漢😀 [Leaf] 😀\nstructure Tree { leaf: Leaf }\nstructure Leaf {}\n"
+        let uri = "file:///u/tree.cru"
+        let e = Editor.start()
+        e.open(uri, text)
+        assert items_of(e.diagnostics(uri)).is_empty()
+        let range = "{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":14}}"
+        let references = e.request("textDocument/references", place_params(uri, position_json(text, "Leaf {", 0, 0), ",\"context\":{\"includeDeclaration\":false}"))
+        assert text_at(references, "0.range") == range
+        let hover = e.request("textDocument/hover", place_params(uri, "{\"line\":0,\"character\":10}", ""))
+        assert text_at(hover, "contents.value") == "null" || text_at(hover, "range") == range
+        // The comment is one token, its length in units: `/// é漢😀 [Leaf] 😀`.
+        let tokens = items_of(pick(e.request("textDocument/semanticTokens/full", about(uri)), "data"))
+        let total: u64 = 0
+        for i in 0..tokens.len() {
+            if i % 5 == 2 && std.json.encode(tokens[i]) != "0" {
+                total += 1
+            }
+        }
+        assert total == tokens.len() / 5
+        // An incremental change is applied where its UTF-16 range says, one after another.
+        e.notify("textDocument/didChange", "{\"textDocument\":{\"uri\":\"${uri}\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":8}},\"text\":\"x😀y\"},{\"range\":{\"start\":{\"line\":2,\"character\":10},\"end\":{\"line\":2,\"character\":14}},\"text\":\"Twig\"}]}")
+        let held = ""
+        if e.server.documents.get(uri) is .Some(document) {
+            held = document.text.clone()
+        }
+        assert held == "/// é漢x😀y [Leaf] 😀\nstructure Tree { leaf: Leaf }\nstructure Twig {}\n"
+        let shown = e.diagnostics(uri)
+        assert mentions(shown, "unknown type `Leaf`") == 1
+        // Every position, in and past the text, is answered.
+        for line in 0..5 {
+            for character in 0..40 {
+                let place = place_params(uri, "{\"line\":${line},\"character\":${character}}", "")
+                for method in ["hover", "definition", "completion", "signatureHelp", "prepareRename", "documentHighlight"] {
+                    assert e.respond("textDocument/${method}", place) != .Null
+                }
+            }
+        }
+        let far = place_params(uri, "{\"line\":4294967295,\"character\":4294967295}", "")
+        assert e.request("textDocument/definition", far) == .Null
+    }
+}
+
+test "session: the lifecycle is kept to" {
+    provide { std.sys.MemFs } {
+        let server = Server.new()
+        let out = Outbox.new()
+        // Nothing is answered before `initialize`, and notifications are dropped.
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}", mut out)
+        server.receive("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{}}", mut out)
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}", mut out)
+        assert out.messages.len() == 2 && out.log.is_empty()
+        assert out.messages[0].contains("-32002") && out.messages[1].contains("-32602")
+        // A real client's parameters, with members this server does not read.
+        out = Outbox.new()
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"processId\":12,\"clientInfo\":{\"name\":\"x\"},\"locale\":\"en\",\"rootPath\":null,\"rootUri\":null,\"trace\":\"off\",\"workspaceFolders\":[{\"uri\":\"file:///p\",\"name\":\"p\"},{\"uri\":\"vscode-remote://h/q\",\"name\":\"q\"}],\"initializationOptions\":null,\"capabilities\":{\"general\":{},\"workspace\":{\"applyEdit\":true,\"didChangeWatchedFiles\":{\"dynamicRegistration\":false,\"relativePatternSupport\":true}},\"textDocument\":{\"completion\":{\"contextSupport\":true,\"completionItem\":{\"snippetSupport\":true}}}}}}", mut out)
+        let reply = parsed_json(out.messages[0])
+        assert text_at(reply, "id") == "a"
+        assert text_at(reply, "result.serverInfo") == "{\"name\":\"crucible-lsp\",\"version\":\"${crucible.revision.VERSION}\"}"
+        assert server.snippets && !server.watch && server.roots == ["/p"]
+        out = Outbox.new()
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}", mut out)
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}", mut out)
+        server.receive("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"\"}}", mut out)
+        assert out.messages[0].contains("-32600") && out.messages[1] == "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}" && out.messages[2].contains("-32600")
+        assert server.exit_code.is_none()
+        server.receive("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", mut out)
+        assert server.exit_code == .Some(0)
+        // An `exit` nobody announced is a failure.
+        let abrupt = Editor.start()
+        abrupt.notify("exit", "null")
+        assert abrupt.server.exit_code == .Some(1)
+    }
+}
+
+test "session: every capability is the one the protocol names" {
+    provide { std.sys.MemFs } {
+        let c = Editor.start().capabilities
+        assert text_at(c, "textDocumentSync") == "{\"openClose\":true,\"change\":1,\"save\":true}"
+        for name in ["hover", "definition", "typeDefinition", "references", "documentHighlight", "documentSymbol", "workspaceSymbol", "codeAction", "documentFormatting", "documentRangeFormatting", "foldingRange", "inlayHint"] {
+            assert pick(c, "${name}Provider") == .Bool { value: true }
+        }
+        assert text_at(c, "renameProvider") == "{\"prepareProvider\":true}"
+        assert text_at(c, "signatureHelpProvider") == "{\"triggerCharacters\":[\"(\",\",\"]}"
+        assert text_at(c, "documentLinkProvider") == "{\"resolveProvider\":false}"
+        assert text_at(c, "semanticTokensProvider.full") == "true"
+        assert items_of(pick(c, "semanticTokensProvider.legend.tokenTypes")).len() == TOKEN_TYPES.len
+    }
+}
+
+test "session: messages that are wrong are answered, and the session goes on" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        let _ = e.diagnostics(SERVICE_URI)
+        let cases: Vec<(str, str)> = [
+            ("", "-32700"),
+            ("{", "-32700"),
+            ("[1,2]", "-32600"),
+            ("42", "-32600"),
+            ("{}", "-32600"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"shutdown\"}", "-32600"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":7}", "-32600"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/unheardOf\",\"params\":{}}", "-32601"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\"}", "-32602"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"x\"},\"position\":{\"line\":-1,\"character\":0}}}", "-32602"),
+            ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"${SERVICE_URI}\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"context\":{\"diagnostics\":[7]}}}", "-32602"),
+        ]
+        for (body, code) in cases {
+            e.send(body)
+            assert e.inbox.len() == 1
+            assert text_at(e.inbox[0], "error.code") == code
+            e.inbox = []
+        }
+        assert e.refusal("workspace/executeCommand", "{}") == "unsupported request workspace/executeCommand"
+        // Notifications have no answer; one that does not read is logged and changes nothing.
+        for method in ["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose", "workspace/didChangeWatchedFiles", "$$/cancelRequest"] {
+            e.notify(method, "{\"textDocument\":7}")
+        }
+        assert e.inbox.is_empty() && e.out.log.len() == 4
+        // Documents nobody opened.
+        for method in ["textDocument/didSave", "textDocument/didClose"] {
+            e.notify(method, about("file:///w/none.cru"))
+        }
+        for method in ["hover", "completion", "definition", "semanticTokens/full", "documentSymbol", "foldingRange", "documentLink", "codeLens"] {
+            assert e.request("textDocument/${method}", place_params("file:///w/none.cru", "{\"line\":0,\"character\":0}", "")) == .Null
+        }
+        assert among(e.symbols("GetItem"), "GetItem")
+        assert e.stop() == 0
+    }
+}
+
+test "session: a quick fix never trusts the range it is sent" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        let ranges = ["{\"start\":{\"line\":9,\"character\":4},\"end\":{\"line\":0,\"character\":0}}", "{\"start\":{\"line\":4294967295,\"character\":0},\"end\":{\"line\":4294967295,\"character\":9}}"]
+        for range in ranges {
+            for rest in ["\"message\":\"deprecated.public: x\"", "\"message\":\"m\",\"data\":{\"rename\":\"Name\"}", "\"message\":\"m\",\"data\":{\"rename\":\"kebab-case\"}", "\"message\":\"m\",\"data\":[1]"] {
+                let d = parsed_json("{\"range\":${range},${rest}}")
+                assert std.json.encode(e.request("textDocument/codeAction", code_action_params(SERVICE_URI, [d]))) == "[]"
+            }
+        }
+        // A manifest has none.
+        e.open("file:///w/crucible.toml", MANIFEST)
+        assert e.request("textDocument/codeAction", code_action_params("file:///w/crucible.toml", [parsed_json("{\"range\":${ranges[0]},\"message\":\"m\"}")])) == .Null
+    }
+}
+
+test "session: a package that does not load still checks its open files" {
+    provide { std.sys.MemFs } {
+        write_file("/b/crucible.toml", "[model]\nnamespace = \"a.b\"\nsources = [\"gone\"]\n")
+        let uri = "file:///b/a.cru"
+        let e = Editor.start()
+        e.open(uri, "structure A { b: Missing }\n")
+        let shown = e.diagnostics(uri)
+        assert items_of(shown).len() == 2
+        assert text_at(shown, "0.message") == "/b/crucible.toml:3:12: `gone` is not a directory next to this manifest"
+        assert mentions(shown, "Missing") == 1
+    }
+}
+
+test "session: a problem in a dependency shows where it is" {
+    provide { std.sys.MemFs } {
+        write_file("/s/lib/crucible.toml", "[model]\nnamespace = \"ex.lib\"\n")
+        write_file("/s/lib/lib.cru", "structure Shared { gone: Gone }\n")
+        write_file("/s/app/crucible.toml", "[model]\nnamespace = \"ex.app\"\nimports = [\"ex.lib\"]\n\n[model.dependencies]\n\"ex.lib\" = { path = \"../lib\" }\n")
+        let text = "structure Mine { shared: Shared }\n"
+        write_file("/s/app/app.cru", text)
+        let uri = "file:///s/app/app.cru"
+        let e = Editor.start()
+        e.open(uri, text)
+        let shown = e.diagnostics(uri)
+        assert mentions(shown, "lib.cru:1:26: unknown type `Gone`") == 1
+        assert text_at(shown, "0.range.start") == "{\"line\":0,\"character\":0}"
+        // Its declarations hover, but are not the package's to open or rename.
+        let on_shared = place_params(uri, position_json(text, "Shared", 0, 0), "")
+        assert text_at(e.request("textDocument/hover", on_shared), "contents.value").contains("structure Shared")
+        assert e.request("textDocument/definition", on_shared) == .Null
+        assert e.request("textDocument/prepareRename", on_shared) == .Null
+    }
+}

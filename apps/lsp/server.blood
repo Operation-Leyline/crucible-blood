@@ -1,0 +1,673 @@
+/// The language server: keeps open documents, compiles the package each one belongs to when it
+/// changes, and publishes what is wrong with it. `crucible.toml` manifests are checked too
+/// (Rust `crucible-lsp/src/server.rs`; the requests are answered in `requests.blood`).
+///
+/// The server does no I/O of its own beyond reading model files: `receive` takes a message body
+/// and leaves the replies in an `Outbox`, so a test drives a whole session from memory. Edits
+/// only mark their package; `settle` compiles each marked package once, however many edits
+/// arrived together.
+namespace crucible.lsp
+
+/// Where the session is.
+@derive(Copy, Eq, std.Show)
+pub enum Phase {
+    /// Before `initialize`: nothing else is answered.
+    Starting
+    Running
+    /// After `shutdown`: only `exit` is left.
+    ShutDown
+}
+
+/// What the server has to say: message bodies for the editor, and lines for its log.
+pub struct Outbox {
+    pub messages: Vec<str>
+    pub log: Vec<str>
+}
+
+pub fn Outbox.new() -> Outbox {
+    Outbox { messages: [], log: [] }
+}
+
+pub struct Server {
+    pub phase: Phase
+    /// The process's exit code, once the editor asked it to exit.
+    pub exit_code: Option<u8>
+    /// Whether the editor takes completions with placeholders.
+    pub snippets: bool
+    /// The client watches files for the server and reports changes made outside the editor: a
+    /// checkout, a generator, a file created in a terminal.
+    pub watch: bool
+    /// Whether `initialized` started the background search.
+    pub started: bool
+    /// The workspace folders.
+    pub roots: Vec<str>
+    /// The packages found under `roots`. They stay compiled with no file open, so references,
+    /// rename and workspace symbols see all of them.
+    pub packages: Vec<str>
+    /// Packages the background search found, still to compile, first first.
+    pub queue: Vec<str>
+    pub discovery: Discovery
+    pub documents: crucible.ir.StrMap<Document>
+    pub units: crucible.ir.StrMap<PackageUnit>
+    pub known: crucible.ir.StrMap<KnownReleases>
+    /// The units edits touched since the last `settle`, in order.
+    pub dirty: Vec<str>
+    /// What a document whose package has not compiled yet is answered from.
+    pub blank: PackageUnit
+}
+
+pub fn Server.new() -> Server {
+    Server {
+        phase: .Starting,
+        exit_code: .None,
+        snippets: false,
+        watch: false,
+        started: false,
+        roots: [],
+        packages: [],
+        queue: [],
+        discovery: Discovery.new([]),
+        documents: crucible.ir.StrMap.new<Document>(),
+        units: crucible.ir.StrMap.new<PackageUnit>(),
+        known: crucible.ir.StrMap.new<KnownReleases>(),
+        dirty: [],
+        blank: PackageUnit.empty(),
+    }
+}
+
+// ---- messages --------------------------------------------------------------
+
+/// Takes one message body. Nothing in it ends the server: what is not a message, or asks for
+/// something unknown, is answered with an error.
+pub fn Server.receive(mut s: Server, body: str, mut out: Outbox) needs { std.sys.Fs } {
+    match read_message(body) {
+        .Invalid { id, code, message } => out.messages.push(error_message(id, code, message)),
+        .Response => {},
+        .Notification { method, params } => s.notified(method, params, mut out),
+        .Request { id, method, params } => {
+            let reply = s.requested(method, params, mut out)
+            out.messages.push(match reply {
+                .Answer(result) => result_message(id, result),
+                .Refused { code, message } => error_message(id, code, message),
+            })
+        }
+    }
+}
+
+/// A request's result, JSON already, or the error it is refused with.
+@derive(Eq, std.Show)
+pub enum Reply {
+    Answer(str)
+    Refused { code: i32, message: str }
+}
+
+pub fn Server.requested(mut s: Server, method: str, params: str, mut out: Outbox) -> Reply needs { std.sys.Fs } {
+    if method == "initialize" {
+        return if s.phase == .Starting { s.initialize(params) } else {
+            .Refused { code: jsonrpc.ERR_INVALID_REQUEST, message: "the server is initialized already" }
+        }
+    }
+    if s.phase == .Starting {
+        return .Refused { code: SERVER_NOT_INITIALIZED, message: "the server is not initialized" }
+    }
+    if s.phase == .ShutDown {
+        return .Refused { code: jsonrpc.ERR_INVALID_REQUEST, message: "the server is shut down" }
+    }
+    if method == "shutdown" {
+        s.phase = .ShutDown
+        return .Answer("null")
+    }
+    // Every edit before this request shows in its answer.
+    s.settle(mut out)
+    try { answer(s, method, params)? } catch {
+        std.json.Bad { at, field, expected, found } => bad_params(std.json.Bad { at, field, expected, found })
+    }
+}
+
+priv fn bad_params(b: std.json.Bad) -> Reply {
+    .Refused { code: INVALID_PARAMS, message: "invalid parameters: ${b.format()}" }
+}
+
+/// Whether the client said it runs `crucible.showReferences`: initialization options
+/// `{ "showReferences": true }`. A usage lens it cannot run would fail when clicked, so other
+/// clients get none.
+priv fn shows_references(options: str) -> bool {
+    try { std.json.Cursor.new(options).opt_bool("showReferences")? ?? false } catch { std.json.Bad { .. } => false }
+}
+
+pub fn Server.initialize(mut s: Server, params: str) -> Reply {
+    let read = try { std.json.decode<InitializeParams>(params)? } catch {
+        std.json.Bad { at, field, expected, found } => return bad_params(std.json.Bad { at, field, expected, found })
+    }
+    if read.capabilities.text_document is .Some(text) {
+        if text.completion is .Some(completion) {
+            if completion.completion_item is .Some(item) {
+                s.snippets = item.snippet_support ?? false
+            }
+        }
+    }
+    if read.capabilities.workspace is .Some(workspace) {
+        if workspace.did_change_watched_files is .Some(watched) {
+            s.watch = watched.dynamic_registration ?? false
+        }
+    }
+    // `rootUri` is how older clients name the workspace.
+    let folders: Vec<str> = match read.workspace_folders {
+        .Some(folders) => [f.uri.clone() for f in folders],
+        .None => match read.root_uri {
+            .Some(uri) => [uri.clone()],
+            .None => [],
+        },
+    }
+    for uri in folders {
+        if path_of(uri) is .Some(path) {
+            s.roots.push(path)
+        }
+    }
+    s.phase = .Running
+    .Answer(std.json.encode(InitializeResult {
+        capabilities: server_capabilities(shows_references(read.initialization_options)),
+        server_info: ServerInfo { name: "crucible-lsp", version: crucible.revision.VERSION },
+    }))
+}
+
+priv fn server_capabilities(lenses: bool) -> ServerCapabilities {
+    let lens: Option<ResolveOptions> = if lenses { .Some(ResolveOptions { resolve_provider: false }) } else { .None }
+    ServerCapabilities {
+        text_document_sync: TextDocumentSyncOptions { open_close: true, change: SYNC_FULL, save: true },
+        hover_provider: true,
+        completion_provider: TriggerOptions { trigger_characters: ["@", ":", "[", "\"", "{", "$$"] },
+        signature_help_provider: TriggerOptions { trigger_characters: ["(", ","] },
+        definition_provider: true,
+        type_definition_provider: true,
+        references_provider: true,
+        document_highlight_provider: true,
+        document_symbol_provider: true,
+        workspace_symbol_provider: true,
+        code_action_provider: true,
+        code_lens_provider: lens,
+        document_formatting_provider: true,
+        document_range_formatting_provider: true,
+        rename_provider: RenameOptions { prepare_provider: true },
+        document_link_provider: ResolveOptions { resolve_provider: false },
+        folding_range_provider: true,
+        semantic_tokens_provider: SemanticTokensOptions {
+            legend: SemanticTokensLegend {
+                token_types: [t.clone() for t in TOKEN_TYPES],
+                token_modifiers: [m.clone() for m in TOKEN_MODIFIERS],
+            },
+            full: true,
+        },
+        inlay_hint_provider: true,
+    }
+}
+
+/// Applies one notification. One whose parameters do not read is logged and dropped: it has no
+/// answer to carry the error.
+pub fn Server.notified(mut s: Server, method: str, params: str, mut out: Outbox) needs { std.sys.Fs } {
+    if method == "exit" {
+        // The protocol's exit codes: zero only after a `shutdown`.
+        s.exit_code = .Some(if s.phase == .ShutDown { 0 } else { 1 })
+        return
+    }
+    if s.phase != .Running {
+        return
+    }
+    try {
+        if method == "initialized" {
+            s.start(mut out)
+        } else if method == "textDocument/didOpen" {
+            let p = std.json.decode<DidOpenParams>(params)?
+            let uri = p.text_document.uri
+            s.documents.insert(uri.clone(), Document.open(uri, p.text_document.text))
+            s.touched(uri, mut out)
+        } else if method == "textDocument/didChange" {
+            let p = std.json.decode<DidChangeParams>(params)?
+            s.changed(p, mut out)
+        } else if method == "textDocument/didSave" {
+            let p = std.json.decode<DocumentParams>(params)?
+            s.touched(p.text_document.uri, mut out)
+        } else if method == "textDocument/didClose" {
+            let p = std.json.decode<DocumentParams>(params)?
+            s.closed(p.text_document.uri, mut out)
+        } else if method == "workspace/didChangeWatchedFiles" {
+            let p = std.json.decode<DidChangeWatchedFilesParams>(params)?
+            s.files_changed(p.changes)
+        }
+    } catch {
+        std.json.Bad { at, field, expected, found } => out.log.push("ignored ${method}: invalid parameters: ${std.json.Bad.format(std.json.Bad { at, field, expected, found })}")
+    }
+}
+
+/// Asks the client to report changes to model files and manifests, and starts the search for
+/// the workspace's packages.
+pub fn Server.start(mut s: Server, mut out: Outbox) {
+    if s.started {
+        return
+    }
+    s.started = true
+    if s.watch {
+        // Releases too: freezing or switching branches changes the baseline a package is
+        // compared against. A deleted folder is reported as the folder, which those globs do
+        // not match: deletions of anything are wanted.
+        let watchers: Vec<FileSystemWatcher> = [
+            FileSystemWatcher { glob_pattern: "**/*.cru" },
+            FileSystemWatcher { glob_pattern: "**/crucible.toml" },
+            FileSystemWatcher { glob_pattern: "**/releases/*.json" },
+            FileSystemWatcher { glob_pattern: "**/crucible.lock" },
+            FileSystemWatcher { glob_pattern: "**/*", kind: .Some(WATCH_DELETE) },
+        ]
+        let params = RegistrationParams {
+            registrations: [Registration {
+                id: "crucible-watched-files",
+                method: "workspace/didChangeWatchedFiles",
+                register_options: WatchersOptions { watchers },
+            }],
+        }
+        out.messages.push(request_message("crucible-register-watchers", "client/registerCapability", std.json.encode(params)))
+    }
+    s.discovery = Discovery.new(s.roots)
+}
+
+// ---- documents -------------------------------------------------------------
+
+/// Marks the unit of the document `uri`, or checks at once a manifest that has none: its syntax
+/// and policy are all there is to it.
+pub fn Server.touched(mut s: Server, uri: str, mut out: Outbox) needs { std.sys.Fs } {
+    let .Some(document) = s.documents.get(uri) else { return }
+    match document.unit.clone() {
+        .Some(unit) => push_new(mut s.dirty, unit),
+        .None => out.messages.push(publish(uri, manifest_problems_shown(s, uri))),
+    }
+}
+
+pub fn Server.changed(mut s: Server, p: DidChangeParams, mut out: Outbox) needs { std.sys.Fs } {
+    let uri = p.text_document.uri
+    let document = Document { text: "", path: .None, unit: .None, kind: .Model }
+    match s.documents.get(uri) {
+        .Some(open) => document = open.to_owned(),
+        .None => return,
+    }
+    for change in p.content_changes {
+        // The server asks for whole texts; a client that sends ranges all the same is read too.
+        document.text = match change.range {
+            .Some(range) => spliced(document.text, range, change.text),
+            .None => change.text.clone(),
+        }
+    }
+    if document.kind == .Manifest {
+        // Adding `[model]` makes a package discovery never saw.
+        document.unit = unit_for(document.kind, document.path, uri, document.text)
+    }
+    s.documents.insert(uri.clone(), document)
+    s.touched(uri, mut out)
+}
+
+pub fn Server.closed(mut s: Server, uri: str, mut out: Outbox) {
+    let unit: Option<str> = .None
+    match s.documents.get(uri) {
+        .Some(open) => unit = open.unit.clone(),
+        .None => return,
+    }
+    forget(mut s.documents, uri)
+    out.messages.push(publish(uri, []))
+    if unit is .Some(key) {
+        push_new(mut s.dirty, key)
+    }
+}
+
+priv fn publish(uri: str, problems: Vec<Problem>) -> str {
+    notification_message("textDocument/publishDiagnostics", std.json.encode(PublishParams { uri: uri.clone(), diagnostics: problems.clone() }))
+}
+
+/// The nearest compiled unit around `path`.
+pub fn Server.enclosing_unit(s: Server, path: str) -> Option<str> {
+    for dir in ancestors(path) {
+        if s.units.contains(dir) {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+/// Marks the packages to compile again after files changed on disk. Only the packages a change
+/// touches are looked at again; the workspace is never searched twice.
+pub fn Server.files_changed(mut s: Server, changes: Vec<FileEvent>) needs { std.sys.Fs } {
+    let manifests = false
+    for change in changes {
+        let .Some(path) = path_of(change.uri) else { continue }
+        if in_skipped_directory(s.roots, path) {
+            continue
+        }
+        let ext = extension(path)
+        let is_file = ext == "cru" || ext == "toml" || ext == "json" || ext == "lock"
+        if change.kind == FILE_DELETED && !is_file {
+            s.directory_gone(path)
+            manifests = true
+        } else if file_name(path) == "crucible.toml" {
+            s.manifest_changed(path)
+            manifests = true
+        } else {
+            s.file_changed(path)
+        }
+    }
+    if manifests {
+        s.place_documents()
+    }
+}
+
+/// Whether `path` is in build output or dependencies below a workspace folder, which hold
+/// copies, as discovery knows; above the folder, names are the user's.
+priv fn in_skipped_directory(roots: Vec<str>, path: str) -> bool {
+    for root in roots {
+        if is_within(path, root) {
+            let parts = path_parts(path)
+            for i in path_parts(root).len()..parts.len() {
+                if is_skipped(parts[i]) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// A directory went: every package in it goes with it, and an outer package that held its files
+/// is compiled again.
+pub fn Server.directory_gone(mut s: Server, path: str) {
+    for entry in s.units.entries {
+        if is_within(entry.key, path) || entry.value.has_file_within(path) {
+            push_new(mut s.dirty, entry.key)
+        }
+    }
+    let kept: Vec<str> = []
+    for package in s.packages {
+        if is_within(package, path) {
+            push_new(mut s.dirty, package)
+        } else {
+            kept.push(package.clone())
+        }
+    }
+    s.packages = kept
+    // The package around it too: a release or an empty source directory may have gone with it.
+    if s.enclosing_unit(path) is .Some(unit) {
+        push_new(mut s.dirty, unit)
+    }
+}
+
+/// A manifest appeared, changed or went.
+pub fn Server.manifest_changed(mut s: Server, path: str) needs { std.sys.Fs } {
+    let .Some(dir) = parent_path(path) else { return }
+    if is_package(dir) {
+        push_new(mut s.packages, dir)
+    } else {
+        s.packages = [p.clone() for p in s.packages if p != dir]
+    }
+    push_new(mut s.dirty, dir)
+    // A package leaves out a nested package's directory, so a manifest appearing or going
+    // changes what the packages around it compile.
+    for outer in ancestors(dir) {
+        if s.units.contains(outer) || among(s.packages, outer) {
+            push_new(mut s.dirty, outer)
+        }
+    }
+}
+
+/// Marks every package that compiled the file `path` (one whose `sources` name another's
+/// directory holds it too), or the nearest one for a new file.
+pub fn Server.file_changed(mut s: Server, path: str) {
+    let found = false
+    for entry in s.units.entries {
+        if entry.value.file_index(path).is_some() {
+            push_new(mut s.dirty, entry.key)
+            found = true
+        }
+    }
+    if !found && s.enclosing_unit(path) is .Some(unit) {
+        push_new(mut s.dirty, unit)
+    }
+}
+
+/// Places every open document again: which package it belongs to may have changed.
+pub fn Server.place_documents(mut s: Server) needs { std.sys.Fs } {
+    for uri in s.documents.keys() {
+        let .Some(open) = s.documents.get(uri) else { continue }
+        let unit = unit_for(open.kind, open.path, uri, open.text)
+        if unit == open.unit {
+            continue
+        }
+        let moved: Document = open.to_owned()
+        if moved.unit is .Some(old) {
+            push_new(mut s.dirty, old)
+        }
+        if unit is .Some(new) {
+            push_new(mut s.dirty, new)
+        }
+        moved.unit = unit
+        s.documents.insert(uri.clone(), moved)
+    }
+}
+
+// ---- compiling -------------------------------------------------------------
+
+/// Compiles every marked unit once, and publishes what its open documents show.
+pub fn Server.settle(mut s: Server, mut out: Outbox) needs { std.sys.Fs } {
+    let marked = std.mem.take(mut s.dirty)
+    for unit in marked {
+        s.recompile(unit, mut out)
+    }
+}
+
+pub fn Server.recompile(mut s: Server, key: str, mut out: Outbox) needs { std.sys.Fs } {
+    let open: Vec<OpenFile> = []
+    let models_open = false
+    for entry in s.documents.entries {
+        let d = entry.value
+        if d.unit is .Some(unit) && unit == key {
+            open.push(OpenFile { uri: entry.key.clone(), path: d.path.clone(), kind: d.kind, text: d.text.clone() })
+            if d.kind == .Model {
+                models_open = true
+            }
+        }
+    }
+    // A package stays compiled with nothing open while it is still a package; a lone file only
+    // while it is open.
+    if models_open || (among(s.packages, key) && is_package(key)) {
+        let unit = compile_unit(key, open, mut s.known)
+        s.units.insert(key.clone(), unit)
+    } else {
+        forget(mut s.units, key)
+        forget(mut s.known, key)
+    }
+    for d in open {
+        let shown = if d.kind == .Model { model_problems(s, d.uri) } else { manifest_problems_shown(s, d.uri) }
+        out.messages.push(publish(d.uri, shown))
+    }
+}
+
+/// Whether background work is left.
+pub fn Server.is_idle(s: Server) -> bool {
+    s.queue.is_empty() && s.discovery.is_done()
+}
+
+/// Does one step of the background work: compiles a package the search found, or searches one
+/// more directory. The editor's messages are answered between steps, so a large workspace never
+/// holds them up.
+pub fn Server.idle(mut s: Server, mut out: Outbox) needs { std.sys.Fs } {
+    if !s.queue.is_empty() {
+        let key = s.queue[0].clone()
+        s.queue = s.queue[1..].to_vec()
+        if !s.units.contains(key) {
+            s.recompile(key, mut out)
+        }
+        return
+    }
+    if s.discovery.step() is .Some(dir) {
+        if !among(s.packages, dir) {
+            s.packages.push(dir.clone())
+            s.queue.push(dir)
+        }
+    }
+}
+
+// ---- what a document shows -------------------------------------------------
+
+/// The unit the document `uri` belongs to; `blank` while nothing has compiled it.
+pub fn Server.unit_of_document(s: Server, uri: str) -> view PackageUnit {
+    if s.documents.get(uri) is .Some(document) {
+        if document.unit is .Some(key) {
+            if s.units.get(key) is .Some(unit) {
+                return unit
+            }
+        }
+    }
+    s.blank
+}
+
+/// The unit's file the document `uri` is.
+priv fn file_of(s: Server, uri: str, unit: PackageUnit) -> Option<u64> {
+    let .Some(document) = s.documents.get(uri) else { return .None }
+    match document.path {
+        .Some(path) => unit.file_index(path),
+        // An untitled buffer is the only file of its standalone unit.
+        .None => if unit.standalone && unit.own > 0 { .Some(0) } else { .None },
+    }
+}
+
+/// The URI the document with the file `path` was opened under.
+priv fn open_uri(s: Server, path: str) -> Option<str> {
+    let wanted = cleaned(path)
+    for entry in s.documents.entries {
+        if entry.value.path is .Some(open) && open == wanted {
+            return .Some(entry.key.clone())
+        }
+    }
+    .None
+}
+
+priv fn problem(range: Range, severity: u32, message: str) -> Problem {
+    // An editor strikes the deprecated `public` through.
+    let tags: Option<Vec<u32>> = if is_deprecated_public(message) { .Some([TAG_DEPRECATED]) } else { .None }
+    Problem { range, severity, source: "crucible", message: message.clone(), tags }
+}
+
+priv fn lsp_severity(severity: crucible.lang.Severity) -> u32 {
+    match severity {
+        .Error => SEVERITY_ERROR,
+        .Warning => SEVERITY_WARNING,
+        .Advice => SEVERITY_INFORMATION,
+    }
+}
+
+/// What is wrong with a model document, and what keeps its package from building.
+priv fn model_problems(s: Server, uri: str) -> Vec<Problem> {
+    let .Some(document) = s.documents.get(uri) else { return [] }
+    let unit = s.unit_of_document(uri)
+    let own_index = file_of(s, uri, unit) ?? std.u64.MAX
+    let lines = Lines.new(document.text)
+    let top = lines.first_line()
+    let out: Vec<Problem> = []
+    if unit.load_error is .Some(error) {
+        let told: str = "${error}"
+        out.push(problem(top, SEVERITY_ERROR, told))
+    }
+    for item in unit.compiled.diagnostics {
+        let d = item.diagnostic
+        let .Some(file) = item.file else {
+            if !unit.standalone {
+                out.push(problem(top, lsp_severity(d.severity), d.message))
+            }
+            continue
+        }
+        if file == own_index {
+            out.push(problem(lines.range(d.span.start, d.span.end), lsp_severity(d.severity), d.message))
+            continue
+        }
+        // An error in another file of the package, an import included, still fails the build:
+        // show where it is, unless that file is open and shows it itself. Warnings show in
+        // their own file when it is open.
+        let .Some(other) = unit.compiled.sources.files.get_view(file) else { continue }
+        if !d.is_error() || (file < unit.own && open_uri(s, other.path).is_some()) {
+            continue
+        }
+        let (line, column) = crucible.lang.LineIndex.new(other.text).line_col(other.text, d.span.start)
+        let name = file_name(other.path)
+        out.push(problem(top, SEVERITY_ERROR, "${if name.is_empty() { other.path } else { name }}:${line}:${column}: ${d.message}"))
+    }
+    for finding in unit.findings {
+        if finding.file == own_index {
+            let data: Option<RenameData> = match finding.rename {
+                .Some(name) => .Some(RenameData { rename: name.clone() }),
+                .None => .None,
+            }
+            out.push(Problem {
+                range: lines.range(finding.start, finding.end),
+                severity: finding.severity,
+                code: .Some(finding.rule.clone()),
+                source: "crucible policy",
+                message: finding.message.clone(),
+                data,
+            })
+        }
+    }
+    out
+}
+
+priv const BASELINE_TABLE: str = "[model.baseline]"
+
+/// What is wrong with a manifest: `[model]`, the policy beside it, and what the baseline guard
+/// could not place in a model file.
+priv fn manifest_problems_shown(s: Server, uri: str) -> Vec<Problem> needs { std.sys.Fs } {
+    let .Some(document) = s.documents.get(uri) else { return [] }
+    let .Some(dir) = parent_path(document.path.clone() ?? "") else { return [] }
+    let lines = Lines.new(document.text)
+    let overlays: Vec<crucible.lang.SourceFile> = []
+    if document.unit.is_some() {
+        for entry in s.documents.entries {
+            let open = entry.value
+            if open.kind == .Model && open.unit == document.unit {
+                if open.path is .Some(path) {
+                    overlays.push(crucible.lang.SourceFile { path: path.clone(), text: open.text.clone() })
+                }
+            }
+        }
+    }
+    let out: Vec<Problem> = []
+    for d in manifest_problems(dir, document.text, overlays) {
+        out.push(problem(lines.range(d.span.start, d.span.end), lsp_severity(d.severity), d.message))
+    }
+    if crucible.policy.Config.declares_policy(document.text) {
+        try {
+            let _ = crucible.policy.Config.parse(document.text)?
+        } catch {
+            crucible.policy.ConfigError { message, span } => {
+                let range = match span {
+                    .Some(at) => lines.range(at.start, at.end),
+                    .None => lines.first_line(),
+                }
+                // TOML syntax errors are already reported by the manifest check.
+                let shown = false
+                for p in out {
+                    if p.range == range {
+                        shown = true
+                    }
+                }
+                if !shown {
+                    out.push(problem(range, SEVERITY_ERROR, message))
+                }
+            }
+        }
+    }
+    let unit = s.unit_of_document(uri)
+    if !unit.notes.is_empty() {
+        let range = match document.text.find(BASELINE_TABLE) catch { std.NotFound { .. } => std.u64.MAX } {
+            std.u64.MAX => lines.first_line(),
+            start => lines.range(start, start + BASELINE_TABLE.len()),
+        }
+        for note in unit.notes {
+            out.push(problem(range, note.severity, note.message))
+        }
+    }
+    out
+}

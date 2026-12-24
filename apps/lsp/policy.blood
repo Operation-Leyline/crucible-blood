@@ -1,0 +1,267 @@
+/// API policy in the editor: the package's policy runs on every compile, and each finding is
+/// shown at the name it is about, as the build would report it, with a rename where a naming case
+/// says what the name should be (Rust `crucible-lsp/src/policy.rs`).
+namespace crucible.lsp
+
+/// One policy finding in a file of the package.
+@derive(Eq, std.Show)
+pub struct PolicyFinding {
+    pub file: u64
+    pub start: u64
+    pub end: u64
+    pub severity: u32
+    pub rule: str
+    pub message: str
+    /// The name a naming case asks for, offered as a fix.
+    pub rename: Option<str>
+}
+
+/// A problem with no place in the package's own files, shown on the manifest.
+@derive(Eq, std.Show)
+pub struct PackageNote {
+    pub severity: u32
+    pub message: str
+}
+
+/// What a check found: at a place in the sources, and apart from them.
+pub struct Placed {
+    pub findings: Vec<PolicyFinding>
+    pub notes: Vec<PackageNote>
+}
+
+priv fn severity_of(error: bool) -> u32 {
+    if error { SEVERITY_ERROR } else { SEVERITY_WARNING }
+}
+
+/// The compiled service, or what lowering still made of one with errors.
+priv fn best_service(compiled: crucible.lang.Compiled) -> Option<crucible.ir.Service> {
+    if compiled.service.is_some() { compiled.service.clone() } else { compiled.best_effort.clone() }
+}
+
+/// Every unexcepted finding of `config` on the compiled package, at the name of the declaration,
+/// member or enum value it concerns. Findings on imports, or on shapes with no source position,
+/// are dropped. A package with errors is checked as far as it lowered, so a typo in one place
+/// does not hide every naming finding elsewhere.
+priv fn policy_findings(compiled: crucible.lang.Compiled, own: u64, config: crucible.policy.Config) -> Vec<PolicyFinding> {
+    let .Some(service) = best_service(compiled) else { return [] }
+    let out: Vec<PolicyFinding> = []
+    for finding in crucible.policy.check(service, config).findings {
+        if finding.exception.is_some() || finding.severity == .Off {
+            continue
+        }
+        let .Some(id) = crucible.ir.ShapeId.try_parse(finding.shape) else { continue }
+        let .Some(place) = name_of(compiled, own, id) else { continue }
+        out.push(PolicyFinding {
+            file: place.file,
+            start: place.start,
+            end: place.end,
+            severity: severity_of(finding.severity == .Error),
+            rule: finding.rule.clone(),
+            message: finding.message.clone(),
+            rename: case_rename(config, finding.rule, written_name(id)),
+        })
+    }
+    out
+}
+
+/// The name the rule's case asks for in place of `name`.
+priv fn case_rename(config: crucible.policy.Config, rule: str, name: str) -> Option<str> {
+    let .Some(case) = case_for(config, rule) else { return .None }
+    if case.matches(name) {
+        return .None
+    }
+    let renamed = case.apply(name)
+    if renamed == name { .None } else { .Some(renamed) }
+}
+
+/// The naming case a naming rule checks, if the config sets one.
+priv fn case_for(config: crucible.policy.Config, rule: str) -> Option<crucible.policy.NameCase> {
+    let .Some(naming) = config.rules.naming else { return .None }
+    let check: Option<crucible.policy.Check<crucible.policy.NameCase>> = if rule == "naming.operations" {
+        naming.operations
+    } else if rule == "naming.shapes" {
+        naming.shapes
+    } else if rule == "naming.members" {
+        naming.members
+    } else if rule == "naming.enums" {
+        naming.enum_values
+    } else {
+        .None
+    }
+    if check is .Some(c) { .Some(c.value) } else { .None }
+}
+
+/// The name `id` ends with: its member's, else its shape's.
+priv fn written_name(id: crucible.ir.ShapeId) -> str {
+    id.member.clone() ?? id.name.clone()
+}
+
+/// The compatibility guard in the editor: each undeclared breaking change at what it concerns,
+/// and each migration problem at its step. Something removed is shown at what held it (a member
+/// at its structure, an operation at the service); what has no place in the sources is returned
+/// apart, for the manifest.
+priv fn compatibility_findings(compiled: crucible.lang.Compiled, own: u64, guard: crucible.lang.Guard) -> Placed {
+    let placed = Placed { findings: [], notes: [] }
+    let .Some(service) = compiled.service else { return placed }
+    for finding in guard.undeclared {
+        let severity = severity_of(finding.severity == .Error)
+        let message = "breaking change since ${guard.version}: ${finding.message}; declare it in the migration from \"${guard.version}\""
+        let place: Option<Place> = .None
+        if crucible.ir.ShapeId.try_parse(finding.shape) is .Some(id) {
+            place = name_of(compiled, own, id)
+            if place.is_none() {
+                place = name_of(compiled, own, id.root())
+            }
+            if place.is_none() {
+                place = name_of(compiled, own, service.id)
+            }
+        }
+        match place {
+            .Some(at) => placed.findings.push(PolicyFinding {
+                file: at.file,
+                start: at.start,
+                end: at.end,
+                severity,
+                rule: finding.rule.clone(),
+                message,
+                rename: .None,
+            }),
+            .None => placed.notes.push(PackageNote { severity, message: "[${finding.rule}] ${finding.shape}: $message" }),
+        }
+    }
+    place_diagnostics(mut placed, guard.problems, std.u64.MAX, "migration")
+    placed
+}
+
+/// Adds each diagnostic at its place, when it has one in the first `own` files.
+priv fn place_diagnostics(mut placed: Placed, items: Vec<crucible.lang.FileDiagnostic>, own: u64, rule: str) {
+    for item in items {
+        let d = item.diagnostic
+        let severity = severity_of(d.is_error())
+        let file = item.file ?? std.u64.MAX
+        if item.file.is_some() && file < own {
+            placed.findings.push(PolicyFinding {
+                file,
+                start: d.span.start,
+                end: d.span.end,
+                severity,
+                rule: rule.clone(),
+                message: d.message.clone(),
+                rename: .None,
+            })
+        } else {
+            placed.notes.push(PackageNote { severity, message: d.message.clone() })
+        }
+    }
+}
+
+/// What building and checking the older releases found, at its place: a step, a reused name, an
+/// example a release leaves out. A problem with no place in the package's own model files shows
+/// on the manifest.
+priv fn version_findings(versions: crucible.lang.ServedVersions, own: u64) -> Placed {
+    let placed = Placed { findings: [], notes: [] }
+    place_diagnostics(mut placed, versions.diagnostics(), own, "versions")
+    placed
+}
+
+/// Where the name of `id`'s declaration is written in the package's own files: the declaration's
+/// span covers its body; this is its name.
+priv fn name_of(compiled: crucible.lang.Compiled, own: u64, id: crucible.ir.ShapeId) -> Option<Place> {
+    let .Some(location) = compiled.source_map.get(id) else { return .None }
+    let file = location.file
+    let span = location.span
+    if file >= own {
+        return .None
+    }
+    let .Some(source) = compiled.sources.files.get_view(file) else { return .None }
+    let .Some(parsed) = compiled.parsed.get_view(file) else { return .None }
+    let name = written_name(id)
+    let i = first_token_from(parsed.tokens, span.start)
+    while i < parsed.tokens.len() {
+        let token = parsed.tokens[i]
+        if token.span.end > span.end {
+            break
+        }
+        if token.kind == .Ident && span_is(source.text, token.span.start, token.span.end, name) {
+            return .Some(Place { file, start: token.span.start, end: token.span.end })
+        }
+        i += 1
+    }
+    .Some(Place { file, start: span.start, end: span.start })
+}
+
+// ---- the compatibility rules -------------------------------------------------
+
+priv fn compatibility_finding(f: crucible.policy.Finding) -> crucible.lang.CompatibilityFinding {
+    crucible.lang.CompatibilityFinding {
+        rule: f.rule.clone(),
+        shape: f.shape.clone(),
+        severity: match f.severity {
+            .Off => .Off,
+            .Warning => .Warning,
+            .Error => .Error,
+        },
+        message: f.message.clone(),
+        excepted: f.exception.is_some(),
+    }
+}
+
+priv fn findings_of(report: crucible.policy.Report) -> Vec<crucible.lang.CompatibilityFinding> {
+    [compatibility_finding(f) for f in report.findings]
+}
+
+/// The compatibility rules `crucible.lang`'s guard asks for, as the package's `config` sets them.
+priv layer PackagePolicy(config: crucible.policy.Config): crucible.lang.CompatibilityPolicy {
+    fn exceptions() -> Vec<crucible.lang.CompatibilityException> {
+        [crucible.lang.CompatibilityException { rule: e.rule.clone(), shape: e.shape.clone(), reason: e.reason.clone() } for e in config.exceptions]
+    }
+    fn diff_migrated(old: crucible.ir.Service, new: crucible.ir.Service, renames: crucible.ir.IdMap<crucible.ir.ShapeId>, retypes: crucible.ir.IdMap<crucible.ir.ShapeId>) -> Vec<crucible.lang.CompatibilityFinding> {
+        findings_of(crucible.policy.diff_migrated(old, new, config, crucible.policy.Renames { entries: renames.clone() }, retypes))
+    }
+    fn diff_strict(old: crucible.ir.Service, new: crucible.ir.Service) -> Vec<crucible.lang.CompatibilityFinding> {
+        findings_of(crucible.policy.diff(old, new, crucible.policy.Config { exceptions: config.exceptions.clone() }))
+    }
+    fn reused_values(frozen: Vec<crucible.ir.Service>, baseline: crucible.ir.Service, current: crucible.ir.Service) -> Vec<crucible.lang.CompatibilityFinding> {
+        findings_of(crucible.policy.reused_values(frozen, baseline, current, config))
+    }
+    fn role_id(service: crucible.ir.Service, symbol: str) -> crucible.ir.ShapeId {
+        crucible.policy.role_id(service, symbol)
+    }
+    fn role_narrowed(old: crucible.ir.Service, new: crucible.ir.Service, symbol: str) -> bool {
+        crucible.policy.role_narrowed(old, new, symbol)
+    }
+    fn output_member_compatible(old: crucible.ir.Service, old_member: crucible.ir.Member, new: crucible.ir.Service, new_member: crucible.ir.Member) -> bool {
+        crucible.policy.output_member_compatible(old, old_member, new, new_member)
+    }
+}
+
+/// What the guard against the baseline and the older releases find in a compiled package under
+/// `config`, as the build applies them.
+priv fn release_findings(package: crucible.lang.Package, compiled: crucible.lang.Compiled, own: u64, config: crucible.policy.Config) -> Placed {
+    let checked = provide { PackagePolicy(config.clone()) } {
+        crucible.lang.check_releases(package, compiled)
+    }
+    let out = Placed { findings: [], notes: [] }
+    match checked.guard {
+        .None => {},
+        .Some(.Err(problem)) => out.notes.push(PackageNote { severity: SEVERITY_ERROR, message: problem.clone() }),
+        .Some(.Ok(guard)) => out = compatibility_findings(compiled, own, guard),
+    }
+    let versions = version_findings(checked.versions, own)
+    for f in versions.findings {
+        out.findings.push(f.clone())
+    }
+    // A release that does not load stops the guard and the chain alike.
+    for note in versions.notes {
+        let known = false
+        for seen in out.notes {
+            if seen == note {
+                known = true
+            }
+        }
+        if !known {
+            out.notes.push(note.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,133 @@
+/// `crucible-lsp`: a language server for `.cru` files over standard I/O. Editors start it; it
+/// reports the compiler's diagnostics as you type and provides completion, semantic
+/// highlighting, hover, navigation, rename, folding, formatting and quick fixes. It also checks
+/// `crucible.toml` manifests (Rust `crucible-lsp/src/main.rs`).
+namespace crucible.lsp
+
+/// Tells whether standard input has bytes waiting, so background work runs only while the editor
+/// is quiet.
+pub struct InputWatch {
+    pub poller: std.sys.Poller
+    /// False where the input cannot be watched, as a file on standard input cannot: a read never
+    /// waits there.
+    pub is_watched: bool
+}
+
+priv const STDIN: i32 = 0
+
+priv fn watch_input() -> InputWatch needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let is_watched = try {
+        std.sys.Poll.register(mut poller, STDIN, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    InputWatch { poller, is_watched }
+}
+
+/// Whether a read returns at once: bytes are there, or the end is.
+pub fn InputWatch.is_ready(mut w: InputWatch) -> bool needs { std.sys.Poll } {
+    if !w.is_watched {
+        return true
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    try { std.sys.Poll.wait(mut w.poller, mut events, .Some(0))? > 0 } catch { std.sys.IoError { .. } => true }
+}
+
+priv fn log_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("crucible-lsp: ${text}")
+}
+
+/// Writes what the server has to say, and empties `out`.
+priv fn flush(mut out: Outbox) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in out.log {
+        log_line(line)
+    }
+    for message in out.messages {
+        std.sys.Stdio.write_out(framed(message))?
+    }
+    out = Outbox.new()
+}
+
+/// Hands every whole message that has arrived to the server, writing each one's replies as they
+/// come. Answers the exit code once the session is over.
+priv fn take_messages(mut server: Server, mut reader: FrameReader, mut out: Outbox) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        match reader.next() {
+            .Pending => return .None,
+            .Body(body) => server.receive(body, mut out),
+            .NotText => out.messages.push(error_message(.Null, jsonrpc.ERR_PARSE_ERROR, "the message is not UTF-8")),
+            .Broken(why) => {
+                // Where the next message starts is lost with the header.
+                log_line(why)
+                return .Some(1)
+            }
+        }
+        flush(mut out)?
+        if server.exit_code is .Some(code) {
+            return .Some(code)
+        }
+    }
+}
+
+/// Serves one session over standard I/O and answers the process's exit code.
+///
+/// Edits arrive in bursts while typing: everything that has arrived is applied first, then each
+/// package is compiled once. The background search runs a step at a time while nothing waits.
+priv fn serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    let server = Server.new()
+    let reader = FrameReader.new()
+    let out = Outbox.new()
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let input = watch_input()?
+        loop {
+            if take_messages(mut server, mut reader, mut out)? is .Some(code) {
+                return code
+            }
+            let settled = server.dirty.is_empty()
+            if (!settled || !server.is_idle()) && !input.is_ready() {
+                if settled {
+                    server.idle(mut out)
+                } else {
+                    server.settle(mut out)
+                }
+                flush(mut out)?
+                continue
+            }
+            bytes.clear()
+            if std.sys.Stdio.read_in(mut bytes)? == 0 {
+                // The editor has gone.
+                server.settle(mut out)
+                flush(mut out)?
+                if reader.is_partial() {
+                    log_line("the input ended inside a message")
+                }
+                return if server.phase == .Starting { 1 } else { 0 }
+            }
+            reader.push(bytes.view_of())
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log_line(io_text(std.sys.IoError { kind, path }))
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.get_cloned(0) ?? "") == "--version" {
+            try {
+                std.sys.Stdio.write_out("crucible-lsp ${crucible.revision.VERSION}\n")?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        } else {
+            serve()
+        }
+    }
+}
