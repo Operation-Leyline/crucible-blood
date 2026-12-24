@@ -1,0 +1,323 @@
+/// The `errors` module: a struct per modelled error, implementing the runtime's `ModelledError`,
+/// and the service-wide error functions the framework calls: classify, reject, internal and
+/// unknown (Rust `errors.rs`).
+namespace crucible.codegen.rust
+
+/// Whether `id` is an error the service reaches.
+priv fn is_error(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    match service.shape(id) {
+        .Some(.Structure(s)) => s.error.is_some()
+        _ => false
+    }
+}
+
+/// `ids` by generated name, and by namespace where two share one.
+priv fn by_name(service: crucible.ir.Service, move ids: Vec<crucible.ir.ShapeId>) -> Vec<crucible.ir.ShapeId> {
+    ids.sort_by { a, b =>
+        let order = service.name_of(a).cmp(service.name_of(b))
+        if order == .Equal { a.cmp(b) } else { order }
+    }
+    ids
+}
+
+/// The modelled errors, by name.
+priv fn error_shapes(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    by_name(service, [entry.key.clone() for entry in service.shapes.entries if is_error(service, entry.key)])
+}
+
+/// The structure `id` names, if it is one.
+priv fn structure(service: crucible.ir.Service, id: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.StructureShape> {
+    let .Some(found) = id else { return .None }
+    match service.shape(found) {
+        .Some(.Structure(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// The body of `mod errors { ... }`.
+priv fn emit_errors(service: crucible.ir.Service, client: bool, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let boxed = boxed_members(service)
+    let builders = builder_names(service)
+    let out: str = "use super::__redaction;\n"
+    let defaults: str = ""
+    for id in error_shapes(service) {
+        let .Some(shape) = structure(service, .Some(id.clone())) else { continue }
+        let .Some(error) = shape.error.clone() else { continue }
+        let name = service.name_of(id)
+        check_distinct(id, [m.name.clone() for m in shape.members], { text => field(text) }, "field", mut diagnostics)
+        out.push("\n")
+        out.push(documented(service, child_links(client), "", shape.docs, shape.notes))
+        out.push(DERIVE)
+        if client { out.push(NON_EXHAUSTIVE) }
+        out.push("pub struct $name {\n")
+        for member in shape.members {
+            out.push(member_field(service, id, member, boxed.contains(id.with_member(member.name)), "super::model::", mut defaults, client, mut diagnostics))
+        }
+        out.push("}\n\n")
+        out.push(debug_structure(service, name, shape))
+        if client {
+            out.push(emit_builder(service, id, shape, boxed, "super::model::", builder_name(builders, id, name)))
+            out.push(documentation_method(service, id, shape))
+        }
+        out.push(error_static(service, name, shape, error))
+        out.push("impl $RT::ModelledError for $name {\n    fn shape_id(&self) -> &'static str { ${literal(id.text())} }\n    fn info(&self) -> &'static $RT::operation::ErrorInfo {\n        &${info_static(name)}\n    }\n\n    fn to_json(&self) -> $RT::serde_json::Value {\n        $RT::serde_json::to_value(self).unwrap_or_default()\n    }\n\n    fn write_json_to(&self, out: &mut dyn ::std::io::Write) -> $RT::serde_json::Result<()> {\n        $RT::serde_json::to_writer(out, self)\n    }\n\n    fn write_json(&self, out: &mut ::std::vec::Vec<u8>) -> $RT::serde_json::Result<::std::vec::Vec<(&'static str, ::std::string::String)>> {\n        $RT::error::write_error(self, out)\n    }\n\n}\n\n")
+        out.push("impl ::std::fmt::Display for $name {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        write!(f, \"{}: {}\", ${literal(name)}, ${display_value(service, shape)})\n    }\n}\n\n")
+        out.push("impl ::std::error::Error for $name {}\n")
+    }
+    if !defaults.is_empty() { out.push("\nmod defaults {\n$defaults}\n") }
+    out
+}
+
+/// What an error's `Display` says after its name. Handlers and the service log print errors
+/// through `Display`; the response body is written from the fields, never from it.
+priv fn display_value(service: crucible.ir.Service, shape: crucible.ir.StructureShape) -> str {
+    let .Some(message) = shape.member("message") else { return "\"\"" }
+    if simple_kind(service, message.target) != .Some(.String) { return "\"\"" }
+    if shape.sensitive || service.sensitive(message) { return "\"*** Sensitive Data Redacted ***\"" }
+    if message.optional_on_server() { "self.message.as_deref().unwrap_or_default()" } else { "&self.message" }
+}
+
+/// An error's `ErrorInfo` static.
+priv fn error_static(service: crucible.ir.Service, name: str, shape: crucible.ir.StructureShape, error: crucible.ir.ErrorInfo) -> str {
+    let fault = match error.fault {
+        .Client => "Client"
+        .Server => "Server"
+    }
+    let retryable = error.retryable.is_some()
+    let throttling = match error.retryable {
+        .Some(retry) => retry.throttling
+        .None => false
+    }
+    let selective: str = ""
+    if error.retryable_reasons is .Some(retry) {
+        let values = std.text.join([literal(value) for value in retry.values.items], ", ")
+        let member = match error.reason_member {
+            .Some(reason) => "::std::option::Option::Some(${literal(reason)})"
+            .None => "::std::option::Option::None"
+        }
+        selective = ".with_retryable_reasons($member, &[$values], ${retry.throttling})"
+    }
+    "pub(super) static ${info_static(name)}: $RT::operation::ErrorInfo = $RT::error_info(\n    ${literal(error.wire_code)},\n    ${error.status},\n    $RT::operation::Fault::$fault,\n    $retryable,\n    $throttling,\n    ${member_infos(service, shape, error_bindings(error))},\n)$selective;\n\n"
+}
+
+/// The static that describes the error `name`.
+priv fn info_static(name: str) -> str {
+    "${constant(name)}_INFO"
+}
+
+/// `fn classify(..)`: the modelled error inside a boxed error, by downcast.
+priv fn classify_function(service: crucible.ir.Service) -> str {
+    let errors = error_shapes(service)
+    let parameter = if errors.is_empty() { "_error" } else { "error" }
+    let out = "fn classify<'a>($parameter: &'a (dyn ::std::error::Error + 'static)) -> ::std::option::Option<&'a dyn $RT::ModelledError> {\n"
+    for id in errors {
+        out.push("    if let Some(error) = error.downcast_ref::<errors::${service.name_of(id)}>() {\n        return Some(error);\n    }\n")
+    }
+    out.push("    None\n}\n")
+    out
+}
+
+/// A function `signature` that answers the error `id` with `fields`.
+priv fn error_function(service: crucible.ir.Service, signature: str, id: crucible.ir.ShapeId, fields: Vec<str>) -> str {
+    "fn $signature -> ::std::boxed::Box<dyn $RT::ModelledError> {\n    ::std::boxed::Box::new(errors::${service.name_of(id)} {\n        ${std.text.join(fields, ",\n        ")}\n    })\n}\n"
+}
+
+/// `fn reject(..)`, when Crucible can fill the validation error: `message` takes a summary and a
+/// `fieldList` of `path`/`name` + `message` structures takes every violation, up to the list's
+/// `@length` maximum. `.None` when it needs more (a required `reason`, say): the service gives
+/// the builder `on_rejection` instead.
+priv fn reject_function(service: crucible.ir.Service, validation: Option<crucible.ir.ShapeId>) -> Option<str> {
+    let .Some(id) = validation else { return .None }
+    let .Some(shape) = structure(service, .Some(id.clone())) else { return .None }
+    let filled = fill(service, shape, { member =>
+        if member.name == "message" && simple_kind(service, member.target) == .Some(.String) {
+            .Some("rejection.summary()")
+        } else if member.name == "fieldList" {
+            field_list(service, member)
+        } else if member.name == "reason" {
+            match (enum_value(service, member, "cannotParse"), enum_value(service, member, "fieldValidationFailed")) {
+                (.Some(malformed), .Some(broken)) => .Some("if rejection.is_malformed() { $malformed } else { $broken }")
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    })
+    let .Some(fields) = filled else { return .None }
+    .Some(error_function(service, "reject(rejection: &$RT::validate::Rejection)", id, fields))
+}
+
+/// The explicitly selected error, or the shared error if the service reaches it. Arbitrary 404
+/// errors are not selected: those can represent missing resources.
+priv fn unknown_operation_error(service: crucible.ir.Service, configured: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.ShapeId> {
+    if configured is .Some(id) { return .Some(id.clone()) }
+    let id = crucible.ir.ShapeId.new("crucible.errors", "UnknownOperationException")
+    if is_error(service, id) { .Some(id) } else { .None }
+}
+
+priv const NO_OPERATION: str = "\"No operation matches the request's method and path.\".to_owned()"
+
+/// Fills the modelled routing error through the existing service answer hook.
+priv fn unknown_operation_function(service: crucible.ir.Service, unknown: Option<crucible.ir.ShapeId>, mut diagnostics: crucible.ir.Diagnostics) -> Option<str> {
+    let .Some(id) = unknown else { return .None }
+    let .Some(shape) = structure(service, .Some(id.clone())) else { return .None }
+    let .Some(error) = shape.error else { return .None }
+    if error.fault != .Client || error.status != 404 {
+        diagnostics.push(id, "the unknown-operation error must be a client error with HTTP status 404")
+    }
+    let .Some(fields) = fill_message(service, shape, NO_OPERATION) else { return .None }
+    .Some(error_function(service, "unknown()", id, fields))
+}
+
+/// `fn unknown()`: the validation error a request no operation serves gets, when the error's
+/// `reason` enum has the standard `unknownOperation` value and nothing else required is left
+/// unfilled. Without it, the protocol answers its own `UnknownOperation`.
+priv fn unknown_function(service: crucible.ir.Service, validation: Option<crucible.ir.ShapeId>) -> Option<str> {
+    let .Some(id) = validation else { return .None }
+    let .Some(shape) = structure(service, .Some(id.clone())) else { return .None }
+    let .Some(reason) = shape.member("reason") else { return .None }
+    let .Some(value) = enum_value(service, reason, "unknownOperation") else { return .None }
+    let filled = fill(service, shape, { member =>
+        if member.name == "message" && simple_kind(service, member.target) == .Some(.String) {
+            .Some(NO_OPERATION.clone())
+        } else if member.name == "reason" {
+            .Some(value.clone())
+        } else {
+            .None
+        }
+    })
+    let .Some(fields) = filled else { return .None }
+    .Some(error_function(service, "unknown()", id, fields))
+}
+
+/// Static code and reason pages from the projected IR.
+priv fn documentation_method(service: crucible.ir.Service, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) -> str {
+    let .Some(documentation) = service.error_documentation(id) else { return "" }
+    let .Some(url) = documentation.url else { return "" }
+    let code_page = "::std::option::Option::Some(${literal(url)})"
+    let body = code_page.clone()
+    if documentation.reason_member is .Some(name) {
+        if shape.member(name) is .Some(member) {
+            let reason = if member.optional_on_client() {
+                "self.${field(member.name)}.value().map(|reason| reason.as_str())"
+            } else {
+                "::std::option::Option::Some(self.${field(member.name)}.as_str())"
+            }
+            let arms: Vec<str> = []
+            for page in documentation.reasons {
+                if page.url is .Some(at) {
+                    arms.push("::std::option::Option::Some(${literal(page.value)}) => ::std::option::Option::Some(${literal(at)}),")
+                }
+            }
+            body = "match $reason { ${std.text.join(arms, "\n")} _ => $code_page }"
+        }
+    }
+    "impl ${service.name_of(id)} {\n    /// Static documentation for this error code and its known reason.\n    pub fn doc_url(&self) -> ::std::option::Option<&'static str> { $body }\n}\n\n"
+}
+
+/// `model::Enum::Variant` for the value of `member`'s enum target that is the standard value
+/// `standard`, if it has one. Spelling is the model's: `cannotParse`, `cannot_parse` and
+/// `CANNOT_PARSE` all match, so a service keeps its own enum casing.
+priv fn enum_value(service: crucible.ir.Service, member: crucible.ir.Member, standard: str) -> Option<str> {
+    let .Some(.Enum(values)) = service.shape(member.target) else { return .None }
+    let wanted = crucible.ir.ascii_lower(standard)
+    for value in values.values {
+        if crucible.ir.ascii_lower(value.value.replace("_", "")) == wanted {
+            return .Some("model::${service.name_of(member.target)}::${variant(value.name)}")
+        }
+    }
+    .None
+}
+
+/// `fn internal()`: the service's internal error with a fixed message, when it has one Crucible
+/// can fill (a `message`, nothing else required).
+priv fn internal_function(service: crucible.ir.Service, internal: Option<crucible.ir.ShapeId>) -> Option<str> {
+    let .Some(id) = internal else { return .None }
+    let .Some(shape) = structure(service, .Some(id.clone())) else { return .None }
+    let .Some(fields) = fill_message(service, shape, "\"The request failed. Quote its request id when reporting it.\".to_owned()") else { return .None }
+    .Some(error_function(service, "internal()", id, fields))
+}
+
+/// `fill` with `message` alone.
+priv fn fill_message(service: crucible.ir.Service, shape: crucible.ir.StructureShape, message: str) -> Option<Vec<str>> {
+    fill(service, shape, { member =>
+        if member.name == "message" && simple_kind(service, member.target) == .Some(.String) { .Some(message.clone()) } else { .None }
+    })
+}
+
+/// Field initializers for every member: `value` fills what it can, optional members it cannot
+/// are `None`, and a required one it cannot fails the lot. A string `requestId` member, the way
+/// a model carries the request id in every error body, takes the id of the request being
+/// answered.
+priv fn fill(service: crucible.ir.Service, shape: crucible.ir.StructureShape, value: crucible.ir.Member -> Option<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for member in shape.members {
+        let rust = field(member.name)
+        let optional = member.optional_on_server()
+        if member.name == "requestId" && simple_kind(service, member.target) == .Some(.String) {
+            let request_id = "$RT::Context::try_current().map(|context| context.request_id().to_owned())"
+            out.push(if optional { "$rust: $request_id" } else { "$rust: $request_id.unwrap_or_default()" })
+            continue
+        }
+        match value(member) {
+            .Some(filled) => out.push(if optional { "$rust: Some($filled)" } else { "$rust: $filled" })
+            .None => {
+                if !optional { return .None }
+                out.push("$rust: None")
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// A validation error's `fieldList`, one entry a violation.
+priv fn field_list(service: crucible.ir.Service, member: crucible.ir.Member) -> Option<str> {
+    let .Some(.List(list)) = service.shape(member.target) else { return .None }
+    let .Some(item) = structure(service, .Some(list.member.target.clone())) else { return .None }
+    let filled = fill(service, item, { entry =>
+        if entry.name == "path" || entry.name == "name" { .Some("violation.path.clone()") }
+        else if entry.name == "message" { .Some("violation.message.clone()") }
+        else { .None }
+    })
+    let .Some(fields) = filled else { return .None }
+    let cap: str = ""
+    if member.constraints.length is .Some(length) {
+        if length.max is .Some(max) { cap = ".take($max)" }
+    }
+    .Some("rejection.violations().iter()$cap.map(|violation| model::${service.name_of(list.member.target)} { ${std.text.join(fields, ", ")} }).collect()")
+}
+
+/// A configured error must be an error structure the service reaches; a typo fails generation
+/// here rather than surfacing as a runtime build error.
+priv fn configured_error(service: crucible.ir.Service, configured: Option<crucible.ir.ShapeId>, what: str, mut diagnostics: crucible.ir.Diagnostics) -> bool {
+    let .Some(id) = configured else { return true }
+    if is_error(service, id) { return true }
+    diagnostics.push(id, "the configured $what is not an @error structure the service reaches")
+    false
+}
+
+/// The error a rejected request becomes: the configured one, else the service's one error named
+/// `*Validation*`.
+priv fn validation_error(service: crucible.ir.Service, configured: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.ShapeId> {
+    if configured is .Some(id) { return .Some(id.clone()) }
+    only([id.clone() for id in error_shapes(service) if service.name_of(id).contains("Validation")])
+}
+
+/// The error internal failures are answered with: the configured one, else the service's one
+/// server error with status 500.
+priv fn internal_error(service: crucible.ir.Service, configured: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.ShapeId> {
+    if configured is .Some(id) { return .Some(id.clone()) }
+    let found: Vec<crucible.ir.ShapeId> = []
+    for id in error_shapes(service) {
+        let .Some(.Structure(shape)) = service.shape(id) else { continue }
+        if shape.error is .Some(error) {
+            if error.fault == .Server && error.status == 500 { found.push(id.clone()) }
+        }
+    }
+    only(found)
+}
+
+/// The one id of `found`, when there is exactly one.
+priv fn only(found: Vec<crucible.ir.ShapeId>) -> Option<crucible.ir.ShapeId> {
+    if found.len() == 1 { found.get_cloned(0) } else { .None }
+}

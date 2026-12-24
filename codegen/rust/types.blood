@@ -1,0 +1,221 @@
+/// Rust types for model shapes, and the facts about them the generators share (Rust
+/// `types.rs`).
+namespace crucible.codegen.rust
+
+priv const STRING: str = "::std::string::String"
+
+/// The Rust type of a target. Named shapes are qualified with `prefix` (`super::model::`
+/// outside the model module).
+priv fn rust_type(service: crucible.ir.Service, target: crucible.ir.ShapeId, prefix: str) -> str {
+    if target.is_prelude() {
+        if service.shape(target) is .Some(shape) {
+            match shape {
+                .Unit { .. } => return "$RT::operation::Unit"
+                .Simple(simple) => return builtin(simple.kind)
+                _ => {}
+            }
+        }
+    }
+    "$prefix${service.name_of(target)}"
+}
+
+/// The type generated code spells `kind` with.
+priv fn builtin(kind: crucible.ir.SimpleKind) -> str {
+    match kind {
+        .BigInteger => "$RT::BigInteger"
+        .BigDecimal => "$RT::BigDecimal"
+        .Boolean => "bool"
+        .String => STRING
+        .Byte => "i8"
+        .Short => "i16"
+        .Integer => "i32"
+        .Long => "i64"
+        .Float => "f32"
+        .Double => "f64"
+        .Timestamp => "$RT::time::Timestamp"
+        .Document => "$RT::serde_json::Value"
+        .Blob => "$RT::Blob"
+    }
+}
+
+/// What a client SDK's caller writes for `kind` after `use sdk::*;`: the spellings `builtin`'s
+/// hidden paths have in the package's public API. Runtime types go through the package's
+/// `runtime` module, which no model name can shadow.
+priv fn public_builtin(kind: crucible.ir.SimpleKind) -> str {
+    match kind {
+        .BigInteger => "runtime::BigInteger"
+        .BigDecimal => "runtime::BigDecimal"
+        .String => "String"
+        .Timestamp => "runtime::time::Timestamp"
+        .Document => "runtime::Document"
+        .Blob => "runtime::Blob"
+        _ => builtin(kind)
+    }
+}
+
+/// Whether a member's field is the runtime's three-state `Field`: optional on the client, or
+/// clearable on the server.
+priv fn has_field_type(member: crucible.ir.Member, client: bool) -> bool {
+    if client { member.optional_on_client() } else { member.clearable }
+}
+
+/// Optional members use client `Field` or server `Option`, except clearable server inputs use
+/// `Field`. Recursive values are boxed.
+priv fn field_type(service: crucible.ir.Service, member: crucible.ir.Member, boxed: bool, prefix: str, client: bool) -> str {
+    let ty = rust_type(service, member.target, prefix)
+    if boxed { ty = "::std::boxed::Box<$ty>" }
+    if has_field_type(member, client) {
+        "$RT::Field<$ty>"
+    } else if !client && member.optional_on_server() {
+        "::std::option::Option<$ty>"
+    } else {
+        ty
+    }
+}
+
+/// The simple kind a member's value has, through named aliases.
+priv fn simple_kind(service: crucible.ir.Service, target: crucible.ir.ShapeId) -> Option<crucible.ir.SimpleKind> {
+    match service.shape(target) {
+        .Some(.Simple(simple)) => .Some(simple.kind)
+        _ => .None
+    }
+}
+
+/// A structure's or union's members; nothing for any other shape.
+priv fn aggregate(shape: Option<view crucible.ir.Shape>) -> Vec<crucible.ir.Member> {
+    match shape {
+        .Some(.Structure(s)) => s.members.clone()
+        .Some(.Union(s)) => s.members.clone()
+        _ => []
+    }
+}
+
+/// Members whose type must be boxed: a structure or union that can reach back to its own shape
+/// without passing through a list or map.
+priv fn boxed_members(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    let boxed = crucible.ir.IdSet.new()
+    for entry in service.shapes.entries {
+        for member in aggregate(.Some(entry.value)) {
+            if reaches_inline(service, member.target, entry.key) {
+                let _ = boxed.insert(entry.key.with_member(member.name))
+            }
+        }
+    }
+    boxed
+}
+
+/// Whether a value of `from` holds one of `to` with no list or map between.
+priv fn reaches_inline(service: crucible.ir.Service, from: crucible.ir.ShapeId, to: crucible.ir.ShapeId) -> bool {
+    let seen = crucible.ir.IdSet.new()
+    let pending: Vec<crucible.ir.ShapeId> = [from.clone()]
+    while (try pending.pop()).ok() is .Some(id) {
+        if id == to { return true }
+        if !seen.insert(id.clone()) { continue }
+        for member in aggregate(service.shape(id)) { pending.push(member.target.clone()) }
+    }
+    false
+}
+
+/// Recursive adapters keep collection aliases native while enforcing their wire semantics.
+priv fn codec(service: crucible.ir.Service, member: crucible.ir.Member) -> Option<str> {
+    codec_at(service, member, 0)
+}
+
+priv fn codec_at(service: crucible.ir.Service, member: crucible.ir.Member, depth: u64) -> Option<str> {
+    if depth > MAX_DEPTH { return .None }
+    let base = "$RT::codec::"
+    let .Some(shape) = service.shape(member.target) else { return .None }
+    match shape {
+        .List(list) => {
+            let document = !list.sparse && simple_kind(service, list.member.target) == .Some(.Document)
+            let found: Option<str> = if document { .Some("${base}Document") } else { codec_at(service, list.member, depth + 1) }
+            let unique = member.constraints.unique_items
+            if !unique && found.is_none() { return .None }
+            let inner = found ?? "${base}Identity"
+            if list.sparse { inner = "${base}Optional<$inner>" }
+            .Some("${base}List<$inner, $unique>")
+        }
+        .Map(map) => {
+            let document = !map.sparse && simple_kind(service, map.value.target) == .Some(.Document)
+            let found: Option<str> = if document { .Some("${base}Document") } else { codec_at(service, map.value, depth + 1) }
+            let .Some(inner) = found else { return .None }
+            if map.sparse { inner = "${base}Optional<$inner>" }
+            .Some("${base}Map<$inner>")
+        }
+        .Simple(simple) => match simple.kind {
+            .Float => .Some("${base}FiniteFloat")
+            .Timestamp => match service.document_timestamp_format(member) {
+                .EpochSeconds => .Some("${base}EpochSeconds")
+                .HttpDate => .Some("${base}HttpDate")
+                .DateTime => .None
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `n` as Rust's `{}` prints an `f64`: the shortest digits that read back, never an exponent.
+priv fn f64_display(n: f64) -> str {
+    if n.is_nan() { return "NaN" }
+    if n.is_infinite() { return if n > 0.0 { "inf" } else { "-inf" } }
+    let (negative, digits, point) = f64_digits(n)
+    let sign = if negative { "-" } else { "" }
+    let count = digits.len().to_i64()
+    if point <= 0 {
+        if digits == "0" { return "${sign}0" }
+        return "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$digits"
+    }
+    if point >= count { return "$sign$digits${std.text.repeat("0", (point - count).to_u64())}" }
+    "$sign${digits[0..point.to_u64()]}.${digits[point.to_u64()..]}"
+}
+
+/// `n` as Rust's `{:?}` prints an `f64`: always a fraction or an exponent, so it reads back as
+/// a float.
+priv fn f64_debug(n: f64) -> str {
+    if n.is_nan() || n.is_infinite() { return f64_display(n) }
+    let (negative, digits, point) = f64_digits(n)
+    if digits != "0" && (point > 16 || point < 0 - 4) {
+        let sign = if negative { "-" } else { "" }
+        let rest: view str = digits[1..]
+        let fraction = if rest.is_empty() { "" } else { ".$rest" }
+        return "$sign${digits[0..1]}${fraction}e${point - 1}"
+    }
+    let text = f64_display(n)
+    if text.contains(".") { text } else { "$text.0" }
+}
+
+/// A finite `n` as `0.digits` times ten to the `point`: whether it is negative, its shortest
+/// digits without outer zeros (`0` for zero), and `point`.
+priv fn f64_digits(n: f64) -> (bool, str, i64) {
+    let text = "$n"
+    let digits: str = ""
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let negative = false
+    let exponent_negative = false
+    let part: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' {
+            if part == 2 { exponent_negative = true } else { negative = true }
+        } else if c == '.' {
+            part = 1
+        } else if c == 'e' || c == 'E' {
+            part = 2
+        } else if std.text.is_ascii_digit(c) {
+            let digit: u8 = c - '0'
+            if part == 2 {
+                exponent = exponent * 10 + digit.to_i64()
+            } else if digits.is_empty() && digit == 0 {
+                if part == 1 { point -= 1 }
+            } else {
+                digits.push("$digit")
+                if part == 0 { point += 1 }
+            }
+        }
+    }
+    let digits = crucible.codegen.common.trim_end_byte(digits, '0')
+    if digits.is_empty() { return (negative, "0", 1) }
+    (negative, digits, if exponent_negative { point - exponent } else { point + exponent })
+}

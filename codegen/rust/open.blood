@@ -1,0 +1,131 @@
+/// Thin declarations for client enums and unions, and int enums on both sides; their serde
+/// behaviour is the runtime's (Rust `open.rs`).
+namespace crucible.codegen.rust
+
+/// On every client type: a consumer in another crate builds structures through their builders
+/// and matches with a `_` arm, so a member, union arm or enum value a newer model adds breaks no
+/// consumer's source.
+priv const NON_EXHAUSTIVE: str = "#[non_exhaustive]\n"
+
+/// The variant that holds what a newer service sent, numbered past the model's own names.
+priv fn unknown_variant(names: Vec<str>) -> str {
+    let used = crucible.ir.StrSet.from_vec([variant(name) for name in names])
+    available("UnknownValue", used, "")
+}
+
+/// `preferred`, or the first of `preferred2`, `preferred3`, .. that `used` does not hold.
+/// `separator` stands before the number.
+priv fn available(preferred: str, used: crucible.ir.StrSet, separator: str) -> str {
+    let name = preferred.clone()
+    let suffix: u64 = 2
+    while used.contains(name) {
+        name = "$preferred$separator$suffix"
+        suffix += 1
+    }
+    name
+}
+
+/// Serde's traits over the runtime's `kind` functions: `enum`, `int_enum` or `union`.
+priv fn serde_impls(name: str, kind: str) -> str {
+    "impl $RT::serde::Serialize for $name {\n    fn serialize<S: $RT::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {\n        $RT::open::serialize_$kind(self, serializer)\n    }\n}\nimpl<'de> $RT::serde::Deserialize<'de> for $name {\n    fn deserialize<D: $RT::serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {\n        $RT::open::deserialize_$kind(deserializer)\n    }\n}\n"
+}
+
+/// The client's string enum, open to values it does not know.
+priv fn open_enumeration(service: crucible.ir.Service, name: str, values: crucible.ir.EnumShape) -> str {
+    let links = child_links(true)
+    let unknown = unknown_variant([value.name.clone() for value in values.values])
+    let out = documented(service, links, "", values.docs, values.notes)
+    let debug = if values.sensitive { "" } else { "Debug, " }
+    out.push("#[derive(${debug}Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]\n${NON_EXHAUSTIVE}pub enum $name {\n")
+    for value in values.values {
+        out.push(documented(service, links, "    ", value.docs, value.notes))
+        out.push("    ${variant(value.name)},\n")
+    }
+    out.push("    /// A value introduced by a newer service.\n    $unknown(::std::string::String),\n}\nimpl $name {\n    pub fn as_str(&self) -> &str {\n        match self {\n")
+    for value in values.values {
+        out.push("            Self::${variant(value.name)} => ${literal(value.value)},\n")
+    }
+    out.push("            Self::$unknown(value) => value,\n        }\n    }\n}\nimpl $RT::open::Enum for $name {\n    fn as_str(&self) -> &str { self.as_str() }\n    fn from_string(value: ::std::string::String) -> Self {\n        match value.as_str() {\n")
+    for value in values.values {
+        out.push("            ${literal(value.value)} => Self::${variant(value.name)},\n")
+    }
+    out.push("            _ => Self::$unknown(value),\n        }\n    }\n}\n")
+    out.push(serde_impls(name, "enum"))
+    out
+}
+
+/// A union arm's codec, boxed when its value is; nothing when serde's own form is the wire's.
+priv fn arm_codec(service: crucible.ir.Service, member: crucible.ir.Member, boxed: bool) -> Option<str> {
+    match codec(service, member) {
+        .Some(found) => if boxed { .Some("$RT::codec::Boxed<$found>") } else { .Some(found.clone()) }
+        .None => .None
+    }
+}
+
+/// The client's union, open to arms it does not know.
+priv fn open_union(service: crucible.ir.Service, id: crucible.ir.ShapeId, name: str, shape: crucible.ir.StructureShape, boxed: crucible.ir.IdSet) -> str {
+    let links = child_links(true)
+    let unknown = unknown_variant([member.name.clone() for member in shape.members])
+    let out = documented(service, links, "", shape.docs, shape.notes)
+    out.push("#[derive(Clone, PartialEq)]\n${NON_EXHAUSTIVE}pub enum $name {\n")
+    for member in shape.members {
+        out.push(documented(service, links, "    ", member.docs, member.notes))
+        let ty = rust_type(service, member.target, "")
+        // An event stream's modeled errors live with the other errors.
+        if is_error(service, member.target) { ty = "super::errors::$ty" }
+        if boxed.contains(id.with_member(member.name)) { ty = "::std::boxed::Box<$ty>" }
+        out.push("    ${variant(member.name)}($ty),\n")
+    }
+    out.push("    /// An arm introduced by a newer service.\n    $unknown($RT::UnknownUnion),\n")
+    out.push("}\nimpl $RT::open::Union for $name {\n    fn deserialize_member<'de, D: $RT::serde::Deserializer<'de>>(name: ::std::string::String, value: D) -> ::std::result::Result<Self, D::Error> {\n        match name.as_str() {\n")
+    for member in shape.members {
+        let decode = match arm_codec(service, member, boxed.contains(id.with_member(member.name))) {
+            .Some(found) => "$RT::codec::Adapter::<$found>::deserialize"
+            .None => "$RT::serde::Deserialize::deserialize"
+        }
+        out.push("            ${literal(member.name)} => $decode(value).map(Self::${variant(member.name)}),\n")
+    }
+    out.push("            _ => $RT::serde::Deserialize::deserialize(value).map(|value| Self::$unknown($RT::UnknownUnion { name, value })),\n")
+    out.push("        }\n    }\n    fn serialize_member<S: $RT::serde::ser::SerializeMap>(&self, map: &mut S) -> ::std::result::Result<(), S::Error> {\n        match self {\n")
+    for member in shape.members {
+        let value = match arm_codec(service, member, boxed.contains(id.with_member(member.name))) {
+            .Some(found) => "&$RT::codec::Ref::<_, $found>(value, ::std::marker::PhantomData)"
+            .None => "value"
+        }
+        out.push("            Self::${variant(member.name)}(value) => map.serialize_entry(${literal(member.name)}, $value),\n")
+    }
+    let known = std.text.join([literal(member.name) for member in shape.members], ", ")
+    out.push("            Self::$unknown(value) => $RT::open::serialize_unknown(value, &[$known], map),\n")
+    out.push("        }\n    }\n}\n")
+    out.push(serde_impls(name, "union"))
+    out.push(debug_union(service, name, shape, .Some(unknown)))
+    out
+}
+
+/// An int enum: closed on the server, open on the client.
+priv fn int_enumeration(service: crucible.ir.Service, name: str, values: crucible.ir.IntEnumShape, client: bool) -> str {
+    let links = child_links(client)
+    let unknown = unknown_variant([value.name.clone() for value in values.values])
+    let out = documented(service, links, "", values.docs, values.notes)
+    let debug = if values.sensitive { "" } else { "Debug, " }
+    let open = if client { NON_EXHAUSTIVE } else { "" }
+    out.push("#[derive(${debug}Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n${open}pub enum $name {\n")
+    for value in values.values {
+        out.push(documented(service, links, "    ", value.docs, value.notes))
+        out.push("    ${variant(value.name)},\n")
+    }
+    if client { out.push("    $unknown(i32),\n") }
+    out.push("}\nimpl $name {\n    pub fn as_i32(&self) -> i32 {\n        match self {\n")
+    for value in values.values {
+        out.push("            Self::${variant(value.name)} => ${value.value},\n")
+    }
+    if client { out.push("            Self::$unknown(value) => *value,\n") }
+    out.push("        }\n    }\n}\nimpl $RT::open::IntEnum for $name {\n    fn as_i32(&self) -> i32 { self.as_i32() }\n    fn from_i32(value: i32) -> ::std::option::Option<Self> {\n        match value {\n")
+    for value in values.values {
+        out.push("            ${value.value} => Some(Self::${variant(value.name)}),\n")
+    }
+    let other = if client { "Some(Self::$unknown(value))" } else { "None" }
+    out.push("            _ => $other,\n        }\n    }\n}\n")
+    out.push(serde_impls(name, "int_enum"))
+    out
+}
