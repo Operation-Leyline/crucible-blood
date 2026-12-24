@@ -14,6 +14,7 @@ priv const VAULT_KEY: str = "vlt_live_0123456789"
 priv fn vault_operation(name: str, method: str, schemes: Vec<crucible.wire.AuthScheme>) -> crucible.wire.OperationDescriptor {
     let op = weather_operation(name, method, [], [body_member("caller")])
     op.info.id = "example.vault#$name"
+    op.info.errors.push("NotSignedIn")
     op.info.path = [crucible.wire.Segment.Literal { text: name.clone() }]
     op.auth_bearer = !schemes.is_empty()
     op.auth_schemes = .Some(schemes.clone())
@@ -41,6 +42,11 @@ priv fn vault_descriptors() -> Vec<crucible.wire.OperationDescriptor> {
     ]
 }
 
+/// The service's own 401.
+priv fn not_signed_in() -> crucible.wire.ErrorInfo {
+    crucible.wire.error_info("NotSignedIn", 401u16, crucible.wire.Fault.Client, false, false, [body_member("message")])
+}
+
 /// The caller as a handler sees them.
 priv fn caller_text(ctx: RequestContext) -> str {
     let .Some(p) = ctx.principal() else { return "nobody" }
@@ -53,11 +59,13 @@ priv layer Dispatcher.Vault(move descriptors: Vec<crucible.wire.OperationDescrip
         for d in descriptors {
             operations.push(d.info.clone())
         }
+        let errors: Vec<crucible.wire.ErrorInfo> = weather_errors()
+        errors.push(not_signed_in())
         crucible.wire.ServiceInfo {
             id: "example.vault#Vault",
             version: "2026-10-01",
             operations,
-            errors: weather_errors(),
+            errors,
             reject: .Some("ValidationError"),
             permissions: [doc_permission("write")],
             mcp_tools: .Some([crucible.wire.ToolDescriptor {
@@ -314,7 +322,7 @@ test "an endpoint guard over the same authenticators protects MCP" {
     let jwt = crucible.auth.JwtAuthenticator.with_jwks(vault_issuer().access_config(["web"]), vault_issuer().jwks(), crucible.auth.CacheSeed.fixed())?
     let tokens = crucible.auth.McpAuthenticator.new("https://api.example/mcp", move jwt, "weather/read")?
     let config = AppConfig { mcp: .Some(McpConfig { authorization: .Some(McpAuthorization.of(tokens)) }) }
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, PinnedKeysOnly, Dispatcher.Vault([vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer])]), ExceptionTranslator.None, VersionResolver.None, EndpointGuard.McpTokens(move tokens), Stages, App.With(config) } {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, PinnedKeysOnly, Dispatcher.Vault([vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer])]), ExceptionTranslator.None, VersionResolver.None, EndpointGuard.McpTokens(move tokens), Stages, App.With(config) } {
         let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
         let refused: ServerResponse = App.handle(ping)
         assert refused.status == 401u16
@@ -394,5 +402,57 @@ test "an older release keeps the authentication it was published with" {
         assert old.headers.get("www-authenticate") == .Some("Bearer")
         let known = ServerRequest.new("GET", "/WhoAmI").with_header("crucible-version", "2025-01-01").with_header("authorization", "Bearer ${vault_token(vault_issuer(), "")?}")
         assert App.handle(known).body_text().contains(" ada ")
+    }
+}
+
+test "a chain's own refusal is answered as the service models it, with its challenge" {
+    let chain: crucible.auth.AuthenticatorChain = vault_chain()?
+    chain.set_refusal(crucible.wire.ModelledErrorValue { info: not_signed_in(), members: json_field("message", "sign in first") })
+    provide { VaultQuiet, VaultRoles, Authorizer.Roles(docs_catalogue()), Dispatcher.Vault(vault_descriptors()), Core, TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(move chain), App.JsonProtocol } {
+        let refused: ServerResponse = App.handle(ServerRequest.new("GET", "/WhoAmI"))
+        assert refused.status == 401u16
+        assert refused.body_text().contains("sign in first")
+        assert refused.headers.get("x-crucible-error") == .Some("NotSignedIn")
+        assert refused.headers.get("www-authenticate") == .Some("Bearer")
+        assert App.handle(ServerRequest.new("GET", "/Info")).status == 200u16
+    }
+}
+
+priv fn explorer_call(credential: str) -> ServerResponse needs { App } {
+    let request = ServerRequest.new("GET", "/explorer/")
+    App.handle(if credential.is_empty() { request } else { request.with_header("authorization", "Bearer $credential") })
+}
+
+test "an endpoint guard protects the endpoints it is given and no other, and logs an outage" {
+    let guard = crucible.auth.EndpointAuthenticator.new(vault_chain()?, crucible.wire.AuthScheme.Bearer)?
+    let explorer: Explorer = small_explorer()
+    explorer.guarded = true
+    let config = AppConfig { explorer: .Some(explorer), mcp: .Some(McpConfig {}) }
+    let buffer = log.Ring.Buffer.new(8u64)
+    defer buffer.close()
+    provide {
+        std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, crucible.auth.ApiKeyStore.Memory, crucible.auth.ApiKeyUsageRecorder.Null,
+        crucible.auth.ExternalAuthenticator.None, PinnedKeysOnly, log.Ring(buffer), Dispatcher.Vault([vault_operation("WhoAmI", "GET", [])]),
+        ExceptionTranslator.None, VersionResolver.None, EndpointGuard.Authenticate(move guard, ["explorer"]), Stages, App.With(config),
+    } {
+        crucible.auth.ApiKeyStoreMemoryCtrl.insert(crucible.auth.api_key_digest(VAULT_KEY), crucible.auth.ApiKeyRecord.new("key-1", "acme", crucible.auth.ApiKeyState.Active))
+        let missing: ServerResponse = explorer_call("")
+        assert missing.status == 401u16
+        assert missing.headers.get("www-authenticate") == .Some("Bearer")
+        assert explorer_call("junk").headers.get("www-authenticate") == .Some("Bearer error=\"invalid_token\"")
+        assert explorer_call(VAULT_KEY).status == 200u16
+        assert explorer_call(vault_token(vault_issuer(), "")?).status == 200u16
+        assert App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).status == 200u16
+        crucible.auth.ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        let down: ServerResponse = explorer_call("vlt_another_key")
+        assert down.status == 503u16
+        assert !down.body_text().contains("store")
+    }
+    // The refusals above are no outage: only the last request is logged.
+    let records = buffer.snapshot()
+    assert records.len() == 1u64
+    for r in records {
+        assert r.msg == "an endpoint could not authenticate a request"
+        assert "${r.fields}".contains("API key store unavailable")
     }
 }
