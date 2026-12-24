@@ -1,0 +1,164 @@
+/// Lockfile reconciliation (Rust `crucible-cli/src/sdk/lockfile.rs`): the development export and
+/// the release differ only in the SDK's version, so in each consumer `Cargo.lock` the SDK's own
+/// entry, a path package with no source or checksum, moves to the release version and `--locked`
+/// passes. The files are restored after the tests, whether those passed or not. A build killed
+/// outright restores nothing: `git checkout` the lockfiles, which are committed.
+namespace crucible.cli
+
+/// Consecutive lines of a lockfile: one `[[package]]`.
+@derive(Copy)
+priv struct LineRange {
+    start: u64
+    end: u64
+}
+
+/// `text` split after each line feed.
+priv fn lines_with_ends(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = [p.clone() for p in text.split("\n")]
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() {
+            out.push("${parts[i]}\n")
+        } else if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+priv fn without_end(line: str) -> str {
+    std.text.trim_end(line).clone()
+}
+
+/// `text` with the path package `package`'s `version` set to `version`. Exactly one
+/// `[[package]]` entry without a source must name it. When another entry shares the name, Cargo
+/// writes references to it as `"<name> <version>"`; those move too.
+priv fn reconcile(text: str, package: str, version: str) -> Result<str, str> {
+    let lines = lines_with_ends(text)
+    let blocks: Vec<LineRange> = []
+    let start: Option<u64> = .None
+    for i in 0..lines.len() {
+        let line = without_end(lines[i])
+        if !line.starts_with("[") {
+            continue
+        }
+        if start is .Some(begin) {
+            blocks.push(LineRange { start: begin, end: i })
+        }
+        start = if line == "[[package]]" { .Some(i) } else { .None }
+    }
+    if start is .Some(begin) {
+        blocks.push(LineRange { start: begin, end: lines.len() })
+    }
+    let named: u64 = 0
+    let entries: Vec<LineRange> = []
+    for block in blocks {
+        let names = false
+        let sourced = false
+        for i in block.start..block.end {
+            if without_end(lines[i]) == "name = \"${package}\"" { names = true }
+            if lines[i].starts_with("source = ") { sourced = true }
+        }
+        if names {
+            named += 1
+            if !sourced { entries.push(block) }
+        }
+    }
+    if entries.is_empty() {
+        return .Err("it locks no path package ${package}")
+    }
+    if entries.len() > 1 {
+        return .Err("it locks ${package} as a path package more than once")
+    }
+    let entry = entries[0]
+    let found: Option<u64> = .None
+    for i in entry.start..entry.end {
+        if found.is_none() && lines[i].starts_with("version = \"") { found = .Some(i) }
+    }
+    let .Some(version_line) = found else { return .Err("its ${package} entry has no version") }
+    let quoted = crucible.codegen.common.strip_prefix(without_end(lines[version_line]), "version = \"") ?? ""
+    let .Some(old) = crucible.codegen.common.strip_suffix(quoted, "\"") else {
+        return .Err("its ${package} entry's version is not a string")
+    }
+    let ending = if lines[version_line].ends_with("\r\n") { "\r\n" } else if lines[version_line].ends_with("\n") { "\n" } else { "" }
+    // With a namesake, dependents name the path package by its version.
+    let from = "\"${package} ${old}\""
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i == version_line {
+            out.push("version = \"${version}\"${ending}")
+            continue
+        }
+        if named > 1 && std.text.trim_start(lines[i]).starts_with(from) {
+            if crucible.lang.split_first(lines[i], from) is .Some(parts) {
+                out.push("${parts.0}\"${package} ${version}\"${parts.1}")
+                continue
+            }
+        }
+        out.push(lines[i])
+    }
+    .Ok(out)
+}
+
+/// A lockfile and the text it held.
+priv struct KeptFile {
+    path: str
+    text: str
+}
+
+/// Replaces the file at `path` with `text` atomically: `Fs.write` writes a file beside it, syncs it
+/// and renames it into place, keeping its permissions, which `Fs.write_atomic` does not. A linked
+/// file is followed, so the link survives and its target changes.
+priv fn replace_lockfile(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let target = match resolved(path) {
+        .Ok(at) => at,
+        // It is gone: written again where it was.
+        .Err(_) => path.clone(),
+    }
+    try {
+        std.sys.Fs.write(target, std.bytes.of_str(text))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: at } => .Err("cannot write beside ${path}: ${io_text(std.sys.IoError { kind, path: at })}")
+    }
+}
+
+/// Rewrites each of `lockfiles` for `package` at `version`, and gives what they held. Nothing is
+/// written unless every file reconciles, and a file that cannot be written puts the others back.
+priv fn reconcile_files(lockfiles: Vec<str>, package: str, version: str) -> Result<Vec<KeptFile>, str> needs { std.sys.Fs } {
+    let kept: Vec<KeptFile> = []
+    let rewritten: Vec<str> = []
+    for path in lockfiles {
+        let text = match read_file(path) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(if e.contains("UTF-8") { "${path} is not UTF-8" } else { "cannot read ${path}: ${e}" }),
+        }
+        match reconcile(text, package, version) {
+            .Ok(t) => rewritten.push(t),
+            .Err(e) => return .Err("cannot reconcile ${path}: ${e}"),
+        }
+        kept.push(KeptFile { path: path.clone(), text })
+    }
+    for i in 0..kept.len() {
+        if replace_lockfile(kept[i].path, rewritten[i]) is .Err(problem) {
+            // The one that failed is put back too, whatever became of it.
+            let touched: Vec<KeptFile> = [KeptFile { path: kept[j].path.clone(), text: kept[j].text.clone() } for j in 0..i + 1]
+            return .Err(match restore_files(touched) {
+                .Ok(_) => problem,
+                .Err(e) => "${problem}\n${e}",
+            })
+        }
+    }
+    .Ok(kept)
+}
+
+/// Puts every file back, telling each that could not be.
+priv fn restore_files(kept: Vec<KeptFile>) -> Result<(), str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    for file in kept {
+        if replace_lockfile(file.path, file.text) is .Err(e) {
+            errors.push("cannot restore ${file.path}: ${e}")
+        }
+    }
+    if errors.is_empty() { .Ok(()) } else { .Err(std.text.join(errors, "\n")) }
+}
