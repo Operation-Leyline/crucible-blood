@@ -27,6 +27,8 @@ class RuntimeApi:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # Else a client that waits to acknowledge the headers holds up the body.
+            disable_nagle_algorithm = True
 
             def log_message(self, *_):
                 pass
@@ -87,14 +89,14 @@ class RuntimeApi:
     def invoke(self, event):
         """The answer to one event: where it was posted, and its parts."""
         self.count += 1
-        self.said = {}
+        self.said = b"{}"
         name = f"invocation-{self.count}"
         self.events.put((name, event if isinstance(event, bytes) else json.dumps(event).encode()))
         try:
             path, headers, body = self.answers.get(timeout=PATIENCE)
         except queue.Empty:
             return {"posted": "nothing"}
-        self.said = json.loads(body) if body.startswith(b"{") else {}
+        self.said = body
         return {"posted": path.replace(name, "ID"), **parts(headers, body)}
 
     def stop(self):
@@ -332,9 +334,10 @@ def mcp():
 
 def clients(api):
     """The MCP clients of `runtime/oauth/testdata/clients`. `api.said` is the service's answer to the
-    event before: what one program issued is of no use to the other."""
+    event before, as it was posted: what one program issued is of no use to the other."""
     at = {"host": "api.example.com"}
-    issued = lambda: json.loads(api.said.get("body") or "{}")
+    said = lambda: json.loads(api.said)
+    issued = lambda: json.loads(said().get("body") or "{}")
     for source, event in SOURCES.items():
         # An HTTP API and a Function URL give the query whole, a load balancer each value as it was
         # sent, and a REST API each value decoded.
@@ -351,10 +354,10 @@ def clients(api):
             yield who, ask("/oauth/register", "POST", "application/json", json.dumps({"redirect_uris": [CURSOR_APP], "grant_types": grants}))
             client = issued().get("client_id", "")
             yield f"{who}, authorized", ask(oauth_authorization(client, redirect_uri=CURSOR_APP, state="given"))
-            sent = {name.lower(): value for name, value in (api.said.get("headers") or {}).items()}
-            sent.update({name.lower(): value[0] for name, value in (api.said.get("multiValueHeaders") or {}).items()})
+            sent = {name.lower(): value for name, value in (said().get("headers") or {}).items()}
+            sent.update({name.lower(): value[0] for name, value in (said().get("multiValueHeaders") or {}).items()})
             yield f"{who}, approved", ask(f"/console/approve?subject=ada&tx={oauth_query(sent.get('location', '')).get('tx')}", "POST")
-            yield f"{who}, with its code", ask("/oauth/token", "POST", OAUTH_FORM, oauth_exchange(client, oauth_query(api.said.get("body", "")).get("code"), redirect_uri=CURSOR_APP))
+            yield f"{who}, with its code", ask("/oauth/token", "POST", OAUTH_FORM, oauth_exchange(client, oauth_query(said().get("body", "")).get("code"), redirect_uri=CURSOR_APP))
             yield f"{who}, refreshed", ask("/oauth/token", "POST", OAUTH_FORM, f"grant_type=refresh_token&client_id={client}&refresh_token={issued().get('refresh_token', 'ort_none')}")
             yield f"{who}, at another callback", ask(oauth_authorization(client, redirect_uri=f"{CURSOR_APP}/", state="given"))
 

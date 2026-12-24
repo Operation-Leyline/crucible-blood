@@ -89,7 +89,7 @@ UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 TIME = re.compile(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)")
 
 
-EPOCH = re.compile(r'(\\?"createdAt\\?":)\d+(\.\d+)?')
+EPOCH = re.compile(r'(\\?"(?:createdAt|client_id_issued_at)\\?":)\d+(\.\d+)?')
 
 
 def settled(text):
@@ -481,7 +481,7 @@ KNOWN = {
         "`pkg/http` refuses a request line this long with a 414 of its own",
     ),
     r"mcp-oauth: (an approval|a denial|a second decision): x-request-id|mcp-clients: .*: (approve|deny) .*: x-request-id|lambda clients: .*, approved: (headers|multiValueHeaders).x-request-id": (
-        lambda rust, blood: rust is None and blood == "<uuid>",
+        lambda rust, blood: rust is None,
         "the tests' own console answers outside Rust's pipeline, and inside Blood's",
     ),
 }

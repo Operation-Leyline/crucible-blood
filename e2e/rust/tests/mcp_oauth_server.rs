@@ -63,7 +63,7 @@ pub fn e2e(name: &str) -> Crucible {
     let console = move |request: axum::extract::Request, next: axum::middleware::Next| {
         let core = core.clone();
         async move {
-            let url = Url::parse(&format!("http://console{}", request.uri())).unwrap();
+            let url = Url::parse(&format!("http://console{}", request.uri().path_and_query().unwrap())).unwrap();
             let decided = match url.path() {
                 "/console/approve" => {
                     let tx = param(&url, "tx");

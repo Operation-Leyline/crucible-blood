@@ -651,7 +651,7 @@ def mcp_clients(rust, blood):  # real_client_tests.rs and clients/mod.rs of cruc
     for name, metadata, uris in signed:
         clients = enrolled(metadata)
         # `http://localhost/x` may be asked for at any port.
-        for uri in [*uris, *(re.sub(r"(?<=//localhost|/127.0.0.1)(:\d+)?/", ":51234/", uri) for uri in uris if uri.startswith("http:"))]:
+        for uri in [*uris, *(re.sub(r"^(http://[^/:]+)(:\d+)?", r"\1:51234", uri) for uri in uris if uri.startswith("http:"))]:
             yield f"{name}: an authorization for {uri}", both(lambda _, client: oauth_get(oauth_authorization(client, redirect_uri=uri)), clients)
             for how in ("approve", "deny"):
                 yield f"{name}: {how} {uri}", both(lambda address, client: request("POST", f"/console/{how}?subject=ada&tx={oauth_query(oauth_located(address, oauth_authorization(client, redirect_uri=uri)))['tx']}"), clients)
