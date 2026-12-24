@@ -157,3 +157,5 @@ Between `b01b3a3f` and `09c902e1` Rust added `mcp_auth`, `mcp_browser`, `mcp_cus
 `mcp`, `permissions_not_found`, `permissions_refusals`, `request_meta`, `runner_lambda`,
 `tracing_context` and the client's `channels`. MCP tools became opt-in, so every service here
 chooses its own as the Rust test does. All of them are covered above.
+
+Between `09c902e1` and `2d395674` none of them changed.

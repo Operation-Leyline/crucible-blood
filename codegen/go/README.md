@@ -46,7 +46,7 @@ sub-package and no guides, and a permission Go could not spell does not stop it.
 ## Tests
 
 `golden_models_tests.blood` and `golden_files_tests.blood` are generated from Rust Crucible 0.10.1
-(commit 09c902e1). The tests compare, by SHA-256:
+(commit 2d395674). The tests compare, by SHA-256:
 
 - every golden in `crates/crucible-codegen-go/tests/golden`;
 - each runtime file;
