@@ -1,0 +1,272 @@
+name: Consumer suites
+
+# The Rust repository's own consumer suites, on packages the Blood CLI generated
+# (tools/parity/consumers.py). Started by hand only: it is long, and it tests every
+# language's SDK, not a change. The suites for Node, Python, C, C++ and Rust run on the
+# shared machine; these need tools it does not have.
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: Suites to run, separated by spaces (such as "go java"), or all
+        default: all
+        required: true
+
+concurrency:
+  group: consumers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  # The tools each suite's job sets up, as the Rust repository's CI does for a pull request.
+  plan:
+    name: Select the suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      names: ${{ steps.select.outputs.names }}
+    steps:
+      - id: select
+        env:
+          SELECTED: ${{ inputs.suites }}
+          SUITES: |
+            [
+              {"suite": "cdk", "java": true, "python": "3.12", "dotnet": true, "go": "1.26.x", "node": "24"},
+              {"suite": "csharp", "dotnet": true},
+              {"suite": "dart"},
+              {"suite": "go", "go": "1.24.x"},
+              {"suite": "java", "java": true},
+              {"suite": "kotlin", "java": true},
+              {"suite": "kotlin-android", "java": true, "gradle": true},
+              {"suite": "kotlin-multiplatform", "java": true, "gradle": true, "python": "3.12"},
+              {"suite": "php"},
+              {"suite": "r", "os": "ubuntu-22.04"},
+              {"suite": "ruby"},
+              {"suite": "streaming-browser", "node": "22", "python": "3.11"},
+              {"suite": "swift", "container": "swift:6.0.3-jammy"},
+              {"suite": "terraform", "go": "1.26.x"}
+            ]
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          suites = {item["suite"]: item for item in json.loads(os.environ["SUITES"])}
+          names = os.environ["SELECTED"].replace(",", " ").split()
+          if names == ["all"]:
+              names = list(suites)
+          unknown = [name for name in names if name not in suites]
+          if unknown or not names:
+              raise SystemExit(f"no such suite: {unknown}; there are {', '.join(suites)}, or all")
+          names = list(dict.fromkeys(names))
+          print("matrix=" + json.dumps({"include": [suites[name] for name in names]}))
+          print("names=" + " ".join(names))
+          PY
+
+  # Both CLIs and the servers the suites talk to, built once on Jammy so that every job's
+  # image, Swift's container included, can run them.
+  build:
+    name: Build the CLIs and test servers
+    needs: plan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      reference: ${{ steps.reference.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Test the runner
+        run: python3 -m unittest discover -s tools/parity
+      - name: Read the Rust commit this repository is compared with
+        id: reference
+        run: echo "commit=$(PYTHONPATH=tools/parity python3 -c 'import reference; print(reference.COMMIT)')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Operation-Leyline/crucible
+          ref: ${{ steps.reference.outputs.commit }}
+          path: crucible
+          persist-credentials: false
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp=$(mktemp -d)
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -p "${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "${HOME}/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+      - name: Build the Blood CLI
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          blood build crucible.cli.main -o dist/crucible-blood
+          dist/crucible-blood --version
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: crucible -> target }
+      # GIT_DIR: without a revision, as run_parity.py builds the CLI it compares with.
+      - name: Build the Rust CLI and the test servers
+        working-directory: crucible
+        run: |
+          GIT_DIR=/nonexistent cargo build --locked -p crucible-cli
+          cargo build --locked --manifest-path e2e/Cargo.toml -p weather-service
+          cargo build --locked --manifest-path tests/consumers/native-stream-http/Cargo.toml
+          cargo build --locked --manifest-path tests/consumers/streaming/Cargo.toml
+          cp target/debug/crucible ../dist/crucible-rust
+          cp target/debug/{weather-service,native-stream-http,streaming-consumer} ../dist/
+          strip ../dist/{crucible-rust,weather-service,native-stream-http,streaming-consumer}
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/crucible/target
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tools
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  suite:
+    name: ${{ matrix.suite }}
+    needs: [plan, build]
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    container: ${{ matrix.container }}
+    # A suite that fails with Blood runs a second time, with the Rust CLI.
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SUITE: ${{ matrix.suite }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Operation-Leyline/crucible
+          ref: ${{ needs.build.outputs.reference }}
+          path: crucible
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: tools, path: dist }
+      - name: Name the prebuilt servers
+        shell: bash
+        run: |
+          chmod +x dist/*
+          # The checkout belongs to another user than the one a container runs as.
+          git config --global --add safe.directory '*'
+          {
+            echo "WEATHER_BIN=$PWD/dist/weather-service"
+            echo "CRUCIBLE_STREAM_FIXTURE=$PWD/dist/native-stream-http"
+            echo "CRUCIBLE_STREAMING_BIN=$PWD/dist/streaming-consumer"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.node
+        with: { node-version: '${{ matrix.node }}' }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python
+        with: { python-version: '${{ matrix.python }}' }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.java
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.dotnet
+        with: { dotnet-version: '8.0.x' }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.go
+        with: { go-version: '${{ matrix.go }}', cache: false }
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        if: matrix.gradle
+        with: { gradle-version: '8.13' }
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        if: matrix.suite == 'kotlin-multiplatform'
+        with: { packages: 'platform-tools platforms;android-35 build-tools;35.0.0' }
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: matrix.suite == 'terraform'
+        with: { terraform_version: '1.13.5', terraform_wrapper: false }
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        if: matrix.suite == 'dart'
+        with: { sdk: '3.6.2' }
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        if: matrix.suite == 'ruby'
+        with: { ruby-version: '3.3' }
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        if: matrix.suite == 'php'
+        with: { php-version: '8.3', extensions: 'curl, json, zip', tools: 'composer:v2', coverage: none }
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+        if: matrix.suite == 'r'
+        with: { r-version: release, use-public-rspm: true }
+      - name: Install the R client's packages
+        if: matrix.suite == 'r'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev
+          Rscript -e 'install.packages(c("curl", "jsonlite", "openssl"), repos="https://cloud.r-project.org")'
+      - name: Install what Swift's image does not have
+        if: matrix.suite == 'swift'
+        run: apt-get update && apt-get install -y build-essential curl python3
+      - name: Install Chromium
+        if: matrix.suite == 'streaming-browser'
+        run: |
+          python -m pip install -r crucible/tools/requirements-browser.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run the suite
+        if: matrix.suite != 'kotlin-android'
+        run: python3 tools/parity/consumers.py "$SUITE" --checkout crucible --blood-bin dist/crucible-blood --rust-bin dist/crucible-rust --report report
+        env:
+          TERRAFORM: terraform
+
+      # An emulator needs KVM, and 6 GiB of disk and more for its data.
+      - name: Prepare for the emulator
+        if: matrix.suite == 'kotlin-android'
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the suite in an emulator
+        if: matrix.suite == 'kotlin-android'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 26
+          arch: x86_64
+          disk-size: 6G
+          disable-animations: true
+          script: python3 tools/parity/consumers.py kotlin-android --checkout crucible --blood-bin dist/crucible-blood --rust-bin dist/crucible-rust --report report
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: report-${{ matrix.suite }}
+          path: report
+          if-no-files-found: ignore
+          retention-days: 30
+
+  results:
+    name: Results
+    needs: [plan, suite]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: report-*, path: reports }
+      - name: Write the table, and fail if a suite failed only with Blood or has no result
+        env:
+          NAMES: ${{ needs.plan.outputs.names }}
+        run: |
+          set -o pipefail
+          read -ra names <<< "$NAMES"
+          python3 tools/parity/consumers.py "${names[@]}" --table reports | tee -a "$GITHUB_STEP_SUMMARY"

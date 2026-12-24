@@ -56,3 +56,22 @@ python3 <rust checkout>/tools/test_cargo_sdk_release.py tools/parity/.cache/cruc
 ```
 
 A difference that is meant is listed in `KNOWN` with its reason and the pattern that explains it: with the pattern replaced on both sides, the case must match in full. Such cases are counted under `Skip`. The whole layer takes about two minutes on 16 processors; `--jobs` sets how many cases run at once.
+
+## Consumer suites
+
+`consumers.py` runs the Rust repository's own `tools/test-*` suites with the Blood CLI. They generate packages, build them with each language's tools, and use them over HTTP, so they show that what the Blood CLI writes works, not only that it equals Rust's.
+
+```sh
+# Build both CLIs first; name the suites to run
+python3 tools/parity/run_parity.py --layer 1
+python3 tools/parity/consumers.py python ts consumers
+
+# The table of results so far
+python3 tools/parity/consumers.py --table tools/parity/reports/consumers
+```
+
+- **Where they run:** in a copy of the reference checkout under `tools/parity/.cache/consumers`, with the npm and pip caches and Cargo's output beside it. Delete that directory afterwards: it grows to several GiB.
+- **How Blood gets in:** `CRUCIBLE_BIN` names a script that writes down its arguments and runs the Blood CLI. `test-e2e.sh`, `test-consumers.py` and `test-onboarding.py` ignore that variable and build or run `crucible-cli` with Cargo, so a `cargo` in front of the real one gives them the same script. `test-terraform.py` takes its provider from a Rust test, and `test-docs-site.sh` renders golden documents; both get the Blood CLI's output of the same models instead.
+- **Results:** a suite that fails runs again with the Rust CLI, and counts as `failed only with Blood` when it then passes, else as `failed on both`. A suite that passes without a call of the CLI, that compiled the Rust CLI, or that was killed (as when memory runs out), counts as `not run`. So does one that fails with Blood when the run with Rust is killed or does not finish: nothing then shows whose failure it is. `python3 -m unittest discover -s tools/parity` tests these rules. `api-policy` is the exception: it tests the `crucible-build` crate and calls no CLI. The parts of `consumers`, `onboarding` and `e2e` that generate in a build script use that crate too, so they test the Rust generators whichever CLI is in place.
+- **What each needs:** the tools of its language. For `python`, run the script from a virtual environment with `httpx`, `mypy`, `build` and `twine`; `c` and `cpp` need CMake, libcurl, OpenSSL and, for C, yyjson (`tools/install-yyjson.py` in the Rust checkout) on `CMAKE_PREFIX_PATH`.
+- **The other languages:** the `Consumer suites` workflow (`.github/workflows/consumers.yml`) runs, each as its own job, the suites whose tools the shared machine does not have. It is started by hand, for all of them or the ones its `suites` input names, and its summary has the table. `test-streaming-cloud.py` deploys to AWS and is not run.
