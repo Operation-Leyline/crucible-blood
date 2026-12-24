@@ -1,0 +1,390 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a class with a `main`
+/// method a caller can paste, with the client built from its token, the input from the model's
+/// builders, the blocking call, the output read through its accessors, and one modelled error
+/// caught (Rust `crucible-codegen-java` `snippet.rs`).
+///
+/// Each snippet's class is named for its operation (`GetCityExample`, `ListCitiesPagesExample`),
+/// so every snippet of a package compiles together.
+namespace crucible.codegen.java
+
+priv const INDENT: str = "    "
+
+/// The indentation of a statement in `main`.
+priv const BODY: str = "        "
+
+/// The simple names a snippet writes unqualified beside its imports: a model named like one keeps
+/// its package qualifier.
+priv const WRITTEN: [str; 5] = ["String", "System", "Double", "Float", "Override"]
+
+/// The snippet's imports: each type's simple name, unless another type already holds it, when the
+/// type stays qualified.
+priv struct Imports {
+    /// Simple name to qualified name.
+    priv names: crucible.ir.StrMap<str> = crucible.ir.StrMap { entries: [] }
+    priv reserved: crucible.ir.StrSet = crucible.ir.StrSet { items: [] }
+}
+
+/// The imports of the snippet whose class is `class`.
+priv fn snippet_imports(target: JavaTarget, class: str) -> Imports {
+    let reserved = crucible.ir.StrSet.from_vec([class.clone(), "ClientConfig", target.client.clone()])
+    for name in WRITTEN { reserved.insert(name.clone()) }
+    Imports { reserved }
+}
+
+/// `qualified` as the snippet writes it.
+priv fn Imports.name(mut i: Imports, qualified: str) -> str {
+    let simple: str = match crucible.codegen.common.rsplit_once(qualified, ".") {
+        .Some(parts) => {
+            let (_, last) = parts
+            last
+        }
+        .None => qualified.clone()
+    }
+    if i.reserved.contains(simple) { return qualified.clone() }
+    if i.names.get(simple) is .Some(held) {
+        return if held == qualified { simple } else { qualified.clone() }
+    }
+    i.names.insert(simple.clone(), qualified.clone())
+    simple
+}
+
+/// A generated model's name in the snippet.
+priv fn Imports.model(mut i: Imports, target: JavaTarget, id: crucible.ir.ShapeId) -> str {
+    i.name("${target.package}.model.${target.service.name_of(id)}")
+}
+
+/// One setter call of a builder: its method, and its argument, empty for a clear method.
+priv struct Setter {
+    priv method: str
+    priv argument: str
+}
+
+/// One entry of a map value, rendered.
+priv struct RenderedEntry {
+    priv key: str
+    priv value: str
+}
+
+/// The value as a Java expression over the generated builders; its continuation lines are indented
+/// one level past `indent`, the indentation of the line it starts on.
+priv fn value_expr(target: JavaTarget, mut imports: Imports, node: crucible.codegen.common.ValueNode, indent: str, depth: u64) -> str {
+    if depth > MAX_DEPTH { return "null" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "null"
+        .Unit => "new ${imports.name("${target.package}.model.Unit")}()"
+        .Boolean(value) => "$value"
+        .String(text) => {
+            // A value the open enum does not declare.
+            if target.service.shape(node.target) is .Some(shape) {
+                if shape is .Enum(_) { return "new ${imports.model(target, node.target)}(${literal(text)})" }
+            }
+            literal(text)
+        }
+        .Number { kind, text } => number_expr(target, mut imports, node.target, kind, text)
+        .Timestamp(instant) => {
+            let class = imports.name("java.time.Instant")
+            // Outside years 0001 to 9999, from its epoch seconds.
+            if instant.calendar() { "$class.parse(${literal(instant.rfc3339)})" } else { "$class.ofEpochSecond(${instant.seconds}L, ${instant.nanos}L)" }
+        }
+        .Blob(bytes) => match plain_text(bytes) {
+            .Some(text) => "${literal(text)}.getBytes(${imports.name("java.nio.charset.StandardCharsets")}.UTF_8)"
+            .None => byte_array(bytes)
+        }
+        .Document(value) => "${imports.name("com.google.gson.JsonParser")}.parseString(${literal(crucible.ir.json_compact(value))})"
+        .Enum(value) => "${imports.model(target, node.target)}.${enum_constant(value.name)}"
+        .IntEnum(value) => "${imports.model(target, node.target)}.${enum_constant(value.name)}"
+        .List(items) => {
+            let rendered: Vec<str> = []
+            for item in items { rendered.push(value_expr(target, mut imports, item, inner, depth + 1)) }
+            list_expr(target, mut imports, node.target, rendered, indent)
+        }
+        .Map(entries) => {
+            let rendered: Vec<RenderedEntry> = []
+            for e in entries {
+                let key = value_expr(target, mut imports, e.key, inner, depth + 1)
+                rendered.push(RenderedEntry { key, value: value_expr(target, mut imports, e.value, inner, depth + 1) })
+            }
+            map_expr(target, mut imports, node.target, rendered, indent)
+        }
+        .Structure(fields) => {
+            let class = imports.model(target, node.target)
+            let clear: Vec<ClearMethod> = match crucible.codegen.common.structure_of(target.service, .Some(node.target.clone())) {
+                .Some(s) => clear_methods(s, target.package)
+                .None => []
+            }
+            let setters: Vec<Setter> = []
+            for f in fields {
+                if f.value.kind is .Null {
+                    if clear_method(clear, f.member.name) is .Some(method) {
+                        setters.push(Setter { method, argument: "" })
+                        continue
+                    }
+                }
+                setters.push(Setter { method: member_field(f.member.name, target.package), argument: value_expr(target, mut imports, f.value, inner, depth + 1) })
+            }
+            builder_expr(class, setters, indent)
+        }
+        .Union(field) => {
+            let class = imports.model(target, node.target)
+            let set = field.view()
+            let argument = value_expr(target, mut imports, set.value, inner, depth + 1)
+            builder_expr(class, [Setter { method: member_field(set.member.name, target.package), argument }], indent)
+        }
+    }
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+priv fn byte_array(bytes: Vec<u8>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("new byte[] {")
+    for i in 0..bytes.len() {
+        out.push_str(if i > 0 { ", (byte) 0x" } else { "(byte) 0x" })
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+priv fn number_expr(target: JavaTarget, mut imports: Imports, id: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind, text: str) -> str {
+    if target.service.shape(id) is .Some(shape) {
+        if shape is .IntEnum(_) { return "new ${imports.model(target, id)}($text)" }
+    }
+    match kind {
+        .Float | .Double => {
+            let class = if kind == .Float { "Float" } else { "Double" }
+            match text {
+                "NaN" => "$class.NaN"
+                "Infinity" => "$class.POSITIVE_INFINITY"
+                "-Infinity" => "$class.NEGATIVE_INFINITY"
+                _ => {
+                    if kind == .Float { return "${text}f" }
+                    // An integer literal does not box to a `Double`.
+                    if text.contains(".") || text.contains("e") || text.contains("E") { text.clone() } else { "$text.0" }
+                }
+            }
+        }
+        .BigInteger => "new ${imports.name("java.math.BigInteger")}(${literal(text)})"
+        .BigDecimal => "new ${imports.name("java.math.BigDecimal")}(${literal(text)})"
+        .Byte => "(byte) $text"
+        .Short => "(short) $text"
+        .Long => "${text}L"
+        _ => text.clone()
+    }
+}
+
+priv fn list_expr(target: JavaTarget, mut imports: Imports, id: crucible.ir.ShapeId, items: Vec<str>, indent: str) -> str {
+    if is_recursive_collection(target.service, id) {
+        // The nominal class a recursive list is declared as.
+        let class = imports.model(target, id)
+        if items.is_empty() { return "new $class()" }
+        let stream = imports.name("java.util.stream.Stream")
+        let collectors = imports.name("java.util.stream.Collectors")
+        return "$stream.of(${arguments(items, indent)}).collect($collectors.toCollection($class::new))"
+    }
+    // `List.of` refuses a null element, which a sparse list holds.
+    if items.contains("null") { return "${imports.name("java.util.Arrays")}.asList(${arguments(items, indent)})" }
+    "${imports.name("java.util.List")}.of(${arguments(items, indent)})"
+}
+
+/// The key and value types of a map as a snippet's generic arguments. Every `java.lang.` goes, as
+/// in Rust: also one inside a package's own name (`org.java.lang.weather`).
+priv fn map_arguments(target: JavaTarget, id: crucible.ir.ShapeId) -> str {
+    let spelled = "java.lang.String, java.lang.Object"
+    if target.service.shape(id) is .Some(shape) {
+        if shape is .Map(map) { spelled = "${java_type(target, map.key.target)}, ${java_type(target, map.value.target)}" }
+    }
+    spelled.replace("java.lang.", "")
+}
+
+priv fn map_expr(target: JavaTarget, mut imports: Imports, id: crucible.ir.ShapeId, entries: Vec<RenderedEntry>, indent: str) -> str {
+    let pairs: Vec<str> = ["${e.key}, ${e.value}" for e in entries]
+    if is_recursive_collection(target.service, id) {
+        let class = imports.model(target, id)
+        if entries.is_empty() { return "new $class()" }
+        // `Map.entry` and `Collectors.toMap` refuse a null value, which a sparse map holds:
+        // collect `SimpleEntry`s, which take one, with `put`.
+        let types = map_arguments(target, id)
+        let entry = imports.name("java.util.AbstractMap")
+        let stream = imports.name("java.util.stream.Stream")
+        let items: Vec<str> = ["new $entry.SimpleEntry<$types>($pair)" for pair in pairs]
+        return "$stream.of(${arguments(items, indent)}).collect($class::new, (map, item) -> map.put(item.getKey(), item.getValue()), $class::putAll)"
+    }
+    // `Map.of` and `Map.entry` refuse a null value, which a sparse map holds.
+    if entries.find_index({ e => e.value == "null" }).is_some() {
+        let out = "new ${imports.name("java.util.LinkedHashMap")}<${map_arguments(target, id)}>() {{\n"
+        for pair in pairs { out.push("$indent${INDENT}put($pair);\n") }
+        out.push("$indent}}")
+        return out
+    }
+    let map = imports.name("java.util.Map")
+    // `Map.of` takes ten entries at most.
+    if pairs.len() <= 10 { return "$map.of(${arguments(pairs, indent)})" }
+    let items: Vec<str> = ["$map.entry($pair)" for pair in pairs]
+    "$map.ofEntries(${arguments(items, indent)})"
+}
+
+/// Call arguments: on one line when they are short and single-line, else one per line.
+priv fn arguments(items: Vec<str>, indent: str) -> str {
+    let width: u64 = 0
+    let single = true
+    for item in items {
+        width += item.len() + 2
+        if item.contains("\n") { single = false }
+    }
+    if single && width <= 60 { return std.text.join(items, ", ") }
+    let lines: Vec<str> = ["$indent$INDENT$item" for item in items]
+    "\n${std.text.join(lines, ",\n")}"
+}
+
+/// `Type.builder()`, a setter per value on its own line, and `.build()`.
+priv fn builder_expr(class: str, setters: Vec<Setter>, indent: str) -> str {
+    if setters.is_empty() { return "$class.builder().build()" }
+    let out = "$class.builder()"
+    for s in setters { out.push("\n$indent$INDENT.${s.method}(${s.argument})") }
+    out.push("\n$indent$INDENT.build()")
+    out
+}
+
+/// The statements constructing the client with its token, at `indent`, for a snippet and the
+/// README.
+priv fn construct_statements(target: JavaTarget, indent: str) -> str {
+    let service = target.service
+    let settings: Vec<str> = []
+    if target.endpoint.is_none() { settings.push("config.endpoint = System.getenv(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))});") }
+    if crucible.codegen.common.has_bearer(service, service.auth) {
+        settings.push("config.token = () -> System.getenv(${literal(crucible.codegen.common.env_var(service, "TOKEN"))});")
+    }
+    let client = target.client.clone()
+    if settings.is_empty() { return "$indent$client client = new $client(new ClientConfig());\n" }
+    let out = "${indent}ClientConfig config = new ClientConfig();\n"
+    for setting in settings { out.push("$indent$setting\n") }
+    out.push("$indent$client client = new $client(config);\n")
+    out
+}
+
+/// Declares `input` in `body` and returns the call's argument.
+priv fn push_input(mut body: str, target: JavaTarget, mut imports: Imports, call: crucible.codegen.common.SnippetCall) -> str {
+    let .Some(node) = call.input else { return "" }
+    let .Some(id) = call.operation.input else { return "" }
+    let class = imports.model(target, id)
+    let empty = match node.kind {
+        .Structure(fields) => fields.is_empty()
+        _ => false
+    }
+    if !empty {
+        match call.example {
+            .Some(title) => body.push("$BODY// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n")
+            .None => body.push("$BODY// Sample values generated from the model's types and constraints.\n")
+        }
+    }
+    body.push("$BODY$class input = ${value_expr(target, mut imports, node, BODY, 0)};\n\n")
+    "input"
+}
+
+/// The file: the client's imports with the snippet's, sorted, and the class.
+priv fn snippet_file(target: JavaTarget, imports: Imports, class: str, body: str) -> str {
+    let names: Vec<str> = ["${target.package}.ClientConfig", "${target.package}.${target.client}"]
+    for e in imports.names.entries { names.push(e.value.clone()) }
+    let lines: Vec<str> = ["import $name;\n" for name in names]
+    let out = std.text.join(crucible.codegen.common.sorted_unique(lines), "")
+    out.push("\npublic class $class {\n${INDENT}public static void main(String[] args) {\n$body$INDENT}\n}\n")
+    out
+}
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str>
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(target: JavaTarget, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(target.service, op)
+    let start: str = match crucible.codegen.common.added_headers_sentence(target.service, middleware) {
+        .Some(sentence) => "$BODY// ${crucible.codegen.common.comment_line(sentence)}\n"
+        .None => ""
+    }
+    start.push("${construct_statements(target, BODY)}\n")
+    let paginated: Option<str> = match call.pages {
+        .Some(pages) => .Some(paginated_snippet(target, call, pages, start))
+        .None => .None
+    }
+    Snippets { call: call_snippet(target, call, start), paginated }
+}
+
+/// The blocking call, in a `try` where the operation has a modelled error to show.
+priv fn call_snippet(target: JavaTarget, call: crucible.codegen.common.SnippetCall, start: str) -> str {
+    let op = call.operation
+    let class = "${op.name()}Example"
+    let imports = snippet_imports(target, class)
+    let body = start.clone()
+    let argument = push_input(mut body, target, mut imports, call)
+    let invoke = "client.${method_name(op)}($argument)"
+    let inner = if call.error.is_some() { "$BODY$INDENT" } else { BODY.clone() }
+    let output: Option<str> = match op.output {
+        .Some(id) => .Some(imports.model(target, id))
+        .None => .None
+    }
+    let statements = ""
+    if op.response_mode == .ServerStream {
+        statements.push("${inner}try (var events = $invoke) {\n$inner${INDENT}while (events.hasNext()) {\n$inner$INDENT${INDENT}System.out.println(events.next());\n$inner$INDENT}\n$inner}\n")
+    } else {
+        push_unary_call(mut statements, target, call, output, inner, invoke)
+    }
+    match call.error {
+        .Some(error) => {
+            let caught = imports.model(target, error.id)
+            let message: str = match error.read {
+                .Some(m) => "): \" + error.${accessor(member_field(m.name, target.package), true)}()"
+                .None => ")\""
+            }
+            body.push("${BODY}try {\n$statements$BODY} catch ($caught error) {\n")
+            body.push("${inner}System.err.println(\"${target.service.name_of(error.id)} (HTTP \" + error.status() + \"$message);\n$BODY}\n")
+        }
+        .None => body.push(statements)
+    }
+    snippet_file(target, imports, class, body)
+}
+
+/// The call of an operation with one response, and a line reading each of its members.
+priv fn push_unary_call(mut out: str, target: JavaTarget, call: crucible.codegen.common.SnippetCall, output: Option<str>, inner: str, invoke: str) {
+    if output is .Some(class) && call.output is .Some(structure) {
+        if !structure.members.is_empty() {
+            out.push("$inner$class output = $invoke;\n")
+            for m in structure.members { out.push("${inner}System.out.println(output.${accessor(member_field(m.name, target.package), false)}());\n") }
+            return
+        }
+    }
+    out.push("$inner$invoke;\n")
+}
+
+/// A loop over the operation's pages.
+priv fn paginated_snippet(target: JavaTarget, call: crucible.codegen.common.SnippetCall, pages: crucible.codegen.common.SnippetPages, start: str) -> str {
+    let op = call.operation
+    let class = "${op.name()}PagesExample"
+    let imports = snippet_imports(target, class)
+    let body = start.clone()
+    let argument = push_input(mut body, target, mut imports, call)
+    let output: str = match op.output {
+        .Some(id) => imports.model(target, id)
+        .None => imports.name("${target.package}.model.Unit")
+    }
+    let iterator = imports.name("java.util.Iterator")
+    body.push("$BODY// Each page is one response; the iterator sends `${pages.paginated.input_token}` for the next.\n")
+    body.push("$BODY$iterator<$output> pages = client.${pages_name(op)}($argument);\n")
+    let read: str = match pages.items {
+        .Some(items) => "page.${accessor(member_field(items.name, target.package), false)}()"
+        .None => "page"
+    }
+    body.push("${BODY}while (pages.hasNext()) {\n$BODY$INDENT$output page = pages.next();\n$BODY${INDENT}System.out.println($read);\n$BODY}\n")
+    snippet_file(target, imports, class, body)
+}
