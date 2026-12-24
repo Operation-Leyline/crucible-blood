@@ -1,0 +1,440 @@
+/// `schemas.ts`: what the runtime needs to put each operation on the wire (Rust
+/// `crucible-codegen-ts` `schemas.rs`). Internal to the package; `index.ts` does not export it.
+namespace crucible.codegen.ts
+
+/// Everything `schemas.ts` can import, whether or not this service needs it. An operation with one
+/// of these names is declared under another local name and exported as itself, so it cannot merge
+/// with or shadow the import.
+priv const SCHEMA_IMPORTS: [str; 17] = [
+    "Schema", "OperationSpec", "ErrorSpec", "bigDecimal", "bigInteger", "blob", "boolean", "document", "integer",
+    "list", "map", "number", "parseJson", "string", "structure", "timestamp", "union",
+]
+
+/// How deep a list bound to a header or the query is described.
+priv const MAX_BINDING_DEPTH: u64 = 128
+
+/// One service and what its schemas are derived from.
+priv struct SchemaFacts {
+    priv service: crucible.ir.Service
+    priv errors: Vec<ErrorShape>
+    /// The blob payload members of operations and errors, by member id: their bytes travel raw, so
+    /// no schema converts them.
+    priv raw_payloads: crucible.ir.IdSet
+    /// The errors with a blob payload that a body also carries as ordinary data.
+    priv embedded_blob_errors: crucible.ir.IdSet
+    /// The second schema of each shape that converts differently inside a JSON document.
+    priv document_names: crucible.ir.IdMap<str>
+}
+
+priv fn schema_facts(names: ClientNames) -> SchemaFacts {
+    let service = names.service
+    let raw = crucible.ir.IdSet.new()
+    for op in service.operations {
+        note_raw_payload(mut raw, op.input, op.request.payload)
+        note_raw_payload(mut raw, op.output, op.response.payload)
+    }
+    let errors = error_shapes(service)
+    let embedded = crucible.ir.IdSet.new()
+    for error in errors {
+        note_raw_payload(mut raw, .Some(error.id.clone()), error.info.payload)
+        if error.info.payload is .Some(payload) {
+            if payload.kind == .Blob && names.error_fields.contains(error.id) { embedded.insert(error.id.clone()) }
+        }
+    }
+    let facts = SchemaFacts { service: service.clone(), errors, raw_payloads: raw, embedded_blob_errors: embedded, document_names: crucible.ir.IdMap.new() }
+    facts.document_names = document_schema_names(facts)
+    facts
+}
+
+priv fn note_raw_payload(mut raw: crucible.ir.IdSet, owner: Option<crucible.ir.ShapeId>, payload: Option<crucible.ir.Payload>) {
+    if owner is .Some(id) && payload is .Some(p) {
+        if p.kind == .Blob { let _ = raw.insert(id.with_member(p.member)) }
+    }
+}
+
+/// The contents of `src/schemas.ts`.
+priv fn schemas_file(names: ClientNames) -> str {
+    let facts = schema_facts(names)
+    let service = facts.service
+    let out = ""
+    let containers: Vec<crucible.ir.ShapeId> = [e.key.clone() for e in service.shapes.entries if is_container(e.value)]
+    containers.sort_by { a, b => service.name_of(a).cmp(service.name_of(b)) }
+    for id in containers { push_schema(mut out, facts, id, schema_name(service, id), false) }
+    for id in containers {
+        if facts.document_names.get(id) is .Some(name) { push_schema(mut out, facts, id, name, true) }
+    }
+    for op in service.operations {
+        out.push("\n")
+        push_operation_spec(mut out, service, op)
+    }
+    push_error_table(mut out, facts)
+    let header = crucible.codegen.common.TS_BANNER.clone()
+    let helpers = schema_helpers(service)
+    if !helpers.is_empty() { header.push("import { ${std.text.join(helpers, ", ")} } from \"./runtime.js\";\n") }
+    header.push("import type { ErrorSpec, OperationSpec, Schema } from \"./runtime.js\";\n")
+    if out.contains("new e.") { header.push("import * as e from \"./errors.js\";\n") }
+    "$header$out"
+}
+
+/// The runtime helpers the schemas of `service`'s shapes call, sorted. Derived from the shapes,
+/// including scalars that occur only inside a collection.
+priv fn schema_helpers(service: crucible.ir.Service) -> Vec<str> {
+    let helpers = crucible.ir.StrSet.new()
+    for entry in service.shapes.entries {
+        for m in entry.value.members() {
+            if m.default.is_some() && (entry.value is .Structure(_) | .Union(_)) { helpers.insert("parseJson") }
+        }
+        helpers.insert(match entry.value {
+            .IntEnum(_) => "integer"
+            .Simple(simple) => simple_helper(simple.kind)
+            .Enum(_) => "string"
+            .Unit { .. } => "document"
+            .List(_) => "list"
+            .Map(_) => "map"
+            .Structure(_) => "structure"
+            .Union(_) => "union"
+        })
+    }
+    helpers.items.clone()
+}
+
+/// The runtime helper that describes a simple kind.
+priv fn simple_helper(kind: crucible.ir.SimpleKind) -> str {
+    match kind {
+        .Byte | .Short | .Integer | .Long => "integer"
+        .Float | .Double => "number"
+        _ => kind.name()
+    }
+}
+
+/// The schema of a simple kind; a timestamp travels as `format`.
+priv fn simple_schema(kind: crucible.ir.SimpleKind, format: crucible.ir.TimestampFormat) -> str {
+    match kind {
+        .Byte => "integer(8)"
+        .Short => "integer(16)"
+        .Integer => "integer(32)"
+        .Long => "integer(64)"
+        .Timestamp => "timestamp(${literal(format.wire_name())})"
+        _ => simple_helper(kind)
+    }
+}
+
+/// Every container has static metadata for conversion and validation.
+priv fn is_container(shape: crucible.ir.Shape) -> bool {
+    match shape {
+        .Structure(_) | .Union(_) | .List(_) | .Map(_) => true
+        _ => false
+    }
+}
+
+/// The constant that holds a container's schema.
+priv fn schema_name(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> str {
+    "S_${service.name_of(id)}"
+}
+
+/// A bound blob uses raw bytes at the HTTP boundary and base64 when embedded in a JSON document.
+/// Allocates a second schema where conversion differs.
+priv fn document_schema_names(facts: SchemaFacts) -> crucible.ir.IdMap<str> {
+    let service = facts.service
+    let affected = late_document_shapes(facts)
+    for id in facts.embedded_blob_errors.items { affected.insert(id.clone()) }
+    let reserved = crucible.ir.StrSet.new()
+    for entry in service.shapes.entries {
+        if is_container(entry.value) { reserved.insert(schema_name(service, entry.key)) }
+    }
+    for op in service.operations { reserved.insert(op.name()) }
+    let out: crucible.ir.IdMap<str> = crucible.ir.IdMap.new()
+    for id in affected.items {
+        let name = "${schema_name(service, id)}_document"
+        while !reserved.insert(name.clone()) { name.push("_") }
+        out.insert(id.clone(), name)
+    }
+    out
+}
+
+/// The containers a late error can carry a bound blob through: a stream reports its errors inside
+/// JSON events, where no payload is raw.
+priv fn late_document_shapes(facts: SchemaFacts) -> crucible.ir.IdSet {
+    let service = facts.service
+    let affected = crucible.ir.IdSet.new()
+    if service.operations.find_index({ op => op.response_mode == .ServerStream }).is_none() { return affected }
+    let growing = true
+    while growing {
+        growing = false
+        for entry in service.shapes.entries {
+            if !is_container(entry.value) || affected.contains(entry.key) { continue }
+            for m in entry.value.members() {
+                if facts.raw_payloads.contains(entry.key.with_member(m.name)) || affected.contains(m.target) {
+                    affected.insert(entry.key.clone())
+                    growing = true
+                    break
+                }
+            }
+        }
+    }
+    let reachable = error_closure(service, facts.errors)
+    crucible.ir.IdSet.from_vec([id.clone() for id in affected.items if reachable.contains(id)])
+}
+
+/// One container's schema. `document`: as it converts inside a JSON document, raw payloads
+/// included.
+priv fn push_schema(mut out: str, facts: SchemaFacts, id: crucible.ir.ShapeId, name: str, document: bool) {
+    let .Some(shape) = facts.service.shape(id) else { return }
+    let schema: str = match shape {
+        .List(list) => {
+            let options = if list.sparse || list.constraints.unique_items { ", { sparse: ${list.sparse}, unique: ${list.constraints.unique_items} }" } else { "" }
+            "list(() => ${member_schema(facts, list.member, document)}$options)"
+        }
+        .Map(map) => "map(() => ${member_schema(facts, map.value, document)}${if map.sparse { ", { sparse: true }" } else { "" }})"
+        .Union(s) => "union(() => ({ ${std.text.join(schema_members(facts, id, s, document), ", ")} }))"
+        .Structure(s) => {
+            let defaults: Vec<str> = []
+            for m in s.members {
+                if facts.service.document_wire_default(m) is .Some(value) {
+                    defaults.push("${property(m.name)}: parseJson(${literal(crucible.ir.json_compact(value))})")
+                }
+            }
+            let required: Vec<str> = [m.name.clone() for m in s.members if !m.optional_on_client()]
+            let members = std.text.join(schema_members(facts, id, s, document), ", ")
+            "structure(() => ({ $members }), { ${std.text.join(defaults, ", ")} }, ${literals(required)})"
+        }
+        _ => return
+    }
+    out.push("\nexport const $name: Schema = $schema;\n")
+}
+
+/// `name: schema` for each member a body carries.
+priv fn schema_members(facts: SchemaFacts, id: crucible.ir.ShapeId, structure: crucible.ir.StructureShape, document: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in structure.members {
+        if !document && facts.raw_payloads.contains(id.with_member(m.name)) { continue }
+        out.push("${property(m.name)}: ${member_schema(facts, m, document)}")
+    }
+    out
+}
+
+priv fn member_schema(facts: SchemaFacts, member: crucible.ir.Member, document: bool) -> str {
+    if document || facts.embedded_blob_errors.contains(member.target) {
+        if facts.document_names.get(member.target) is .Some(name) { return name.to_owned() }
+    }
+    body_schema(facts.service, member)
+}
+
+/// The schema of a member in a JSON body.
+priv fn body_schema(service: crucible.ir.Service, member: crucible.ir.Member) -> str {
+    let .Some(shape) = service.shape(member.target) else { return "document" }
+    match shape {
+        .Simple(simple) => simple_schema(simple.kind, service.document_timestamp_format(member))
+        .IntEnum(_) => "integer(32)"
+        .Enum(_) => "string"
+        .Unit { .. } => "document"
+        _ => schema_name(service, member.target)
+    }
+}
+
+/// The schema of a member bound to a label, query parameter or header. Text needs none; numbers,
+/// booleans and timestamps say how to read them back.
+priv fn binding_schema(service: crucible.ir.Service, member: crucible.ir.Member, format: Option<crucible.ir.TimestampFormat>, depth: u64) -> Option<str> {
+    if depth > MAX_BINDING_DEPTH { return .None }
+    let .Some(shape) = service.shape(member.target) else { return .None }
+    match shape {
+        .Simple(simple) => match simple.kind {
+            .String | .Document | .Blob => .None
+            _ => .Some(simple_schema(simple.kind, format ?? service.document_timestamp_format(member)))
+        }
+        .IntEnum(_) => .Some("integer(32)")
+        .List(list) => .Some("list(${binding_schema(service, list.member, format, depth + 1) ?? "string"})")
+        _ => .None
+    }
+}
+
+/// `[member, name, schema?]` tuples for bound members.
+priv fn binding_tuples(
+    service: crucible.ir.Service,
+    structure: crucible.ir.StructureShape,
+    bindings: Vec<crucible.ir.Binding>,
+    formats: crucible.ir.StrMap<crucible.ir.TimestampFormat>,
+) -> str {
+    let tuples: Vec<str> = []
+    for b in bindings {
+        tuples.push("[${literal(b.member)}, ${literal(b.name)}${bound_schema(service, structure, b.member, formats, ", ")}]")
+    }
+    "[${std.text.join(tuples, ", ")}]"
+}
+
+/// `lead` and the schema of bound member `name`, or nothing where it has none.
+priv fn bound_schema(
+    service: crucible.ir.Service,
+    structure: crucible.ir.StructureShape,
+    name: str,
+    formats: crucible.ir.StrMap<crucible.ir.TimestampFormat>,
+    lead: str,
+) -> str {
+    let .Some(member) = structure.member(name) else { return "" }
+    let format: Option<crucible.ir.TimestampFormat> = match formats.get(name) {
+        .Some(f) => .Some(f.to_owned())
+        .None => .None
+    }
+    match binding_schema(service, member, format, 0) {
+        .Some(schema) => "$lead$schema"
+        .None => ""
+    }
+}
+
+/// Header encodings as a JSON object.
+priv fn encodings_json(encodings: crucible.ir.StrMap<crucible.ir.HeaderEncoding>) -> str {
+    let w = crucible.ir.JsonWriter.new(false)
+    w.begin_object()
+    for entry in encodings.entries {
+        w.key(entry.key)
+        w.string(crucible.ir.header_encoding_name(entry.value))
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// What a stream's items convert with.
+priv fn stream_schema(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> str {
+    let .Some(shape) = service.shape(id) else { return "document" }
+    match shape {
+        .Simple(simple) => simple_schema(simple.kind, simple.timestamp_format ?? service.protocol.timestamp_format(false))
+        .Enum(_) => "string"
+        .IntEnum(_) => "integer(32)"
+        .Unit { .. } => "document"
+        _ => schema_name(service, id)
+    }
+}
+
+/// The operation's path, a literal or a label object per segment.
+priv fn path_segments(service: crucible.ir.Service, op: crucible.ir.Operation, input: Option<crucible.ir.StructureShape>) -> Vec<str> {
+    let out: Vec<str> = []
+    for segment in op.uri.segments {
+        match segment {
+            .Literal(text) => out.push(literal(text))
+            .Label(label) => {
+                let schema: str = match input {
+                    .Some(structure) => bound_schema(service, structure, label, op.request.timestamp_formats, ", schema: ")
+                    .None => ""
+                }
+                let greedy = if op.uri.greedy_labels.contains(label) { ", greedy: true" } else { "" }
+                out.push("{ label: ${literal(label)}$schema$greedy }")
+            }
+        }
+    }
+    out
+}
+
+/// What an operation's request reads from its input.
+priv fn push_request_fields(mut fields: Vec<str>, service: crucible.ir.Service, op: crucible.ir.Operation, input: crucible.ir.StructureShape) {
+    let request = op.request
+    if op.input is .Some(id) { fields.push("input: ${schema_name(service, id)}") }
+    if !request.query.is_empty() { fields.push("query: ${binding_tuples(service, input, request.query, request.timestamp_formats)}") }
+    if !request.headers.is_empty() { fields.push("headers: ${binding_tuples(service, input, request.headers, request.timestamp_formats)}") }
+    if !request.body.is_empty() { fields.push("body: ${literals(request.body)}") }
+    if request.payload is .Some(payload) {
+        let kind = if payload.kind != .Blob { ", kind: \"${crucible.ir.payload_kind_name(payload.kind)}\"" } else { "" }
+        fields.push("payload: { member: ${literal(payload.member)}, mediaType: ${literal(payload.media_type)}$kind }")
+    }
+}
+
+/// What an operation's response puts in its output.
+priv fn response_field(service: crucible.ir.Service, op: crucible.ir.Operation, id: crucible.ir.ShapeId, output: crucible.ir.StructureShape) -> str {
+    let response = op.response
+    let parts: Vec<str> = ["body: ${!response.body.is_empty()}"]
+    if !response.header_encodings.is_empty() { parts.push("headerEncodings: ${encodings_json(response.header_encodings)}") }
+    if response.payload is .Some(payload) {
+        parts.push("payload: ${literal(payload.member)}")
+        if payload.kind != .Blob { parts.push("payloadKind: \"${crucible.ir.payload_kind_name(payload.kind)}\"") }
+    }
+    parts.push("schema: ${schema_name(service, id)}")
+    if !response.headers.is_empty() { parts.push("headers: ${binding_tuples(service, output, response.headers, response.timestamp_formats)}") }
+    "output: { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn push_operation_spec(mut out: str, service: crucible.ir.Service, op: crucible.ir.Operation) {
+    let fields: Vec<str> = [
+        "name: ${literal(op.name())}",
+        "method: ${literal(op.method)}",
+        "bearer: ${crucible.codegen.common.has_bearer(service, op.auth)}",
+    ]
+    if op.response_mode == .ServerStream {
+        if op.output is .Some(id) { fields.push("stream: ${stream_schema(service, id)}") }
+    }
+    // The release this client sends in the configured header.
+    if service.api_version is .Some(version) { fields.push("apiVersion: ${literal(version)}") }
+    if !crucible.ir.ascii_eq_ignore_case(service.version_header_name(), crucible.ir.VERSION_HEADER) {
+        fields.push("apiVersionHeader: ${literal(service.version_header_name())}")
+    }
+    if !op.request.header_encodings.is_empty() { fields.push("headerEncodings: ${encodings_json(op.request.header_encodings)}") }
+    let input = crucible.codegen.common.structure_of(service, op.input)
+    fields.push("path: [${std.text.join(path_segments(service, op, input), ", ")}]")
+    if !op.uri.query.is_empty() {
+        let pairs: Vec<str> = []
+        for query in op.uri.query {
+            let value: str = match query.value {
+                .Some(text) => literal(text)
+                .None => "undefined"
+            }
+            pairs.push("[${literal(query.key)}, $value]")
+        }
+        fields.push("literalQuery: [${std.text.join(pairs, ", ")}]")
+    }
+    if input is .Some(structure) { push_request_fields(mut fields, service, op, structure) }
+    if op.output is .Some(id) {
+        if crucible.codegen.common.structure_of(service, op.output) is .Some(output) { fields.push(response_field(service, op, id, output)) }
+    }
+    let errors: Vec<str> = [wire_error(service, id) for id in op.errors]
+    fields.push("errors: ${literals(errors)}")
+    if op.idempotency_token is .Some(token) { fields.push("idempotencyToken: ${literal(token)}") }
+    fields.push("retrySafe: ${op.readonly || op.idempotent || op.idempotency_token.is_some()}")
+    let name = op.name()
+    let body = "OperationSpec = {\n  ${std.text.join(fields, ",\n  ")},\n};\n"
+    if !is_listed(SCHEMA_IMPORTS, name) {
+        out.push("export const $name: $body")
+        return
+    }
+    // Exporting under the name needs no local binding of it, so the import keeps its own. The alias
+    // must not equal another operation's name, which is declared directly.
+    let alias = "__op_$name"
+    while service.operations.find_index({ other => other.id.name == alias }).is_some() { alias = "_$alias" }
+    out.push("const $alias: ${body}export { $alias as $name };\n")
+}
+
+/// The errors the transport can decode, by wire code.
+priv fn push_error_table(mut out: str, facts: SchemaFacts) {
+    let service = facts.service
+    out.push("\nexport const errors: Readonly<Record<string, ErrorSpec>> = {\n")
+    for error in facts.errors {
+        let info = error.info
+        let fields: Vec<str> = ["status: ${info.status}", "fault: \"${fault_name(info.fault)}\""]
+        if !info.header_encodings.is_empty() { fields.push("headerEncodings: ${encodings_json(info.header_encodings)}") }
+        if info.payload is .Some(payload) {
+            fields.push("payload: ${literal(payload.member)}, payloadKind: \"${crucible.ir.payload_kind_name(payload.kind)}\"")
+        }
+        if info.retryable is .Some(retry) { fields.push("retryable: { throttling: ${retry.throttling} }") }
+        if info.retryable_reasons is .Some(retry) {
+            let rule = crucible.codegen.common.JsonObject.new()
+            rule.opt_text("member", info.reason_member)
+            rule.set("values", crucible.codegen.common.json_strings(retry.values.items))
+            rule.flag("throttling", retry.throttling)
+            fields.push("selectiveRetry: ${crucible.ir.json_compact(rule.build())}")
+        }
+        fields.push("schema: ${schema_name(service, error.id)}")
+        if facts.document_names.get(error.id) is .Some(name) { fields.push("documentSchema: $name") }
+        if !info.headers.is_empty() { fields.push("headers: ${binding_tuples(service, error.structure, info.headers, info.timestamp_formats)}") }
+        fields.push("create: (fields, metadata) => new e.${error.name}(fields, metadata)")
+        if crucible.codegen.common.error_documentation(service, error.id) is .Some(links) {
+            fields.push("documentation: globalThis.JSON.parse(${literal(crucible.ir.json_compact(links))})")
+        }
+        out.push("  ${property(info.wire_code)}: { ${std.text.join(fields, ", ")} },\n")
+    }
+    out.push("};\n")
+}
+
+/// The code an error has on the wire.
+priv fn wire_error(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> str {
+    if crucible.codegen.common.structure_of(service, .Some(id.clone())) is .Some(structure) {
+        if structure.error is .Some(info) { return info.wire_code.clone() }
+    }
+    service.name_of(id)
+}
