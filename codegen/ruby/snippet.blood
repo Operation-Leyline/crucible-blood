@@ -1,0 +1,238 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a Ruby script a caller can
+/// run, requiring the gem, building the client with its token, the input as a model constructor
+/// with keyword arguments, the call, the output, and one modelled error rescued by its class (Rust
+/// `crucible-codegen-ruby` `snippet.rs`).
+namespace crucible.codegen.ruby
+
+/// Ruby's conventional indentation.
+priv const INDENT: str = "  "
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// A value's class, as code outside the gem names it.
+priv fn model_path(service: crucible.ir.Service, module: str, id: crucible.ir.ShapeId) -> str { "$module::${service.name_of(id)}" }
+
+/// The value as a Ruby expression, nested values indented one level past `indent`. `module` is the
+/// gem's module (`Weather`), which every model and runtime class lives under. Sets `decimal` when
+/// it needs the `bigdecimal` gem.
+priv fn value_expr(service: crucible.ir.Service, module: str, node: crucible.codegen.common.ValueNode, indent: str, depth: u64, mut decimal: bool) -> str {
+    if depth > MAX_DEPTH { return "nil" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "nil"
+        // A unit union arm's value: the encoder takes only `Runtime::Unit`.
+        .Unit => "$module::Runtime::Unit.new"
+        .Boolean(value) => "$value"
+        // An enum value the model does not list stays open: `Sky.new('x')`.
+        .String(text) => if is_enum(service, node.target) { "${model_path(service, module, node.target)}.new(${literal(text)})" } else { literal(text) }
+        // Likewise an integer enum value it does not list.
+        .Number { kind, text } => if is_int_enum(service, node.target) {
+            "${model_path(service, module, node.target)}.new($text)"
+        } else {
+            number_expr(kind, text, mut decimal)
+        }
+        // `parse` reads RFC 3339 with a four-digit year from 0001; the seconds and nanoseconds
+        // constructor holds any other instant.
+        .Timestamp(instant) => if instant.calendar() {
+            "$module::Runtime::Timestamp.parse(${literal(instant.rfc3339)})"
+        } else {
+            "$module::Runtime::Timestamp.new(${instant.seconds}, ${instant.nanos})"
+        }
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => "$module::Runtime::JsonValue.new(${document_expr(value, indent, 0)})"
+        .Enum(value) => "${model_path(service, module, node.target)}::${enum_constant(value.name)}"
+        .IntEnum(value) => "${model_path(service, module, node.target)}::${enum_constant(value.name)}"
+        .List(items) => {
+            if items.is_empty() { return "[]" }
+            let out = "[\n"
+            for item in items { out.push("$inner${value_expr(service, module, item, inner, depth + 1, mut decimal)},\n") }
+            "$out$indent]"
+        }
+        .Map(entries) => {
+            if entries.is_empty() { return "{}" }
+            let out = "{\n"
+            for entry in entries {
+                let key = value_expr(service, module, entry.key, inner, depth + 1, mut decimal)
+                out.push("$inner$key => ${value_expr(service, module, entry.value, inner, depth + 1, mut decimal)},\n")
+            }
+            "$out$indent}"
+        }
+        .Structure(fields) => {
+            let class = model_path(service, module, node.target)
+            if fields.is_empty() { return "$class.new" }
+            let out = "$class.new(\n"
+            for f in fields {
+                out.push("$inner${field(f.member.name)}: ${value_expr(service, module, f.value, inner, depth + 1, mut decimal)},\n")
+            }
+            "$out$indent)"
+        }
+        // Each arm is a subclass nested in the union's class, taking the arm's value.
+        .Union(arm) => {
+            let set = arm.view()
+            "${model_path(service, module, node.target)}::${variant(set.member.name)}.new(${value_expr(service, module, set.value, indent, depth + 1, mut decimal)})"
+        }
+    }
+}
+
+priv fn is_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .Enum(_)
+}
+
+priv fn is_int_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .IntEnum(_)
+}
+
+/// Ruby's Integer is arbitrary-precision, so integer text stands as written.
+priv fn number_expr(kind: crucible.ir.SimpleKind, text: str, mut decimal: bool) -> str {
+    match kind {
+        .BigDecimal => {
+            decimal = true
+            "BigDecimal(${literal(text)})"
+        }
+        .Float | .Double => match text {
+            "NaN" => "::Float::NAN"
+            "Infinity" => "::Float::INFINITY"
+            "-Infinity" => "-::Float::INFINITY"
+            _ => text.clone()
+        }
+        _ => text.clone()
+    }
+}
+
+/// A binary `String`: readable text where the bytes are, escapes otherwise.
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if plain_text(bytes) is .Some(text) { return "${literal(text)}.b" }
+    let out = std.text.Builder.new()
+    out.push_str("\"")
+    for byte in bytes {
+        out.push_str("\\x")
+        out.push_hex(byte.to_u64(), 2, .Lower)
+    }
+    out.push_str("\".b")
+    out.finish()
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+/// A JSON value as the Ruby value `JsonValue.new` takes: string-keyed hashes, arrays, strings,
+/// numbers, booleans and nil.
+priv fn document_expr(json: std.json.Value, indent: str, depth: u64) -> str {
+    if depth > MAX_DEPTH { return "nil" }
+    let inner = "$indent$INDENT"
+    match json {
+        .Null => "nil"
+        .Bool { value } => "$value"
+        // An integer token is an exact Ruby Integer; a fraction or exponent is a Float literal,
+        // which JSON's number syntax already is.
+        .Number { .. } => crucible.ir.json_compact(json)
+        .Str { value } => literal(value)
+        .List { items } => {
+            if items.len() == 0 { return "[]" }
+            let out = "[\n"
+            for i in 0..items.len() { out.push("$inner${document_expr(items[i], inner, depth + 1)},\n") }
+            "$out$indent]"
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { return "{}" }
+            let out = "{\n"
+            for i in 0..keys.len() { out.push("$inner${literal(keys[i])} => ${document_expr(values[i], inner, depth + 1)},\n") }
+            "$out$indent}"
+        }
+    }
+}
+
+/// The statement constructing the client with its token, for a snippet and the README.
+priv fn construct_statement(service: crucible.ir.Service, names: Names, opts: crucible.codegen.GenerateOptions) -> str {
+    let config: Vec<str> = []
+    if opts.endpoint.is_none() { config.push("endpoint: ENV.fetch(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))})") }
+    // A callable, run on each attempt, so a rotated token is picked up.
+    if crucible.codegen.common.has_bearer(service, service.auth) { config.push("token: -> { ENV.fetch(${literal(crucible.codegen.common.env_var(service, "TOKEN"))}) }") }
+    let client = "${names.module}::${client_class(service)}"
+    if config.is_empty() { return "client = $client.new" }
+    "client = $client.new(${names.module}::Runtime::ClientConfig.new(${std.text.join(config, ", ")}))"
+}
+
+/// The input's assignment, introduced by which example its values come from; nothing for an
+/// operation without one.
+priv fn input_statement(service: crucible.ir.Service, names: Names, call: crucible.codegen.common.SnippetCall, mut decimal: bool) -> str {
+    let .Some(node) = call.input else { return "" }
+    let empty = match node.kind {
+        .Structure(fields) => fields.is_empty()
+        _ => false
+    }
+    let provenance: str = match call.example {
+        .Some(title) => "# Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "# Sample values generated from the model's types and constraints.\n"
+    }
+    if empty { provenance = "" }
+    "${provenance}input = ${value_expr(service, names.module, node, "", 0, mut decimal)}\n\n"
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(service: crucible.ir.Service, names: Names, opts: crucible.codegen.GenerateOptions, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(service, op)
+    let decimal = false
+    let input = input_statement(service, names, call, mut decimal)
+    let setup = ""
+    // The standard library first, then the gem.
+    if decimal { setup.push("require 'bigdecimal'\n") }
+    setup.push("require ${literal(names.package)}\n\n")
+    if crucible.codegen.common.added_headers_sentence(service, []) is .Some(sentence) { setup.push("# ${crucible.codegen.common.comment_line(sentence)}\n") }
+    setup.push("${construct_statement(service, names, opts)}\n\n$input")
+    let method = operation_method(op)
+    let argument = if call.input.is_some() { "(input)" } else { "" }
+    let shown = "$setup${call_statements(service, names, call, "client.$method$argument")}"
+    let .Some(pages) = call.pages else { return Snippets { call: shown } }
+    // A paginator always takes its first page's request.
+    let first = if call.input.is_some() { "input" } else { "${names.module}::Runtime::Unit.new" }
+    let read: str = match pages.items {
+        .Some(items) => "page.${field(items.name)}"
+        .None => "page"
+    }
+    setup.push("# Each page is one response; the paginator sends `${field(pages.paginated.input_token)}` for the next.\n")
+    setup.push("client.${pages_method(method)}($first).each do |page|\n${INDENT}p $read\nend\n")
+    Snippets { call: shown, paginated: .Some(setup) }
+}
+
+/// The call, what reads its result, and the modelled error it may raise.
+priv fn call_statements(service: crucible.ir.Service, names: Names, call: crucible.codegen.common.SnippetCall, invoke: str) -> str {
+    let lines: Vec<str> = []
+    if call.operation.response_mode == .ServerStream {
+        lines = ["$invoke do |events|", "${INDENT}events.each { |event| p event }", "end"]
+    } else {
+        let members: Vec<crucible.ir.Member> = match call.output {
+            .Some(output) => output.members.clone()
+            .None => []
+        }
+        lines.push(if members.is_empty() { invoke.clone() } else { "output = $invoke" })
+        for m in members { lines.push("p output.${field(m.name)}") }
+    }
+    let out = ""
+    let .Some(error) = call.error else {
+        for line in lines { out.push("$line\n") }
+        return out
+    }
+    let name = service.name_of(error.id)
+    // A modelled `message` member is `message_value`: `message` is the exception's own reader.
+    let message: str = match error.read {
+        .Some(m) => "error.${field(m.name)}"
+        .None => "error.message"
+    }
+    out.push("begin\n")
+    for line in lines { out.push("$INDENT$line\n") }
+    out.push("rescue ${names.module}::$name => error\n${INDENT}warn \"$name (HTTP #{error.metadata.status}): #{$message}\"\nend\n")
+    out
+}

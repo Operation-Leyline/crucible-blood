@@ -1,0 +1,215 @@
+/// Model values as C++ expressions, for the call snippets (Rust `crucible-codegen-cpp`
+/// `snippet.rs`, `Writer`).
+namespace crucible.codegen.cpp
+
+priv const INDENT: str = "    "
+
+/// A blob longer than this is written as base64 text for `runtime::unbase64`; a shorter one as its
+/// bytes.
+priv const BYTE_LIST: u64 = 16
+
+/// A literal longer than this is spread, an item a line.
+priv const LINE_WIDTH: u64 = 80
+
+/// A constructor's arguments, and whether any is an aggregate, which spreads them one per line.
+priv struct Arguments {
+    priv items: Vec<str> = []
+    priv multiline: bool = false
+}
+
+/// A model's struct, as a snippet spells it.
+priv fn snippet_model(service: crucible.ir.Service, layout: Layout, id: crucible.ir.ShapeId) -> str {
+    "${snippet_prefix(layout)}models::${service.name_of(id)}"
+}
+
+/// A runtime declaration, as a snippet spells it.
+priv fn snippet_runtime(layout: Layout, name: str) -> str { "${snippet_prefix(layout)}runtime::$name" }
+
+/// `cpp_type` with the snippet's prefix: `sdk::models::City` for `::example::weather::models::City`.
+priv fn snippet_type(service: crucible.ir.Service, layout: Layout, owner: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> str {
+    cpp_type(service, layout, owner, target).replace("::${layout.ns}::", snippet_prefix(layout))
+}
+
+priv fn is_simple(service: crucible.ir.Service, id: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    match shape {
+        .Simple(simple) => simple.kind == kind
+        _ => false
+    }
+}
+
+/// The value as a C++ expression, nested values indented one level past `indent`. `owner` is the
+/// model whose member holds it, which decides where a recursive edge is boxed in the spelled types.
+priv fn value_expr(service: crucible.ir.Service, layout: Layout, node: crucible.codegen.common.ValueNode, owner: crucible.ir.ShapeId, indent: str, depth: u64) -> str {
+    if depth > MAX_DEPTH { return "{}" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        // A sparse element's `std::nullopt`, or a document's JSON null.
+        .Null => if is_simple(service, node.target, .Document) { "${snippet_runtime(layout, "Json")}()" } else { "std::nullopt" }
+        .Unit => "${snippet_runtime(layout, "Unit")}{}"
+        .Boolean(value) => "$value"
+        // A value the enum does not declare keeps its text.
+        .String(text) => if is_open_enum(service, node.target) { "${snippet_model(service, layout, node.target)}(${literal(text)})" } else { literal(text) }
+        .Number { kind, text } => if is_open_enum(service, node.target) { "${snippet_model(service, layout, node.target)}($text)" } else { number_expr(layout, kind, text) }
+        // `Timestamp::parse` reads years 0001 to 9999; any other instant is spelled from its epoch
+        // seconds.
+        .Timestamp(instant) => if instant.calendar() {
+            "${snippet_runtime(layout, "Timestamp")}::parse(${literal(instant.rfc3339)})"
+        } else {
+            "${snippet_runtime(layout, "Timestamp")}(${long_expr("${instant.seconds}")}, ${instant.nanos})"
+        }
+        .Blob(bytes) => blob_expr(layout, bytes)
+        .Document(value) => "${snippet_runtime(layout, "Json")}::parse(${literal(crucible.ir.json_compact(value))})"
+        .Enum(value) => "${snippet_model(service, layout, node.target)}::${factory(value.name)}()"
+        .IntEnum(value) => "${snippet_model(service, layout, node.target)}::${factory(value.name)}()"
+        .List(items) => {
+            let out: Vec<str> = []
+            let aggregate = false
+            for item in items {
+                if item.is_aggregate() { aggregate = true }
+                out.push(value_expr(service, layout, item, owner, inner, depth + 1))
+            }
+            braces_expr(snippet_type(service, layout, owner, node.target), out, indent, aggregate)
+        }
+        .Map(entries) => {
+            let out: Vec<str> = []
+            let aggregate = false
+            for entry in entries {
+                if entry.value.is_aggregate() { aggregate = true }
+                let key = value_expr(service, layout, entry.key, owner, inner, depth + 1)
+                out.push("{$key, ${value_expr(service, layout, entry.value, owner, inner, depth + 1)}}")
+            }
+            braces_expr(snippet_type(service, layout, owner, node.target), out, indent, aggregate)
+        }
+        .Structure(_) => {
+            let args = constructor_arguments(service, layout, node, inner, depth + 1)
+            call_expr(snippet_model(service, layout, node.target), args.items, indent, args.multiline)
+        }
+        .Union(arm) => {
+            let set = arm.view()
+            // `Variant{}` holds no value: the arm's null.
+            let value = if set.value.kind is .Null { "" } else { value_expr(service, layout, set.value, node.target, indent, depth + 1) }
+            let name = service.name_of(node.target)
+            "${snippet_model(service, layout, node.target)}{${snippet_prefix(layout)}models::${variant(name, set.member.name)}{$value}}"
+        }
+    }
+}
+
+/// Whether `id` is an enum, whose struct is built from any value.
+priv fn is_open_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    match shape {
+        .Enum(_) | .IntEnum(_) => true
+        _ => false
+    }
+}
+
+priv fn number_expr(layout: Layout, kind: crucible.ir.SimpleKind, text: str) -> str {
+    match kind {
+        .BigInteger => "${snippet_runtime(layout, "BigInteger")}(${literal(text)})"
+        .BigDecimal => "${snippet_runtime(layout, "BigDecimal")}(${literal(text)})"
+        .Float => "${floating_expr(text)}f"
+        .Double => floating_expr(text)
+        .Integer => if text == "-2147483648" { "(-2147483647 - 1)" } else { text.clone() }
+        .Long => long_expr(text)
+        _ => text.clone()
+    }
+}
+
+/// An integer's text would be an integer literal, which may overflow before it converts.
+priv fn floating_expr(text: str) -> str {
+    if text.contains(".") || text.contains("e") || text.contains("E") { text.clone() } else { "$text.0" }
+}
+
+/// The type's minimum is spelled `-MAX - 1`, since its digits alone do not fit the type before the
+/// negation applies.
+priv fn long_expr(text: str) -> str {
+    if text == "-9223372036854775808" { "(-9223372036854775807 - 1)" } else { text.clone() }
+}
+
+priv fn blob_expr(layout: Layout, bytes: Vec<u8>) -> str {
+    if bytes.len() > BYTE_LIST { return "${snippet_runtime(layout, "unbase64")}(${literal(crucible.codegen.common.base64_text(bytes))})" }
+    let out = std.text.Builder.new()
+    out.push_str("${snippet_runtime(layout, "Blob")}{")
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("std::byte{0x")
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+        out.push_str("}")
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+/// A structure value's constructor arguments: the required members, then the optional ones, each in
+/// model order, as the generated constructor takes them. An optional member the value leaves out is
+/// `{}` (absent) when a later one is set, and dropped when none is; a required one it leaves out
+/// takes its modelled default.
+priv fn constructor_arguments(service: crucible.ir.Service, layout: Layout, node: crucible.codegen.common.ValueNode, indent: str, depth: u64) -> Arguments {
+    let out = Arguments {}
+    let .Structure(fields) = node.kind else { return out }
+    let .Some(structure) = crucible.codegen.common.structure_of(service, .Some(node.target.clone())) else { return out }
+    // The arguments up to the last one that must be there.
+    let wanted: u64 = 0
+    for m in constructor_order(structure) {
+        let value = member_argument(service, m, fields)
+        if value.is_some() || !m.optional_on_client() { wanted = out.items.len() + 1 }
+        let .Some(set) = value else {
+            out.items.push("{}")
+            continue
+        }
+        if set.kind is .Null {
+            out.items.push(null_argument(service, layout, node.target, m))
+            continue
+        }
+        if set.is_aggregate() { out.multiline = true }
+        out.items.push(value_expr(service, layout, set, node.target, indent, depth))
+    }
+    out.items.truncate(wanted)
+    out
+}
+
+/// The value `fields` give a member, or a required one's modelled default.
+priv fn member_argument(service: crucible.ir.Service, m: crucible.ir.Member, fields: Vec<crucible.codegen.common.ValueField>) -> Option<crucible.codegen.common.ValueNode> {
+    for f in fields {
+        if f.member.name == m.name { return .Some(f.value.clone()) }
+    }
+    if m.optional_on_client() { return .None }
+    match m.default {
+        .Some(default) => .Some(crucible.codegen.common.member_value(service, m, default))
+        .None => .None
+    }
+}
+
+/// A member's explicit null. A required member holds no null but a document's; any other takes its
+/// empty value.
+priv fn null_argument(service: crucible.ir.Service, layout: Layout, owner: crucible.ir.ShapeId, m: crucible.ir.Member) -> str {
+    if m.optional_on_client() { return "${snippet_runtime(layout, "Field")}<${snippet_type(service, layout, owner, m.target)}>::null()" }
+    if is_simple(service, m.target, .Document) { "${snippet_runtime(layout, "Json")}()" } else { "{}" }
+}
+
+/// `type{a, b}`, one entry per line when any is an aggregate or the line would be long.
+priv fn braces_expr(type_name: str, items: Vec<str>, indent: str, aggregate: bool) -> str {
+    if !aggregate && fits(type_name, items) { return "$type_name{${std.text.join(items, ", ")}}" }
+    let out = "$type_name{\n"
+    for item in items { out.push("$indent$INDENT$item,\n") }
+    "$out$indent}"
+}
+
+/// `type(a, b)`, one argument per line when any is an aggregate or the line would be long.
+priv fn call_expr(type_name: str, args: Vec<str>, indent: str, aggregate: bool) -> str {
+    if !aggregate && fits(type_name, args) { return "$type_name(${std.text.join(args, ", ")})" }
+    let lines: Vec<str> = ["$indent$INDENT$arg" for arg in args]
+    "$type_name(\n${std.text.join(lines, ",\n")})"
+}
+
+/// Whether the items stay on their type's line.
+priv fn fits(type_name: str, items: Vec<str>) -> bool {
+    if items.is_empty() { return true }
+    let width = type_name.len()
+    for item in items {
+        if item.contains("\n") { return false }
+        width += item.len() + 2
+    }
+    width <= LINE_WIDTH
+}

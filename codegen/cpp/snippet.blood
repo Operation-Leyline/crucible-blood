@@ -1,0 +1,181 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a complete C++20 program a
+/// caller can compile against the installed package, with the client's header, its token, the input
+/// built with the models' positional constructors, the call, each output field, and one modelled
+/// error caught by type (Rust `crucible-codegen-cpp` `snippet.rs`).
+namespace crucible.codegen.cpp
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// The modelled error a handler catches.
+priv struct Handler {
+    priv model: str
+    priv name: str
+    /// The expression printing its message.
+    priv message: str
+}
+
+/// The prefix a snippet spells the package's declarations with. A nested namespace is aliased to
+/// `sdk`, so the program reads `sdk::models::GetCityInput`; a one-segment namespace is short
+/// already. `sdk` can only collide with the package's own top-level namespace, which then goes
+/// unaliased.
+priv fn snippet_prefix(layout: Layout) -> str {
+    if namespace_alias(layout).is_some() { "sdk::" } else { "${layout.ns}::" }
+}
+
+/// The declaration of the `sdk` alias, where the snippet has one.
+priv fn namespace_alias(layout: Layout) -> Option<str> {
+    let .Some(parts) = crucible.codegen.common.split_once(layout.ns, "::") else { return .None }
+    let (first, _) = parts
+    if first == "sdk" { .None } else { .Some("namespace sdk = ${layout.ns};") }
+}
+
+/// The statements constructing `client` with its endpoint and token, for a snippet's `main` and the
+/// README. The token provider runs for every attempt, so it reads the variable each time.
+priv fn construct_statements(service: crucible.ir.Service, layout: Layout, opts: crucible.codegen.GenerateOptions) -> str {
+    let prefix = snippet_prefix(layout)
+    let client = "$prefix${client_class(service)}"
+    let bearer = crucible.codegen.common.has_bearer(service, service.auth)
+    if opts.endpoint.is_some() && !bearer { return "$client client;\n" }
+    let out = "${prefix}runtime::ClientConfig config;\n"
+    if opts.endpoint.is_none() {
+        out.push("if (const char* endpoint = std::getenv(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))})) config.endpoint = endpoint;\n")
+    }
+    if bearer {
+        out.push("config.token = [] {\n${INDENT}const char* token = std::getenv(${literal(crucible.codegen.common.env_var(service, "TOKEN"))});\n")
+        out.push("${INDENT}return token ? std::optional<std::string>(token) : std::nullopt;\n};\n")
+    }
+    out.push("$client client(config);\n")
+    out
+}
+
+/// The client's construction as the README shows it: the namespace alias the snippets use, then
+/// the statements.
+priv fn construct_example(service: crucible.ir.Service, layout: Layout, opts: crucible.codegen.GenerateOptions) -> str {
+    let statements = construct_statements(service, layout, opts)
+    match namespace_alias(layout) {
+        .Some(alias) => "$alias\n\n$statements"
+        .None => statements
+    }
+}
+
+/// The input's declaration, introduced by which example its values come from; nothing for an
+/// operation without one.
+priv fn input_declaration(service: crucible.ir.Service, layout: Layout, call: crucible.codegen.common.SnippetCall) -> str {
+    let .Some(node) = call.input else { return "" }
+    let empty = match node.kind {
+        .Structure(fields) => fields.is_empty()
+        _ => false
+    }
+    let provenance: str = match call.example {
+        .Some(title) => "$INDENT// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "$INDENT// Sample values generated from the model's types and constraints.\n"
+    }
+    if empty { provenance = "" }
+    let native = snippet_model(service, layout, node.target)
+    let args = constructor_arguments(service, layout, node, "$INDENT$INDENT", 0)
+    if args.items.is_empty() { return "$provenance${INDENT}const $native input{};\n\n" }
+    let value = call_expr("", args.items, INDENT, args.multiline)
+    // A long declaration spreads its arguments as a call does.
+    if !args.multiline && !value.contains("\n") && native.len() + value.len() > LINE_WIDTH { value = call_expr("", args.items, INDENT, true) }
+    "$provenance${INDENT}const $native input$value;\n\n"
+}
+
+/// The program around `body`: the package's header, the standard headers the body uses, the alias,
+/// and `main` constructing the client.
+priv fn program(service: crucible.ir.Service, layout: Layout, opts: crucible.codegen.GenerateOptions, body: str) -> str {
+    let construct = construct_statements(service, layout, opts)
+    let out = "#include \"${layout.package}/client.hpp\"\n\n"
+    if construct.contains("std::getenv") { out.push("#include <cstdlib>\n") }
+    if body.contains("std::cout") || body.contains("std::cerr") { out.push("#include <iostream>\n") }
+    if construct.contains("std::optional") { out.push("#include <optional>\n#include <string>\n") }
+    if namespace_alias(layout) is .Some(alias) { out.push("\n$alias\n") }
+    out.push("\nint main() {\n")
+    if crucible.codegen.common.added_headers_sentence(service, []) is .Some(sentence) {
+        out.push("$INDENT// ${crucible.codegen.common.comment_line(sentence)}\n")
+    }
+    for line in crucible.codegen.common.text_lines(construct) { out.push(if line.is_empty() { "\n" } else { "$INDENT$line\n" }) }
+    out.push("\n$body${INDENT}return 0;\n}\n")
+    out
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(service: crucible.ir.Service, layout: Layout, opts: crucible.codegen.GenerateOptions, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(service, op)
+    let input = input_declaration(service, layout, call)
+    let argument = if call.input.is_some() { "input" } else { "" }
+    let handler = error_handler(service, layout, call)
+    let lines = call_statements(layout, call, "client.${operation_method(op)}($argument)")
+    let shown = program(service, layout, opts, "$input${guarded(lines, handler)}")
+    let .Some(pages) = call.pages else { return Snippets { call: shown } }
+    let .Some(paginator) = pages_method(op) else { return Snippets { call: shown } }
+    let read: str = match pages.items {
+        .Some(items) => "page->${field(items.name)}"
+        .None => "*page"
+    }
+    // A later page can fail with the modelled error too: the loop is inside the same handler as
+    // the call's.
+    let paging = guarded([
+        "auto pages = client.$paginator($argument);",
+        "while (auto page = pages.next()) {",
+        "${INDENT}std::cout << ${snippet_runtime(layout, "debug_value")}($read) << '\\n';",
+        "}",
+    ], handler)
+    let note = "$INDENT// Each page is one response; the paginator sends `${pages.paginated.input_token}` for the next.\n"
+    Snippets { call: shown, paginated: .Some(program(service, layout, opts, "$input$note$paging")) }
+}
+
+/// The call and what prints its result, a line each.
+priv fn call_statements(layout: Layout, call: crucible.codegen.common.SnippetCall, invoke: str) -> Vec<str> {
+    let show = snippet_runtime(layout, "debug_value")
+    let names: Vec<str> = match call.output {
+        .Some(output) => [field(m.name) for m in output.members]
+        .None => []
+    }
+    let out: Vec<str> = []
+    if call.operation.response_mode == .ServerStream {
+        out.push("auto events = $invoke;")
+        out.push("while (auto item = events.next()) {")
+        for name in names { out.push("${INDENT}std::cout << \"$name: \" << $show(item->$name) << '\\n';") }
+        if names.is_empty() { out.push("${INDENT}std::cout << \"Received a stream item\\n\";") }
+        out.push("}")
+        return out
+    }
+    // The method is `[[nodiscard]]`; an empty output is discarded.
+    if names.is_empty() { return ["static_cast<void>($invoke);"] }
+    out.push("const auto output = $invoke;")
+    for name in names { out.push("std::cout << \"$name: \" << $show(output.$name) << '\\n';") }
+    out
+}
+
+/// The handler of the call's modelled error, if it has one.
+priv fn error_handler(service: crucible.ir.Service, layout: Layout, call: crucible.codegen.common.SnippetCall) -> Option<Handler> {
+    let .Some(error) = call.error else { return .None }
+    let message: str = match error.read {
+        .Some(m) => if !m.optional_on_client() && is_simple(service, m.target, .String) {
+            "error.${field(m.name)}"
+        } else {
+            "${snippet_runtime(layout, "debug_value")}(error.${field(m.name)})"
+        }
+        .None => "error.what()"
+    }
+    .Some(Handler { model: snippet_model(service, layout, error.id), name: service.name_of(error.id).clone(), message })
+}
+
+/// `lines` as statements of `main`, inside a `try` that catches the modelled error, if any.
+priv fn guarded(lines: Vec<str>, handler: Option<Handler>) -> str {
+    let out = ""
+    let .Some(h) = handler else {
+        for line in lines { out.push("$INDENT$line\n") }
+        return out
+    }
+    out.push("${INDENT}try {\n")
+    for line in lines { out.push("$INDENT$INDENT$line\n") }
+    out.push("$INDENT} catch (const ${h.model}& error) {\n")
+    out.push("$INDENT${INDENT}std::cerr << \"${h.name} (HTTP \" << error.metadata().status << \"): \" << ${h.message} << '\\n';\n")
+    out.push("$INDENT${INDENT}return 1;\n$INDENT}\n")
+    out
+}

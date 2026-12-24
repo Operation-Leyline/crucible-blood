@@ -1,0 +1,125 @@
+/// The C++ client target (Rust `crucible-codegen-cpp`): a C++20 static library for one service,
+/// built with CMake over libcurl and OpenSSL. Its headers are under `include/<package>/`:
+/// - `client.hpp`: the client class
+/// - `models.hpp`: a struct per shape and its wire codec
+/// - `runtime/`: the vendored runtime (wire conversion, transport, retries)
+/// - `schema.hpp`: what the runtime needs per operation and type
+/// - `permissions.hpp` and `roles.hpp`: the service's authorization catalogue, where it has one
+namespace crucible.codegen.cpp
+
+/// How deep a sample value is written out.
+priv const MAX_DEPTH: u64 = 128
+
+/// The scalar values of one schema literal: MSVC bounds individual string literals.
+priv const SCHEMA_CHUNK: u64 = 1024
+
+/// Generates the package.
+pub layer crucible.codegen.cpp.Cpp: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .Cpp }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { cpp_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        cpp_package(model, opts)?
+    }
+}
+
+/// Describes what the package shows its callers.
+pub layer crucible.codegen.cpp.CppSurface: crucible.codegen.SurfaceGenerator {
+    fn surface(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Surface fails { crucible.codegen.CodegenError } {
+        let layout = package_layout(model, opts)
+        let out = cpp_surface(model, layout, opts)
+        out.guide = .Some(crucible.codegen.common.guide_document(model, out, cpp_guide(model, layout, opts)))
+        out
+    }
+}
+
+priv fn package_file(path: str, contents: str) -> crucible.codegen.GeneratedFile {
+    crucible.codegen.GeneratedFile { path: path.clone(), contents: contents.clone() }
+}
+
+priv fn cpp_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new([
+        .NonBlobPayload, .ErrorDocumentation, .VersionHeader, .UnversionedRequired, .MediaTypeHeaders, .ErrorPayload, .GreedyLabels,
+        .IntEnum, .BigInteger, .BigDecimal, .Sparse, .Clearable, .ServerStreaming,
+    ])
+}
+
+/// Refuses what the client cannot do: hold a channel open, or retry an error by its reason.
+/// Lowering records no use for either, so `crucible.codegen.emit` cannot.
+priv fn check_features(service: crucible.ir.Service) fails { crucible.codegen.CodegenError } {
+    let uses: Vec<crucible.ir.FeatureUse> = [
+        crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") } for channel in service.channels
+    ]
+    for entry in service.shapes.entries {
+        let .Structure(structure) = entry.value else { continue }
+        let .Some(error) = structure.error else { continue }
+        if error.retryable_reasons.is_none() { continue }
+        uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+    }
+    let diagnostics = cpp_capabilities().check(uses)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+}
+
+/// The package's files, or every reason it cannot be generated.
+priv fn cpp_package(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    check_features(service)?
+    let exception_clash = crucible.codegen.common.check_service_exception_name(service)
+    if !exception_clash.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: exception_clash } }
+    let layout = package_layout(service, opts)
+    let version = opts.version_for(.Cpp)
+    let resources = crucible.codegen.common.client_resources(service)
+    let roles = crucible.codegen.common.client_roles(service)
+    let diagnostics = crucible.ir.Diagnostics.new()
+    check_package(service, layout, version, mut diagnostics)
+    check_models(service, mut diagnostics)
+    check_operations(service, mut diagnostics)
+    check_permission_names(service, resources, mut diagnostics)
+    check_role_names(service, roles, mut diagnostics)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+
+    let package = layout.package
+    let schema = crucible.ir.json_compact(crucible.codegen.common.native_streaming_schema(service, { name => field(name) }))
+    let surface = cpp_surface(service, layout, opts)
+    let guide = cpp_guide(service, layout, opts)
+    let files: Vec<crucible.codegen.GeneratedFile> = [
+        package_file("crucible.json", provenance_file(service, version, schema)),
+        package_file("include/$package/schema.hpp", "#pragma once\n#include \"runtime/codec.hpp\"\nnamespace ${layout.ns} { const runtime::Schema& schema(); }\n"),
+        package_file("src/schema.cpp", schema_source(layout, schema)),
+        package_file("src/response_sse.h", crucible.codegen.common.RESPONSE_SSE),
+        package_file(crucible.codegen.common.README_FILE, crucible.codegen.common.readme(service, surface, guide)),
+        package_file(crucible.codegen.common.AGENTS_FILE, crucible.codegen.common.agents(service, surface, guide)),
+    ]
+    for part in [model_files(service, layout), client_files(service, layout, opts.endpoint), runtime_files(service, layout), build_files(package, version)] {
+        for file in part { files.push(file.clone()) }
+    }
+    if !resources.is_empty() { files.push(package_file("include/$package/permissions.hpp", permissions_file(service, layout, resources))) }
+    if !roles.is_empty() { files.push(package_file("include/$package/roles.hpp", roles_file(service, layout, roles))) }
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+/// `crucible.json`: what the package was generated from.
+priv fn provenance_file(service: crucible.ir.Service, version: str, schema: str) -> str {
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("generatorVersion", crucible.revision.VERSION)
+    out.text("service", service.id.text())
+    out.text("serviceVersion", service.version)
+    out.text("packageVersion", version)
+    out.text("schemaSha256", crucible.compat_pure.sha256_hex(schema))
+    crucible.ir.json_pretty(out.build())
+}
+
+/// `src/schema.cpp`: the schema in bounded literals, joined once at initialization.
+priv fn schema_source(layout: Layout, schema: str) -> str {
+    let scalars = crucible.codegen.common.scalars(schema)
+    let out = std.text.Builder.with_capacity(schema.len() + schema.len() / 4)
+    out.push_str("#include \"${layout.package}/schema.hpp\"\nnamespace ${layout.ns} {\nconst runtime::Schema& schema() {\n    static const runtime::Schema value([] {\n        const char* chunks[] = {\n")
+    let at: u64 = 0
+    while at < scalars.len() {
+        let end = std.num.min(at + SCHEMA_CHUNK, scalars.len())
+        out.push_str("            ${literal(crucible.codegen.common.scalars_text(scalars, at, end))},\n")
+        at = end
+    }
+    out.push_str("        };\n        std::string text;\n        for (const auto* chunk : chunks) text += chunk;\n        return runtime::Json::parse(text);\n    }());\n    return value;\n}\n}\n")
+    out.finish()
+}

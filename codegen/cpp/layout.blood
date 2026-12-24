@@ -1,0 +1,197 @@
+/// How the models refer to each other (Rust `crucible-codegen-cpp` `models.rs`, `Layout`): which
+/// member holds another model by value, which through a `Box`, and in what order the structs are
+/// defined.
+namespace crucible.codegen.cpp
+
+/// The package's own names, and which models each model's members hold.
+priv struct Layout {
+    /// The CMake package, its target and its header directory: `weather_client`.
+    priv package: str
+    /// The namespace everything lives in: `example::weather`.
+    priv ns: str
+    /// Per model, the models its members name, through any lists and maps.
+    priv graph: crucible.ir.IdMap<crucible.ir.IdSet>
+}
+
+priv fn package_layout(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> Layout {
+    let graph: crucible.ir.IdMap<crucible.ir.IdSet> = crucible.ir.IdMap.new()
+    for entry in service.shapes.entries {
+        if !is_model(entry.value) { continue }
+        let edges = crucible.ir.IdSet.new()
+        for m in entry.value.members() { add_models(service, m.target, mut edges) }
+        graph.insert(entry.key.clone(), edges)
+    }
+    Layout { package: crucible.codegen.package_name(service, opts), ns: opts.namespace_name.clone() ?? "", graph }
+}
+
+/// Whether the package has a struct for `shape`.
+priv fn is_model(shape: crucible.ir.Shape) -> bool {
+    match shape {
+        .Structure(_) | .Union(_) | .Enum(_) | .IntEnum(_) => true
+        _ => false
+    }
+}
+
+/// Adds the models a member of type `target` holds, itself or in a list or map.
+priv fn add_models(service: crucible.ir.Service, target: crucible.ir.ShapeId, mut edges: crucible.ir.IdSet) {
+    let pending: Vec<crucible.ir.ShapeId> = [target.clone()]
+    let seen = crucible.ir.IdSet.new()
+    let at: u64 = 0
+    while at < pending.len() {
+        let id = pending[at].clone()
+        at += 1
+        if !seen.insert(id.clone()) { continue }
+        let .Some(shape) = service.shape(id) else { continue }
+        match shape {
+            .List(list) => pending.push(list.member.target.clone())
+            .Map(map) => {
+                pending.push(map.key.target.clone())
+                pending.push(map.value.target.clone())
+            }
+            _ => if is_model(shape) { let _ = edges.insert(id) }
+        }
+    }
+}
+
+/// Whether `target`'s struct, held by value in `owner`'s, would contain itself.
+priv fn is_boxed(layout: Layout, owner: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> bool {
+    let pending: Vec<crucible.ir.ShapeId> = [target.clone()]
+    let seen = crucible.ir.IdSet.new()
+    let at: u64 = 0
+    while at < pending.len() {
+        let id = pending[at].clone()
+        at += 1
+        if id == owner { return true }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(edges) = layout.graph.get(id) else { continue }
+        for next in edges.items { pending.push(next.clone()) }
+    }
+    false
+}
+
+/// A model whose by-value members are being defined ahead of it.
+priv struct PendingModel {
+    priv id: crucible.ir.ShapeId
+    priv held: Vec<crucible.ir.ShapeId>
+    priv next: u64 = 0
+}
+
+/// The models in definition order: each after every model it holds by value.
+priv fn ordered_models(layout: Layout) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    let seen = crucible.ir.IdSet.new()
+    for entry in layout.graph.entries {
+        if !seen.insert(entry.key.clone()) { continue }
+        let stack: Vec<PendingModel> = [pending_model(layout, entry.key)]
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let at = stack[top].next
+            if at < stack[top].held.len() {
+                stack[top].next = at + 1
+                let target = stack[top].held[at].clone()
+                if seen.insert(target.clone()) { stack.push(pending_model(layout, target)) }
+            } else {
+                out.push(stack[top].id.clone())
+                stack.truncate(top)
+            }
+        }
+    }
+    out
+}
+
+priv fn pending_model(layout: Layout, id: crucible.ir.ShapeId) -> PendingModel {
+    let held: Vec<crucible.ir.ShapeId> = []
+    if layout.graph.get(id) is .Some(edges) {
+        for target in edges.items {
+            if !is_boxed(layout, id, target) { held.push(target.clone()) }
+        }
+    }
+    PendingModel { id: id.clone(), held }
+}
+
+/// The collections that hold themselves, which no C++ alias can spell.
+priv fn recursive_collections(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    for entry in service.shapes.entries {
+        let seen = crucible.ir.IdSet.new()
+        let next = element_of(service, entry.key)
+        while next is .Some(target) {
+            if target == entry.key {
+                out.push(entry.key.clone())
+                break
+            }
+            if !seen.insert(target.clone()) { break }
+            next = element_of(service, target)
+        }
+    }
+    out
+}
+
+/// What a list or map holds; nothing for any other shape.
+priv fn element_of(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> Option<crucible.ir.ShapeId> {
+    let .Some(shape) = service.shape(id) else { return .None }
+    match shape {
+        .List(list) => .Some(list.member.target.clone())
+        .Map(map) => .Some(map.value.target.clone())
+        _ => .None
+    }
+}
+
+/// The type of a member of `owner` holding a `target`, spelled from the global namespace.
+priv fn cpp_type(service: crucible.ir.Service, layout: Layout, owner: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> str {
+    let open = ""
+    let close: Vec<str> = []
+    let at = target.clone()
+    // Each step enters a list or map; more steps than shapes means one holds itself, which
+    // `recursive_collections` refuses.
+    for _ in 0..=service.shapes.entries.len() {
+        let .Some(shape) = service.shape(at) else { break }
+        match shape {
+            .List(list) => {
+                open.push(if list.sparse { "std::vector<std::optional<" } else { "std::vector<" })
+                close.push(if list.sparse { ">>" } else { ">" })
+                at = list.member.target.clone()
+            }
+            .Map(map) => {
+                open.push("std::map<${leaf_type(service, layout, owner, map.key.target)}, ${if map.sparse { "std::optional<" } else { "" }}")
+                close.push(if map.sparse { ">>" } else { ">" })
+                at = map.value.target.clone()
+            }
+            _ => break
+        }
+    }
+    "$open${leaf_type(service, layout, owner, at)}${std.text.join(close, "")}"
+}
+
+/// The type of a value that is no collection.
+priv fn leaf_type(service: crucible.ir.Service, layout: Layout, owner: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> str {
+    let runtime = "::${layout.ns}::runtime"
+    let .Some(shape) = service.shape(target) else { return "$runtime::Unit" }
+    match shape {
+        .Simple(simple) => match simple.kind {
+            .BigInteger => "$runtime::BigInteger"
+            .BigDecimal => "$runtime::BigDecimal"
+            .String => "std::string"
+            .Boolean => "bool"
+            .Byte => "std::int8_t"
+            .Short => "std::int16_t"
+            .Integer => "std::int32_t"
+            .Long => "std::int64_t"
+            .Float => "float"
+            .Double => "double"
+            .Blob => "$runtime::Blob"
+            .Timestamp => "$runtime::Timestamp"
+            .Document => "$runtime::Json"
+        }
+        .Unit { .. } | .List(_) | .Map(_) => "$runtime::Unit"
+        .Structure(_) | .Union(_) | .Enum(_) | .IntEnum(_) => {
+            let native = model_type(service, layout, target)
+            if is_boxed(layout, owner, target) { "$runtime::Box<$native>" } else { native }
+        }
+    }
+}
+
+/// A model's struct, spelled from the global namespace.
+priv fn model_type(service: crucible.ir.Service, layout: Layout, id: crucible.ir.ShapeId) -> str {
+    "::${layout.ns}::models::${service.name_of(id)}"
+}
