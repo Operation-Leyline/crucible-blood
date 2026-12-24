@@ -1,0 +1,425 @@
+/// Client ID Metadata Documents: which URLs are accepted, and what a cache or a fetch may do.
+namespace crucible.oauth
+
+priv const CLIENT_URL: str = "https://client.example/clients/metadata"
+
+/// What the source does next.
+@derive(std.Eq, Copy)
+priv enum Fetch {
+    /// Answers with a document that may be cached for `max_age` seconds.
+    Reply { max_age: u64 },
+    Fail,
+    /// Never answers.
+    Hang,
+    /// Answers just as the time is up.
+    Late,
+    /// Answers once released.
+    Held,
+    /// Answers, while the cache goes down.
+    Outage,
+}
+
+@derive(Copy)
+priv struct SourceState {
+    priv next: Fetch
+    priv calls: u64
+}
+
+priv shareable service SourceCtrl {
+    fn will(next: Fetch);
+    fn fetches() -> u64;
+    /// Waits until a held fetch has begun.
+    fn await_fetch();
+    fn let_go();
+}
+
+priv layer ScriptedSource: CimdSource, SourceCtrl needs { std.sys.Clock.TestControl, std.tasks.Tasks, MemoryOAuthStoreCtrl } {
+    let state: std.sync.Shared<std.sync.Mutex<SourceState>> = std.sync.Shared.new_mutex<SourceState>(
+        SourceState { next: Fetch.Fail, calls: 0 },
+    )
+    let begun: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let held: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn fetch(url: str) -> http.ClientResponse fails { CimdSourceError } {
+        let next: Fetch = std.sync.Shared.with_mutex(state, { mut s =>
+            s.calls += 1
+            s.next
+        })
+        begun.release(1)
+        match next {
+            .Reply { max_age } => return document_response(url, max_age),
+            .Hang => {
+                wait_until_cancelled()
+            }
+            .Late => {
+                std.sys.Clock.Test.advance(std.time.millis(CIMD_TIMEOUT_MS.to_i64()))
+                return document_response(url, 600)
+            }
+            .Held => {
+                held.acquire(1)
+                return document_response(url, 600)
+            }
+            .Outage => {
+                MemoryOAuthStoreCtrl.set_unavailable(true)
+                return document_response(url, 600)
+            }
+            .Fail => {}
+        }
+        fail CimdSourceError { message: "scripted" }
+    }
+    fn will(next: Fetch) {
+        std.sync.Shared.with_mutex(state, { mut s => s.next = next })
+    }
+    fn fetches() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.calls })
+    }
+    fn await_fetch() {
+        begun.acquire(1)
+    }
+    fn let_go() {
+        held.release(1)
+    }
+}
+
+priv fn wait_until_cancelled() needs { std.tasks.Tasks } {
+    loop {
+        try { std.tasks.sleep(std.time.millis(5))? } catch { std.tasks.Cancelled { .. } => return () }
+    }
+}
+
+priv fn document_response(url: str, max_age: u64) -> http.ClientResponse {
+    response_with(
+        [("content-type", "application/json"), ("cache-control", "max-age=$max_age")],
+        "{\"client_id\":\"$url\",\"redirect_uris\":[\"https://client.example/cb\"]}",
+    )
+}
+
+priv fn response_with(headers: Vec<(str, str)>, body: str) -> http.ClientResponse {
+    let list = http.ClientHeaders.new()
+    for (name, value) in headers {
+        let bytes: [u8] = value
+        // A bad header would be a mistake in the test: no document is read with status 0.
+        if (try list.append_bytes(name, bytes)).is_err() {
+            return http.ClientResponse { status: 0u16, headers: list, body: [] }
+        }
+    }
+    let bytes: [u8] = body
+    http.ClientResponse { status: 200u16, headers: list, body: bytes.to_vec() }
+}
+
+/// The record `document_response` describes.
+priv fn metadata_client() -> ClientRecord {
+    ClientRecord {
+        client_id: CLIENT_URL,
+        kind: ClientKind.Cimd,
+        client_name: .None,
+        redirect_uris: ["https://client.example/cb"],
+        expires_at: std.u64.MAX,
+    }
+}
+
+/// A policy for any host that waits `ms` real milliseconds at most.
+priv fn patient_policy(ms: i64) -> CimdPolicy needs { std.sys.Random } fails { OAuthError } {
+    let p = CimdPolicy.allow_any_https_host()?
+    p.timeout = std.time.millis(ms)
+    p
+}
+
+priv fn cached(id: str) -> CimdEntry needs { CimdStore } fails { OAuthStoreError } {
+    CimdStore.get_cimd(id)? ?? fail OAuthStoreError.Internal
+}
+
+test "a client URL is canonical, https, on a domain, and has a path" {
+    provide { CountingRandom } {
+        let any = CimdPolicy.allow_any_https_host()?
+        let bad: Vec<str> = [
+            "",
+            "http://client.example/a",
+            "https://client.example",
+            "https://client.example/",
+            "https://USER@client.example/a",
+            "https://@client.example/a",
+            "https://client.example/a?",
+            "https://client.example/a?b=c",
+            "https://client.example/a#",
+            "https://client.example/a/./b",
+            "https://client.example/a/../b",
+            "https://client.example/a/%2e%2e/b",
+            "https://client.example/a/%252e%252e/b",
+            "https://client.example/a/%2f..",
+            "https://client.example/a/%5cb",
+            "https://client.example/a%00",
+            "https://client.example/a%0d%0ab",
+            "https://client.example/a;b",
+            "https://client.example/a%3Bb",
+            "https://client.example/a\\b",
+            "https://client.example/a b",
+            "https://client.example/é",
+            "https://Client.example/a",
+            "https://client.example:443/a",
+            "https://xn--bcher-akva.example/a",
+            "https://localhost/a",
+            "https://intranet/a",
+            "https://127.0.0.1/a",
+            "https://127.1/a",
+            "https://0x7f.1/a",
+            "https://[::1]/a",
+            "https://[::ffff:169.254.169.254]/a",
+            "https://2130706433/a",
+            "https://client.example./a",
+            "https://client.example/bad%",
+            "https://client.example/bad%2",
+            "https://client.example/${"a".repeat(2048)}",
+        ]
+        assert bad.filter { id => is_allowed_client(any, id) } == []
+        for id in [CLIENT_URL, "https://client.example:8443/a", "https://client.example/a%20b", "https://client.example/a/"] {
+            assert is_allowed_client(any, id)
+        }
+    }
+}
+
+test "an allowed prefix ends on a path segment" {
+    provide { CountingRandom } {
+        let p = CimdPolicy.allowlist(["https://client.example/clients", "https://chatgpt.com/", "https://port.example:8443/a/"])?
+        for id in [CLIENT_URL, "https://client.example/clients", "https://chatgpt.com/x", "https://port.example:8443/a/b"] {
+            assert is_allowed_client(p, id)
+        }
+        let outside: Vec<str> = [
+            "https://client.example/clients2",
+            "https://client.example/other",
+            "https://client.example/clients/..;param/outside",
+            "https://client.example/clients/..%3bparam/outside",
+            "https://client.example/clients/..%3Bparam/outside",
+            "https://client.example:8443/clients/x",
+            "https://sub.client.example/clients/x",
+            "https://client.example.evil/clients/x",
+            "https://port.example/a/b",
+            "https://port.example:8443/a",
+            "https://chatgpt.com/",
+        ]
+        assert outside.filter { id => is_allowed_client(p, id) } == []
+        let nobody = CimdPolicy.allowlist([])?
+        assert !is_allowed_client(nobody, CLIENT_URL)
+        for prefix in ["http://example.com/", "example.com", "https://example.com/?a", "https://10.0.0.1/", "https://example.com"] {
+            assert (try CimdPolicy.allowlist([prefix.clone()])).is_err()
+        }
+    }
+}
+
+test "the policy comes before the cache, and freshness is clamped" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let any = CimdPolicy.allow_any_https_host()?
+            let restricted = CimdPolicy.allowlist(["https://other.example/"])?
+            pass(10)
+            let expected: u64 = 0
+            for (max_age, ttl) in [(0u64, 300u64), (600u64, 600u64), (1_000_000u64, 86_400u64)] {
+                SourceCtrl.will(Fetch.Reply { max_age })
+                assert any.resolve(CLIENT_URL)? == metadata_client()
+                expected += 1
+                // Fresh for exactly this long, whatever the source would say now.
+                SourceCtrl.will(Fetch.Fail)
+                pass(ttl - 1)
+                assert problem(try any.resolve(CLIENT_URL)) == "ok"
+                assert problem(try restricted.resolve(CLIENT_URL)) == "InvalidClient"
+                assert SourceCtrl.fetches() == expected
+                pass(1)
+                assert problem(try any.resolve(CLIENT_URL)) == "InvalidClient"
+                expected += 1
+                assert cached(CLIENT_URL)?.client.is_none()
+                // The failure is remembered for a minute.
+                pass(59)
+                assert problem(try any.resolve(CLIENT_URL)) == "InvalidClient"
+                assert SourceCtrl.fetches() == expected
+                pass(1)
+            }
+        }
+    }
+}
+
+test "a cache outage surfaces before and after the fetch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = CimdPolicy.allowlist(["https://client.example/"])?
+            MemoryOAuthStoreCtrl.set_unavailable(true)
+            assert problem(try p.resolve(CLIENT_URL)) == "TemporarilyUnavailable"
+            assert problem(try p.resolve("https://other.example/doc")) == "InvalidClient"
+            assert SourceCtrl.fetches() == 0
+            MemoryOAuthStoreCtrl.set_unavailable(false)
+            SourceCtrl.will(Fetch.Outage)
+            assert problem(try p.resolve(CLIENT_URL)) == "TemporarilyUnavailable"
+            assert SourceCtrl.fetches() == 1
+        }
+        provide { ScriptedSource, CimdStore.None } {
+            assert problem(try CimdPolicy.allow_any_https_host()?.resolve(CLIENT_URL)) == "TemporarilyUnavailable"
+            assert SourceCtrl.fetches() == 0
+        }
+    }
+}
+
+test "a cached record for another client, or a registered one, is refused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = CimdPolicy.allow_any_https_host()?
+            let foreign = metadata_client()
+            foreign.client_id = "https://client.example/clients/other"
+            let _ = CimdStore.put_cimd(CLIENT_URL, 0, CimdEntry { client: .Some(foreign), fresh_until: 60 })?
+            assert problem(try p.resolve(CLIENT_URL)) == "InvalidClient"
+            let registered = metadata_client()
+            registered.client_id = "https://client.example/dcr"
+            registered.kind = ClientKind.Dcr
+            let _ = CimdStore.put_cimd("https://client.example/dcr", 0, CimdEntry { client: .Some(registered), fresh_until: 60 })?
+            assert problem(try p.resolve("https://client.example/dcr")) == "InvalidClient"
+            assert SourceCtrl.fetches() == 0
+        }
+    }
+}
+
+test "a document that arrives with the deadline is too late" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = CimdPolicy.allow_any_https_host()?
+            SourceCtrl.will(Fetch.Late)
+            assert problem(try p.resolve(CLIENT_URL)) == "InvalidClient"
+            assert cached(CLIENT_URL)?.client.is_none()
+        }
+    }
+}
+
+test "a source that hangs is cancelled, remembered as a failure, and frees its slot" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = patient_policy(50)?
+            pass(10)
+            SourceCtrl.will(Fetch.Hang)
+            assert problem(try p.resolve(CLIENT_URL)) == "InvalidClient"
+            assert cached(CLIENT_URL)? == CimdEntry { client: .None, fresh_until: 70 }
+            for i in 0..CIMD_SLOTS {
+                assert p.slots[i].try_acquire(1)
+                p.slots[i].release(1)
+            }
+        }
+    }
+}
+
+test "a failure cannot displace the success of another server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            // Two policies share a cache, as two processes would.
+            let slow = patient_policy(300)?
+            let fast = patient_policy(300)?
+            SourceCtrl.will(Fetch.Hang)
+            scope {
+                let late = fork { problem(try slow.resolve(CLIENT_URL)) }
+                SourceCtrl.await_fetch()
+                SourceCtrl.will(Fetch.Reply { max_age: 600 })
+                let winner: str = problem(try fast.resolve(CLIENT_URL))
+                let loser: str = std.tasks.Task.join_ok(move late)
+                assert winner == "ok" && loser == "ok"
+            }
+            assert cached(CLIENT_URL)? == CimdEntry { client: .Some(metadata_client()), fresh_until: 600 }
+        }
+    }
+}
+
+test "a success replaces the failure another server just cached" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let slow = patient_policy(20_000)?
+            let fast = patient_policy(20_000)?
+            SourceCtrl.will(Fetch.Held)
+            scope {
+                let success = fork { problem(try slow.resolve(CLIENT_URL)) }
+                SourceCtrl.await_fetch()
+                SourceCtrl.will(Fetch.Fail)
+                let failed: str = problem(try fast.resolve(CLIENT_URL))
+                SourceCtrl.let_go()
+                let found: str = std.tasks.Task.join_ok(move success)
+                assert failed == "InvalidClient" && found == "ok"
+            }
+            assert cached(CLIENT_URL)?.fresh_until == 600
+        }
+    }
+}
+
+test "concurrent misses for one URL share a fetch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = patient_policy(20_000)?
+            SourceCtrl.will(Fetch.Held)
+            scope {
+                let a = fork { problem(try p.resolve(CLIENT_URL)) }
+                SourceCtrl.await_fetch()
+                let b = fork { problem(try p.resolve(CLIENT_URL)) }
+                SourceCtrl.let_go()
+                let first: str = std.tasks.Task.join_ok(move a)
+                let second: str = std.tasks.Task.join_ok(move b)
+                assert first == "ok" && second == "ok"
+            }
+            assert SourceCtrl.fetches() == 1
+        }
+    }
+}
+
+test "busy slots refuse a miss, and never block a hit" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = patient_policy(50)?
+            SourceCtrl.will(Fetch.Reply { max_age: 600 })
+            assert problem(try p.resolve(CLIENT_URL)) == "ok"
+            for i in 0..CIMD_SLOTS {
+                p.slots[i].acquire(1)
+            }
+            assert problem(try p.resolve("https://other.example/doc")) == "TemporarilyUnavailable"
+            assert problem(try p.resolve(CLIENT_URL)) == "ok"
+            assert SourceCtrl.fetches() == 1
+        }
+    }
+}
+
+test "a request that waited in vain still sees what another server cached" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = patient_policy(300)?
+            let other = patient_policy(300)?
+            for i in 0..CIMD_SLOTS {
+                p.slots[i].acquire(1)
+            }
+            SourceCtrl.will(Fetch.Reply { max_age: 600 })
+            scope {
+                let waiting = fork { problem(try p.resolve(CLIENT_URL)) }
+                let filled: str = problem(try other.resolve(CLIENT_URL))
+                let waiter: str = std.tasks.Task.join_ok(move waiting)
+                assert filled == "ok" && waiter == "ok"
+            }
+            assert SourceCtrl.fetches() == 1
+        }
+    }
+}
+
+test "a slot obtained too late starts no fetch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
+        provide { ScriptedSource } {
+            let p = CimdPolicy.allow_any_https_host()?
+            // The whole wait passes between two reads of the clock.
+            std.sys.Clock.Test.set_step(std.time.millis(CIMD_TIMEOUT_MS.to_i64()))
+            assert problem(try p.resolve(CLIENT_URL)) == "TemporarilyUnavailable"
+            assert SourceCtrl.fetches() == 0
+        }
+    }
+}
+
+test "a URL always uses the same slot, which its owner cannot predict" {
+    provide { CountingRandom } {
+        let a = CimdPolicy.allow_any_https_host()?
+        let b = CimdPolicy.allow_any_https_host()?
+        let moved: u64 = 0
+        for i in 0..32 {
+            let id: str = "https://client.example/$i"
+            assert slot_index(a, id) == slot_index(a, id) && slot_index(a, id) < CIMD_SLOTS
+            if slot_index(a, id) != slot_index(b, id) {
+                moved += 1
+            }
+        }
+        assert moved > 0
+    }
+}

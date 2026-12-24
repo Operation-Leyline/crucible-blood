@@ -1,0 +1,184 @@
+/// Callback URLs: which may be registered, and which registration a request matches.
+namespace crucible.oauth
+
+priv const MAX_REDIRECT_URI_BYTES: u64 = 512
+
+/// The parameters an authorization response adds. A callback that already has one would let
+/// its owner, or whoever registered it, shadow the real value.
+priv const RESPONSE_PARAMETERS: [str; 6] = ["code", "state", "iss", "error", "error_description", "error_uri"]
+
+/// The parsed URL when `raw` is an acceptable callback in canonical form: `https`, or `http` on
+/// a loopback host. A URI that parsing would change is refused, never normalized into a match
+/// for a different registered spelling.
+pub fn validate_redirect_uri(raw: str) -> Option<std.url.Url> {
+    let bytes: [u8] = raw
+    if bytes.len == 0 || bytes.len > MAX_REDIRECT_URI_BYTES {
+        return .None
+    }
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        // A canonical URL is ASCII, so this also covers Unicode spaces and controls.
+        if c <= ' ' || c >= 0x7Fu8 || c == '#' || c == '@' || c == '\\' {
+            return .None
+        }
+        if c == '%' && escaped_byte(bytes, i).is_none() {
+            return .None
+        }
+    }
+    let url = try { std.url.parse(raw)? } catch { std.Malformed { .. } => return .None }
+    if url.text != raw || query_has_any(url.query ?? "", RESPONSE_PARAMETERS) || !is_allowed_origin(url) {
+        return .None
+    }
+    .Some(url)
+}
+
+/// The byte a `%XX` at `at` stands for.
+priv fn escaped_byte(bytes: [u8], at: u64) -> Option<u8> {
+    if at.saturating_add(2) >= bytes.len {
+        return .None
+    }
+    let high: u8 = std.num.digit_value(bytes[at + 1])
+    let low: u8 = std.num.digit_value(bytes[at + 2])
+    if high >= 16u8 || low >= 16u8 { .None } else { .Some(high * 16u8 + low) }
+}
+
+/// Whether a form-encoded query has a parameter with one of `names`.
+priv fn query_has_any(query: str, names: [str]) -> bool {
+    for pair in query.split("&") {
+        let end: u64 = pair.find("=") ?? pair.len()
+        let encoded: view str = pair[..end]
+        // A name that is not UTF-8 text is none of them.
+        if crucible.wire.percent_decode_result(encoded.to_owned(), true) is .Ok(name) {
+            for expected in names {
+                if name == expected {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_allowed_origin(url: std.url.Url) -> bool {
+    if url.scheme == "http" {
+        return url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]"
+    }
+    if url.scheme != "https" {
+        return false
+    }
+    match host_address(url.host) {
+        .Some(address) => !is_loopback_or_unspecified(address),
+        .None => is_remote_domain(url.host),
+    }
+}
+
+/// The address of a serialized URL host, or `.None` for a domain.
+priv fn host_address(host: str) -> Option<http.Ip> {
+    if host.starts_with("[") && host.ends_with("]") && host.len() > 2 {
+        let inner: view str = host[1..host.len() - 1]
+        return http.parse_ip(inner.to_owned())
+    }
+    http.parse_ip(host)
+}
+
+priv fn is_loopback_or_unspecified(address: http.Ip) -> bool {
+    match address {
+        .V4 { addr } => is_local_v4(addr),
+        .V6 { hi, lo } => {
+            if hi == 0 && lo <= 1 {
+                return true
+            }
+            match mapped_v4(hi, lo) {
+                .Some(addr) => is_local_v4(addr),
+                .None => false,
+            }
+        }
+    }
+}
+
+priv fn is_local_v4(addr: u32) -> bool {
+    addr == 0 || (addr >> 24) == 127
+}
+
+/// The IPv4 address inside `::ffff:a.b.c.d`.
+priv fn mapped_v4(hi: u64, lo: u64) -> Option<u32> {
+    if hi == 0 && (lo >> 32) == 0xffff { .Some((lo & 0xffff_ffff).to_u32()) } else { .None }
+}
+
+priv fn is_remote_domain(host: str) -> bool {
+    let end: u64 = if host.ends_with(".") { host.len() - 1 } else { host.len() }
+    let name: view str = host[..end]
+    name != "localhost" && !name.ends_with(".localhost") && is_dns_name(name.to_owned())
+}
+
+/// At most 253 bytes of letter-digit-hyphen labels, 1 to 63 bytes each.
+priv fn is_dns_name(name: str) -> bool {
+    if name.len() > 253 {
+        return false
+    }
+    for label in name.split(".") {
+        let bytes: [u8] = label
+        if bytes.len == 0 || bytes.len > 63 || bytes[0] == '-' || bytes[bytes.len - 1] == '-' {
+            return false
+        }
+        for i in 0..bytes.len {
+            if !is_ascii_alphanumeric(bytes[i]) && bytes[i] != '-' {
+                return false
+            }
+        }
+    }
+    has_valid_idna(name)
+}
+
+/// Whether every `xn--` label of `name` encodes an international name, in its one form. The URL
+/// parser leaves such labels unread.
+priv fn has_valid_idna(name: str) -> bool {
+    if !name.contains("xn--") {
+        return true
+    }
+    let options = std.url.IdnaOptions { check_hyphens: false }
+    let ascii: str = try { std.url.domain_to_ascii_with(name, options)? } catch { std.Malformed { .. } => return false }
+    ascii == name
+}
+
+/// Whether a requested callback is the registered one. Only a loopback `http` callback may use
+/// another port, since a native app listens on whichever is free (RFC 8252 section 7.3). A token
+/// request must repeat the authorized URI exactly instead.
+pub fn matches_redirect_uri(registered: str, requested: str) -> bool {
+    let .Some(request) = validate_redirect_uri(requested) else { return false }
+    if registered == requested {
+        return true
+    }
+    if request.scheme != "http" {
+        return false
+    }
+    let .Some(callback) = validate_redirect_uri(registered) else { return false }
+    callback.scheme == request.scheme
+        && callback.host == request.host
+        && callback.path == request.path
+        && callback.query == request.query
+}
+
+/// `url` with `pairs` appended to its query, form-encoded.
+priv fn append_query(url: std.url.Url, pairs: Vec<(str, str)>) -> str {
+    let end: u64 = match url.fragment {
+        .Some(fragment) => url.text.len().saturating_sub(fragment.len().saturating_add(1)),
+        .None => url.text.len(),
+    }
+    let base: view str = url.text[..end]
+    let fragment: view str = url.text[end..]
+    let out: str = base.to_owned()
+    let separator: str = match url.query {
+        .None => "?",
+        .Some(query) => if query.is_empty() { "" } else { "&" },
+    }
+    for (name, value) in pairs {
+        out.push(separator)
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+        separator = "&"
+    }
+    out.push(fragment)
+    out
+}

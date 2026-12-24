@@ -1,0 +1,344 @@
+/// Client ID Metadata Documents: clients identified by the HTTPS URL of their own metadata.
+///
+/// A client ID comes from an unauthenticated request and makes this server fetch a URL, so the
+/// URL is checked before any lookup, fetches are few, short and cached (failures too), and the
+/// transport reaches only public addresses (`cimd_fetch`).
+namespace crucible.oauth
+
+/// How long one fetch may take, and how long a request waits for its turn to fetch.
+pub const CIMD_TIMEOUT_MS: u64 = 3000
+
+/// The largest document read (16 KiB).
+pub const MAX_CIMD_DOCUMENT_BYTES: u64 = 16_384
+
+/// Concurrent fetches per policy. Each URL always uses the same slot, so concurrent misses for
+/// one URL share a fetch without keeping a lock per attacker-chosen URL.
+priv const CIMD_SLOTS: u64 = 16
+
+priv const MAX_CLIENT_URL_BYTES: u64 = 2048
+priv const MIN_FRESH_SECONDS: u64 = 300
+priv const MAX_FRESH_SECONDS: u64 = 86_400
+priv const NEGATIVE_FRESH_SECONDS: u64 = 60
+priv const DEFAULT_MAX_AGE: u64 = 3600
+
+/// Which client URLs are accepted, and the fetch slots its users share.
+pub struct CimdPolicy {
+    /// `.None` accepts any public host.
+    priv prefixes: Option<Vec<std.url.Url>>
+    priv slots: Vec<std.sync.Semaphore>
+    /// Keys the choice of slot, so nobody can aim many URLs at one.
+    priv seed: std.Redacted<Vec<u8>>
+    priv timeout: std.time.Duration
+}
+
+/// Permits only these exact HTTPS origins and path prefixes. A prefix ending in "/" allows
+/// descendants; otherwise it matches on a segment boundary. Choose the narrowest trusted prefix.
+pub fn CimdPolicy.allowlist(prefixes: Vec<str>) -> CimdPolicy needs { std.sys.Random } fails { OAuthError } {
+    let parsed: Vec<std.url.Url> = []
+    for prefix in prefixes {
+        let .Some(url) = parse_client_url(prefix) else { fail OAuthError.InvalidClient }
+        parsed.push(url)
+    }
+    cimd_policy(.Some(parsed))?
+}
+
+/// Opts in to fetching from arbitrary public HTTPS domains.
+pub fn CimdPolicy.allow_any_https_host() -> CimdPolicy needs { std.sys.Random } fails { OAuthError } {
+    cimd_policy(.None)?
+}
+
+priv fn cimd_policy(move prefixes: Option<Vec<std.url.Url>>) -> CimdPolicy needs { std.sys.Random } fails { OAuthError } {
+    let seed: Vec<u8> = try { std.sys.Random.bytes(SECRET_BYTES)? } catch { _ => fail OAuthError.ServerError }
+    let slots: Vec<std.sync.Semaphore> = Vec.new_linear<std.sync.Semaphore>()
+    for _ in 0..CIMD_SLOTS {
+        slots.push_linear(std.sync.Semaphore.new(1))
+    }
+    CimdPolicy {
+        prefixes,
+        slots,
+        seed: crucible.compat_pure.redact_bytes(move seed),
+        timeout: std.time.millis(CIMD_TIMEOUT_MS.to_i64()),
+    }
+}
+
+priv fn slot_index(p: CimdPolicy, id: str) -> u64 {
+    let key: [u8] = p.seed.expose().view_of()
+    let tag: [u8; 32] = crucible.compat_pure.hmac_sha256(key, id)
+    tag[0].to_u64() % CIMD_SLOTS
+}
+
+/// Whether the policy accepts `id` as a client URL. The document of a bare origin is refused.
+priv fn is_allowed_client(p: CimdPolicy, id: str) -> bool {
+    let .Some(url) = parse_client_url(id) else { return false }
+    if url.path == "/" {
+        return false
+    }
+    let .Some(prefixes) = p.prefixes else { return true }
+    for prefix in prefixes {
+        if url.host == prefix.host && url.port == prefix.port && path_is_under(url.path, prefix.path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_is_under(path: str, prefix: str) -> bool {
+    if !path.starts_with(prefix) {
+        return false
+    }
+    let rest: view str = path[prefix.len()..]
+    prefix.ends_with("/") || rest.is_empty() || rest.starts_with("/")
+}
+
+/// The URL when `raw` is canonical, `https`, on a domain name with at least two labels, and has
+/// no credentials, query or fragment.
+priv fn parse_client_url(raw: str) -> Option<std.url.Url> {
+    if raw.len() > MAX_CLIENT_URL_BYTES {
+        return .None
+    }
+    let url = try { std.url.parse(raw)? } catch { std.Malformed { .. } => return .None }
+    if url.text != raw
+        || url.scheme != "https"
+        || !url.userinfo.is_empty()
+        || url.query.is_some()
+        || url.fragment.is_some()
+        || host_address(url.host).is_some()
+        || !url.host.contains(".")
+        || !is_dns_name(url.host)
+        || !is_unambiguous_path(url.path)
+    {
+        return .None
+    }
+    .Some(url)
+}
+
+/// Upstreams can decode separators or strip matrix parameters before normalizing dot segments.
+/// Neither may allow escaping a trusted prefix.
+priv fn is_unambiguous_path(path: str) -> bool {
+    let bytes: [u8] = path
+    for i in 0..bytes.len {
+        if bytes[i] == ';' {
+            return false
+        }
+        if bytes[i] == '%' {
+            let .Some(c) = escaped_byte(bytes, i) else { return false }
+            if c < ' ' || c == '/' || c == '\\' || c == '%' || c == '.' || c == ';' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The client a metadata URL describes, from the cache or freshly fetched. The policy applies
+/// before even a shared cache is consulted.
+pub fn CimdPolicy.resolve(p: CimdPolicy, id: str)
+    -> ClientRecord
+    needs { CimdStore, CimdSource, std.sys.Clock, std.tasks.Tasks }
+    fails { OAuthError }
+{
+    if !is_allowed_client(p, id) {
+        fail OAuthError.InvalidClient
+    }
+    if fresh_entry(id)? is .Some(hit) {
+        return client_of_entry(hit, id)?
+    }
+    let index: u64 = slot_index(p, id)
+    let wait_until: u64 = deadline_after(p.timeout)
+    if !p.slots[index].acquire_timeout(1, p.timeout) {
+        return fresh_or_busy(id)?
+    }
+    // Held until this fetch is over, even one that outlives its deadline.
+    defer p.slots[index].release(1)
+    if std.sys.Clock.now() >= wait_until {
+        return fresh_or_busy(id)?
+    }
+    // A concurrent lookup may have installed either kind of result while this one waited.
+    if fresh_entry(id)? is .Some(hit) {
+        return client_of_entry(hit, id)?
+    }
+    let deadline: u64 = deadline_after(p.timeout)
+    let loaded: Option<LoadedClient> = load_client(p, id)
+    // A result that arrives with the deadline is as late as one that never came.
+    let result: Option<LoadedClient> = if std.sys.Clock.now() < deadline { loaded } else { .None }
+    let now: u64 = unix_now()
+    let entry = try { CimdStore.put_cimd(id, now, entry_of(result, now))? } catch { e => fail e.oauth() }
+    client_of_entry(entry, id)?
+}
+
+/// The cached answer once waiting is over: this request may no longer fetch.
+priv fn fresh_or_busy(id: str) -> ClientRecord needs { CimdStore, std.sys.Clock } fails { OAuthError } {
+    let .Some(hit) = fresh_entry(id)? else { fail OAuthError.TemporarilyUnavailable }
+    client_of_entry(hit, id)?
+}
+
+priv fn fresh_entry(id: str) -> Option<CimdEntry> needs { CimdStore, std.sys.Clock } fails { OAuthError } {
+    let held = try { CimdStore.get_cimd(id)? } catch { e => fail e.oauth() }
+    let .Some(entry) = held else { return .None }
+    if unix_now() < entry.fresh_until { .Some(entry.clone()) } else { .None }
+}
+
+priv fn deadline_after(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(std.num.max(timeout.ns, 0).to_u64())
+}
+
+/// A client read from its document, with how long the document may be cached.
+priv struct LoadedClient {
+    priv client: ClientRecord
+    priv max_age: u64
+}
+
+priv fn load_client(p: CimdPolicy, id: str) -> Option<LoadedClient> needs { CimdSource, std.tasks.Tasks } {
+    let response = try { with_timeout(p.timeout) { CimdSource.fetch(id)? } } catch {
+        CimdSourceError { .. } => return .None
+        std.tasks.Timeout { .. } => return .None
+    }
+    read_document(response, id)
+}
+
+priv fn entry_of(loaded: Option<LoadedClient>, now: u64) -> CimdEntry {
+    match loaded {
+        .Some(found) => {
+            let ttl: u64 = std.num.clamp(found.max_age, MIN_FRESH_SECONDS, MAX_FRESH_SECONDS)
+            CimdEntry { client: .Some(found.client.clone()), fresh_until: now.saturating_add(ttl) }
+        }
+        .None => CimdEntry { client: .None, fresh_until: now.saturating_add(NEGATIVE_FRESH_SECONDS) },
+    }
+}
+
+/// The entry's client, when it is the one asked for: a cache could be shared or corrupt.
+priv fn client_of_entry(entry: CimdEntry, id: str) -> ClientRecord fails { OAuthError } {
+    let .Some(client) = entry.client else { fail OAuthError.InvalidClient }
+    if client.kind != ClientKind.Cimd || client.client_id != id {
+        fail OAuthError.InvalidClient
+    }
+    client.clone()
+}
+
+/// The client in a response: a 200 with one `application/json` content type, at most 16 KiB,
+/// whose `client_id` is the URL it was fetched from.
+priv fn read_document(response: http.ClientResponse, id: str) -> Option<LoadedClient> {
+    if response.status != 200u16 || response.body.len() > MAX_CIMD_DOCUMENT_BYTES || !is_json_response(response.headers) {
+        return .None
+    }
+    let metadata = read_client_metadata(response.body)?
+    if metadata.client_id != .Some(id.clone()) {
+        return .None
+    }
+    if (try validate_registration(metadata.registration, DcrPolicy {})).is_err() {
+        return .None
+    }
+    .Some(LoadedClient {
+        client: ClientRecord {
+            client_id: id.clone(),
+            kind: ClientKind.Cimd,
+            client_name: metadata.registration.client_name.clone(),
+            redirect_uris: metadata.registration.redirect_uris.clone(),
+            // The grant's lifetime bounds each session. Freshness only gates new requests.
+            expires_at: std.u64.MAX,
+        },
+        max_age: cache_max_age(response.headers),
+    })
+}
+
+/// Whether there is exactly one content type and it is JSON.
+priv fn is_json_response(headers: http.ClientHeaders) -> bool {
+    let found: u64 = 0
+    let json: bool = false
+    for header in headers.entries() {
+        if crucible.wire.ascii_eq_ignore_case(header.name, "content-type") {
+            found += 1
+            let value: str = try { std.text.from_utf8_slice(header.value)? } catch { std.Malformed { .. } => return false }
+            json = !value.contains(",") && crucible.wire.media_type_matches(value, "application/json")
+        }
+    }
+    found == 1 && json
+}
+
+/// The smallest `max-age` in the response's `Cache-Control` fields, or an hour. Commas inside a
+/// quoted extension do not end a directive.
+priv fn cache_max_age(headers: http.ClientHeaders) -> u64 {
+    let smallest: Option<u64> = .None
+    for header in headers.entries() {
+        if crucible.wire.ascii_eq_ignore_case(header.name, "cache-control") {
+            let bytes: [u8] = header.value
+            let start: u64 = 0
+            let quoted: bool = false
+            let escaped: bool = false
+            for i in 0..bytes.len + 1 {
+                let ends: bool = i == bytes.len || (!quoted && bytes[i] == ',')
+                if ends {
+                    if directive_max_age(bytes[start..i]) is .Some(age) {
+                        smallest = .Some(std.num.min(smallest ?? age, age))
+                    }
+                    start = i + 1
+                } else if escaped {
+                    escaped = false
+                } else if quoted && bytes[i] == '\\' {
+                    escaped = true
+                } else if bytes[i] == '"' {
+                    quoted = !quoted
+                }
+            }
+        }
+    }
+    smallest ?? DEFAULT_MAX_AGE
+}
+
+/// The value of one `max-age=N` directive, which may be quoted. One too large saturates.
+priv fn directive_max_age(directive: [u8]) -> Option<u64> {
+    let text: str = try { std.text.from_utf8_slice(directive)? } catch { std.Malformed { .. } => return .None }
+    let (name, value) = split_at_first(text, "=")?
+    if !crucible.wire.ascii_eq_ignore_case(trim_ascii(name), "max-age") {
+        return .None
+    }
+    let digits: str = unquoted(trim_ascii(value))
+    let bytes: [u8] = digits
+    if bytes.len == 0 {
+        return .None
+    }
+    let age: u64 = 0
+    for i in 0..bytes.len {
+        if bytes[i] < '0' || bytes[i] > '9' {
+            return .None
+        }
+        age = age.saturating_mul(10).saturating_add((bytes[i] - '0').to_u64())
+    }
+    .Some(age)
+}
+
+/// The text before and after the first `separator`, or `.None` without one.
+priv fn split_at_first(text: str, separator: str) -> Option<(str, str)> {
+    let at: u64 = text.find(separator) ?? return .None
+    let before: view str = text[..at]
+    let after: view str = text[at + separator.len()..]
+    .Some((before.to_owned(), after.to_owned()))
+}
+
+/// `text` without surrounding ASCII white space.
+priv fn trim_ascii(text: str) -> str {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let end: u64 = bytes.len
+    while start < end && is_ascii_space(bytes[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_space(bytes[end - 1]) {
+        end -= 1
+    }
+    let inner: view str = text[start..end]
+    inner.to_owned()
+}
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Cu8
+}
+
+/// `text` without one pair of surrounding double quotes.
+priv fn unquoted(text: str) -> str {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") {
+        return text.clone()
+    }
+    let inner: view str = text[1..text.len() - 1]
+    inner.to_owned()
+}

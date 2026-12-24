@@ -1,0 +1,197 @@
+/// The public discovery documents: authorization server metadata (RFC 8414) and protected
+/// resource metadata (RFC 9728), with the challenges that point to the latter.
+///
+/// Both are written once, from configuration. No request header selects a resource or issuer.
+namespace crucible.oauth
+
+pub const AUTHORIZATION_SERVER_WELL_KNOWN: str = "/.well-known/oauth-authorization-server"
+pub const PROTECTED_RESOURCE_WELL_KNOWN: str = "/.well-known/oauth-protected-resource"
+
+priv const AUTHORIZE_PATH: str = "/oauth/authorize"
+priv const TOKEN_PATH: str = "/oauth/token"
+priv const REGISTER_PATH: str = "/oauth/register"
+priv const REVOKE_PATH: str = "/oauth/revoke"
+
+/// A document and the path it is served at.
+@derive(std.Eq, std.Show)
+priv struct DiscoveryDocument {
+    priv path: str
+    priv body: str
+}
+
+/// Checks the configured URLs and writes the server's metadata.
+priv fn authorization_server_metadata(config: OAuthConfig, dcr: bool, cimd: bool) -> DiscoveryDocument fails { OAuthSetupError } {
+    let issuer = try { std.url.parse(config.issuer)? } catch {
+        std.Malformed { .. } => fail OAuthSetupError { message: "Invalid OAuth issuer" }
+    }
+    if !is_plain_https(issuer) || !is_plain_https(config.consent_url) {
+        fail OAuthSetupError {
+            message: "OAuth issuer and consent URLs must use HTTPS without credentials or fragments",
+        }
+    }
+    // Clients compare the issuer as text, so it must be spelled as a URL parser would.
+    let canonical: bool = issuer.text == config.issuer || issuer.text == "${config.issuer}/"
+    if issuer.query.is_some() || !canonical || query_has_any(config.consent_url.query ?? "", ["tx"]) {
+        fail OAuthSetupError {
+            message: "Use a canonical OAuth issuer without query and a consent URL without tx",
+        }
+    }
+    let origin: str = issuer.origin()
+    let doc = std.json.object()
+    doc.push("issuer", crucible.wire.json_str(config.issuer))
+    doc.push("authorization_endpoint", crucible.wire.json_str("$origin$AUTHORIZE_PATH"))
+    doc.push("token_endpoint", crucible.wire.json_str("$origin$TOKEN_PATH"))
+    doc.push("revocation_endpoint", crucible.wire.json_str("$origin$REVOKE_PATH"))
+    doc.push("response_modes_supported", json_texts(["query"]))
+    doc.push("response_types_supported", json_texts(["code"]))
+    doc.push("grant_types_supported", json_texts(["authorization_code", "refresh_token"]))
+    doc.push("code_challenge_methods_supported", json_texts([PKCE_METHOD_S256]))
+    doc.push("token_endpoint_auth_methods_supported", json_texts(["none"]))
+    doc.push("revocation_endpoint_auth_methods_supported", json_texts(["none"]))
+    doc.push("authorization_response_iss_parameter_supported", crucible.wire.json_bool(true))
+    if !config.scopes.is_empty() {
+        doc.push("scopes_supported", json_texts(config.scopes))
+    }
+    if dcr {
+        doc.push("registration_endpoint", crucible.wire.json_str("$origin$REGISTER_PATH"))
+    }
+    if cimd {
+        doc.push("client_id_metadata_document_supported", crucible.wire.json_bool(true))
+    }
+    DiscoveryDocument {
+        path: "$AUTHORIZATION_SERVER_WELL_KNOWN${without_trailing_slashes(issuer.path)}",
+        body: crucible.wire.canonical_json(doc.finish()),
+    }
+}
+
+priv fn is_plain_https(url: std.url.Url) -> bool {
+    url.scheme == "https" && url.userinfo.is_empty() && url.fragment.is_none()
+}
+
+priv fn without_trailing_slashes(path: str) -> str {
+    let bytes: [u8] = path
+    let end: u64 = bytes.len
+    while end > 0 && bytes[end - 1] == '/' {
+        end -= 1
+    }
+    let kept: view str = path[..end]
+    kept.to_owned()
+}
+
+priv fn json_texts(items: Vec<str>) -> std.json.Value {
+    crucible.wire.list_from(items.map { item => crucible.wire.json_str(item) })
+}
+
+/// A resource server's metadata (RFC 9728), and the challenges that lead a client to it.
+@derive(std.Eq, std.Show)
+pub struct ProtectedResourceMetadata {
+    priv document: DiscoveryDocument
+    priv metadata_url: str
+    priv required_scopes: Vec<str>
+}
+
+/// Describes the resource at `endpoint` (for example `/mcp`), which must be the path of the
+/// `resource` URL. `required_scopes` are asked for by every challenge; `tool_scopes` are only
+/// listed as supported. Give the issuer this service hosts, or the issuers it trusts.
+pub fn ProtectedResourceMetadata.new(
+    resource: str,
+    endpoint: str,
+    authorization_servers: Vec<str>,
+    required_scopes: Vec<str>,
+    tool_scopes: Vec<str>,
+) -> ProtectedResourceMetadata fails { OAuthSetupError } {
+    let url = try { std.url.parse(resource)? } catch {
+        std.Malformed { .. } => fail OAuthSetupError { message: "Invalid MCP resource" }
+    }
+    if !is_plain_https(url) || url.query.is_some() || url.path != endpoint || url.text != resource {
+        fail OAuthSetupError {
+            message: "MCP resource must be a canonical HTTPS URL with the configured endpoint path and no credentials, query or fragment",
+        }
+    }
+    let servers: Vec<str> = string_set(authorization_servers)
+    if servers.is_empty() {
+        fail OAuthSetupError { message: "MCP authorization requires at least one issuer" }
+    }
+    for server in servers {
+        let issuer = try { std.url.parse(server)? } catch {
+            std.Malformed { .. } => fail OAuthSetupError { message: "Invalid MCP authorization issuer" }
+        }
+        if !is_plain_https(issuer) || issuer.query.is_some() {
+            fail OAuthSetupError {
+                message: "MCP authorization issuers must be HTTPS URLs without credentials, query or fragment",
+            }
+        }
+    }
+    let required: Vec<str> = string_set(required_scopes)
+    let all: Vec<str> = required_scopes.clone()
+    for scope in tool_scopes {
+        all.push(scope.clone())
+    }
+    let supported: Vec<str> = string_set(all)
+    for scope in supported {
+        if !is_scope_token(scope) {
+            fail OAuthSetupError { message: "MCP OAuth scopes must be RFC 6749 scope tokens" }
+        }
+    }
+    let doc = std.json.object()
+    doc.push("resource", crucible.wire.json_str(resource))
+    doc.push("authorization_servers", json_texts(servers))
+    doc.push("scopes_supported", json_texts(supported))
+    doc.push("bearer_methods_supported", json_texts(["header"]))
+    let path: str = "$PROTECTED_RESOURCE_WELL_KNOWN$endpoint"
+    ProtectedResourceMetadata {
+        document: DiscoveryDocument { path: path.clone(), body: crucible.wire.canonical_json(doc.finish()) },
+        metadata_url: "${url.origin()}$path",
+        required_scopes: required,
+    }
+}
+
+/// The only path the document is served at. Another resource can publish its own.
+pub fn ProtectedResourceMetadata.path(m: ProtectedResourceMetadata) -> str {
+    m.document.path.clone()
+}
+
+/// The absolute URL named by challenges.
+pub fn ProtectedResourceMetadata.metadata_url(m: ProtectedResourceMetadata) -> str {
+    m.metadata_url.clone()
+}
+
+/// The JSON document.
+pub fn ProtectedResourceMetadata.document(m: ProtectedResourceMetadata) -> str {
+    m.document.body.clone()
+}
+
+/// The answer to a request at `path()`: anyone may read it, with GET or HEAD.
+pub fn ProtectedResourceMetadata.respond(m: ProtectedResourceMetadata, method: str) -> OAuthHttpResponse {
+    if method == "GET" || method == "HEAD" { discovery_response(m.document) } else { method_refusal("GET, HEAD") }
+}
+
+/// The challenge for a tool whose scope the token lacks. It repeats the endpoint's own scopes,
+/// so the new token still opens the endpoint.
+pub fn ProtectedResourceMetadata.step_up(m: ProtectedResourceMetadata, scope: str) -> str {
+    let scopes: Vec<str> = m.required_scopes.clone()
+    if !scopes.contains(scope) {
+        scopes.push(scope.clone())
+    }
+    crucible.auth.bearer_challenge(.Some("insufficient_scope"), scopes)
+}
+
+/// Adds `resource_metadata` and the required scopes to the bearer challenge of a 401 or 403.
+/// Other responses are left alone.
+pub fn ProtectedResourceMetadata.decorate(m: ProtectedResourceMetadata, status: u16, mut headers: crucible.wire.Headers) {
+    if status != 401u16 && status != 403u16 {
+        return
+    }
+    let challenge: str = headers.get(crucible.auth.WWW_AUTHENTICATE) ?? ""
+    if !challenge.starts_with("Bearer") || !crucible.wire.header_value_is_text(challenge) {
+        challenge = "Bearer"
+    }
+    if !challenge.contains("resource_metadata=\"") {
+        let separator: str = if challenge == "Bearer" { " " } else { ", " }
+        challenge = "$challenge${separator}resource_metadata=\"${m.metadata_url}\""
+    }
+    if !challenge.contains("scope=\"") && !m.required_scopes.is_empty() {
+        challenge = "$challenge, scope=\"${std.text.join(m.required_scopes, " ")}\""
+    }
+    headers.set(crucible.auth.WWW_AUTHENTICATE, challenge)
+}

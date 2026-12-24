@@ -1,0 +1,137 @@
+/// Fetching a client's metadata document without letting its URL reach a private network.
+namespace crucible.oauth
+
+/// Why a document could not be fetched, for the service log.
+@derive(std.Eq, std.Show)
+pub struct CimdSourceError {
+    pub message: str
+}
+
+/// Where metadata documents come from. A layer makes one `GET` and must not follow a redirect,
+/// use an ambient proxy, or read much more than `MAX_CIMD_DOCUMENT_BYTES`. The policy bounds
+/// its time.
+pub shareable service CimdSource {
+    /// `url` has passed the policy, but names a host that somebody else controls.
+    fn fetch(url: str) -> http.ClientResponse fails { CimdSourceError };
+}
+
+/// For servers that do not accept metadata documents.
+pub layer CimdSource.None: CimdSource {
+    fn fetch(_url: str) -> http.ClientResponse fails { CimdSourceError } {
+        fail CimdSourceError { message: "client metadata documents are not enabled" }
+    }
+}
+
+/// The production transport. Every fetch has a client of its own over `PublicHostLookup`: one
+/// resolution, any non-public address refuses the whole answer, and only the addresses checked
+/// are dialled, so a second DNS answer cannot redirect the connection. HTTPS only, one hop, no
+/// proxy and no shared pool.
+pub layer CimdSource.Live: CimdSource needs {
+    http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    fn fetch(url: str) -> http.ClientResponse fails { CimdSourceError } {
+        fetch_pinned(url)?
+    }
+}
+
+/// Fetches through the `http.Client` in scope, for tests with `http.Client.Stub`. It inherits
+/// that client's address policy, redirects and proxies, so do not use it in production.
+pub layer CimdSource.FromClient: CimdSource needs { http.Client } {
+    fn fetch(url: str) -> http.ClientResponse fails { CimdSourceError } {
+        fetch_document(url)?
+    }
+}
+
+priv fn fetch_pinned(url: str)
+    -> http.ClientResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { CimdSourceError }
+{
+    provide { PublicHostLookup } {
+        provide { http.ClientFetch(crucible.compat.default_https_fetch_config()) } {
+            fetch_document(url)?
+        }
+    }
+}
+
+priv fn fetch_document(url: str) -> http.ClientResponse needs { http.Client } fails { CimdSourceError } {
+    let options = crucible.compat.HttpRequestOptions {
+        timeout_ms: CIMD_TIMEOUT_MS,
+        max_response_bytes: MAX_CIMD_DOCUMENT_BYTES,
+    }
+    try { crucible.compat.http_get(url, options)? } catch {
+        e => fail CimdSourceError { message: http.ClientError.describe(e) }
+    }
+}
+
+/// Refuses a host's entire answer when any address in it is not public. This list is stricter
+/// than `pkg/http`'s own: IPv6 only from the globally routed `2000::/3`.
+pub layer PublicHostLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        public_addresses(host, http.HostLookup.resolve(host)?)?
+    }
+}
+
+/// `answer` when every address in it is public. IPv4 comes first: `pkg/http` dials nothing else.
+priv fn public_addresses(host: str, answer: Vec<str>) -> Vec<str> fails { http.FetchError } {
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    for address in answer {
+        if !is_public_address(address) {
+            fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() }
+        }
+        if http.parse_ip(address) is .Some(.V4 { .. }) {
+            first.push(address.clone())
+        } else {
+            rest.push(address.clone())
+        }
+    }
+    if answer.is_empty() {
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+    first.append_move(move rest)
+    first
+}
+
+/// Whether an address literal is globally routed unicast. Text that is no address is not.
+priv fn is_public_address(address: str) -> bool {
+    match http.parse_ip(address) {
+        .Some(.V4 { addr }) => is_public_v4(addr),
+        .Some(.V6 { hi, lo }) => match mapped_v4(hi, lo) {
+            .Some(addr) => is_public_v4(addr),
+            .None => is_public_v6(hi),
+        },
+        .None => false,
+    }
+}
+
+priv fn is_public_v4(addr: u32) -> bool {
+    let a: u32 = addr >> 24
+    let b: u32 = (addr >> 16) & 0xff
+    let c: u32 = (addr >> 8) & 0xff
+    let refused: bool = a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && b >= 64 && b <= 127)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+    !refused
+}
+
+/// Global unicast without the transition, documentation and special-purpose networks. `hi` is
+/// the address's first 64 bits.
+priv fn is_public_v6(hi: u64) -> bool {
+    let first: u64 = hi >> 48
+    let second: u64 = (hi >> 32) & 0xffff
+    let refused: bool = (first == 0x2001 && (second <= 0x1ff || second == 0xdb8))
+        || first == 0x2002
+        || (first == 0x3fff && second <= 0xfff)
+    first >= 0x2000 && first <= 0x3fff && !refused
+}
