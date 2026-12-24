@@ -44,7 +44,7 @@ call:
 
 - `golden_tests.blood` holds the SHA-256 of all 35 files under the Rust crate's `tests/golden`, and of
   the ten sources Rust writes from models its suite edits. Every one is checked by a test.
-- `generated_tests.blood` compares 2,194 outputs of 132 packages (`tests/models`, `e2e`, the Leyline
+- `generated_tests.blood` compares 2,258 outputs of 136 packages (`tests/models`, `e2e`, the Leyline
   consumer and others) with what Rust writes: server configurations, both audiences' clients, package
   trees, surfaces, guides, scaffolds, release lines and refusals. `models_tests.blood` and
   `generated_digests_tests.blood` are generated from the Rust reference; do not edit them.
