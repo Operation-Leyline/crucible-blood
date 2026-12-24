@@ -176,7 +176,7 @@ Package {
 }
 ```
 
-`ChannelSockets.Live(true, true)` allows cleartext and private addresses, as `local` does for HTTP. Use `ChannelSockets.Live(false, false)` for a service on the internet.
+`ChannelSockets.Live(true, true)` allows cleartext and private addresses, as `local` does for HTTP. Use `ChannelSockets.Live(false, false)` for a service on the internet. Whatever is allowed here, a token goes over `ws` only to this machine: see [Credentials over plain HTTP](clients.md#credentials-over-plain-http).
 
 With the members `["service", "feed-sdk", "watcher"]` in `workspace.blood`:
 

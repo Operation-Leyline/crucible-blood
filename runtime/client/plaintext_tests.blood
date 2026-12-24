@@ -1,0 +1,290 @@
+/// Credentials bound for another machine over `http` or `ws` never leave (Rust `plaintext` and
+/// `transport_tests`). A recorded request, or a connect in the sockets' log, is one that left.
+namespace crucible.client
+
+/// The answer to hosts as each URL parser of `pkg/http` writes them.
+priv fn local_hosts(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in hosts {
+        let answers: Vec<bool> = [
+            is_this_machine((http.parse_url("http://${host}:8080/x") ?? unparsed()).host),
+            is_this_machine((http.ws_parse_url("ws://${host}:8080/x") ?? unparsed()).host),
+        ]
+        if answers == [true, true] {
+            out.push(host.clone())
+        } else {
+            assert answers == [false, false]
+        }
+    }
+    out
+}
+
+priv fn unparsed() -> http.Url {
+    http.Url { scheme: http.Scheme.Http, host: "unparsed", port: 0u16, target: "/" }
+}
+
+test "only this machine is reached unencrypted" {
+    let local: Vec<str> = [
+        "localhost", "LOCALHOST", "api.localhost", "a.b.LocalHost", "127.0.0.1", "127.10.20.30", "127.255.255.255", "[::1]",
+        // Rust's URL parser reads these as 127.0.0.1 and [::1] too.
+        "127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.1", "127.0.0.1.", "[0:0:0:0:0:0:0:1]",
+    ]
+    assert local_hosts(local) == local
+    let elsewhere: Vec<str> = [
+        "api.example", "localhost.example.com", "notlocalhost", "localhost.", "api.localhost.", "127.0.0.1.example.com", "128.0.0.1",
+        "126.255.255.255", "0.0.0.0", "10.0.0.1", "192.168.0.1", "127.0.0.256", "[::2]", "[::]", "[::ffff:127.0.0.1]", "[::127.0.0.1]",
+        "localhost@api.example", "localhost:80@api.example", "",
+    ]
+    assert local_hosts(elsewhere) == []
+    assert !is_this_machine("")
+}
+
+/// What an interceptor does to a request before it leaves.
+priv enum Change {
+    Set { name: str, value: str },
+    /// Moves the client's own credential into another header.
+    Move { to: str },
+    Address { url: str },
+    /// As `Address`, from the second attempt on.
+    Later { url: str },
+}
+
+/// The credentials and the interceptor of the coming calls.
+priv struct Steps {
+    priv token: str = ""
+    priv changes: Vec<Change> = []
+}
+
+priv service Steer {
+    fn take(token: str, changes: Vec<Change>);
+    fn changes() -> Vec<Change>;
+}
+
+priv layer Steered: TokenProvider, Steer {
+    let held: std.sync.Shared<std.sync.Mutex<Steps>> = std.sync.Shared.new_mutex<Steps>(Steps {})
+
+    fn token() -> Option<BearerToken> {
+        .Some(BearerToken.new(std.sync.Shared.with_mutex<Steps, str>(held, |mut s: Steps| -> str { s.token.clone() })))
+    }
+
+    fn take(token: str, changes: Vec<Change>) {
+        std.sync.Shared.with_mutex<Steps, ()>(held, |mut s: Steps| { s = Steps { token: token.clone(), changes: changes.clone() } })
+    }
+
+    fn changes() -> Vec<Change> {
+        std.sync.Shared.with_mutex<Steps, Vec<Change>>(held, |mut s: Steps| -> Vec<Change> { s.changes.clone() })
+    }
+}
+
+/// Applies the changes on top of the interceptor it wraps.
+priv layer Changing: Interceptor needs { Interceptor, Steer, http.ClientStubCtrl } {
+    fn intercept(mut request: http.ClientRequest) fails { InterceptError } {
+        for change in Steer.changes() {
+            match change {
+                .Set { name, value } => request.headers.set(name, value) ?? (),
+                .Move { to } => {
+                    let value: str = request.headers.get("authorization") ?? ""
+                    request.headers.remove("authorization")
+                    request.headers.set(to, value) ?? ()
+                }
+                .Address { url } => { request.url = url.clone() }
+                .Later { url } => if http.ClientStubCtrl.request_count() > 0u64 { request.url = url.clone() },
+            }
+        }
+        Interceptor.intercept(mut request)?
+    }
+}
+
+/// Over `http.Client.Stub`, which records what left.
+priv bundle Steering = { Bench, Steered, Changing, std.sys.Clock.Test }
+
+/// `config`'s bearer call as `token`'s holder: how it ended, buffered and then streamed, and the
+/// `Authorization` headers of the requests that left.
+priv fn calls(move config: ClientConfig, token: str, changes: Vec<Change>, replies: Vec<http.StubReply>) -> (Vec<str>, Vec<str>) needs { Harness, Steer } {
+    Steer.take(token, changes)
+    let t = Transport.new(ClientConfig.with_retry(move config, eager(3u32)))
+    let op: Operation = probe(true)
+    op.descriptor.auth_bearer = true
+    Plan.replies(replies)
+    let ends: Vec<str> = [outcome(try t.send(op, json("{}"), CallOptions.default()))]
+    let left: Vec<str> = sent_credentials()
+    op.descriptor.info.server_stream = true
+    Plan.replies(replies)
+    ends.push(try {
+        t.send_stream(op, json("{}"), CallOptions.default())?.close()
+        "{}"
+    } catch { err => err.text() })
+    for one in sent_credentials() {
+        left.push(one.clone())
+    }
+    (ends, left)
+}
+
+priv fn sent_credentials() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        out.push(r.headers.get("authorization") ?? "none")
+    }
+    out
+}
+
+/// A buffered reply that also opens a stream.
+priv fn answer() -> http.StubReply {
+    reply_with(200u16, [("content-type", "text/event-stream; charset=utf-8; crucible-stream=1")], "{}")
+}
+
+priv const PLAIN: str = "http://api.example:8080"
+priv const REFUSED: str = "invalid request: refusing to send credentials over an unencrypted connection to http://api.example:8080: use https, or set allow_plaintext_credentials"
+
+priv fn plain() -> ClientConfig {
+    ClientConfig.new(PLAIN)
+}
+
+/// Both calls fail with `text`, and nothing left.
+priv fn assert_kept(move config: ClientConfig, token: str, changes: Vec<Change>, text: str) needs { Harness, Steer } {
+    let (ends, left) = calls(move config, token, changes, [answer()])
+    assert ends == [text.clone(), text.clone()]
+    assert left.is_empty()
+}
+
+test "credentials are refused over http before anything is sent, and the refusal is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        assert_kept(plain(), "secret", [], REFUSED)
+        assert_kept(ClientConfig.new("HTTP://API.example:8080"), "secret", [], REFUSED)
+        // Set by hand, whatever the scheme.
+        assert_kept(plain().with_header("AUTHORIZATION", "Basic c2VjcmV0")?, "", [], REFUSED)
+        assert_kept(plain().with_api_key("Authorization", crucible.compat_pure.redact_str("secret"))?, "", [], REFUSED)
+        // An interceptor adds one, moves the client's into another header, or changes the address.
+        assert_kept(plain(), "", [Change.Set { name: "authorization", value: "Basic c2VjcmV0" }], REFUSED)
+        assert_kept(plain(), "secret", [Change.Move { to: "x-api-key" }], REFUSED)
+        assert_kept(ClientConfig.new("https://api.example"), "secret", [Change.Address { url: "${PLAIN}/moved?key=secret" }], REFUSED)
+        // The default port is left out, as in Rust.
+        assert_kept(ClientConfig.new("http://api.example:80"), "secret", [], REFUSED.replace(":8080", ""))
+    }
+}
+
+test "an address that only looks local, or that no parser accepts, gets no credentials" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        for endpoint in ["http://localhost@api.example", "http://user:secret@localhost", "http://localhost\\@api.example", "http://", "ftp://localhost"] {
+            assert_kept(ClientConfig.new(endpoint), "secret", [], "invalid request: the URL is not valid")
+        }
+        for host in ["localhost.example.com", "[::ffff:127.0.0.1]", "10.0.0.1"] {
+            assert_kept(ClientConfig.new("http://${host}:8080"), "secret", [], REFUSED.replace("api.example", host))
+        }
+    }
+}
+
+/// Both calls succeed, and leave with `authorization`.
+priv fn assert_sent(move config: ClientConfig, token: str, changes: Vec<Change>, authorization: str) needs { Harness, Steer } {
+    let (ends, left) = calls(move config, token, changes, [answer()])
+    assert ends == ["{}", "{}"]
+    assert left == [authorization.clone(), authorization.clone()]
+}
+
+test "http stays open without credentials, to this machine, or when allowed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        assert_sent(plain(), "", [], "none")
+        // Only `Authorization` counts, as in Rust.
+        assert_sent(plain().with_api_key("x-api-key", crucible.compat_pure.redact_str("k-1"))?.with_header("Cookie", "a=b")?, "", [], "none")
+        assert_sent(plain().with_allow_plaintext_credentials(true), "secret", [], "Bearer secret")
+        assert_sent(ClientConfig.new("https://api.example"), "secret", [], "Bearer secret")
+        assert_sent(ClientConfig.new("http://api.localhost:8080"), "secret", [], "Bearer secret")
+        assert_sent(plain(), "secret", [Change.Address { url: "http://127.0.0.1:8080/" }], "Bearer secret")
+    }
+}
+
+test "a retry that would leave for a plaintext address is refused" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        let (ends, left) = calls(ClientConfig.new("http://localhost"), "secret", [Change.Later { url: PLAIN }], [reply(503u16, ""), answer()])
+        assert ends == [REFUSED.clone(), REFUSED.clone()]
+        // One request of each call, to this machine.
+        assert left == ["Bearer secret", "Bearer secret"]
+    }
+}
+
+test "the default HTTP client refuses every http address, whatever is allowed" {
+    provide { http.Client.Host, http.Call.FromClient, Defaults } {
+        for endpoint in ["http://127.0.0.1:9", PLAIN] {
+            let t = Transport.new(ClientConfig.new(endpoint).with_allow_plaintext_credentials(true))
+            assert outcome(try t.send(probe(true), json("{}"), CallOptions.default())) == "invalid request: the HTTP client refuses cleartext http"
+        }
+    }
+}
+
+// ---- Channels ------------------------------------------------------------
+
+priv const CHANNEL_REFUSED: str = "invalid channel request: refusing to send credentials over an unencrypted connection to ws://runner.example: use https, or set allow_plaintext_credentials"
+
+/// No token for the first connect, `late` for every other, and how often it was asked.
+priv layer LateToken: TokenProvider, TokenCount {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn token() -> Option<BearerToken> {
+        let n: u64 = std.sync.Shared.with_mutex<u64, u64>(count, |mut c: u64| -> u64 {
+            c += 1u64
+            c
+        })
+        if n > 1u64 { .Some(BearerToken.new("late")) } else { .None }
+    }
+
+    fn asked() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(count, |mut c: u64| -> u64 { c })
+    }
+}
+
+/// What connecting `config` with `token` sent, or why it was refused.
+priv fn connected(move config: ChannelConfig, token: str) -> Vec<str> needs { ChannelTest, Steer } {
+    Steer.take(token, [])
+    Sockets.script([], [])
+    let refused: Vec<str> = seen_events(move config, 0u64)
+    if refused.is_empty() { Sockets.log() } else {
+        assert Sockets.log().is_empty()
+        refused
+    }
+}
+
+priv fn runner_channel(endpoint: str) -> ChannelConfig fails { ChannelError } {
+    ChannelConfig.new(ClientConfig.new(endpoint), "/run?key=secret")?
+}
+
+test "a channel keeps credentials off ws, except to this machine or when allowed" {
+    provide { ChannelBench, Steered, Cancellation.Never } {
+        assert connected(runner_channel("http://runner.example")?, "secret") == [CHANNEL_REFUSED.clone()]
+        assert connected(runner_channel("ws://RUNNER.example")?, "secret") == [CHANNEL_REFUSED.clone()]
+        let own = ChannelConfig.new(ClientConfig.new("http://runner.example").with_header("Authorization", "Basic c2VjcmV0")?, "/run")?
+        assert connected(move own, "") == [CHANNEL_REFUSED.clone()]
+        assert connected(runner_channel("ws://localhost@runner.example")?, "secret") == ["invalid channel request: the URL is not valid"]
+        // Settings changed after the client's are what counts.
+        let moved = runner_channel("https://runner.example")?
+        moved.url = "ws://runner.example"
+        assert connected(move moved, "secret") == [CHANNEL_REFUSED.clone()]
+
+        let allowed = ChannelConfig.new(ClientConfig.new("http://runner.example").with_allow_plaintext_credentials(true), "/run")?
+        assert connected(move allowed, "secret") == ["connect ws://runner.example/run Bearer secret", "close"]
+        assert connected(runner_channel("http://runner.example")?, "") == ["connect ws://runner.example/run?key=secret anonymous", "close"]
+        assert connected(runner_channel("http://api.localhost:1")?, "secret") == ["connect ws://api.localhost:1/run?key=secret Bearer secret", "close"]
+        assert connected(runner_channel("https://runner.example")?, "secret") == ["connect wss://runner.example/run?key=secret Bearer secret", "close"]
+    }
+}
+
+test "a token that first appears on a reconnect is refused, and closes the channel" {
+    provide { ChannelBench, LateToken, Cancellation.Never } {
+        Sockets.script([], [SocketEvent.Ended { reason: "gone" }])
+        assert seen_events(runner_channel("http://runner.example")?, 3u64) == ["disconnected: gone", "closed: ${CHANNEL_REFUSED}", "end"]
+        assert TokenCount.asked() == 2u64
+        // Only the first connection, without a token, was opened.
+        assert Sockets.log() == ["connect ws://runner.example/run?key=secret anonymous", "close"]
+    }
+}
+
+test "a channel without a token never asks for one, on ws or wss, at first or again" {
+    for (endpoint, url) in [("http://runner.example", "ws://runner.example/run"), ("https://runner.example", "wss://runner.example/run")] {
+        provide { ChannelBench, LateToken, Cancellation.Never } {
+            Sockets.script([], [SocketEvent.Ended { reason: "gone" }])
+            let config: ChannelConfig = ChannelConfig.new(ClientConfig.new(endpoint), "/run")?.without_token()
+            assert seen_events(move config, 2u64) == ["disconnected: gone", "reconnected"]
+            assert TokenCount.asked() == 0u64
+            assert Sockets.log() == ["connect ${url} anonymous", "close", "connect ${url} anonymous", "close"]
+        }
+    }
+}

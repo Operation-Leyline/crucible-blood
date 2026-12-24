@@ -39,6 +39,7 @@ PACKAGES = {
     "sparse": ("server", f"{SERVICE}/sparse", []),
     "streams": ("server", f"{MODELS}/versioned-stream", []),
     # The clients, and what they call, of the Rust client's own tests: see `client_models`.
+    "board_sdk": ("client", f"{CLIENT_FIXTURES}/anonymous-channel", []),
     "clearable_sdk": ("client", f"{MODELS}/clearable", []),
     "extended": ("server", f"{CLIENT_FIXTURES}/extended-runtime", []),
     "extended_sdk": ("client", f"{CLIENT_FIXTURES}/extended-runtime", []),

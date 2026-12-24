@@ -112,7 +112,7 @@ Test files named without a folder are in `runtime/server`.
 |---|---|---|
 | `client` | 12 | Live, `rust-blood`; its cases for the Blood client are `weather_client/weather_tests` |
 | `channels` | 16 | Live, `rust-blood`; for the Blood client, `weather_client/runner_tests` and `runtime/client/channel_tests` |
-| `channel_credentials` | 4 | Not applicable: where Rust's own client sends its token, against a listener of its own. The text generated for its model is compared by `codegen/rust/generated_tests` |
+| `channel_credentials` | 4 | Ported: `weather_client/runner_tests` and `runtime/client/plaintext_tests`. The Rust generated for its model is compared by `codegen/rust/generated_tests` |
 | `audience`, `hardening` | 1 + 3 | Ported: `client_models/hardening_tests` |
 | `extended_types` | 4 | Ported: `client_models/extended_tests` |
 | `payloads`, `server_extensions` | 2 + 2 | Ported: `client_models/payload_tests` |
