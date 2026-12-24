@@ -1,0 +1,277 @@
+/// `crucible.sdks/1`: each declared SDK's public surface, named by the generator that emits it,
+/// with the client settings `crucible-sdk.toml` resolves to (Rust `sdks.rs`). A documentation
+/// site renders SDK snippets from it beside `describe.json` instead of re-deriving each
+/// language's casing, collision suffixes, type mapping, package names, endpoint and default
+/// middleware.
+namespace crucible.codegen
+
+/// The contract's `format`.
+pub const SDKS_FORMAT: str = "crucible.sdks/1"
+
+/// Its file name beside `describe.json` in a documentation output.
+pub const SDKS_FILE: str = "sdks.json"
+
+/// The endpoint a client generated from `endpoint = { env = "NAME" }` is described with. A
+/// released SDK always has its endpoint generated in, so its snippets construct the client
+/// without one; which URL it holds is the deployment's, never the description's, so the
+/// environment is not read.
+const PLACEHOLDER_ENDPOINT: str = "https://endpoint.invalid"
+
+/// Every target behind one interface: what a command that crosses languages needs. The host
+/// implements it once, choosing the layer for `kind` and calling `emit` or `describe_surface`.
+pub service Targets {
+    /// `emit` for the target `kind`.
+    fn emit_target(kind: TargetKind, model: crucible.ir.Service, opts: GenerateOptions) -> GeneratedTree fails { CodegenError };
+    /// `describe_surface` for the language target `kind`.
+    fn surface_of(kind: TargetKind, model: crucible.ir.Service, opts: GenerateOptions) -> crucible.codegen.common.Surface fails { CodegenError };
+}
+
+/// The SDKs a reference for `audience` describes: every SDK for an internal reference, and only
+/// external SDKs for an external one, so an external page never names an internal SDK's
+/// operations.
+pub fn visible_in(file: SdkFile, audience: crucible.ir.Audience) -> Vec<Sdk> {
+    [sdk.clone() for sdk in file.sdks if audience == .Internal || sdk.audience == .External]
+}
+
+/// The name of the current release, from the current model or a line of it.
+priv fn current_release(service: crucible.ir.Service) -> str {
+    match crucible.ir.line_current(service) {
+        .Some(current) => crucible.ir.current_name(current)
+        .None => crucible.ir.current_name(service)
+    }
+}
+
+/// Those of `selected` that are lines of `service`'s release: the SDKs whose `api_version` names
+/// it, and those without one when it is the current release (`service` may itself be a line). A
+/// reference for a release describes these, so its snippets name the types and operations its
+/// pages do.
+pub fn lines_of(service: crucible.ir.Service, selected: Vec<Sdk>) -> Vec<Sdk> {
+    let release = crucible.ir.current_name(service)
+    let current = current_release(service)
+    let out: Vec<Sdk> = []
+    for sdk in selected {
+        if (sdk.api_version ?? current) == release { out.push(sdk.clone()) }
+    }
+    out
+}
+
+/// The `crucible.sdks/1` document for `selected` SDKs of `file`, generated from `service` (the
+/// full lowered model, or a line of it; each SDK is described from its own release's line and
+/// projects its own audience, and the raw request is `service`'s).
+///
+/// `versions` is the released version of SDKs by name: each is described as released at that
+/// version, so its guide installs it from its release channel. An SDK it leaves out is described
+/// as a development package, which names no release: `crucible-sdk.toml`'s own `version` is a
+/// floor a release may raise, so it is never assumed. A version for an SDK the file does not
+/// declare is refused.
+///
+/// An `endpoint = { env = "NAME" }` is recorded by its variable's name, with a null `endpoint`.
+/// Every SDK that cannot be described is reported, in one error. The same file and model give
+/// the same bytes.
+pub fn sdks_document(
+    file: SdkFile,
+    service: crucible.ir.Service,
+    selected: Vec<Sdk>,
+    versions: crucible.ir.StrMap<str>,
+) -> std.json.Value needs { Targets } fails { SdkError } {
+    sdks_document_with(file, service, selected, versions, .Full)?
+}
+
+priv fn sdks_document_with(
+    file: SdkFile,
+    service: crucible.ir.Service,
+    selected: Vec<Sdk>,
+    versions: crucible.ir.StrMap<str>,
+    provenance: crucible.codegen.common.Provenance,
+) -> std.json.Value needs { Targets } fails { SdkError } {
+    let unknown: Vec<str> = [name.clone() for name in versions.keys() if file.sdk(name).is_none()]
+    if !unknown.is_empty() { fail SdkError { message: "${file.path} declares no SDK named ${std.text.join(unknown, ", ")}" } }
+    if file.service is .Some(declared) {
+        if declared != service.id.text() { fail SdkError { message: "${file.path} declares SDKs for $declared, not ${service.id.text()}" } }
+    }
+    // Each SDK is described from its own line, found from the current model whichever release
+    // `service` is.
+    let current: crucible.ir.Service = match crucible.ir.line_current(service) {
+        .Some(model) => model
+        .None => service.clone()
+    }
+    let described: Vec<DescribedSdk> = []
+    let errors: Vec<str> = []
+    for sdk in selected {
+        let version: Option<str> = match versions.get(sdk.name) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        try { described.push(describe_sdk(file, current, sdk, version, provenance)?) } catch {
+            SdkError { message } => errors.push(message)
+        }
+    }
+    if !errors.is_empty() { fail SdkError { message: std.text.join(errors, "\n") } }
+
+    let sdks = crucible.codegen.common.JsonObject.new()
+    for d in described { sdks.set(d.name, d.entry.clone()) }
+    let http = raw_requests(service, current, selected, described)?
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("format", SDKS_FORMAT)
+    out.text("service", service.id.text())
+    out.set("sdks", sdks.build())
+    out.set("http", http)
+    // The other releases' SDKs, which `sdks_file` fills for a reference.
+    out.set("lines", crucible.codegen.common.JsonObject.new().build())
+    crucible.codegen.common.json_sort_keys(out.build())
+}
+
+/// One SDK's entry, and the parts of it the raw request repeats.
+priv struct DescribedSdk {
+    priv name: str
+    priv entry: std.json.Value
+    priv endpoint: Option<str>
+    priv middleware: Vec<crucible.codegen.common.SurfaceMiddleware>
+}
+
+/// One header a default middleware adds.
+@derive(Eq, Show)
+pub struct MiddlewareHeader {
+    /// The middleware, as `crucible-sdk.toml` names it.
+    pub name: str
+    pub header: str
+}
+
+/// The raw request beside the SDKs: at the widest audience they describe, with the headers their
+/// default middleware adds.
+priv fn raw_requests(service: crucible.ir.Service, current: crucible.ir.Service, selected: Vec<Sdk>, described: Vec<DescribedSdk>) -> std.json.Value fails { SdkError } {
+    let audience: crucible.ir.Audience = .External
+    for sdk in selected {
+        if sdk.audience == .Internal { audience = .Internal }
+    }
+    let middleware: Vec<MiddlewareHeader> = []
+    // The endpoint the raw request's guide exports: the one the described SDKs call, where those
+    // that name one agree.
+    let endpoints: Vec<str> = []
+    for d in described {
+        for m in d.middleware {
+            for header in m.headers { middleware.push(MiddlewareHeader { name: m.name.clone(), header: header.clone() }) }
+        }
+        if d.endpoint is .Some(url) { endpoints.push(url.clone()) }
+    }
+    middleware.sort_by { a, b => if a.name == b.name { a.header.cmp(b.header) } else { a.name.cmp(b.name) } }
+    middleware.dedup()
+    let agreed = crucible.codegen.common.sorted_unique(endpoints)
+    let endpoint: Option<str> = if agreed.len() == 1 { .Some(agreed[0].clone()) } else { .None }
+    // The raw request is the described SDKs' release when they share one, so it sends what they
+    // send (an older line's routes, names and release); SDKs of several releases get `service`'s.
+    let release = crucible.ir.current_name(service)
+    let current_name = crucible.ir.current_name(current)
+    let releases: Vec<str> = [(sdk.api_version ?? current_name).clone() for sdk in selected]
+    let shared = crucible.codegen.common.sorted_unique(releases)
+    if shared.len() != 1 || shared[0] == release { return http_document(service, audience, middleware, endpoint)? }
+    let line: crucible.ir.Service = crucible.ir.line(current, shared[0]) catch {
+        crucible.ir.VersionsRefused { diagnostics } => fail SdkError { message: diagnostics.text() }
+    }
+    http_document(line, audience, middleware, endpoint)?
+}
+
+/// A `crucible.sdks/1` document as pretty JSON with sorted keys and a final newline.
+pub fn render_sdks(document: std.json.Value) -> str {
+    "${crucible.ir.json_pretty(document)}\n"
+}
+
+/// `sdks.json` for a reference at `audience` of `service`'s release: the `sdks_document` of the
+/// SDKs `visible_in` it that are `lines_of` it, with `lines` naming the audience's SDKs of every
+/// other release, by release, so a site that renders one release's reference knows the other
+/// lines exist. A version may name any SDK the file declares, whichever reference describes it.
+pub fn sdks_file(
+    file: SdkFile,
+    service: crucible.ir.Service,
+    audience: crucible.ir.Audience,
+    versions: crucible.ir.StrMap<str>,
+) -> GeneratedFile needs { Targets } fails { SdkError } {
+    sdks_file_with(file, service, audience, versions, .Full)?
+}
+
+priv fn sdks_file_with(
+    file: SdkFile,
+    service: crucible.ir.Service,
+    audience: crucible.ir.Audience,
+    versions: crucible.ir.StrMap<str>,
+    provenance: crucible.codegen.common.Provenance,
+) -> GeneratedFile needs { Targets } fails { SdkError } {
+    let visible = visible_in(file, audience)
+    let described = lines_of(service, visible)
+    let document = crucible.codegen.common.JsonObject.from_value(sdks_document_with(file, service, described, versions, provenance)?)
+    let current = current_release(service)
+    let lines: crucible.ir.StrMap<Vec<str>> = crucible.ir.StrMap.new()
+    for sdk in visible {
+        if described.find_index({ d => d.name == sdk.name }).is_some() { continue }
+        let release: str = (sdk.api_version ?? current).clone()
+        let names: Vec<str> = match lines.get(release) {
+            .Some(known) => known.to_owned()
+            .None => []
+        }
+        names.push(sdk.name.clone())
+        let _ = lines.insert(release, names)
+    }
+    let others = crucible.codegen.common.JsonObject.new()
+    for e in lines.entries { others.push(e.key, crucible.codegen.common.json_strings(e.value)) }
+    document.set("lines", others.build())
+    GeneratedFile { path: SDKS_FILE.clone(), contents: render_sdks(document.build()) }
+}
+
+/// A failure's text with its line endings, as a heading's body.
+priv fn failure_text(e: CodegenError) -> str {
+    match e {
+        .Refused { diagnostics } => diagnostics.text()
+        _ => e.text()
+    }
+}
+
+priv fn describe_sdk(
+    file: SdkFile,
+    current: crucible.ir.Service,
+    declared: Sdk,
+    version: Option<str>,
+    provenance: crucible.codegen.common.Provenance,
+) -> DescribedSdk needs { Targets } fails { SdkError } {
+    let line = declared.model(current)?
+    let sdk = declared.clone()
+    if provenance == .Minimal { sdk.metadata.provenance = .Minimal }
+    let endpoint_env: Option<str> = .None
+    if declared.options.endpoint is .Some(.Env { name, .. }) {
+        endpoint_env = .Some(name.clone())
+        sdk.options.endpoint = .Some(.Url(PLACEHOLDER_ENDPOINT.clone()))
+    }
+    // The README and license are package contents, not names, and which local runtime a package
+    // builds against names nothing either: describing needs no file.
+    sdk.metadata.readme = .None
+    sdk.metadata.agents = .None
+    sdk.metadata.license_file = .None
+    sdk.options.runtime_path = .None
+    let request = sdk.request(file, SdkInputs {}, version) catch {
+        SdkError { message } => fail SdkError { message: "sdk.${declared.name}: $message" }
+    }
+    let surface: crucible.codegen.common.Surface = Targets.surface_of(TargetKind.of_language(sdk.language), line, request) catch {
+        e => fail SdkError { message: "sdk.${declared.name}:\n${failure_text(e)}" }
+    }
+    if endpoint_env.is_some() { surface.endpoint = .None }
+    let entry = crucible.codegen.common.JsonObject.from_value(surface.to_json())
+    entry.text("name", declared.name)
+    entry.text("audience", crucible.codegen.common.audience_name(declared.audience))
+    entry.opt_text("endpointEnv", endpoint_env)
+    // Whether the description is of a release: with a version named for it, the guide's install
+    // steps fetch that release. Without one it describes a development build, whose version is on
+    // no registry, so a site shows its steps only as how the package is built, not installed.
+    entry.flag("released", version.is_some())
+    entry.flag("public", is_public_sdk(declared, surface.package.name))
+    DescribedSdk { name: declared.name.clone(), entry: entry.build(), endpoint: surface.endpoint.clone(), middleware: surface.middleware.clone() }
+}
+
+/// Whether anyone can install the SDK from where it is released.
+priv fn is_public_sdk(sdk: Sdk, package: str) -> bool {
+    if sdk.audience == .Internal || sdk.metadata.is_private { return false }
+    match sdk.channel {
+        .Some(.Npm { url, access, .. }) => crucible.codegen.common.is_public_npm_channel(url, access, package)
+        .Some(.Git(_)) => true
+        .Some(other) => other.is_public()
+        .None => false
+    }
+}

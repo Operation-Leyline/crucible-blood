@@ -1,0 +1,370 @@
+/// The `http` pseudo-target of `crucible.sdks/1` (Rust `sdks/http.rs`): each operation's request
+/// as it travels, with every header a caller without an SDK must send (`Content-Type`,
+/// `Crucible-Version`, the bearer token, and what the SDKs' default middleware adds), and a
+/// `curl` command sending it.
+///
+/// The request is the one `describe.json` shows for the operation: its first example with an
+/// input, else its generated sample, so the reference and the snippet never disagree. It leaves
+/// out the idempotency token, as the SDK snippets do: a fixed token in a copied command would
+/// replay one logical request forever. It leaves out the pagination input token too: the first
+/// page sends none, and a sample's is no token the service issued.
+///
+/// The command is pasted into a terminal, so model text reaches it only as printable
+/// characters: a body holding any other is sent through `base64 -d`, and a header value no HTTP
+/// request may carry is left out of the command and named in `omitted`. A raw `\x03` or
+/// `ESC [201~` would otherwise interrupt the shell or end a bracketed paste early and run what
+/// follows.
+namespace crucible.codegen
+
+/// The middleware whose header is the body's SHA-256, in lowercase hex.
+const CONTENT_SHA256: str = "content-sha256"
+
+/// What a request body is, as the snippet sends it.
+priv struct RequestBody {
+    /// The body's SHA-256, in lowercase hex.
+    priv sha256: str
+    /// UTF-8 text, or base64 of raw or unprintable bytes.
+    priv text: str
+    priv base64: bool
+}
+
+/// One header of a raw request.
+priv struct RequestHeader {
+    priv name: str
+    priv value: str
+}
+
+/// `text` as itself where every character prints, else as base64.
+priv fn text_body(text: str) -> RequestBody {
+    let sha256 = crucible.compat_pure.sha256_hex(text)
+    for c in text.chars() {
+        if !is_printable(c) { return RequestBody { sha256, text: crucible.codegen.common.base64_text(text), base64: true } }
+    }
+    RequestBody { sha256, text: text.clone(), base64: false }
+}
+
+/// A character that shows as itself in a terminal and an editor: not a control (C0, DEL, C1)
+/// other than a line feed or tab, not a format character (the bidirectional controls, zero-width
+/// characters, a byte order mark, a soft hyphen) and not a line or paragraph separator.
+priv fn is_printable(c: u32) -> bool {
+    if c == 0x0a || c == 0x09 { return true }
+    if crucible.codegen.common.is_control(c) || crucible.codegen.common.is_bidi(c) { return false }
+    !(c == 0xad || c == 0x180e || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e)
+        || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb))
+}
+
+/// `v[key]`, or `null` when `v` is no object or has no such member.
+priv fn json_at(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(found) => found.to_owned()
+        .None => .Null
+    }
+}
+
+/// `v[key]` as text, or `fallback`.
+priv fn json_text_at(v: std.json.Value, key: str, fallback: str) -> str {
+    crucible.ir.json_str(json_at(v, key)) ?? fallback.clone()
+}
+
+/// The members of `v`, or none when it is no object.
+priv fn json_members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let .Object { keys, values } = v else { return [] }
+    [(keys[i].clone(), values[i].clone()) for i in 0..keys.len()]
+}
+
+/// The items of `v`, or none when it is no array.
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let .List { items } = v else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+/// The body a described request sends, if any.
+priv fn request_body(message: std.json.Value) -> Option<RequestBody> {
+    let payload = json_at(message, "payload")
+    if payload is .Object { .. } {
+        let base64 = json_text_at(payload, "encoding", "") == "base64"
+        return match json_at(payload, "value") {
+            .Null => .None
+            .Str { value } => {
+                if base64 {
+                    let bytes: Vec<u8> = crucible.codegen.common.base64_bytes(value) ?? []
+                    .Some(RequestBody { sha256: crucible.compat_pure.sha256_hex(bytes), text: crucible.codegen.common.base64_text(bytes), base64: true })
+                } else {
+                    .Some(text_body(value))
+                }
+            }
+            // A structure or document payload is its JSON value, sent as the whole body.
+            document => .Some(text_body(crucible.ir.json_compact(document)))
+        }
+    }
+    match json_at(message, "body") {
+        .Null => .None
+        document => .Some(text_body(crucible.ir.json_compact(document)))
+    }
+}
+
+/// `message` without the operation's idempotency token and pagination input token: the body
+/// member, header or query parameter each travels in.
+priv fn without_tokens(op: crucible.ir.Operation, message: std.json.Value) -> std.json.Value {
+    let out = message.clone()
+    if op.idempotency_token is .Some(token) { out = without_member(op, out, token) }
+    if op.paginated is .Some(pages) { out = without_member(op, out, pages.input_token) }
+    out
+}
+
+/// `headers` without the one named `name`, ignoring ASCII case.
+priv fn without_header(headers: std.json.Value, name: str) -> std.json.Value {
+    if !(headers is .Object { .. }) { return headers.clone() }
+    let kept = crucible.codegen.common.JsonObject.new()
+    for (key, value) in json_members(headers) {
+        if !crucible.ir.ascii_eq_ignore_case(key, name) { kept.push(key, value.clone()) }
+    }
+    kept.build()
+}
+
+/// `message` without `member`, wherever the request binds it.
+priv fn without_member(op: crucible.ir.Operation, message: std.json.Value, member: str) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.from_value(message.clone())
+    let body = json_at(message, "body")
+    if body is .Object { .. } {
+        let kept = crucible.codegen.common.JsonObject.from_value(body)
+        kept.swap_remove(member)
+        out.set("body", kept.build())
+    }
+    let headers = json_at(message, "headers")
+    // A token bound as the whole payload goes with its body and the body's media type: the
+    // request is then sent without one, as a caller who leaves the token to the service does.
+    if op.request.payload is .Some(payload) {
+        if payload.member == member {
+            out.set("payload", .Null)
+            out.set("body", .Null)
+            headers = without_header(headers, "content-type")
+        }
+    }
+    for binding in op.request.headers {
+        if binding.member == member {
+            headers = without_header(headers, binding.name)
+            break
+        }
+    }
+    if out.has("headers") { out.set("headers", headers) }
+    for binding in op.request.query {
+        if binding.member == member {
+            if crucible.ir.json_str(json_at(message, "uri")) is .Some(uri) { out.text("uri", without_query(uri, binding.name)) }
+            break
+        }
+    }
+    out.build()
+}
+
+/// `uri` without its query parameter `name`.
+priv fn without_query(uri: str, name: str) -> str {
+    let .Some((path, query)) = crucible.codegen.common.split_once(uri, "?") else { return uri.clone() }
+    // The `uri` holds each name percent-encoded (`page%5Bcursor%5D`), so the binding's name is
+    // compared encoded the same way.
+    let encoded = crucible.codegen.common.query_component(name)
+    let kept: Vec<str> = []
+    for pair in query.split("&") {
+        let key: str = match crucible.codegen.common.split_once(pair, "=") {
+            .Some((k, _)) => k.clone()
+            .None => pair.clone()
+        }
+        if key != encoded { kept.push(pair.clone()) }
+    }
+    if kept.is_empty() { path.clone() } else { "$path?${std.text.join(kept, "&")}" }
+}
+
+/// `text` inside single quotes for a POSIX shell, where nothing expands.
+priv fn shell_quoted(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+/// The curl option that sends `body`, whose base64 text the command decodes and pipes in. curl
+/// reads a `--data-binary` value starting with `@` as a file to upload, so such text goes through
+/// `--data-raw`, which is the same but for that.
+priv fn curl_body(body: RequestBody) -> str {
+    if body.base64 { return "--data-binary @-" }
+    let option = if body.text.starts_with("@") { "--data-raw" } else { "--data-binary" }
+    "$option ${shell_quoted(body.text)}"
+}
+
+/// Why a header value cannot be sent as written, if it cannot: HTTP field values hold no control
+/// but a tab (RFC 9110, section 5.5), and a pasted command holds no unprintable character.
+priv fn unsendable(value: str) -> Option<str> {
+    let nul = false
+    let other = false
+    for c in value.chars() {
+        if c == 0x0a || c == 0x0d { return .Some("holds a line break") }
+        if c == 0 { nul = true }
+        if !is_printable(c) { other = true }
+    }
+    if nul { .Some("holds a NUL") }
+    else if other { .Some("holds a control or format character") }
+    else { .None }
+}
+
+/// The first of a described operation's examples that has an input.
+priv fn first_example(described: std.json.Value) -> Option<std.json.Value> {
+    for example in json_items(json_at(described, "examples")) {
+        if !(json_at(example, "input") is .Null) { return .Some(example.clone()) }
+    }
+    .None
+}
+
+/// The headers a caller without an SDK sends with `message`, by name.
+priv fn request_headers(
+    service: crucible.ir.Service,
+    message: std.json.Value,
+    body: Option<RequestBody>,
+    method: str,
+    bearer: bool,
+    middleware: Vec<MiddlewareHeader>,
+) -> Vec<RequestHeader> {
+    let headers: Vec<RequestHeader> = []
+    for (name, value) in json_members(json_at(message, "headers")) {
+        headers.push(RequestHeader { name: name.clone(), value: crucible.ir.json_str(value) ?? "" })
+    }
+    if bearer { headers.push(RequestHeader { name: "Authorization", value: "Bearer <token>" }) }
+    if service.api_version is .Some(version) {
+        headers.push(RequestHeader { name: service.version_header_name(), value: version.clone() })
+    }
+    for m in middleware {
+        if m.name != CONTENT_SHA256 {
+            headers.push(RequestHeader { name: m.header.clone(), value: "<${m.name}>" })
+            continue
+        }
+        // The client digests an empty POST, PUT or PATCH body too, and skips other bodyless
+        // requests.
+        if body is .Some(sent) {
+            headers.push(RequestHeader { name: m.header.clone(), value: sent.sha256.clone() })
+        } else if method == "POST" || method == "PUT" || method == "PATCH" {
+            headers.push(RequestHeader { name: m.header.clone(), value: crucible.compat_pure.sha256_hex("") })
+        }
+    }
+    headers.sort_by_key { h => std.text.lower(h.name) }
+    headers
+}
+
+/// The environment variables the commands read.
+priv struct CommandEnv {
+    priv endpoint: str
+    priv token: str
+}
+
+/// One operation's request and its command, from its description.
+priv fn raw_request(service: crucible.ir.Service, op: crucible.ir.Operation, described: std.json.Value, middleware: Vec<MiddlewareHeader>, env: CommandEnv) -> std.json.Value {
+    // An example's tokens, like a sample's, are left out.
+    let title: std.json.Value = .Null
+    let message: std.json.Value = .Null
+    match first_example(described) {
+        .Some(example) => {
+            title = json_at(example, "title")
+            message = without_tokens(op, json_at(example, "input"))
+        }
+        .None => message = without_tokens(op, json_at(json_at(described, "sample"), "input"))
+    }
+    let method = json_text_at(message, "method", op.method)
+    let uri = json_text_at(message, "uri", "")
+    let body = request_body(message)
+    let bearer = crucible.codegen.common.sends_bearer(service, op)
+    let headers = request_headers(service, message, body, method, bearer, middleware)
+
+    // The endpoint is the caller's variable, expanded in double quotes; the path and query are
+    // literal, in single quotes, where neither `$` nor `!` expands.
+    let command = ""
+    if body is .Some(sent) {
+        if sent.base64 { command.push("printf '%s' ${shell_quoted(sent.text)} | base64 -d | ") }
+    }
+    command.push("curl")
+    if !op.response_mode.is_unary() { command.push(" --no-buffer") }
+    if method != "GET" || body.is_some() { command.push(" -X $method") }
+    command.push(" \"$$${env.endpoint}\"${shell_quoted(uri)}")
+
+    let curl: Vec<str> = [command]
+    let shown: Vec<std.json.Value> = []
+    let omitted: Vec<std.json.Value> = []
+    for h in headers {
+        let entry = crucible.codegen.common.JsonObject.new()
+        entry.text("name", h.name)
+        entry.text("value", h.value)
+        shown.push(entry.build())
+        if h.name == "Authorization" && bearer {
+            curl.push("-H \"Authorization: Bearer $$${env.token}\"")
+        } else if unsendable(h.value) is .Some(reason) {
+            let left_out = crucible.codegen.common.JsonObject.new()
+            left_out.text("name", h.name)
+            left_out.text("reason", reason)
+            omitted.push(left_out.build())
+        } else {
+            curl.push("-H ${shell_quoted("${h.name}: ${h.value}")}")
+        }
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("method", method)
+    out.text("uri", uri)
+    out.set("headers", crucible.codegen.common.json_array(shown))
+    match body {
+        .Some(sent) => {
+            curl.push(curl_body(sent))
+            out.text("body", sent.text)
+            out.text("bodyEncoding", if sent.base64 { "base64" } else { "utf-8" })
+        }
+        .None => {
+            out.set("body", .Null)
+            out.set("bodyEncoding", .Null)
+        }
+    }
+    out.set("example", title)
+    out.set("omitted", crucible.codegen.common.json_array(omitted))
+    out.text("snippet", "${std.text.join(curl, " \\\n  ")}\n")
+    out.build()
+}
+
+/// The `http` object: `{endpointEnv, tokenEnv, operations, guide}`, operations by absolute ID.
+/// `middleware` is each default middleware's name and header, and `endpoint` the one the
+/// described SDKs call, which the guide's commands export.
+priv fn http_document(
+    model: crucible.ir.Service,
+    audience: crucible.ir.Audience,
+    middleware: Vec<MiddlewareHeader>,
+    endpoint: Option<str>,
+) -> std.json.Value fails { SdkError } {
+    // As every client sees it: a sender-signed operation is called by a third party, never by a
+    // caller of the API, so it has no request here.
+    let projected = crucible.ir.project(model, audience) catch {
+        crucible.ir.AudienceRefused { diagnostics } => fail SdkError { message: diagnostics.text() }
+    }
+    let service = crucible.ir.client_view(projected)
+    let description = crucible.codegen.common.describe(service) catch {
+        crucible.codegen.common.DescribeRefused { diagnostics } => fail SdkError { message: diagnostics.text() }
+    }
+    let env = CommandEnv { endpoint: crucible.codegen.common.env_var(service, "ENDPOINT"), token: crucible.codegen.common.env_var(service, "TOKEN") }
+    let requests: crucible.ir.StrMap<std.json.Value> = crucible.ir.StrMap.new()
+    for op in service.operations {
+        let id = op.id.text()
+        if description.operations.get(id) is .Some(described) {
+            let _ = requests.insert(id, raw_request(service, op, described, middleware, env))
+        }
+    }
+    let bearer = false
+    for scheme in service.auth {
+        if service.is_bearer(scheme) { bearer = true }
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("endpointEnv", env.endpoint)
+    out.opt_text("tokenEnv", if bearer { .Some(env.token.clone()) } else { .None })
+    out.set("operations", crucible.codegen.common.json_str_map(requests))
+    out.set("guide", http_guide(GuideFacts {
+        // Asked of every operation the reference lists, before those a third party calls are left
+        // out.
+        other_bodies: has_payload(projected),
+        service,
+        description,
+        requests,
+        middleware: middleware.clone(),
+        endpoint_env: env.endpoint.clone(),
+        token_env: env.token.clone(),
+        endpoint: endpoint.clone(),
+    }))
+    out.build()
+}

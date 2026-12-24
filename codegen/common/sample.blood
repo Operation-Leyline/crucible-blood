@@ -1,0 +1,698 @@
+/// Canonical sample values: for any shape, a deterministic value that the model's own validation
+/// accepts, built from the IR alone (Rust `crucible_codegen_common::sample`). The API reference
+/// shows one where a model declares no `example`.
+///
+/// Values are in the model form `example` blocks use (member names, RFC 3339 or epoch
+/// timestamps, base64 blobs). What a value is, by shape: a string matches its `pattern` (the
+/// subset in `pattern_sample`) within its length; numbers are 1, or 1.5, moved into their range,
+/// exactly at a bound the model writes; an enum is its first value; a timestamp is
+/// 2026-01-15T09:30Z; a blob is the member name's bytes; a document is `{}`; a list or map has
+/// one entry, or as many as its minimum length (distinct for `unique` and for keys); a union
+/// sets its first member; a member with a default takes the default. The full sample includes
+/// every optional member; the minimal one only what the server requires. A member whose value
+/// would close a cycle is left out, and past a few levels of nesting only required members are,
+/// so a recursive model ends at its shortest valid value.
+///
+/// What cannot be made is reported as a `SampleFallback` at its path, with a readable placeholder
+/// in its place, so the caller can tell the value would not pass.
+namespace crucible.codegen.common
+
+/// Which members a structure's sample includes.
+@derive(Copy, Eq, Show)
+pub enum SampleVariant {
+    /// Every member, optional ones too.
+    Full
+    /// Only the members the server requires: required and without a default.
+    Minimal
+}
+
+/// A value that does not pass the model's validation, and why.
+@derive(Eq, Show)
+pub struct SampleFallback {
+    /// Where the value sits, written as example diagnostics write it: `input.name`,
+    /// `input.tags[0]`, `input.labels key`.
+    pub path: str
+    /// The member, or shape, whose constraints the value misses.
+    pub shape: str
+    /// The pattern the value could not be generated for, if that was it.
+    pub pattern: Option<str> = .None
+    pub reason: str
+}
+
+/// The description's form: `{path, shape, pattern, reason}`.
+pub fn SampleFallback.to_json(f: SampleFallback) -> std.json.Value {
+    let out = JsonObject.new()
+    out.text("path", f.path)
+    out.text("shape", f.shape)
+    out.opt_text("pattern", f.pattern)
+    out.text("reason", f.reason)
+    out.build()
+}
+
+/// A sample value in model form, and every place it falls short, sorted and without repeats.
+@derive(Eq)
+pub struct Sample {
+    pub value: std.json.Value
+    pub fallbacks: Vec<SampleFallback> = []
+}
+
+/// The most entries a sample list or map shows; a larger minimum is a fallback.
+pub const SAMPLE_MAX_ITEMS: u64 = 100
+
+/// The longest string, in characters, or blob, in bytes, a sample shows.
+pub const SAMPLE_MAX_LENGTH: u64 = 1024
+
+/// Aggregates this deep take only their required members, so a sample of a wide recursive model
+/// stays small.
+priv const SAMPLE_DEPTH: u64 = 6
+
+/// Aggregates never nest deeper than this.
+priv const SAMPLE_MAX_DEPTH: u64 = 128
+
+/// 2026-01-15T09:30:00Z: a fixed instant, never a clock.
+priv const SAMPLE_INSTANT: i64 = 1768469400
+
+/// A fixed UUID for idempotency tokens, which are conventionally one.
+priv const SAMPLE_TOKEN: str = "3f2b8c1e-5d4a-4e6f-9a7b-0c1d2e3f4a5b"
+
+/// Seeds tried for a header, label or query string that came out with a control character or
+/// surrounding white space.
+priv const SAMPLE_RETRIES: u64 = 8
+
+/// Where a value goes: its path, what constrains it, the name its strings spell, which of several
+/// distinct values it is, and how it travels.
+priv struct SampleSlot {
+    priv path: str
+    priv owner: str
+    priv hint: str
+    priv seed: u64 = 0
+    /// Extra length for a string, to tell apart list items that came out alike.
+    priv stretch: u64 = 0
+    priv token: bool = false
+    /// In a header, label or query string.
+    priv text: bool = false
+}
+
+/// A part of `slot`: its location and seed, with its own path and name.
+priv fn SampleSlot.child(slot: SampleSlot, path: str, owner: str, hint: str) -> SampleSlot {
+    SampleSlot { path: path.clone(), owner: owner.clone(), hint: hint.clone(), seed: slot.seed, stretch: slot.stretch, token: false, text: slot.text }
+}
+
+/// A pattern compiled once, `.None` where the engine cannot run it.
+priv struct CompiledPattern {
+    priv pattern: str
+    priv matcher: Option<regex.Matcher>
+}
+
+priv struct Sampler {
+    priv variant: SampleVariant
+    /// The top-level members bound to text locations.
+    priv text: Vec<str> = []
+    /// Aggregates being built, to stop where a cycle would close.
+    priv stack: Vec<crucible.ir.ShapeId> = []
+    priv fallbacks: Vec<SampleFallback> = []
+    priv patterns: Vec<CompiledPattern> = []
+}
+
+/// An operation's input, output or error structure; `.None` (Unit) is `{}`. `path` names the
+/// value in fallbacks: `input`, `output`, `error`. `text` names the members bound to a header, a
+/// path label or the query string, whose values must survive HTTP's handling of text.
+pub fn sample_structure(
+    service: crucible.ir.Service,
+    id: Option<crucible.ir.ShapeId>,
+    variant: SampleVariant,
+    path: str,
+    text: Vec<str>,
+) -> Sample {
+    let sampler = Sampler { variant, text: text.clone() }
+    let value: Option<std.json.Value> = match id {
+        .Some(target) => {
+            let slot = SampleSlot { path: path.clone(), owner: target.text(), hint: service.name_of(target) }
+            sampler.value(service, target, crucible.ir.Constraints {}, slot)
+        }
+        .None => .Some(std.json.object().finish())
+    }
+    sampler.finish(value, path, id)
+}
+
+/// A value of the shape `id`, under the shape's own constraints.
+pub fn sample_shape(service: crucible.ir.Service, id: crucible.ir.ShapeId, variant: SampleVariant) -> Sample {
+    let sampler = Sampler { variant }
+    let constraints = crucible.ir.Constraints {}
+    if service.shape(id) is .Some(shape) {
+        match shape {
+            .Simple(s) => constraints = s.constraints.clone()
+            .List(s) => constraints = s.constraints.clone()
+            .Map(s) => constraints = s.constraints.clone()
+            _ => {}
+        }
+    }
+    let name = service.name_of(id)
+    let slot = SampleSlot { path: name.clone(), owner: id.text(), hint: name.clone() }
+    let value = sampler.value(service, id, constraints, slot)
+    sampler.finish(value, name, .Some(id.clone()))
+}
+
+/// A value of `member` of `owner`: its effective constraints, its default where it has one, and a
+/// string readable as its name.
+pub fn sample_member(service: crucible.ir.Service, owner: crucible.ir.ShapeId, member: crucible.ir.Member, variant: SampleVariant) -> Sample {
+    let sampler = Sampler { variant }
+    let slot = SampleSlot { path: member.name.clone(), owner: owner.with_member(member.name).text(), hint: member.name.clone() }
+    let value = sampler.member(service, member, slot)
+    sampler.finish(value, member.name, .Some(member.target.clone()))
+}
+
+/// `sample_member` as the wire carries it: timestamps in the member's resolved format, or
+/// `format` where an HTTP binding decides it.
+pub fn sample_wire_member(
+    service: crucible.ir.Service,
+    owner: crucible.ir.ShapeId,
+    member: crucible.ir.Member,
+    format: Option<crucible.ir.TimestampFormat>,
+    variant: SampleVariant,
+) -> Sample {
+    let sample = sample_member(service, owner, member, variant)
+    Sample { value: service.wire_example(member, sample.value, format), fallbacks: sample.fallbacks }
+}
+
+priv fn fallback_order(a: SampleFallback, b: SampleFallback) -> std.Ordering {
+    let by_path = a.path.cmp(b.path)
+    if by_path != .Equal { return by_path }
+    let by_shape = a.shape.cmp(b.shape)
+    if by_shape != .Equal { return by_shape }
+    let by_pattern: std.Ordering = match (a.pattern, b.pattern) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(x), .Some(y)) => x.cmp(y)
+    }
+    if by_pattern != .Equal { return by_pattern }
+    a.reason.cmp(b.reason)
+}
+
+/// `fallbacks` sorted and without repeats.
+pub fn sorted_fallbacks(fallbacks: Vec<SampleFallback>) -> Vec<SampleFallback> {
+    let out = fallbacks.clone()
+    out.sort_by { a, b => fallback_order(a, b) }
+    out.dedup()
+    out
+}
+
+priv fn Sampler.finish(move s: Sampler, move value: Option<std.json.Value>, path: str, id: Option<crucible.ir.ShapeId>) -> Sample {
+    let made: std.json.Value = match value {
+        .Some(v) => v.clone()
+        .None => {
+            s.fallbacks.push(SampleFallback {
+                path: path.clone(),
+                shape: id_text(id) ?? "",
+                reason: "every value of the shape reaches itself",
+            })
+            .Null
+        }
+    }
+    Sample { value: made, fallbacks: sorted_fallbacks(s.fallbacks) }
+}
+
+priv fn Sampler.fallback(mut s: Sampler, slot: SampleSlot, pattern: Option<str>, reason: str) {
+    s.fallbacks.push(SampleFallback {
+        path: slot.path.clone(),
+        shape: slot.owner.clone(),
+        pattern: pattern.clone(),
+        reason: reason.clone(),
+    })
+}
+
+priv fn Sampler.member(mut s: Sampler, service: crucible.ir.Service, m: crucible.ir.Member, slot: SampleSlot) -> Option<std.json.Value> {
+    if slot.seed == 0 && m.default is .Some(default) {
+        // A default must pass the model's checks to be used.
+        if !(default is .Null) && crucible.ir.value_problems(service.shapes, "value", m.target, m.constraints, default).is_empty() {
+            return .Some(default.clone())
+        }
+    }
+    let own = slot.clone()
+    own.token = m.idempotency_token
+    s.value(service, m.target, m.constraints, own)
+}
+
+/// A value of `target` under `constraints`; `.None` when every value of it would close a cycle
+/// already being built.
+priv fn Sampler.value(
+    mut s: Sampler,
+    service: crucible.ir.Service,
+    target: crucible.ir.ShapeId,
+    constraints: crucible.ir.Constraints,
+    slot: SampleSlot,
+) -> Option<std.json.Value> {
+    let .Some(shape) = service.shape(target) else { return .None }
+    let aggregate = match shape {
+        .List(_) => true
+        .Map(_) => true
+        .Structure(_) => true
+        .Union(_) => true
+        _ => false
+    }
+    if !aggregate { return s.scalar(shape, constraints, slot) }
+    if s.stack.contains(target) || s.stack.len() >= SAMPLE_MAX_DEPTH { return .None }
+    s.stack.push(target.clone())
+    let value: Option<std.json.Value> = match shape {
+        .List(list) => s.list(service, target, list, constraints, slot)
+        .Map(map) => s.map(service, target, map, constraints, slot)
+        .Structure(structure) => s.structure(service, target, structure, slot)
+        .Union(union) => s.union(service, target, union, slot)
+        _ => .None
+    }
+    let _ = s.stack.try_pop()
+    value
+}
+
+priv fn Sampler.scalar(mut s: Sampler, shape: crucible.ir.Shape, constraints: crucible.ir.Constraints, slot: SampleSlot) -> Option<std.json.Value> {
+    match shape {
+        .Simple(simple) => .Some(match simple.kind {
+            .Boolean => json_bool(slot.seed % 2 == 1)
+            .String => s.string(constraints, slot)
+            .Byte => s.integer(constraints, slot, .Some("-128"), .Some("127"))
+            .Short => s.integer(constraints, slot, .Some("-32768"), .Some("32767"))
+            .Integer => s.integer(constraints, slot, .Some("-2147483648"), .Some("2147483647"))
+            .Long => s.integer(constraints, slot, .Some("-9223372036854775808"), .Some("9223372036854775807"))
+            .BigInteger => s.integer(constraints, slot, .None, .None)
+            .Float => s.float(constraints, slot)
+            .Double => s.float(constraints, slot)
+            .BigDecimal => s.big_decimal(constraints, slot)
+            .Timestamp => json_int(SAMPLE_INSTANT + 3600 * (slot.seed % 1000000).to_i64())
+            .Document => std.json.object().finish()
+            .Blob => s.blob(constraints, slot)
+        })
+        .Enum(e) => {
+            if e.values.is_empty() { return .Some(s.empty_enum(slot)) }
+            .Some(json_text(e.values[slot.seed % e.values.len()].value))
+        }
+        .IntEnum(e) => {
+            if e.values.is_empty() { return .Some(s.empty_enum(slot)) }
+            .Some(json_int(e.values[slot.seed % e.values.len()].value.to_i64()))
+        }
+        _ => .Some(std.json.object().finish())
+    }
+}
+
+priv fn Sampler.empty_enum(mut s: Sampler, slot: SampleSlot) -> std.json.Value {
+    s.fallback(slot, .None, "the enum has no values")
+    json_text("")
+}
+
+priv fn Sampler.list(
+    mut s: Sampler,
+    service: crucible.ir.Service,
+    target: crucible.ir.ShapeId,
+    list: crucible.ir.ListShape,
+    constraints: crucible.ir.Constraints,
+    slot: SampleSlot,
+) -> Option<std.json.Value> {
+    let count = s.count(constraints, slot)
+    let items: Vec<std.json.Value> = []
+    let repeated = false
+    for index in 0..count {
+        let item = slot.child("${slot.path}[$index]", target.with_member("member").text(), slot.hint)
+        item.seed = slot.seed + index
+        let made = s.value(service, list.member.target, list.member.constraints, item)
+        // An item that repeats an earlier one is made longer, which distinguishes strings a
+        // pattern allows little of.
+        while constraints.unique_items && item.stretch < slot.stretch + 8 && holds_value(items, made) {
+            item.stretch += 1
+            made = s.value(service, list.member.target, list.member.constraints, item)
+        }
+        if constraints.unique_items && holds_value(items, made) { repeated = true }
+        match made {
+            .Some(value) => items.push(value.clone())
+            .None => return if length_min(constraints) == 0 { .Some(json_array([])) } else { .None }
+        }
+    }
+    if repeated { s.fallback(slot, .None, "$count distinct items could not be made") }
+    .Some(json_array(items))
+}
+
+priv fn holds_value(items: Vec<std.json.Value>, value: Option<std.json.Value>) -> bool {
+    let .Some(v) = value else { return false }
+    for x in items {
+        if x == v { return true }
+    }
+    false
+}
+
+priv fn Sampler.map(
+    mut s: Sampler,
+    service: crucible.ir.Service,
+    target: crucible.ir.ShapeId,
+    map: crucible.ir.MapShape,
+    constraints: crucible.ir.Constraints,
+    slot: SampleSlot,
+) -> Option<std.json.Value> {
+    let count = s.count(constraints, slot)
+    let entries = JsonObject.new()
+    let made: u64 = 0
+    let seed = slot.seed
+    // Keys must differ; a few more seeds find them if one repeats.
+    while made < count && seed < slot.seed + 4 * count + 4 {
+        let key_slot = slot.child("${slot.path} key", target.with_member("key").text(), "key")
+        key_slot.seed = seed
+        seed += 1
+        let .Some(key_value) = s.value(service, map.key.target, map.key.constraints, key_slot) else { return .None }
+        let .Some(key) = crucible.ir.json_str(key_value) else {
+            s.fallback(slot, .None, "map keys are not strings")
+            break
+        }
+        if entries.has(key) { continue }
+        let value_slot = slot.child("${slot.path}.$key", target.with_member("value").text(), slot.hint)
+        value_slot.seed = seed - 1
+        match s.value(service, map.value.target, map.value.constraints, value_slot) {
+            .Some(value) => {
+                entries.push(key, value.clone())
+                made += 1
+            }
+            .None => return if length_min(constraints) == 0 { .Some(std.json.object().finish()) } else { .None }
+        }
+    }
+    if made < count { s.fallback(slot, .None, "$count distinct keys could not be made") }
+    .Some(entries.build())
+}
+
+priv fn Sampler.structure(
+    mut s: Sampler,
+    service: crucible.ir.Service,
+    target: crucible.ir.ShapeId,
+    structure: crucible.ir.StructureShape,
+    slot: SampleSlot,
+) -> Option<std.json.Value> {
+    // Past `SAMPLE_DEPTH`, or in a minimal sample, optional parts are left out.
+    let brief = s.variant == .Minimal || s.stack.len() > SAMPLE_DEPTH
+    // The operation's own structure is the one at the bottom.
+    let top = s.stack.len() == 1
+    let members = JsonObject.new()
+    for m in structure.members {
+        let required = m.required_without_default()
+        if brief && !required { continue }
+        let own = slot.child("${slot.path}.${m.name}", target.with_member(m.name).text(), m.name)
+        if top && s.text.contains(m.name) { own.text = true }
+        match s.member(service, m, own) {
+            .Some(value) => members.push(m.name, value.clone())
+            .None => if required { return .None }
+        }
+    }
+    .Some(members.build())
+}
+
+priv fn Sampler.union(
+    mut s: Sampler,
+    service: crucible.ir.Service,
+    target: crucible.ir.ShapeId,
+    union: crucible.ir.StructureShape,
+    slot: SampleSlot,
+) -> Option<std.json.Value> {
+    // The first member, or the first that does not lead back.
+    for m in union.members {
+        let own = slot.child("${slot.path}.${m.name}", target.with_member(m.name).text(), m.name)
+        if s.member(service, m, own) is .Some(value) {
+            let arm = JsonObject.new()
+            arm.push(m.name, value.clone())
+            return .Some(arm.build())
+        }
+    }
+    .None
+}
+
+priv fn length_min(constraints: crucible.ir.Constraints) -> u64 {
+    match constraints.length {
+        .Some(b) => b.min ?? 0
+        .None => 0
+    }
+}
+
+priv fn length_max(constraints: crucible.ir.Constraints) -> Option<u64> {
+    match constraints.length {
+        .Some(b) => b.max
+        .None => .None
+    }
+}
+
+/// One entry, or the minimum length, within the maximum and `SAMPLE_MAX_ITEMS`; none past
+/// `SAMPLE_DEPTH` where none is allowed.
+priv fn Sampler.count(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot) -> u64 {
+    let min = length_min(constraints)
+    if min > SAMPLE_MAX_ITEMS {
+        s.fallback(slot, .None, "a minimum of $min items is too many to show; the sample has $SAMPLE_MAX_ITEMS")
+    }
+    let preferred: u64 = if s.stack.len() > SAMPLE_DEPTH { 0 } else { 1 }
+    let count = std.num.min(std.num.max(preferred, min), SAMPLE_MAX_ITEMS)
+    std.num.min(count, length_max(constraints) ?? count)
+}
+
+/// The length bounds a sample string or blob can show.
+@derive(Copy)
+priv struct ShownLengths {
+    priv min: u64
+    priv max: u64
+}
+
+/// The model's length bounds, capped at `SAMPLE_MAX_LENGTH`, with a fallback for a larger minimum.
+priv fn Sampler.lengths(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot, unit: str) -> ShownLengths {
+    let min = length_min(constraints)
+    if min > SAMPLE_MAX_LENGTH {
+        s.fallback(slot, .None, "a minimum of $min $unit is too long to show; the sample has $SAMPLE_MAX_LENGTH")
+    }
+    let max = std.num.min(length_max(constraints) ?? SAMPLE_MAX_LENGTH, SAMPLE_MAX_LENGTH)
+    ShownLengths { min: std.num.min(min, max), max }
+}
+
+priv fn Sampler.string(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot) -> std.json.Value {
+    let bounds = s.lengths(constraints, slot, "characters")
+    if slot.token {
+        let token = SAMPLE_TOKEN.clone()
+        if slot.seed != 0 {
+            token = slice_text(SAMPLE_TOKEN, 0, SAMPLE_TOKEN.len() - 1)
+            let digit = std.text.Builder.new()
+            digit.push_hex(slot.seed % 16, 1, .Lower)
+            token.push(digit.finish())
+        }
+        if s.string_fits(constraints, token) { return json_text(token) }
+    }
+    let placeholder = fit_text(slot.hint, slot.seed, bounds.min + slot.stretch, bounds.max)
+    let .Some(pattern) = constraints.pattern else { return json_text(placeholder) }
+    let problem = ""
+    // A text location retries other seeds for a value HTTP keeps intact.
+    let tries: u64 = if slot.text { SAMPLE_RETRIES } else { 1 }
+    for retry in 0..tries {
+        let made: Option<str> = try {
+            .Some(pattern_sample(pattern, bounds.min, .Some(bounds.max), slot.hint, slot.seed + retry, slot.stretch)?)
+        } catch {
+            PatternProblem { reason } => {
+                problem = reason.clone()
+                .None
+            }
+        }
+        let .Some(text) = made else { break }
+        if !s.string_fits(constraints, text) {
+            problem = "the generated ${rust_debug(text)} does not match the pattern"
+            break
+        }
+        if !slot.text || travels_as_text(text) { return json_text(text) }
+        problem = "a header, label or query value cannot carry control characters or surrounding white space"
+    }
+    s.fallback(slot, .Some(pattern.clone()), problem)
+    json_text(placeholder)
+}
+
+/// Whether `text` is within the length and matches the pattern, as the model's validation checks
+/// them. A pattern no engine can run is a lowering diagnostic, not checked here either.
+priv fn Sampler.string_fits(mut s: Sampler, constraints: crucible.ir.Constraints, text: str) -> bool {
+    let len = scalar_count(text)
+    if len < length_min(constraints) || len > (length_max(constraints) ?? u64.MAX) { return false }
+    let translated: Option<str> = constraints.rust_pattern() catch { crucible.ir.PatternError { .. } => return true }
+    let .Some(pattern) = translated else { return true }
+    let known = s.patterns.find_index { p => p.pattern == pattern }
+    if known.is_none() {
+        let matcher: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?) } catch { regex.Refused { .. } => .None }
+        s.patterns.push(CompiledPattern { pattern: pattern.clone(), matcher })
+    }
+    match s.patterns[known ?? s.patterns.len() - 1].matcher {
+        .Some(m) => m.is_match_bytes_at(text, 0)
+        .None => true
+    }
+}
+
+/// An integer within the model's range and the kind's (`.None` for `bigInteger`, which has no
+/// limit): exact, so a bound past `i64` stays one.
+priv fn Sampler.integer(
+    mut s: Sampler,
+    constraints: crucible.ir.Constraints,
+    slot: SampleSlot,
+    kind_low: Option<str>,
+    kind_high: Option<str>,
+) -> std.json.Value {
+    let low: Option<crucible.ir.Decimal> = decimal_text(kind_low)
+    let high: Option<crucible.ir.Decimal> = decimal_text(kind_high)
+    let bounded_below = false
+    if constraints.range is .Some(range) {
+        // A bound past an `i128` is itself the sample.
+        if range.min is .Some(bound) {
+            let .Some(min) = rounded_bound(bound, true) else { return json_number(bound) }
+            bounded_below = true
+            low = match low {
+                .Some(k) => .Some(if k.less(min) { min } else { k.clone() })
+                .None => .Some(min)
+            }
+        }
+        if range.max is .Some(bound) {
+            let .Some(max) = rounded_bound(bound, false) else { return json_number(bound) }
+            high = match high {
+                .Some(k) => .Some(if max.less(k) { max } else { k.clone() })
+                .None => .Some(max)
+            }
+        }
+    }
+    if low is .Some(l) && high is .Some(h) {
+        if h.less(l) {
+            s.fallback(slot, .None, "no integer is within the range")
+            return json_uint(0)
+        }
+    }
+    let one = crucible.ir.Decimal.integer(1)
+    let base = one.clone()
+    if !decimal_within(one, low, high) { base = (if bounded_below { low } else { high }) ?? one }
+    let seed = crucible.ir.Decimal.integer((slot.seed % 1000000000).to_i64())
+    let value = base.clone()
+    if base.add(seed) is .Some(up) {
+        if decimal_within(up, .None, high) {
+            value = up.clone()
+        } else if base.sub(seed) is .Some(down) {
+            value = if decimal_within(down, low, .None) { down.clone() } else { low ?? down }
+        }
+    }
+    json_number(value.to_number())
+}
+
+priv fn decimal_text(text: Option<str>) -> Option<crucible.ir.Decimal> {
+    match text {
+        .Some(t) => crucible.ir.Decimal.from_text(t)
+        .None => .None
+    }
+}
+
+/// `bound` rounded into the range (up for a minimum), or `.None` past an `i128`.
+priv fn rounded_bound(bound: std.json.Number, up: bool) -> Option<crucible.ir.Decimal> {
+    let .Some(d) = crucible.ir.Decimal.parse(bound) else { return .None }
+    decimal_text(if up { d.ceil() } else { d.floor() })
+}
+
+priv fn decimal_within(d: crucible.ir.Decimal, low: Option<crucible.ir.Decimal>, high: Option<crucible.ir.Decimal>) -> bool {
+    if low is .Some(l) {
+        if d.less(l) { return false }
+    }
+    if high is .Some(h) {
+        if h.less(d) { return false }
+    }
+    true
+}
+
+priv fn number_f64(n: Option<std.json.Number>) -> Option<f64> {
+    let .Some(x) = n else { return .None }
+    try { .Some(std.num.parse_f64(x.text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// A `float` or `double`: 1.5 moved into the range; at a bound, the bound as the model writes it.
+priv fn Sampler.float(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot) -> std.json.Value {
+    let range = constraints.range ?? crucible.ir.RangeBounds {}
+    let min = number_f64(range.min)
+    let max = number_f64(range.max)
+    let low = min ?? f64.MIN
+    let high = max ?? f64.MAX
+    if low > high {
+        s.fallback(slot, .None, "no number is within the range")
+        return json_uint(0)
+    }
+    let base: f64 = if low <= 1.5 && high >= 1.5 { 1.5 } else if min.is_some() { low } else { high }
+    let seed = slot.seed.to_f64()
+    let value = if base + seed <= high { base + seed } else if base - seed > low { base - seed } else { low }
+    if range.min is .Some(n) && value == low { return json_number(n) }
+    if range.max is .Some(n) && value == high { return json_number(n) }
+    std.json.Value.from_f64(value)
+}
+
+/// A `bigDecimal`, in exact decimal arithmetic: the server compares it exactly, so
+/// `..0.29999999999999999999` must not round to 0.3.
+priv fn Sampler.big_decimal(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot) -> std.json.Value {
+    let range = constraints.range ?? crucible.ir.RangeBounds {}
+    let min: Option<crucible.ir.Decimal> = match range.min {
+        .Some(n) => crucible.ir.Decimal.parse(n)
+        .None => .None
+    }
+    let max: Option<crucible.ir.Decimal> = match range.max {
+        .Some(n) => crucible.ir.Decimal.parse(n)
+        .None => .None
+    }
+    if min is .Some(l) && max is .Some(h) {
+        if h.less(l) {
+            s.fallback(slot, .None, "no number is within the range")
+            return json_uint(0)
+        }
+    }
+    let preferred = crucible.ir.Decimal.new(15, 1)
+    let base = preferred.clone()
+    if !decimal_within(preferred, min, max) { base = (if min.is_some() { min } else { max }) ?? preferred }
+    let seed = crucible.ir.Decimal.integer((slot.seed % 1000000000).to_i64())
+    // Arithmetic past a thousand digits is refused, leaving the bound.
+    let value = base.clone()
+    let found = false
+    if base.add(seed) is .Some(up) {
+        if decimal_within(up, min, max) {
+            value = up.clone()
+            found = true
+        }
+    }
+    if !found && base.sub(seed) is .Some(down) {
+        if decimal_within(down, min, max) { value = down.clone() }
+    }
+    // At a bound, the bound's own digits.
+    if min is .Some(l) && range.min is .Some(n) {
+        if l.same_value(value) { return json_number(n) }
+    }
+    if max is .Some(h) && range.max is .Some(n) {
+        if h.same_value(value) { return json_number(n) }
+    }
+    json_number(value.to_number())
+}
+
+priv fn Sampler.blob(mut s: Sampler, constraints: crucible.ir.Constraints, slot: SampleSlot) -> std.json.Value {
+    let bounds = s.lengths(constraints, slot, "bytes")
+    json_text(base64_text(fit_text(slot.hint, slot.seed, bounds.min, bounds.max)))
+}
+
+/// Whether an HTTP header, path label or query string carries `text` unchanged: no control
+/// characters, and no white space at either end, which header parsing trims.
+pub fn travels_as_text(text: str) -> bool {
+    for c in text.chars() {
+        if is_control(c) { return false }
+    }
+    trim(text) == text
+}
+
+/// `hint` (with `seed` when it is not the first), repeated to `min` characters and cut at `max`: a
+/// readable placeholder of the right length.
+pub fn fit_text(hint: str, seed: u64, min: u64, max: u64) -> str {
+    let word = if hint.is_empty() { "value" } else { hint.clone() }
+    if seed != 0 { word.push("$seed") }
+    let cs = scalars(word)
+    let len = std.num.min(std.num.max(cs.len(), min), max)
+    let out = std.text.Builder.with_capacity(len)
+    for i in 0..len { let _ = out.push_scalar(cs[i % cs.len()]) }
+    out.finish()
+}
+
+/// `bytes` as standard padded base64.
+pub fn base64_text(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// The bytes standard padded base64 `text` (a model or wire blob) holds, or `.None` when it is not
+/// base64.
+pub fn base64_bytes(text: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(text, .Standard)?) } catch { std.Malformed { .. } => .None }
+}

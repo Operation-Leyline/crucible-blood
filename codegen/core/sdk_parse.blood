@@ -1,0 +1,918 @@
+/// Reading and checking `crucible-sdk.toml` (Rust `sdk/parse.rs`). Every problem is collected
+/// against its key, so one run reports them all.
+namespace crucible.codegen
+
+const TOP_KEYS: [str; 6] = ["schema_version", "model", "service", "defaults", "sdk", "docs"]
+
+/// `[docs]`'s own keys; of the common keys it takes `DOCS_COMMON_KEYS`.
+const DOCS_KEYS: [str; 8] = ["package", "audience", "schemas", "openapi", "endpoint", "out", "version", "channel"]
+
+/// The common keys a reference package has a use for. The others describe a client package.
+const DOCS_COMMON_KEYS: [str; 6] = ["provenance", "description", "repository", "homepage", "license", "private"]
+
+/// The common keys: `[defaults]` holds only these, and every SDK takes them.
+const COMMON_KEYS: [str; 12] = [
+    "description", "repository", "homepage", "documentation", "license", "license_file", "authors", "readme", "agents",
+    "keywords", "private", "provenance",
+]
+
+/// Keys only an SDK takes. `test`, `lockfiles` and `channel` are read only by the release
+/// commands.
+const SDK_KEYS: [str; 8] = ["language", "audience", "api_version", "out", "version", "test", "lockfiles", "channel"]
+
+/// `package.json` keys the generated package owns.
+const OWNED_PACKAGE_JSON_KEYS: [str; 6] = ["name", "version", "crucible", "files", "private", "publishConfig"]
+
+priv fn among(keys: [str], key: str) -> bool {
+    for i in 0..keys.len {
+        if keys[i] == key { return true }
+    }
+    false
+}
+
+/// `{:?}` of a value in a message.
+priv fn shown(text: str) -> str {
+    crucible.codegen.common.rust_debug(text)
+}
+
+/// The problems found so far.
+priv struct SdkReader {
+    priv file: str
+    priv problems: Vec<str> = []
+}
+
+priv fn SdkReader.problem(mut r: SdkReader, key: str, message: str) {
+    r.problems.push("${r.file}: $key: $message")
+}
+
+/// `license` and `license_file` are one setting: an SDK that sets either replaces both from
+/// `[defaults]`.
+priv struct License {
+    priv spdx: Option<str> = .None
+    priv file: Option<str> = .None
+}
+
+/// The common keys one table sets. `.None` is unset, so an SDK inherits `[defaults]` key by key.
+priv struct CommonKeys {
+    priv description: Option<str> = .None
+    priv repository: Option<str> = .None
+    priv homepage: Option<str> = .None
+    priv documentation: Option<str> = .None
+    priv license: Option<License> = .None
+    priv authors: Option<Vec<str>> = .None
+    priv readme: Option<str> = .None
+    priv agents: Option<str> = .None
+    priv keywords: Option<Vec<str>> = .None
+    priv is_private: Option<bool> = .None
+    priv provenance: Option<crucible.codegen.common.Provenance> = .None
+}
+
+/// Parses and checks an SDK file's text, without reading the environment: an
+/// `endpoint = { env = ".." }` stays unresolved. `path` is how messages name the file, and what
+/// its relative paths are joined to.
+pub fn parse_sdk_file(path: str, text: str) -> SdkFile fails { SdkErrors } {
+    // The parser's own message never quotes the offending source line, which may hold a
+    // credential: position and message only.
+    let table: toml.Value = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail SdkErrors { problems: ["$path:$line:$col: $msg"] }
+    }
+    let r = SdkReader { file: path.clone() }
+    for key in toml_keys(table) {
+        if !among(TOP_KEYS, key) { r.problem(key, "unknown key") }
+    }
+    match table.get("schema_version") {
+        .Some(.Int { v }) => {
+            if v != SDK_SCHEMA_VERSION { r.problem("schema_version", "$v is not a schema this crucible reads ($SDK_SCHEMA_VERSION)") }
+        }
+        .Some(_) => { r.problem("schema_version", "must be an integer") }
+        .None => { r.problem("schema_version", "missing: set schema_version = $SDK_SCHEMA_VERSION") }
+    }
+    let model: Option<str> = match table.get("model") {
+        .Some(value) => r.path_value("model", value)
+        .None => {
+            r.problem("model", "missing: name the .cru package directory")
+            .None
+        }
+    }
+    let service: Option<str> = .None
+    if table.get("service") is .Some(value) {
+        if r.string("service", value) is .Some(id) {
+            if crucible.ir.ShapeId.try_parse(id).is_some() {
+                service = .Some(id.clone())
+            } else {
+                r.problem("service", "${shown(id)} is not a shape ID such as example#Service: `$id` is not an absolute shape id (namespace#Name)")
+            }
+        }
+    }
+    let defaults = r.defaults(table)
+    let sdks: Vec<Sdk> = []
+    let names: Vec<str> = []
+    match table.get("sdk") {
+        .Some(declared) => {
+            if declared is .Table { .. } {
+                names = toml_keys(declared)
+                for name in names {
+                    if declared.get(name) is .Some(value) {
+                        if r.declared_sdk(name, value, defaults) is .Some(sdk) { sdks.push(sdk) }
+                    }
+                }
+            } else {
+                r.problem("sdk", "must hold [sdk.<name>] tables")
+            }
+        }
+        .None => {}
+    }
+    let docs: Option<DocsPackage> = .None
+    if table.get("docs") is .Some(value) {
+        if value is .Table { .. } { docs = r.docs(value, defaults) } else { r.problem("docs", "must be a table") }
+        // A release records the reference under this name, beside the SDKs.
+        if sdks.find_index({ s => s.name == DOCS_NAME }).is_some() {
+            r.problem("sdk.docs", "`docs` names the [docs] release; call this SDK something else")
+        }
+    }
+    r.overlapping_outs(sdks, docs)
+    if !r.problems.is_empty() { fail SdkErrors { problems: r.problems.clone() } }
+    // Reported above when it is missing.
+    SdkFile { path: path.clone(), model: (model ?? "").clone(), service, sdks, docs }
+}
+
+priv fn SdkReader.defaults(mut r: SdkReader, table: toml.Value) -> CommonKeys {
+    let .Some(defaults) = table.get("defaults") else { return CommonKeys {} }
+    if !(defaults is .Table { .. }) {
+        r.problem("defaults", "must be a table")
+        return CommonKeys {}
+    }
+    for key in toml_keys(defaults) {
+        let at = "defaults.$key"
+        if among(SDK_KEYS, key) || all_language_keys().contains(key) {
+            r.problem(at, "[defaults] holds only the common keys; set `$key` on each [sdk.<name>]")
+        } else if !among(COMMON_KEYS, key) {
+            r.problem(at, "unknown key")
+        }
+    }
+    r.common("defaults", defaults)
+}
+
+priv fn SdkReader.declared_sdk(mut r: SdkReader, name: str, value: toml.Value, defaults: CommonKeys) -> Option<Sdk> {
+    let at = "sdk.$name"
+    let valid = is_sdk_name(name)
+    if !valid {
+        r.problem(at, "an SDK name is a lowercase letter followed by lowercase letters, digits or hyphens")
+    }
+    if !(value is .Table { .. }) {
+        r.problem(at, "must be a table")
+        return .None
+    }
+    // An invalid name's table is still checked, so one run reports everything.
+    let sdk = r.sdk(name, value, defaults)
+    if valid { sdk } else { .None }
+}
+
+/// Two outputs writing one directory, or one inside the other, would fight over its files:
+/// refused before anything is written.
+priv fn SdkReader.overlapping_outs(mut r: SdkReader, sdks: Vec<Sdk>, docs: Option<DocsPackage>) {
+    let outs: Vec<OutKey> = [OutKey { key: out_key(sdk.out), at: "sdk.${sdk.name}", out: sdk.out.clone() } for sdk in sdks]
+    if docs is .Some(d) { outs.push(OutKey { key: out_key(d.out), at: DOCS_NAME.clone(), out: d.out.clone() }) }
+    for i in 0..outs.len() {
+        for j in 0..i {
+            let a = "${outs[i].key}/"
+            let b = "${outs[j].key}/"
+            if !a.starts_with(b) && !b.starts_with(a) { continue }
+            let each = if outs[i].at == DOCS_NAME || outs[j].at == DOCS_NAME { "each" } else { "each SDK" }
+            r.problem("${outs[i].at}.out", "${shown(outs[i].out)} overlaps ${outs[j].at}'s out ${shown(outs[j].out)}; $each needs its own directory")
+        }
+    }
+}
+
+priv struct OutKey {
+    priv key: str
+    priv at: str
+    priv out: str
+}
+
+/// `out` as a comparable key: no trailing `/`, and upper-cased, since a case-insensitive
+/// filesystem writes `Gen` and `gen` to one directory, and NTFS folds by uppercase (`ς` and `σ`
+/// are both `Σ`). Aliases a name cannot show are `check_outs`'s to catch.
+priv fn out_key(out: str) -> str {
+    full_uppercase(crucible.codegen.common.strip_suffix(out, "/") ?? out)
+}
+
+priv fn SdkReader.audience(mut r: SdkReader, at: str, table: toml.Value) -> crucible.ir.Audience {
+    let .Some(value) = table.get("audience") else { return .External }
+    match r.string(at, value) {
+        .Some("internal") => .Internal
+        .Some("external") | .None => .External
+        .Some(other) => {
+            r.problem(at, "${shown(other)} is not \"external\" or \"internal\"")
+            .External
+        }
+    }
+}
+
+/// Three dot-separated numbers.
+priv fn is_version_floor(text: str) -> bool {
+    let parts: u64 = 0
+    for part in text.split(".") {
+        parts += 1
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+        }
+    }
+    parts == 3
+}
+
+priv fn SdkReader.version_floor(mut r: SdkReader, at: str, table: toml.Value) -> Option<str> {
+    let .Some(value) = table.get("version") else { return .None }
+    let .Some(version) = r.string(at, value) else { return .None }
+    if is_version_floor(version) { return .Some(version) }
+    r.problem(at, "${shown(version)} is not a version floor such as \"0.2.0\"")
+    .None
+}
+
+/// `[docs]`: the API reference package.
+priv fn SdkReader.docs(mut r: SdkReader, table: toml.Value, defaults: CommonKeys) -> Option<DocsPackage> {
+    for key in toml_keys(table) {
+        if among(COMMON_KEYS, key) && !among(DOCS_COMMON_KEYS, key) {
+            r.problem("docs.$key", "the reference package takes no `$key`; it describes a client package")
+        } else if !among(DOCS_KEYS, key) && !among(DOCS_COMMON_KEYS, key) {
+            r.problem("docs.$key", "unknown key")
+        }
+    }
+    let package: Option<str> = .None
+    match table.get("package") {
+        .Some(value) => {
+            package = r.string("docs.package", value)
+            if package is .Some(name) {
+                if !is_npm_name(name) {
+                    r.problem("docs.package", "${shown(name)} is not an npm package name such as \"@scope/api-reference\"")
+                    package = .None
+                }
+            }
+        }
+        .None => { r.problem("docs", "set `package`: the npm package the reference is released as") }
+    }
+    let audience = r.audience("docs.audience", table)
+    let schemas: crucible.codegen.common.DescribeSchemas = .Inline
+    if table.get("schemas") is .Some(value) {
+        match r.string("docs.schemas", value) {
+            .Some("shared") => { schemas = .Shared }
+            .Some("omit") => { schemas = .Omit }
+            .Some("inline") | .None => {}
+            .Some(other) => { r.problem("docs.schemas", "${shown(other)} is not \"inline\", \"shared\" or \"omit\"") }
+        }
+    }
+    let openapi = false
+    if table.get("openapi") is .Some(value) { openapi = r.boolean("docs.openapi", value) ?? false }
+    // The server URL the OpenAPI document names: published, so it carries no credential, like an
+    // SDK's endpoint.
+    let endpoint: Option<str> = .None
+    if table.get("endpoint") is .Some(value) {
+        endpoint = r.string("docs.endpoint", value)
+        if endpoint is .Some(url) {
+            if crucible.codegen.common.url_problem(url) is .Some(problem) {
+                r.problem("docs.endpoint", problem)
+                endpoint = .None
+            }
+        }
+        if !openapi { r.problem("docs.endpoint", "names the server of openapi.json; set `openapi = true` with it") }
+    }
+    let out: Option<str> = match table.get("out") {
+        .Some(value) => r.path_value("docs.out", value)
+        .None => {
+            r.problem("docs", "set `out`: where `crucible sdk generate` writes the package")
+            .None
+        }
+    }
+    let version = r.version_floor("docs.version", table)
+    let channel: Option<SdkChannel> = .None
+    if table.get("channel") is .Some(value) {
+        channel = r.channel("docs.channel", value, .None)
+        let npm = match channel {
+            .Some(.Npm { .. }) | .None => true
+            .Some(_) => false
+        }
+        if !npm {
+            r.problem("docs.channel", "the reference is released as an npm package: name an `npm` registry")
+            channel = .None
+        }
+    }
+    let own = r.common("docs", table)
+    let metadata = merge_common(own, defaults)
+    // As for an SDK: private or internal content never defaults to, or reaches, a public
+    // registry.
+    if metadata.is_private { r.private_channel("docs.channel", "reference", table, channel) }
+    if audience == .Internal && is_public_channel(channel) {
+        r.problem("docs.channel", "an internal-audience reference never goes to a public registry")
+    }
+    let .Some(package_name) = package else { return .None }
+    let .Some(directory) = out else { return .None }
+    .Some(DocsPackage {
+        package: package_name.clone(),
+        audience,
+        schemas,
+        out: directory.clone(),
+        version,
+        openapi,
+        endpoint,
+        description: metadata.description.clone(),
+        repository: metadata.repository.clone(),
+        homepage: metadata.homepage.clone(),
+        license: metadata.license.clone(),
+        is_private: metadata.is_private,
+        provenance: metadata.provenance,
+        channel,
+    })
+}
+
+priv fn is_public_channel(channel: Option<SdkChannel>) -> bool {
+    match channel {
+        .Some(c) => c.is_public()
+        .None => false
+    }
+}
+
+/// A private package never defaults to, or reaches, a public registry. `what` is `SDK` or
+/// `reference`.
+priv fn SdkReader.private_channel(mut r: SdkReader, at: str, what: str, table: toml.Value, channel: Option<SdkChannel>) {
+    let .Some(c) = channel else {
+        if table.get("channel").is_none() {
+            r.problem(at, "a private $what names its channel, so it never reaches a public registry by default")
+        }
+        return
+    }
+    if c.is_public() {
+        r.problem(at, "a private $what never goes to a public registry")
+        return
+    }
+    if c is .Npm { access: .Some("public"), .. } {
+        r.problem("$at.access", "a private $what is never published with npm access \"public\"")
+    }
+}
+
+/// An npm package name: `name` or `@scope/name`, each part lowercase letters, digits, `-`, `.`
+/// and `_`, starting with a letter or digit.
+priv fn is_npm_name(name: str) -> bool {
+    if name.len() > 214 { return false }
+    if !name.starts_with("@") { return is_npm_part(name) }
+    let .Some(parts) = crucible.codegen.common.split_once(crucible.codegen.common.slice_text(name, 1, name.len()), "/") else { return false }
+    let (scope, package) = parts
+    is_npm_part(scope) && is_npm_part(package)
+}
+
+priv fn is_npm_part(part: str) -> bool {
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || std.text.is_ascii_digit(c)
+        if !plain && (i == 0 || (c != '-' && c != '.' && c != '_')) { return false }
+    }
+    !part.is_empty()
+}
+
+priv fn SdkReader.sdk(mut r: SdkReader, name: str, table: toml.Value, defaults: CommonKeys) -> Option<Sdk> {
+    let at = "sdk.$name"
+    for key in toml_keys(table) {
+        if !among(COMMON_KEYS, key) && !among(SDK_KEYS, key) && !all_language_keys().contains(key) {
+            r.problem("$at.$key", "unknown key")
+        }
+    }
+    let language = r.language(name, table)
+    if language is .Some(l) {
+        let takes = language_keys(l)
+        for key in all_language_keys() {
+            if table.get(key).is_some() && !takes.contains(key) {
+                r.problem("$at.$key", "the ${language_display(l)} generator takes no `$key`")
+            }
+        }
+        for key in required_keys(l) {
+            if table.get(key).is_none() { r.problem(at, "a ${language_display(l)} SDK needs `$key`") }
+        }
+    }
+    let audience = r.audience("$at.audience", table)
+    // The release this SDK is a line of. Whether the model serves it is the generator's to say,
+    // against the chain it lowers.
+    let api_version: Option<str> = .None
+    if table.get("api_version") is .Some(value) {
+        api_version = r.string("$at.api_version", value)
+        if api_version is .Some(release) {
+            if !is_visible_ascii(release) {
+                r.problem("$at.api_version", "${shown(release)} is not a release name: one a client sends in Crucible-Version, of visible ASCII")
+                api_version = .None
+            }
+        }
+    }
+    let out: Option<str> = match table.get("out") {
+        .Some(value) => r.path_value("$at.out", value)
+        .None => {
+            r.problem(at, "set `out`: where `crucible sdk generate` writes the package")
+            .None
+        }
+    }
+    let version = r.version_floor("$at.version", table)
+    let test_commands = r.test_commands("$at.test", table)
+    let lockfiles: Vec<str> = []
+    if table.get("lockfiles") is .Some(value) { lockfiles = r.paths("$at.lockfiles", value) }
+    let channel: Option<SdkChannel> = .None
+    if table.get("channel") is .Some(value) { channel = r.channel("$at.channel", value, language) }
+    let options = r.options(at, table)
+    let own = r.common(at, table)
+    let metadata = merge_common(own, defaults)
+    if language is .Some(.Rust) {
+        let inherited = own.keywords.is_none() && defaults.keywords.is_some()
+        for problem in crucible.codegen.common.cargo_keyword_problems(metadata.keywords) {
+            r.problem("$at.keywords", if inherited { "$problem (from [defaults])" } else { problem })
+        }
+    }
+    if metadata.is_private { r.private_channel("$at.channel", "SDK", table, channel) }
+    if audience == .Internal && is_public_channel(channel) {
+        r.problem("$at.channel", "an internal-audience SDK never goes to a public registry")
+    }
+    let .Some(spoken) = language else { return .None }
+    let .Some(directory) = out else { return .None }
+    .Some(Sdk {
+        name: name.clone(),
+        language: spoken,
+        audience,
+        api_version,
+        out: directory.clone(),
+        version,
+        options,
+        metadata,
+        test_commands,
+        lockfiles,
+        channel,
+    })
+}
+
+priv fn is_visible_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 0x21 || c > 0x7E { return false }
+    }
+    !text.is_empty()
+}
+
+/// The language an SDK names, or is named for.
+priv fn SdkReader.language(mut r: SdkReader, name: str, table: toml.Value) -> Option<crucible.codegen.common.Language> {
+    let at = "sdk.$name"
+    let named = crucible.codegen.common.Language.from_wire_name(name)
+    let .Some(value) = table.get("language") else {
+        if named.is_none() { r.problem(at, "set `language`: ${shown(name)} is not a language name") }
+        return named
+    }
+    let .Some(spelled) = r.string("$at.language", value) else { return .None }
+    let .Some(language) = crucible.codegen.common.Language.from_wire_name(spelled) else {
+        let known: Vec<str> = [l.wire_name() for l in sdk_languages()]
+        r.problem("$at.language", "${shown(spelled)} is not a client language: ${std.text.join(known, ", ")}")
+        return .None
+    }
+    // A language's name is reserved for that language's SDK, so a reader never takes
+    // `[sdk.rust]` for anything but Rust.
+    if named is .Some(own) {
+        if own != language {
+            r.problem("$at.language", "an SDK named ${shown(name)} is the ${language_display(own)} SDK; name a ${language_display(language)} SDK otherwise")
+        }
+    }
+    .Some(language)
+}
+
+priv fn SdkReader.test_commands(mut r: SdkReader, at: str, table: toml.Value) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(value) = table.get("test") else { return out }
+    match value {
+        .Array { items } => {
+            for command in items {
+                let .Some(arguments) = r.list(at, command) else { continue }
+                if arguments.is_empty() {
+                    r.problem(at, "a command needs at least the program")
+                } else {
+                    out.push(arguments)
+                }
+            }
+        }
+        _ => { r.problem(at, "must be an array of commands, each an array of arguments") }
+    }
+    out
+}
+
+priv fn SdkReader.text(mut r: SdkReader, at: str, table: toml.Value, key: str) -> Option<str> {
+    let .Some(value) = table.get(key) else { return .None }
+    r.string("$at.$key", value)
+}
+
+priv fn SdkReader.options(mut r: SdkReader, at: str, table: toml.Value) -> SdkOptions {
+    let options = SdkOptions {}
+    options.package = r.text(at, table, "package")
+    options.group_id = r.text(at, table, "group_id")
+    options.artifact_id = r.text(at, table, "artifact_id")
+    options.package_id = r.text(at, table, "package_id")
+    options.module_name = r.text(at, table, "module_name")
+    options.namespace_name = r.text(at, table, "namespace")
+    options.prefix = r.text(at, table, "prefix")
+    options.module_path = r.text(at, table, "module_path")
+    options.client_name = r.text(at, table, "client_name")
+    if table.get("endpoint") is .Some(value) { options.endpoint = r.endpoint("$at.endpoint", value) }
+    if table.get("middleware") is .Some(value) {
+        for name in r.list("$at.middleware", value) ?? [] {
+            if name == "content-sha256" {
+                options.middleware.push(name.clone())
+            } else {
+                r.problem("$at.middleware", "${shown(name)} is not a middleware: \"content-sha256\"")
+            }
+        }
+    }
+    if table.get("package_json") is .Some(fragment) {
+        if fragment is .Table { .. } {
+            for i in 0..OWNED_PACKAGE_JSON_KEYS.len {
+                let key = OWNED_PACKAGE_JSON_KEYS[i]
+                if fragment.get(key).is_some() {
+                    r.problem("$at.package_json", "cannot set `$key`: the generated package.json owns it")
+                }
+            }
+            options.package_json = .Some(toml_json(fragment))
+        } else {
+            r.problem("$at.package_json", "must be a table")
+        }
+    }
+    if table.get("runtime") is .Some(value) { options.runtime = r.runtime("$at.runtime", value) }
+    if table.get("runtime_path") is .Some(value) {
+        options.runtime_path = r.path_value("$at.runtime_path", value)
+        if table.get("runtime").is_some() { r.problem("$at.runtime_path", "set `runtime` or `runtime_path`, not both") }
+    }
+    options
+}
+
+priv fn SdkReader.endpoint(mut r: SdkReader, at: str, value: toml.Value) -> Option<SdkEndpoint> {
+    if value is .Str { v: url } {
+        if crucible.codegen.common.url_problem(url) is .Some(problem) {
+            r.problem(at, problem)
+            return .None
+        }
+        return .Some(.Url(url.clone()))
+    }
+    let from_env = toml_keys(value)
+    if from_env.len() != 1 || from_env[0] != "env" {
+        r.problem(at, "must be a URL or { env = \"NAME\" }")
+        return .None
+    }
+    let .Some(named) = value.get("env") else { return .None }
+    let .Some(variable) = r.string(at, named) else { return .None }
+    if !is_variable_name(variable) {
+        r.problem(at, "${shown(variable)} is not an environment variable name")
+        return .None
+    }
+    .Some(.Env { name: variable, value: .None })
+}
+
+priv fn is_variable_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return false }
+        if i == 0 && std.text.is_ascii_digit(c) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn SdkReader.runtime(mut r: SdkReader, at: str, value: toml.Value) -> Option<SdkRuntime> {
+    if !(value is .Table { .. }) {
+        r.problem(at, "must be { git = \"..\", rev = \"..\", version = \"..\" }")
+        return .None
+    }
+    for key in toml_keys(value) {
+        if key != "git" && key != "rev" && key != "version" { r.problem("$at.$key", "unknown key") }
+    }
+    let git = r.runtime_field(at, value, "git")
+    let rev = r.runtime_field(at, value, "rev")
+    let version = r.runtime_field(at, value, "version")
+    if git is .Some(url) {
+        if crucible.codegen.common.credential_problem(url) is .Some(problem) { r.problem("$at.git", problem) }
+    }
+    let .Some(g) = git else { return .None }
+    let .Some(v) = rev else { return .None }
+    let .Some(w) = version else { return .None }
+    .Some(SdkRuntime { git: g.clone(), rev: v.clone(), version: w.clone() })
+}
+
+priv fn SdkReader.runtime_field(mut r: SdkReader, at: str, table: toml.Value, key: str) -> Option<str> {
+    let .Some(value) = table.get(key) else {
+        r.problem(at, "needs `$key`")
+        return .None
+    }
+    r.string("$at.$key", value)
+}
+
+priv fn SdkReader.published_url(mut r: SdkReader, at: str, key: str, value: Option<str>) {
+    let .Some(url) = value else { return }
+    if crucible.codegen.common.url_problem(url) is .Some(problem) { r.problem("$at.$key", problem) }
+}
+
+priv fn SdkReader.common(mut r: SdkReader, at: str, table: toml.Value) -> CommonKeys {
+    let c = CommonKeys {}
+    c.description = r.text(at, table, "description")
+    c.repository = r.text(at, table, "repository")
+    c.homepage = r.text(at, table, "homepage")
+    c.documentation = r.text(at, table, "documentation")
+    r.published_url(at, "repository", c.repository)
+    r.published_url(at, "homepage", c.homepage)
+    r.published_url(at, "documentation", c.documentation)
+    let spdx = r.text(at, table, "license")
+    let file: Option<str> = .None
+    if table.get("license_file") is .Some(value) { file = r.path_value("$at.license_file", value) }
+    let has_license = table.get("license").is_some()
+    let has_file = table.get("license_file").is_some()
+    if has_license && has_file {
+        r.problem("$at.license_file", "set `license` (an SPDX expression) or `license_file`, not both")
+    }
+    if has_license || has_file { c.license = .Some(License { spdx, file }) }
+    if table.get("authors") is .Some(value) { c.authors = r.list("$at.authors", value) }
+    if table.get("readme") is .Some(value) { c.readme = r.path_value("$at.readme", value) }
+    if table.get("agents") is .Some(value) { c.agents = r.path_value("$at.agents", value) }
+    if table.get("keywords") is .Some(value) { c.keywords = r.list("$at.keywords", value) }
+    if table.get("private") is .Some(value) { c.is_private = r.boolean("$at.private", value) }
+    if table.get("provenance") is .Some(value) {
+        match r.string("$at.provenance", value) {
+            .Some("full") => { c.provenance = .Some(.Full) }
+            .Some("minimal") => { c.provenance = .Some(.Minimal) }
+            .Some(other) => { r.problem("$at.provenance", "${shown(other)} is not \"full\" or \"minimal\"") }
+            .None => {}
+        }
+    }
+    c
+}
+
+/// An SDK's own keys over `[defaults]`.
+priv fn merge_common(own: CommonKeys, defaults: CommonKeys) -> SdkMetadata {
+    let license: Option<License> = if own.license.is_some() { own.license.clone() } else { defaults.license.clone() }
+    let out = SdkMetadata {
+        description: first_text(own.description, defaults.description),
+        repository: first_text(own.repository, defaults.repository),
+        homepage: first_text(own.homepage, defaults.homepage),
+        documentation: first_text(own.documentation, defaults.documentation),
+        readme: first_text(own.readme, defaults.readme),
+        agents: first_text(own.agents, defaults.agents),
+        authors: first_list(own.authors, defaults.authors),
+        keywords: first_list(own.keywords, defaults.keywords),
+        is_private: own.is_private ?? defaults.is_private ?? false,
+        provenance: own.provenance ?? defaults.provenance ?? .Full,
+    }
+    if license is .Some(l) {
+        out.license = l.spdx.clone()
+        out.license_file = l.file.clone()
+    }
+    out
+}
+
+priv fn first_text(own: Option<str>, other: Option<str>) -> Option<str> {
+    if own.is_some() { own.clone() } else { other.clone() }
+}
+
+priv fn first_list(own: Option<Vec<str>>, other: Option<Vec<str>>) -> Vec<str> {
+    if own is .Some(items) { return items.clone() }
+    if other is .Some(items) { return items.clone() }
+    []
+}
+
+priv fn SdkReader.channel(mut r: SdkReader, at: str, value: toml.Value, language: Option<crucible.codegen.common.Language>) -> Option<SdkChannel> {
+    if !(value is .Table { .. }) {
+        r.problem(at, "must be a table such as { git = \"..\" } or { npm = \"..\" }")
+        return .None
+    }
+    let kinds: Vec<str> = []
+    for kind in ["npm", "git", "cargo", "pypi"] {
+        if value.get(kind).is_some() { kinds.push(kind.clone()) }
+    }
+    if kinds.len() != 1 {
+        r.problem(at, "names exactly one of `npm`, `git`, `cargo` or `pypi`")
+        return .None
+    }
+    let kind = kinds[0].clone()
+    let allowed: Vec<str> = match kind {
+        "npm" => ["npm", "access", "dist_tag"]
+        "git" => ["git", "install_url", "branch", "path", "tag", "adopt"]
+        _ => [kind.clone()]
+    }
+    for key in toml_keys(value) {
+        if !allowed.contains(key) { r.problem("$at.$key", "a $kind channel takes no `$key`") }
+    }
+    let url: Option<str> = r.text(at, value, kind)
+    match kind {
+        "cargo" => r.cargo_channel(at, url, language)
+        "pypi" => r.pypi_channel(at, url, language)
+        "npm" => r.npm_channel(at, value, url, language)
+        _ => r.git_channel(at, value, url)
+    }
+}
+
+priv fn SdkReader.cargo_channel(mut r: SdkReader, at: str, name: Option<str>, language: Option<crucible.codegen.common.Language>) -> Option<SdkChannel> {
+    let .Some(registry) = name else { return .None }
+    if language is .Some(l) {
+        if l != .Rust { r.problem("$at.cargo", "a Cargo channel publishes Rust SDKs") }
+    }
+    if crucible.codegen.common.cargo_registry_name_problem(registry) is .Some(problem) {
+        r.problem("$at.cargo", problem)
+        return .None
+    }
+    .Some(.Cargo { registry: registry.clone() })
+}
+
+priv fn SdkReader.pypi_channel(mut r: SdkReader, at: str, url: Option<str>, language: Option<crucible.codegen.common.Language>) -> Option<SdkChannel> {
+    let .Some(index) = url else { return .None }
+    if language is .Some(l) {
+        if l != .Python { r.problem(at, "a PyPI channel publishes Python SDKs") }
+    }
+    let valid = true
+    if crucible.codegen.common.url_problem(index) is .Some(problem) {
+        r.problem("$at.pypi", problem)
+        valid = false
+    }
+    if crucible.codegen.common.pypi_url_problem(index) is .Some(problem) {
+        r.problem("$at.pypi", problem)
+        valid = false
+    }
+    if valid { .Some(.Pypi { url: index.clone() }) } else { .None }
+}
+
+/// Every problem is reported before giving up on the channel.
+priv fn SdkReader.npm_channel(mut r: SdkReader, at: str, table: toml.Value, url: Option<str>, language: Option<crucible.codegen.common.Language>) -> Option<SdkChannel> {
+    if language is .Some(l) {
+        if l != .Ts { r.problem("$at.npm", "an npm channel publishes TypeScript SDKs, not ${language_display(l)}") }
+    }
+    // A registry is an http(s) URL without credentials.
+    let valid = true
+    if url is .Some(registry) {
+        if crucible.codegen.common.url_problem(registry) is .Some(problem) {
+            r.problem("$at.npm", problem)
+            valid = false
+        }
+    }
+    let access = r.text(at, table, "access")
+    if access is .Some(level) {
+        if level != "public" && level != "restricted" {
+            r.problem("$at.access", "${shown(level)} is not \"public\" or \"restricted\"")
+        }
+    }
+    let dist_tag: str = (r.text(at, table, "dist_tag") ?? "latest").clone()
+    let .Some(registry) = url else { return .None }
+    if valid { .Some(.Npm { url: registry.clone(), access, dist_tag }) } else { .None }
+}
+
+priv fn SdkReader.git_channel(mut r: SdkReader, at: str, table: toml.Value, url: Option<str>) -> Option<SdkChannel> {
+    let valid = true
+    if url is .Some(remote) {
+        if crucible.codegen.common.credential_problem(remote) is .Some(problem) {
+            r.problem("$at.git", problem)
+            valid = false
+        }
+    }
+    let install_url = r.text(at, table, "install_url")
+    if install_url is .Some(consumer) {
+        if crucible.codegen.common.url_problem(consumer) is .Some(problem) {
+            r.problem("$at.install_url", problem)
+            valid = false
+        }
+    }
+    // The distribution repository's root is `.`; anything else stays inside it.
+    let path: Option<str> = .Some(".")
+    if table.get("path") is .Some(value) {
+        if !(value is .Str { v: "." }) { path = r.path_value("$at.path", value) }
+    }
+    let tag: str = (r.text(at, table, "tag") ?? "v{version}").clone()
+    if !tag.contains("{version}") {
+        r.problem("$at.tag", "${shown(tag)} has no {version}, so every release would take the same tag")
+    }
+    let adopt: Vec<str> = []
+    if table.get("adopt") is .Some(value) { adopt = r.paths("$at.adopt", value) }
+    let branch: str = (r.text(at, table, "branch") ?? "main").clone()
+    let .Some(remote) = url else { return .None }
+    let .Some(directory) = path else { return .None }
+    if !valid { return .None }
+    .Some(.Git(GitChannel { url: remote.clone(), install_url, branch, path: directory.clone(), tag, adopt }))
+}
+
+priv fn is_sdk_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        if !letter && (i == 0 || (!std.text.is_ascii_digit(c) && c != '-')) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn SdkReader.string(mut r: SdkReader, at: str, value: toml.Value) -> Option<str> {
+    match value {
+        .Str { v } => {
+            if !crucible.codegen.common.trim(v).is_empty() { return .Some(v.clone()) }
+            r.problem(at, "is empty")
+            .None
+        }
+        _ => {
+            r.problem(at, "must be a string")
+            .None
+        }
+    }
+}
+
+priv fn SdkReader.boolean(mut r: SdkReader, at: str, value: toml.Value) -> Option<bool> {
+    match value {
+        .Bool { v } => .Some(v)
+        _ => {
+            r.problem(at, "must be true or false")
+            .None
+        }
+    }
+}
+
+/// An array of strings. Every bad element is reported, not only the first.
+priv fn SdkReader.list(mut r: SdkReader, at: str, value: toml.Value) -> Option<Vec<str>> {
+    match value {
+        .Array { items } => {
+            let out: Vec<str> = []
+            let valid = true
+            for item in items {
+                match r.string(at, item) {
+                    .Some(text) => { out.push(text) }
+                    .None => { valid = false }
+                }
+            }
+            if valid { .Some(out) } else { .None }
+        }
+        _ => {
+            r.problem(at, "must be an array of strings")
+            .None
+        }
+    }
+}
+
+/// An array of paths, without the ones refused.
+priv fn SdkReader.paths(mut r: SdkReader, at: str, value: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in r.list(at, value) ?? [] {
+        if r.path_ok(at, path) { out.push(path.clone()) }
+    }
+    out
+}
+
+priv fn SdkReader.path_value(mut r: SdkReader, at: str, value: toml.Value) -> Option<str> {
+    let .Some(path) = r.string(at, value) else { return .None }
+    if r.path_ok(at, path) { .Some(path) } else { .None }
+}
+
+priv fn SdkReader.path_ok(mut r: SdkReader, at: str, path: str) -> bool {
+    let .Some(problem) = sdk_path_problem(path) else { return true }
+    r.problem(at, "${shown(path)} $problem")
+    false
+}
+
+/// Why `path` is not one the SDK file may name. Paths are relative to the file, written with
+/// `/`, and stay inside its directory: no empty, `.` or `..` segment (a trailing `/` is fine). So
+/// the file and its digest mean the same on every machine, and nothing outside the service is
+/// written, copied or adopted.
+pub fn sdk_path_problem(path: str) -> Option<str> {
+    if path.contains("\\") { return .Some("uses `\\`; write paths with `/`") }
+    if path.starts_with("/") || (path.len() > 1 && path.byte(1) == ':') {
+        return .Some("is absolute; paths are relative to the SDK file")
+    }
+    let trimmed: str = (crucible.codegen.common.strip_suffix(path, "/") ?? path).clone()
+    for segment in trimmed.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return .Some("leaves the SDK file's directory or has an empty, `.` or `..` segment")
+        }
+    }
+    for segment in trimmed.split("/") {
+        if segment_problem(segment) is .Some(problem) { return .Some("has a segment that $problem") }
+    }
+    .None
+}
+
+/// Why one path segment is not a plain file name on every platform, if it is not. A drive prefix
+/// (`C:x`) would replace the path it is joined to on Windows, a trailing `.` or space names the
+/// same file as without it, and a device name is no file at all.
+priv fn segment_problem(segment: str) -> Option<str> {
+    for next in segment.chars() {
+        let c: u32 = next
+        if crucible.codegen.common.is_control(c) || c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' {
+            return .Some("holds `:`, a control character or one of `<>\"|?*`")
+        }
+    }
+    if segment.ends_with(".") || segment.ends_with(" ") { return .Some("ends in `.` or a space") }
+    let stem: str = segment.clone()
+    if crucible.codegen.common.split_once(segment, ".") is .Some(parts) {
+        let (before, _) = parts
+        stem = before.clone()
+    }
+    if is_device_name(crucible.codegen.common.ascii_upper(crucible.codegen.common.trim_end(stem))) {
+        return .Some("is a reserved device name")
+    }
+    .None
+}
+
+priv fn is_device_name(stem: str) -> bool {
+    match stem {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true
+        _ => {
+            if stem.len() != 4 || !(stem.starts_with("COM") || stem.starts_with("LPT")) { return false }
+            let digit = stem.byte(3)
+            std.text.is_ascii_digit(digit) && digit != '0'
+        }
+    }
+}
