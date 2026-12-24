@@ -471,7 +471,7 @@ KNOWN = {
     ),
     r"mcp-oauth: an authorization that is long: .*": (
         lambda rust, blood: True,
-        "`pkg/http` refuses a request line over 8 KiB with a 414 of its own",
+        "`pkg/http` refuses a request line this long with a 414 of its own",
     ),
     r"mcp-oauth: (an approval|a denial|a second decision): x-request-id": (
         lambda rust, blood: rust is None and blood == "<uuid>",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the end-to-end pairings of the Blood and Rust runtimes over real HTTP.
 
-    python3 e2e/run.py --rust-repo /path/to/crucible [PAIRING ...]
+    python3 e2e/run.py [--rust-repo /path/to/crucible] [PAIRING ...]
 
 See README.md beside this file for the pairings and for what covers each Rust test."""
 import argparse
@@ -20,15 +20,16 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORK = os.path.join(HERE, ".work")
-sys.path.insert(0, f"{REPO}/codegen/blood/e2e")
+sys.path[:0] = [f"{REPO}/codegen/blood/e2e", f"{REPO}/tools/parity"]
 import lambda_events  # noqa: E402
 import models  # noqa: E402  the model of each generated package
+import reference  # noqa: E402  the Rust commit this repository is compared with
 import test_cases  # noqa: E402
 import verify  # noqa: E402  the generator's own workspace, driver and manifests
 import wire  # noqa: E402
 
 # The Blood packages beside this file.
-BLOOD = ("hosting", "test_services", "weather_client", "weather_service")
+BLOOD = ("client_models", "hosting", "test_services", "weather_client", "weather_service")
 
 SLOT = os.environ.get("BLOOD_SLOT", "").split()
 
@@ -370,6 +371,7 @@ class Run:
             for options in (
                 ["tests/models/weather", "--out", "e2e/generated/weather-ts", "--package-name", "@example/weather"],
                 ["e2e/weather-service/versioned", "--api-version", "v1", "--out", "e2e/generated/shop-v1-ts", "--package-name", "@example/shop-v1"],
+                ["tests/models/runner-channel", "--out", "e2e/generated/runner-ts", "--package-name", "@example/runner"],
             ):
                 done(subprocess.run(["target/debug/crucible", "generate", "ts", *options], cwd=root, capture_output=True, text=True))
             shutil.rmtree(f"{root}/e2e/ts/dist", ignore_errors=True)
@@ -405,7 +407,8 @@ def cargo_tests(run, pairing, package, target, server, only=()):
 
 
 def node_tests(run, pairing, file, **env):
-    ok, said = run.servers.run(["node", "--test", "--test-reporter=tap", f"{run.typescript()}/{file}"], run.rust(), **env)
+    path = file if "/" in file else f"{run.typescript()}/{file}"
+    ok, said = run.servers.run(["node", "--test", "--test-reporter=tap", path], run.rust(), **env)
     count = lambda word: int((re.search(rf"(?m)^# {word} (\d+)$", said) or [0, 0])[1])
     run.tally.add(pairing, count("pass"), count("fail") or int(not ok), said)
 
@@ -423,9 +426,14 @@ def rust_to_blood(run):
     cargo_tests(run, "Rust channel client -> Blood runner service", "weather-client", "live_channels", run.blood_server())
 
 
+EXPLORER_TEST = "crates/crucible-server-runtime-rust/tests/explorer/served.test.mjs"
+
+
 def ts_to_blood(run):
-    weather = run.servers.serve(run.blood_server(), "weather")
+    weather, runner = (run.servers.serve(run.blood_server(), name) for name in ("weather", "runner"))
     node_tests(run, "TypeScript client -> Blood weather service", "weather.e2e.test.js", WEATHER_URL=f"http://{weather}")
+    node_tests(run, "TypeScript channel client -> Blood runner service", "channels.test.js", RUNNER_URL=f"http://{runner}")
+    node_tests(run, "the explorer's page in a browser -> Blood weather service", EXPLORER_TEST, EXPLORER_URL=f"http://{weather}")
 
 
 def shop(run):
@@ -438,6 +446,10 @@ def blood_client(run, side, program):
     blood_tests(run, f"Blood clients -> {side} services", "e2e/weather_client", **addresses)
 
 
+def client_models(run):
+    blood_tests(run, "Blood clients of the Rust client tests' models", "e2e/client_models", E2E_RUST=run.rust_repo)
+
+
 def compared(run, name, results):
     """Tallies one comparison of the two servers' answers."""
     agreed, found, used = results
@@ -445,10 +457,15 @@ def compared(run, name, results):
     run.tally.add(f"{name}: answers of Rust and Blood compared", agreed, len(found), "\n".join(found))
 
 
+def trust_issuer(run):
+    """Starts the issuer of the tokens that the services of the Rust tests trust."""
+    os.environ["E2E_ISSUER"] = f"http://{run.servers.serve(run.rust_server('e2e_tests'), 'issuer')}"
+
+
 def same_answers(run):
     """The same bytes to both servers over HTTP: the end-to-end services, and those of the Rust
-    tests that need models or handlers of their own. Both trust one issuer of tokens."""
-    os.environ["E2E_ISSUER"] = f"http://{run.servers.serve(run.rust_server('e2e_tests'), 'issuer')}"
+    tests that need models or handlers of their own."""
+    trust_issuer(run)
     services = [
         (name, cases, programs)
         for suite, programs in (
@@ -477,9 +494,10 @@ def paired(rust, blood):
 
 def same_events(run):
     """The same Lambda events to both, each started by a Runtime API of its own."""
-    programs = [run.rust_server(), run.blood_server()]
+    trust_issuer(run)
+    programs = {"weather_service": (run.rust_server(), run.blood_server()), "test_services": (run.rust_server("e2e_tests"), run.blood_server("test_services"))}
     with ThreadPoolExecutor(2 * len(lambda_events.SUITES)) as pool:
-        started = {name: [pool.submit(lambda_events.answers, run.servers, program, name) for program in programs] for name in lambda_events.SUITES}
+        started = {name: [pool.submit(lambda_events.answers, run.servers, program, name) for program in programs[which]] for name, (which, *_) in lambda_events.SUITES.items()}
         for name, (rust, blood) in started.items():
             compared(run, name, wire.compare(name, paired(rust.result(), blood.result())))
 
@@ -490,6 +508,7 @@ PAIRINGS = {
     "shop": shop,
     "blood-rust": lambda run: blood_client(run, "Rust", run.rust_server()),
     "blood-blood": lambda run: blood_client(run, "Blood", run.blood_server()),
+    "models": client_models,
     "wire": same_answers,
     "lambda": same_events,
 }
@@ -497,7 +516,7 @@ PAIRINGS = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rust-repo", required=True, help="a checkout of Rust Crucible, which is only read")
+    parser.add_argument("--rust-repo", default=str(reference.CHECKOUT), help="a checkout of Rust Crucible, which is only read (default: %(default)s)")
     parser.add_argument("pairings", nargs="*", metavar="PAIRING", help=f"any of {', '.join(PAIRINGS)}; all when none is named")
     args = parser.parse_args()
     unknown = [name for name in args.pairings if name not in PAIRINGS]

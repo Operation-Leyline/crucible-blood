@@ -2,7 +2,7 @@
 answers must agree: status, headers, cookies, body, and how the answer was sent.
 
 The events are those of the Rust tests that hand them to a service in process
-(`e2e/weather-service/tests/lambda_*.rs`, `runner_lambda.rs`, `framework.rs`, `request_meta.rs`)."""
+(`e2e/weather-service/tests/lambda_*.rs`, `runner_lambda.rs`, `mcp_lambda.rs`, `framework.rs`, `request_meta.rs`)."""
 import base64
 import json
 import queue
@@ -10,6 +10,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from test_cases import minted
 from wire import settled
 
 # How long a service may take over one event.
@@ -299,17 +300,46 @@ def streamed():
     yield "an event that is empty", {}
 
 
-# Name: (service, whether its answers are streamed, events).
+def mcp():
+    metadata = ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server")
+    token = lambda scope="weather/mcp": f"Bearer {minted('ec', 'access', aud='https://api.example.com/mcp', scope=scope)}"
+    good, unprivileged = token(), token("openid")
+    message = lambda method, params=None: json.dumps({"jsonrpc": "2.0", "id": 7, "method": method, **({} if params is None else {"params": params})})
+    start = message("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+    ping = message("tools/call", {"name": "Ping", "arguments": {}})
+    for source, event in SOURCES.items():
+        def say(body, named="McP-Protocol-VeRsIoN", version="2025-11-25", **more):
+            return event("POST", "/mcp", headers={"Authorization": good, "Content-Type": "application/json", named: version}, body=body, **more)
+
+        yield f"{source}: initialize", event("POST", "/mcp", headers={"Authorization": good, **JSON}, body=start)
+        yield f"{source}: the tools", say(message("tools/list", {}))
+        yield f"{source}: a tool", say(ping)
+        yield f"{source}: a tool in base64", say(base64.b64encode(ping.encode()).decode(), encoded=True)
+        yield f"{source}: a version that is not known", say(message("ping"), version="unsupported")
+        yield f"{source}: a notification", say(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        yield f"{source}: a body that is no JSON", say("{")
+        yield f"{source}: GET", event(path="/mcp", headers={"Authorization": good})
+        yield f"{source}: another origin", event("POST", "/mcp", headers={"Authorization": good, "Origin": "https://other.example", **JSON}, body=ping)
+        yield f"{source}: no token", event("POST", "/mcp", headers=JSON, body=ping)
+        yield f"{source}: a token without the scope", event("POST", "/mcp", headers={"Authorization": unprivileged, **JSON}, body=ping)
+        yield f"{source}: a malformed token", event("POST", "/mcp", headers={"Authorization": "Bearer malformed", **JSON}, body=ping)
+        for path in metadata:
+            yield f"{source}: {path}", event(path=path)
+            yield f"{source}: POST {path}", event("POST", path)
+
+
+# Name: (program, service, whether its answers are streamed, events).
 SUITES = {
-    "lambda weather": ("weather", False, weather),
-    "lambda streaming": ("weather", True, streamed),
-    "lambda runner": ("runner", False, runner),
+    "lambda weather": ("weather_service", "weather", False, weather),
+    "lambda streaming": ("weather_service", "weather", True, streamed),
+    "lambda runner": ("weather_service", "runner", False, runner),
+    "lambda mcp": ("test_services", "mcp-tokens", False, mcp),
 }
 
 
 def answers(servers, program, name):
     """Runs one suite's events, in order, through `program`."""
-    service, streaming, events = SUITES[name]
+    _, service, streaming, events = SUITES[name]
     api = RuntimeApi()
     try:
         process = servers.start(program, service, **api.environment(streaming))

@@ -6,6 +6,7 @@ SERVICE = "e2e/weather-service"
 FIXTURES = f"{SERVICE}/tests/fixtures"
 MODELS = "tests/models"
 SHARED = "tests/fixtures"
+CLIENT_FIXTURES = "e2e/weather-client/tests/fixtures"
 
 # Blood package: (side, model package, generator options). Two models may name one namespace, so
 # each package is generated under its own.
@@ -37,6 +38,19 @@ PACKAGES = {
     "roles_leyline": ("server", f"{MODELS}/roles-leyline", []),
     "sparse": ("server", f"{SERVICE}/sparse", []),
     "streams": ("server", f"{MODELS}/versioned-stream", []),
+    # The clients, and what they call, of the Rust client's own tests: see `client_models`.
+    "clearable_sdk": ("client", f"{MODELS}/clearable", []),
+    "extended": ("server", f"{CLIENT_FIXTURES}/extended-runtime", []),
+    "extended_sdk": ("client", f"{CLIENT_FIXTURES}/extended-runtime", []),
+    "external_sdk": ("client", f"{MODELS}/internal", []),
+    "hardening_sdk": ("client", f"{MODELS}/review-hardening", []),
+    "internal_sdk": ("client", f"{MODELS}/internal", ["internal"]),
+    "kinds_sdk": ("client", f"{CLIENT_FIXTURES}/payload-kinds", []),
+    "leyline": ("server", f"{SHARED}/permissions", []),
+    "mail_sdk": ("client", f"{SERVICE}/permissions", []),
+    "payloads": ("server", f"{MODELS}/error-payloads", []),
+    "payloads_sdk": ("client", f"{MODELS}/error-payloads", []),
+    "presence_sdk": ("client", f"{CLIENT_FIXTURES}/presence", []),
 }
 
 
