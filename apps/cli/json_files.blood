@@ -1,0 +1,584 @@
+/// JSON the CLI reads: the parts of a document, and, for a text that is none, where it stops being
+/// JSON, in the words and at the position `serde_json` gives (`std.json` says only that it is not).
+namespace crucible.cli
+
+/// How deep values may nest before the reader refuses them.
+priv const MAX_JSON_DEPTH: u64 = 128
+
+priv struct JsonScan {
+    text: str
+    at: u64 = 0
+    depth: u64 = 0
+}
+
+/// What is wrong, and how many bytes are before it.
+priv struct JsonProblem {
+    message: str
+    at: u64
+    /// Whether `at` is known. What a value means is refused without a place: `serde_json` gives
+    /// it one when it has left the list or object the value is in.
+    placed: bool = true
+}
+
+/// Why `text` is not one JSON value, with its line and column; none when it is one.
+priv fn json_problem(text: str) -> Option<str> {
+    json_mismatch(text, .Anything)
+}
+
+/// Why `text` is not one JSON value of the shape `shape`, with its line and column.
+priv fn json_mismatch(text: str, shape: JsonShape) -> Option<str> {
+    let scan = JsonScan { text: text.clone() }
+    let found = scan.value(shape)
+    if found.is_none() {
+        if scan.next_significant().is_some() {
+            found = scan.ahead("trailing characters")
+        }
+    }
+    let .Some(problem) = found else { return .None }
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..problem.at {
+        if text.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    .Some("${problem.message} at line ${line} column ${problem.at - start}")
+}
+
+priv fn JsonScan.peek(s: JsonScan) -> Option<u8> {
+    if s.at < s.text.len() { .Some(s.text.byte(s.at)) } else { .None }
+}
+
+/// The next byte that is not space, which is left to read.
+priv fn JsonScan.next_significant(mut s: JsonScan) -> Option<u8> {
+    while s.peek() is .Some(b) {
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return .Some(b)
+        }
+        s.at += 1
+    }
+    .None
+}
+
+/// A problem with the byte about to be read.
+priv fn JsonScan.ahead(s: JsonScan, message: str) -> Option<JsonProblem> {
+    .Some(JsonProblem { message: message.clone(), at: if s.at < s.text.len() { s.at + 1 } else { s.text.len() } })
+}
+
+/// A problem with the byte just read.
+priv fn JsonScan.behind(s: JsonScan, message: str) -> Option<JsonProblem> {
+    .Some(JsonProblem { message: message.clone(), at: s.at })
+}
+
+/// A problem with what was read, which has no place yet.
+priv fn unplaced(message: str) -> Option<JsonProblem> {
+    .Some(JsonProblem { message: message.clone(), at: 0, placed: false })
+}
+
+priv fn is_digit_byte(b: Option<u8>) -> bool {
+    match b {
+        .Some(d) => d >= '0' && d <= '9',
+        .None => false,
+    }
+}
+
+/// Reads one value, which must have the shape `shape`.
+priv fn JsonScan.value(mut s: JsonScan, shape: JsonShape) -> Option<JsonProblem> {
+    let .Some(first) = s.next_significant() else { return s.ahead("EOF while parsing a value") }
+    let nested = first == '[' || first == '{'
+    match layout_of(shape) {
+        .Any => {},
+        .One { expected } => return s.one(shape, first, expected),
+        .ListOf { .. } => if first != '[' {
+            return s.mistyped(first, "a sequence")
+        }
+        .MapOf { .. } => if first != '{' {
+            return s.mistyped(first, "a map")
+        }
+        .Struct { name, .. } => if !nested {
+            return s.mistyped(first, "struct ${name}")
+        }
+    }
+    if !nested {
+        return s.scalar(first)
+    }
+    s.depth += 1
+    if s.depth >= MAX_JSON_DEPTH {
+        return s.ahead("recursion limit exceeded")
+    }
+    s.at += 1
+    let found = if first == '[' { s.list(shape) } else { s.object(shape) }
+    s.depth -= 1
+    s.place(found, first)
+}
+
+/// Gives a problem without a place the one after the list or object it is in, which `opened`
+/// began: past its bracket when that comes next.
+priv fn JsonScan.place(mut s: JsonScan, found: Option<JsonProblem>, opened: u8) -> Option<JsonProblem> {
+    let .Some(problem) = found else { return .None }
+    if problem.placed {
+        return .Some(problem.clone())
+    }
+    let next = s.next_significant()
+    if next is .Some(b) {
+        if b == (if opened == '[' { ']' } else { '}' }) {
+            s.at += 1
+        } else if b == ',' && opened == '[' {
+            s.at += 1
+            let _after = s.next_significant()
+        }
+    }
+    s.behind(problem.message)
+}
+
+/// Reads a value that is no list or object.
+priv fn JsonScan.scalar(mut s: JsonScan, first: u8) -> Option<JsonProblem> {
+    if first == 'n' || first == 't' || first == 'f' {
+        s.at += 1
+        return s.word(if first == 'n' { "ull" } else if first == 't' { "rue" } else { "alse" })
+    }
+    if first == '-' || is_digit_byte(.Some(first)) {
+        if first == '-' {
+            s.at += 1
+        }
+        return s.number()
+    }
+    if first == '"' {
+        s.at += 1
+        return s.string()
+    }
+    s.ahead("expected value")
+}
+
+/// Refuses the value about to be read, which is not `expected`.
+priv fn JsonScan.mistyped(mut s: JsonScan, first: u8, expected: str) -> Option<JsonProblem> {
+    if first == '[' || first == '{' {
+        return s.behind("invalid type: ${if first == '[' { "sequence" } else { "map" }}, expected ${expected}")
+    }
+    let start = s.at
+    let problem = s.scalar(first)
+    if problem.is_some() {
+        return problem
+    }
+    s.behind("invalid type: ${described_scalar(s.read_since(start))}, expected ${expected}")
+}
+
+priv fn JsonScan.read_since(s: JsonScan, start: u64) -> str {
+    crucible.lang.slice_text(s.text, start, s.at)
+}
+
+/// A scalar as a refusal names it.
+priv fn described_scalar(written: str) -> str {
+    if written == "null" {
+        return "null"
+    }
+    if written == "true" || written == "false" {
+        return "boolean `${written}`"
+    }
+    if written.starts_with("\"") {
+        return "string ${crucible.lang.rust_debug(json_text(written))}"
+    }
+    if written.contains(".") || written.contains("e") || written.contains("E") { "floating point `${written}`" } else { "integer `${written}`" }
+}
+
+/// The string that `written` spells.
+priv fn json_text(written: str) -> str {
+    let read: std.json.Value = std.json.Value.parse(written) catch { std.json.Bad { .. } => return "" }
+    text_of(read)
+}
+
+/// Reads a string, number or boolean, as `shape` has it.
+priv fn JsonScan.one(mut s: JsonScan, shape: JsonShape, first: u8, expected: str) -> Option<JsonProblem> {
+    let start = s.at
+    let number = first == '-' || is_digit_byte(.Some(first))
+    let fits = match shape {
+        .Flag => first == 't' || first == 'f',
+        .Short | .Long => number,
+        _ => first == '"',
+    }
+    if !fits {
+        return s.mistyped(first, expected)
+    }
+    let problem = s.scalar(first)
+    if problem.is_some() {
+        return problem
+    }
+    let written = s.read_since(start)
+    if number {
+        let limit: u64 = if shape == .Short { 4294967295 } else { 18446744073709551615 }
+        let value: Option<u64> = (try std.num.parse_u64(written)).ok()
+        if value is .Some(n) && n <= limit {
+            return .None
+        }
+        let whole = described_scalar(written)
+        let invalid = if whole.starts_with("integer") { "invalid value" } else { "invalid type" }
+        return s.behind("${invalid}: ${whole}, expected ${expected}")
+    }
+    if shape == .Id {
+        return id_problem(json_text(written))
+    }
+    .None
+}
+
+/// Why `text` is no absolute shape id.
+priv fn id_problem(text: str) -> Option<JsonProblem> {
+    try {
+        let _id = crucible.ir.ShapeId.parse(text)?
+        .None
+    } catch {
+        crucible.ir.ShapeIdError { text: refused } => unplaced(crucible.ir.ShapeIdError { text: refused }.message())
+    }
+}
+
+/// The rest of `null`, `true` or `false`.
+priv fn JsonScan.word(mut s: JsonScan, rest: str) -> Option<JsonProblem> {
+    for i in 0..rest.len() {
+        let .Some(b) = s.peek() else { return s.behind("EOF while parsing a value") }
+        s.at += 1
+        if b != rest.byte(i) {
+            return s.behind("expected ident")
+        }
+    }
+    .None
+}
+
+priv fn JsonScan.digits(mut s: JsonScan) {
+    while is_digit_byte(s.peek()) {
+        s.at += 1
+    }
+}
+
+/// A number after its sign.
+priv fn JsonScan.number(mut s: JsonScan) -> Option<JsonProblem> {
+    let .Some(first) = s.peek() else { return s.behind("EOF while parsing a value") }
+    s.at += 1
+    if !is_digit_byte(.Some(first)) {
+        return s.behind("invalid number")
+    }
+    if first == '0' && is_digit_byte(s.peek()) {
+        return s.ahead("invalid number")
+    }
+    s.digits()
+    if s.peek() is .Some('.') {
+        s.at += 1
+        if !is_digit_byte(s.peek()) {
+            return s.ahead(if s.peek().is_some() { "invalid number" } else { "EOF while parsing a value" })
+        }
+        s.digits()
+    }
+    if s.peek() is .Some('e') || s.peek() is .Some('E') {
+        s.at += 1
+        if s.peek() is .Some('+') || s.peek() is .Some('-') {
+            s.at += 1
+        }
+        let digit = s.peek()
+        if digit.is_none() {
+            return s.behind("EOF while parsing a value")
+        }
+        s.at += 1
+        if !is_digit_byte(digit) {
+            return s.behind("invalid number")
+        }
+        s.digits()
+    }
+    .None
+}
+
+/// A string after its opening quote.
+priv fn JsonScan.string(mut s: JsonScan) -> Option<JsonProblem> {
+    while s.peek() is .Some(b) {
+        s.at += 1
+        if b == '"' {
+            return .None
+        }
+        if b < 32 {
+            return s.behind("control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        if b != '\\' {
+            continue
+        }
+        let .Some(escape) = s.peek() else { break }
+        s.at += 1
+        if escape == 'u' {
+            let problem = s.unicode_escape()
+            if problem.is_some() {
+                return problem
+            }
+        } else if escape != '"' && escape != '\\' && escape != '/' && escape != 'b' && escape != 'f' && escape != 'n' && escape != 'r' && escape != 't' {
+            return s.behind("invalid escape")
+        }
+    }
+    s.behind("EOF while parsing a string")
+}
+
+/// The four digits after `\u`, or why they are none.
+priv fn JsonScan.hex(mut s: JsonScan) -> Result<u64, Option<JsonProblem>> {
+    if s.text.len() - s.at < 4 {
+        s.at = s.text.len()
+        return .Err(s.behind("EOF while parsing a string"))
+    }
+    let value: u64 = 0
+    let valid = true
+    for i in 0..4 {
+        let b = s.text.byte(s.at + i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            valid = false
+            0
+        }
+        value = value * 16 + digit
+    }
+    s.at += 4
+    if valid { .Ok(value) } else { .Err(s.behind("invalid escape")) }
+}
+
+priv fn JsonScan.unicode_escape(mut s: JsonScan) -> Option<JsonProblem> {
+    let first: u64 = match s.hex() {
+        .Ok(n) => n,
+        .Err(e) => return e,
+    }
+    if first >= 0xDC00 && first <= 0xDFFF {
+        return s.behind("lone leading surrogate in hex escape")
+    }
+    if first < 0xD800 || first > 0xDBFF {
+        return .None
+    }
+    // The first half of a pair: the other half follows, as an escape too.
+    for i in 0..2 {
+        let .Some(b) = s.peek() else { return s.behind("EOF while parsing a string") }
+        s.at += 1
+        if b != (if i == 0 { '\\' } else { 'u' }) {
+            return s.behind("unexpected end of hex escape")
+        }
+    }
+    match s.hex() {
+        .Ok(n) => if n < 0xDC00 || n > 0xDFFF { s.behind("lone leading surrogate in hex escape") } else { .None },
+        .Err(e) => e,
+    }
+}
+
+/// Goes to the next item of a list, or past its end. Whether there is one.
+priv fn JsonScan.next_item(mut s: JsonScan, first: bool) -> Result<bool, Option<JsonProblem>> {
+    let .Some(b) = s.next_significant() else { return .Err(s.ahead("EOF while parsing a list")) }
+    if b == ']' {
+        return .Ok(false)
+    }
+    if first {
+        return .Ok(true)
+    }
+    if b != ',' {
+        return .Err(s.ahead("expected `,` or `]`"))
+    }
+    s.at += 1
+    match s.next_significant() {
+        .Some(']') => .Err(s.ahead("trailing comma")),
+        .Some(_) => .Ok(true),
+        .None => .Err(s.ahead("EOF while parsing a value")),
+    }
+}
+
+/// A list after its bracket: any, one of one shape, or a struct's members in their order.
+priv fn JsonScan.list(mut s: JsonScan, shape: JsonShape) -> Option<JsonProblem> {
+    let layout = layout_of(shape)
+    if layout is .Struct { name, members, .. } {
+        return s.members_in_order(name, members)
+    }
+    let item: JsonShape = match layout {
+        .ListOf { item } => item,
+        _ => .Anything,
+    }
+    let first = true
+    loop {
+        match s.next_item(first) {
+            .Ok(true) => {},
+            .Ok(false) => {
+                s.at += 1
+                return .None
+            }
+            .Err(e) => return e.clone(),
+        }
+        first = false
+        let problem = s.value(item)
+        if problem.is_some() {
+            return problem
+        }
+    }
+}
+
+priv fn JsonScan.members_in_order(mut s: JsonScan, name: str, members: Vec<JsonField>) -> Option<JsonProblem> {
+    for i in 0..members.len() {
+        match s.next_item(i == 0) {
+            .Ok(true) => {
+                let problem = s.member(members[i])
+                if problem.is_some() {
+                    return problem
+                }
+            }
+            .Ok(false) => if !members[i].defaulted {
+                return unplaced("invalid length ${i}, expected struct ${name} with ${members.len()} element${if members.len() == 1 { "" } else { "s" }}")
+            }
+            .Err(e) => return e.clone(),
+        }
+    }
+    match s.next_significant() {
+        .Some(']') => {
+            s.at += 1
+            .None
+        }
+        .Some(b) => {
+            if b == ',' {
+                s.at += 1
+                if s.next_significant() is .Some(']') {
+                    return s.ahead("trailing comma")
+                }
+            }
+            s.ahead("trailing characters")
+        }
+        .None => s.ahead("EOF while parsing a list"),
+    }
+}
+
+/// The value of a struct's member.
+priv fn JsonScan.member(mut s: JsonScan, member: JsonField) -> Option<JsonProblem> {
+    if member.optional && s.next_significant() is .Some('n') {
+        return s.scalar('n')
+    }
+    s.value(member.shape)
+}
+
+/// An object after its brace.
+priv fn JsonScan.object(mut s: JsonScan, shape: JsonShape) -> Option<JsonProblem> {
+    let layout = layout_of(shape)
+    let seen: Vec<str> = []
+    let first = true
+    loop {
+        let .Some(b) = s.next_significant() else { return s.ahead("EOF while parsing an object") }
+        if b == '}' {
+            return if missing_member(layout, seen) is .Some(name) {
+                unplaced("missing field `${name}`")
+            } else {
+                s.at += 1
+                .None
+            }
+        }
+        let key = b
+        if !first {
+            if b != ',' {
+                return s.ahead("expected `,` or `}`")
+            }
+            s.at += 1
+            let .Some(next) = s.next_significant() else { return s.ahead("EOF while parsing a value") }
+            if next == '}' {
+                return s.ahead("trailing comma")
+            }
+            key = next
+        }
+        first = false
+        if key != '"' {
+            return s.ahead("key must be a string")
+        }
+        let start = s.at
+        s.at += 1
+        let named = s.string()
+        if named.is_some() {
+            return named
+        }
+        let entry = match entry_of(layout, json_text(s.read_since(start)), seen) {
+            .Ok(found) => found,
+            .Err(e) => return e.clone(),
+        }
+        seen.push(entry.name.clone())
+        let .Some(colon) = s.next_significant() else { return s.ahead("EOF while parsing an object") }
+        if colon != ':' {
+            return s.ahead("expected `:`")
+        }
+        s.at += 1
+        let problem = s.member(entry)
+        if problem.is_some() {
+            return problem
+        }
+    }
+}
+
+/// What the entry `key` of an object laid out as `layout` holds, or why it has none.
+priv fn entry_of(layout: JsonLayout, key: str, seen: Vec<str>) -> Result<JsonField, Option<JsonProblem>> {
+    match layout {
+        .MapOf { value, ids } => {
+            let problem: Option<JsonProblem> = if ids { id_problem(key) } else { .None }
+            if problem.is_some() { .Err(problem) } else { .Ok(needed_member(key, value)) }
+        }
+        .Struct { members, strict, .. } => {
+            for m in members {
+                if m.name == key {
+                    return if seen.contains(key) { .Err(unplaced("duplicate field `${key}`")) } else { .Ok(m.clone()) }
+                }
+            }
+            if strict { .Err(unplaced("unknown field `${key}`, ${expected_members(members)}")) } else { .Ok(needed_member(key, .Anything)) }
+        }
+        _ => .Ok(needed_member("", .Anything)),
+    }
+}
+
+/// The first member of a struct that must be there and is not.
+priv fn missing_member(layout: JsonLayout, seen: Vec<str>) -> Option<str> {
+    if layout is .Struct { members, .. } {
+        for m in members {
+            if !m.optional && !m.defaulted && !seen.contains(m.name) {
+                return .Some(m.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The JSON file at `path`, of the shape `shape`. `told` begins the error of a file that is not.
+priv fn read_json(path: str, shape: JsonShape, told: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let text = match read_file(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("cannot read ${path}: ${e}"),
+    }
+    if json_mismatch(text, shape) is .Some(problem) {
+        return .Err("${told}: ${problem}")
+    }
+    try { .Ok(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .Err("${told}: it is not JSON") }
+}
+
+// ── Reading a document ───────────────────────────────────────────────────────────────────
+
+/// The member `key` of `v`; null when there is none.
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    if crucible.ir.json_get(v, key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// The text of `v`, empty when it is not a string.
+priv fn text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+/// The text of the member `key` of `v`, empty when it is not a string.
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    text_of(field(v, key))
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    items_of(field(v, key))
+}

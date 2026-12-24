@@ -1,0 +1,227 @@
+/// Writing generated files. The directory is tracked by its `.crucible` manifest, so only files
+/// crucible generated are ever replaced or removed (Rust `crucible_codegen::write`).
+///
+/// `crucible.codegen` decides what is written, deleted and refused; this looks at the disk for it
+/// and carries its plan out.
+namespace crucible.cli
+
+/// Writes `text` over the file at `path`, in place, or gives the system's own error.
+priv fn write_in_place(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let written = try std.sys.Fs.write_all(fd, text)
+        let closed = try std.sys.Fs.close(move fd)
+        let outcome = if written.is_err() { written } else { closed }
+        match outcome {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(io_text(e)),
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => .Err(io_text(std.sys.IoError { kind, path: at }))
+    }
+}
+
+/// What stands at `path`, a link not followed; none when nothing does.
+priv fn entry_kind(path: str) -> Result<Option<std.sys.FileKind>, str> needs { std.sys.Fs } {
+    try { .Ok(.Some(std.sys.Fs.stat(path)?.kind)) } catch {
+        std.sys.IoError { kind, path: at } => if kind == .NotFound { .Ok(.None) } else { .Err(io_text(std.sys.IoError { kind, path: at })) }
+    }
+}
+
+/// The first link among `path` and the directories it is in, from `path` up.
+priv fn link_among(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let at = path.clone()
+    while !at.is_empty() {
+        match entry_kind(at) {
+            .Ok(.Some(kind)) => if kind == .Symlink {
+                return .Ok(.Some(at))
+            }
+            // Below a file there is no link; the directories above it may still be one.
+            .Ok(.None) | .Err("Not a directory (os error 20)") => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        let above = parent_of(at)
+        if above == at {
+            break
+        }
+        at = above
+    }
+    .Ok(.None)
+}
+
+/// `path` as the directories under `out` spell it: a file system that ignores case finds
+/// `Foo.txt` for `foo.txt`. Empty where the spelling is unclear.
+priv fn spelled_on_disk(out: str, path: str) -> str needs { std.sys.Fs } {
+    let dir = out.clone()
+    let found: Vec<str> = []
+    for segment in path.split("/") {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        let alike: Vec<str> = []
+        for entry in entries {
+            if entry.name == segment {
+                alike = [entry.name.clone()]
+                break
+            }
+            if std.text.eq_ignore_ascii_case(entry.name, segment) {
+                alike.push(entry.name.clone())
+            }
+        }
+        if alike.len() != 1 {
+            return ""
+        }
+        dir = crucible.lang.join_display(dir, alike[0])
+        found.push(alike[0].clone())
+    }
+    std.text.join(found, "/")
+}
+
+/// The manifest at `path`; none without one.
+priv fn read_owned(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let text = match file_text(path) {
+        .Text(t) => t,
+        .Missing => return .Ok(.None),
+        .Unreadable(why) => return .Err(why),
+    }
+    if text != crucible.codegen.LEGACY_MANIFEST {
+        if json_mismatch(text, .Texts) is .Some(problem) {
+            return .Err(problem)
+        }
+    }
+    .Ok(.Some(text))
+}
+
+/// What the directory `out` holds of what `tree` and `manifest` name.
+priv fn existing_entries(out: str, tree: crucible.codegen.GeneratedTree, manifest: Option<str>, owned: Vec<str>) -> Result<Vec<crucible.codegen.OutputEntry>, str> needs { std.sys.Fs } {
+    let probed: Result<Vec<str>, str> = try { .Ok(crucible.codegen.probe_paths(tree, manifest)?) } catch {
+        crucible.codegen.OwnershipError { message } => .Err(message)
+    }
+    let paths = match probed {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let entries: Vec<crucible.codegen.OutputEntry> = []
+    for path in paths {
+        let at = crucible.lang.join_display(out, path)
+        // A path that cannot be looked at is under a file, which is an entry itself.
+        let .Ok(.Some(found)) = entry_kind(at) else { continue }
+        let kind: crucible.codegen.OutputEntryKind = match found {
+            .File => .File,
+            .Dir => .Directory,
+            .Symlink => .Symlink,
+            _ => .Other,
+        }
+        let entry = crucible.codegen.OutputEntry { path: path.clone(), on_disk: path.clone(), kind }
+        if kind == .File {
+            entry.contents = read_file(at).ok()
+            if tree.contains(path) && !owned.contains(path) {
+                entry.on_disk = spelled_on_disk(out, path)
+            }
+        }
+        entries.push(entry)
+    }
+    .Ok(entries)
+}
+
+/// Publishes `tree` in the directory `out`, removing only the files a previous run wrote that this
+/// one does not. What may not be touched is refused before anything is written. The error is the
+/// reason alone.
+priv fn publish(out: str, tree: crucible.codegen.GeneratedTree) -> Result<(), str> needs { std.sys.Fs } {
+    let marker = crucible.lang.join_display(out, crucible.codegen.MANIFEST_FILE)
+    match link_among(marker) {
+        .Ok(.Some(link)) => return .Err("refusing generated output through symlink: ${link}"),
+        .Ok(.None) => {},
+        .Err(e) => return .Err(e),
+    }
+    let manifest = match read_owned(marker) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let owned: Vec<str> = match manifest {
+        .Some(text) => try { crucible.codegen.OwnershipManifest.parse(text)?.paths.clone() } catch { crucible.codegen.OwnershipError { .. } => [] },
+        .None => [],
+    }
+    let entries = match existing_entries(out, tree, manifest, owned) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let root = if out.len() > 1 && out.ends_with("/") { crucible.lang.slice_text(out, 0, out.len() - 1) } else { out.clone() }
+    let snapshot = crucible.codegen.OutputSnapshot { root, manifest, entries }
+    let planned: Result<crucible.codegen.OutputPlan, str> = try { .Ok(crucible.codegen.plan_output(tree, snapshot)?) } catch {
+        crucible.codegen.OwnershipError { message } => .Err(message)
+    }
+    let plan = match planned {
+        .Ok(p) => p,
+        .Err(message) => return .Err(system_refusal(message, snapshot.root, tree, owned)),
+    }
+    carry_out(out, plan)
+}
+
+/// `message`, or for a file where a directory is needed what the system says of it.
+priv fn system_refusal(message: str, root: str, tree: crucible.codegen.GeneratedTree, owned: Vec<str>) -> str {
+    let told = "generated path is not a file: ${root}/"
+    if !message.starts_with(told) {
+        return message.clone()
+    }
+    let path = crucible.lang.slice_text(message, told.len(), message.len())
+    if tree.contains(path) || owned.contains(path) { message.clone() } else { "Not a directory (os error 20)" }
+}
+
+priv fn carry_out(out: str, plan: crucible.codegen.OutputPlan) -> Result<(), str> needs { std.sys.Fs } {
+    if make_dirs_plainly(out) is .Err(e) {
+        return .Err(e)
+    }
+    for step in plan.steps {
+        let done: Result<(), str> = match step {
+            .Write { path, contents } => {
+                let at = crucible.lang.join_display(out, path)
+                let ready = make_dirs_plainly(parent_of(at))
+                if ready.is_err() { ready } else { write_in_place(at, contents) }
+            }
+            .Delete { path } => remove_generated(crucible.lang.join_display(out, path)),
+        }
+        if done is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+/// Removes a file; one already gone is no failure.
+priv fn remove_generated(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: at } => if kind == .NotFound { .Ok(()) } else { .Err(io_text(std.sys.IoError { kind, path: at })) }
+    }
+}
+
+/// Makes `dir` and the directories above it, or gives the system's own error.
+priv fn make_dirs_plainly(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() || is_dir(dir) {
+        return .Ok(())
+    }
+    // From `dir` up to a directory that is there, everything must be missing.
+    let first = true
+    let at = dir.clone()
+    while !at.is_empty() && !is_dir(at) {
+        match entry_kind(at) {
+            // What is there is no directory: a file, or a link to nothing.
+            .Ok(.Some(kind)) => return .Err(if first || kind == .Symlink { "File exists (os error 17)" } else { "Not a directory (os error 20)" }),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        let above = parent_of(at)
+        if above == at {
+            break
+        }
+        first = false
+        at = above
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(io_text(std.sys.IoError { kind, path }))
+    }
+}

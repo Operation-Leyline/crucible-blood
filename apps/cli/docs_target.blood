@@ -1,0 +1,178 @@
+/// `crucible generate docs`: the API reference with, when asked, the SDKs a `crucible-sdk.toml`
+/// declares and the OpenAPI document beside it, for one release or for each.
+namespace crucible.cli
+
+/// The versions `--sdk-version NAME=VERSION` gives, by SDK.
+priv fn sdk_versions(m: CommandLine) -> Result<crucible.ir.StrMap<str>, str> {
+    let out: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for entry in option_values(m, "sdk-version") {
+        let (name, version) = crucible.lang.split_first(entry, "=") ?? ("", "")
+        if name.is_empty() || version.is_empty() {
+            return .Err("--sdk-version ${entry}: expected NAME=VERSION")
+        }
+        if !out.insert(name.clone(), version) {
+            return .Err("--sdk-version names ${name} twice")
+        }
+    }
+    .Ok(out)
+}
+
+/// The SDK file at `path`, which must declare the SDKs of the package `model`, not of another
+/// that happens to share its service's id.
+priv fn load_sdks(path: str, model: str) -> Result<crucible.codegen.SdkFile, str> needs { std.sys.Fs } {
+    let text = match read_file(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("cannot read ${path}: ${e}"),
+    }
+    let file: crucible.codegen.SdkFile = crucible.codegen.parse_sdk_file(path, text) catch {
+        crucible.codegen.SdkErrors { problems } => return .Err(std.text.join(problems, "\n"))
+    }
+    let declared = file.join(file.model)
+    if canonical(declared) is .Some(here) {
+        if canonical(model) is .Some(there) {
+            if here == there {
+                return .Ok(file)
+            }
+        }
+    }
+    .Err("${path} declares SDKs for the model ${declared}, not ${model}")
+}
+
+/// Adds the files of `more` under `directory`, or beside the others when it is empty.
+priv fn add_files(mut tree: crucible.codegen.GeneratedTree, more: Vec<crucible.codegen.GeneratedFile>, directory: str) -> Result<(), str> {
+    for file in more {
+        let path = if directory.is_empty() { file.path.clone() } else { "${directory}/${file.path}" }
+        tree.add(path, file.contents) catch {
+            crucible.codegen.TreeError { message } => return .Err(message)
+        }
+    }
+    .Ok(())
+}
+
+/// What is written beside a reference, for the model of one release.
+priv enum Beside {
+    Sdks { file: crucible.codegen.SdkFile, versions: crucible.ir.StrMap<str> }
+    OpenApi { endpoint: Option<str> }
+}
+
+priv fn beside_reference(what: Beside, service: crucible.ir.Service, audience: crucible.ir.Audience) -> Result<crucible.codegen.GeneratedFile, str> {
+    match what {
+        .Sdks { file, versions } => sdks_of(file, service, audience, versions)
+        .OpenApi { endpoint } => {
+            let refused = "cannot generate OpenAPI"
+            let view = match projected(service, audience) {
+                .Ok(v) => v,
+                .Err(e) => return .Err("${refused}:\n${e}"),
+            }
+            let text: str = crucible.codegen.openapi.openapi_document(view, endpoint) catch {
+                e => return .Err(refusal(refused, "openapi.json", e))
+            }
+            .Ok(crucible.codegen.GeneratedFile { path: "openapi.json", contents: text })
+        }
+    }
+}
+
+priv fn sdks_of(file: crucible.codegen.SdkFile, service: crucible.ir.Service, audience: crucible.ir.Audience, versions: crucible.ir.StrMap<str>) -> Result<crucible.codegen.GeneratedFile, str> {
+    provide { crucible.cli.AllTargets } {
+        try { .Ok(crucible.codegen.sdks_file(file, service, audience, versions)?) } catch {
+            crucible.codegen.SdkError { message } => .Err(message)
+        }
+    }
+}
+
+/// Adds `what` to a reference of `full`: beside it, or, when it documents every release, in each
+/// release's directory from that release's model. Every release is tried, and the failures are
+/// told together, each under its release.
+priv fn add_beside(mut tree: crucible.codegen.GeneratedTree, what: Beside, full: crucible.ir.Service, audience: crucible.ir.Audience, all_releases: bool) -> Result<(), str> {
+    if !all_releases {
+        return match beside_reference(what, full, audience) {
+            .Ok(file) => add_files(mut tree, [file], ""),
+            .Err(e) => .Err(e),
+        }
+    }
+    let failures: Vec<str> = []
+    for release in crucible.ir.releases(full) {
+        let line: Result<crucible.ir.Service, str> = try { .Ok(crucible.ir.line(full, release)?) } catch {
+            crucible.ir.VersionsRefused { diagnostics } => .Err(diagnostics.text())
+        }
+        let made: Result<crucible.codegen.GeneratedFile, str> = match line {
+            .Ok(service) => beside_reference(what, service, audience),
+            .Err(e) => .Err(e),
+        }
+        let added: Result<(), str> = match made {
+            .Ok(file) => add_files(mut tree, [file], crucible.codegen.docs.release_directory(release)),
+            .Err(e) => .Err(e),
+        }
+        if added is .Err(e) {
+            failures.push("release ${release}:\n${e}")
+        }
+    }
+    if failures.is_empty() { .Ok(()) } else { .Err(std.text.join(failures, "\n")) }
+}
+
+priv fn docs_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let versions = match sdk_versions(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let all_releases = has_option(m, "all-releases")
+    if all_releases && has_option(m, "api-version") {
+        return .Err("--all-releases documents every supported release; leave out --api-version")
+    }
+    let beside: Vec<Beside> = []
+    if option_value(m, "sdks") is .Some(path) {
+        match load_sdks(path, operand_at(m, 0)) {
+            .Ok(file) => beside.push(.Sdks { file, versions }),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if has_option(m, "openapi") {
+        beside.push(.OpenApi { endpoint: option_value(m, "endpoint") })
+    }
+    let full = match lowered(m, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let audience = audience_of(m)
+    let schemas: crucible.codegen.common.DescribeSchemas = match option_value(m, "schemas") {
+        .Some("shared") => .Shared,
+        .Some("omit") => .Omit,
+        _ => .Inline,
+    }
+    let out = option_value(m, "out") ?? ""
+    let made = reference(full, audience, schemas, all_releases)
+    let tree = match made {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    for what in beside {
+        if add_beside(mut tree, what, full, audience, all_releases) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if publish(out, tree) is .Err(e) {
+        return .Err(e)
+    }
+    console.out.push_str("wrote API reference to ${out}\n")
+    .Ok(())
+}
+
+priv fn reference(full: crucible.ir.Service, audience: crucible.ir.Audience, schemas: crucible.codegen.common.DescribeSchemas, all_releases: bool) -> Result<crucible.codegen.GeneratedTree, str> {
+    let service = full.clone()
+    if !all_releases {
+        match projected(full, audience) {
+            .Ok(view) => service = view,
+            .Err(e) => return .Err(e),
+        }
+    }
+    try {
+        .Ok(if all_releases {
+            crucible.codegen.docs.generate_releases(service, audience, schemas)?
+        } else {
+            crucible.codegen.docs.generate_reference(service, schemas)?
+        })
+    } catch {
+        crucible.codegen.CodegenError.Refused { diagnostics } => .Err(diagnostics.text())
+        e => .Err(e.text())
+    }
+}

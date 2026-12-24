@@ -1,0 +1,194 @@
+/// `crucible export-artifact`: a Cargo model package built, and one of the artifacts its build
+/// script published copied out (Rust `crucible-cli/src/export_artifact.rs` and `crucible-build`).
+namespace crucible.cli
+
+/// A package as Cargo's metadata names it, and where its build script wrote.
+priv fn export_artifact_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let manifest = option_value(m, "manifest-path") ?? ""
+    let package = option_value(m, "package") ?? ""
+    let id = match workspace_package(manifest, package) {
+        .Ok(found) => found,
+        .Err(e) => return .Err(e),
+    }
+    let out_dir = match build_output(manifest, package, id, mut console) {
+        .Ok(found) => found,
+        .Err(e) => return .Err(e),
+    }
+    let index = crucible.lang.join_display(out_dir, "crucible-artifacts.json")
+    if !is_file(index) {
+        return .Err("package ${crucible.lang.rust_debug(package)} has no artifact registry at ${index}; generate named outputs in its build.rs first")
+    }
+    match load_artifact(index, operand_at(m, 0)) {
+        .Ok(artifact) => export(artifact, option_value(m, "out") ?? ""),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The id of the workspace's one package called `name`.
+priv fn workspace_package(manifest: str, name: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let command = cargo(["metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest.clone()])
+    command.stderr = .Inherit
+    let output = match run_command_line(command) {
+        .Ok(o) => o,
+        .Err(e) => return .Err("could not run Cargo metadata: ${e}"),
+    }
+    if !succeeded(output) {
+        return .Err("Cargo metadata failed (${status_text(output.status)})")
+    }
+    let metadata: std.json.Value = std.json.Value.parse(output.stdout) catch {
+        std.json.Bad { .. } => return .Err("could not read Cargo metadata: ${json_problem(output.stdout) ?? "it is not JSON"}")
+    }
+    if !(field(metadata, "workspace_members") is .List { .. }) {
+        return .Err("Cargo metadata omitted workspace members")
+    }
+    if !(field(metadata, "packages") is .List { .. }) {
+        return .Err("Cargo metadata omitted packages")
+    }
+    let members: Vec<str> = [text_of(member) for member in items_at(metadata, "workspace_members")]
+    let ids: Vec<str> = []
+    for package in items_at(metadata, "packages") {
+        let id = text_at(package, "id")
+        if text_at(package, "name") == name && members.contains(id) {
+            ids.push(id)
+        }
+    }
+    if ids.is_empty() {
+        return .Err("workspace has no package named ${crucible.lang.rust_debug(name)}")
+    }
+    if ids.len() > 1 {
+        return .Err("workspace package name ${crucible.lang.rust_debug(name)} is ambiguous")
+    }
+    .Ok(ids[0].clone())
+}
+
+/// Builds the package and answers where its build script wrote. Cargo says which directory that
+/// is, a cached build's included; searching `target` could find a stale or unrelated one.
+priv fn build_output(manifest: str, name: str, id: str, mut console: Console) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let command = cargo(["build", "--manifest-path", manifest.clone(), "--package", id.clone(), "--message-format=json"])
+    command.stderr = .Inherit
+    let output = match run_command_line(command) {
+        .Ok(o) => o,
+        .Err(e) => return .Err("could not run Cargo build: ${e}"),
+    }
+    let shown = crucible.lang.rust_debug(name)
+    let directories: Vec<str> = []
+    for line in output.stdout.split("\n") {
+        // Cargo prints its messages among whatever else the build prints.
+        let read: Option<std.json.Value> = (try std.json.Value.parse(line)).ok()
+        let .Some(message) = read else { continue }
+        let reason = text_at(message, "reason")
+        if reason == "compiler-message" {
+            console.notes.push_str(text_at(field(message, "message"), "rendered"))
+        }
+        if reason == "build-script-executed" && text_at(message, "package_id") == id {
+            let directory = text_at(message, "out_dir")
+            if !directory.is_empty() && !directories.contains(directory) {
+                directories.push(directory)
+            }
+        }
+    }
+    if !succeeded(output) {
+        return .Err("Cargo build for ${shown} failed (${status_text(output.status)}); output was not exported")
+    }
+    if directories.is_empty() {
+        return .Err("package ${shown} did not publish artifacts; generate named outputs in its build.rs first")
+    }
+    if directories.len() > 1 {
+        return .Err("Cargo reported several build-script outputs for ${shown}; select a single build target in Cargo configuration")
+    }
+    .Ok(directories[0].clone())
+}
+
+/// One artifact of a build script's registry.
+priv struct PublishedArtifact {
+    name: str
+    path: str
+    files: Vec<str>
+}
+
+priv fn output_name_problem(name: str) -> Option<str> {
+    let valid = !name.is_empty() && std.text.is_ascii_lower(name.byte(0))
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' {
+            valid = false
+        }
+    }
+    if valid { .None } else { .Some("invalid output name ${crucible.lang.rust_debug(name)}; use a lowercase letter followed by lowercase letters, digits or hyphens") }
+}
+
+/// The artifact `name` in the registry at `path`.
+priv fn load_artifact(path: str, name: str) -> Result<PublishedArtifact, str> needs { std.sys.Fs } {
+    if output_name_problem(name) is .Some(problem) {
+        return .Err(problem)
+    }
+    let text = match read_file(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("cannot read artifact registry ${path}: ${e}; the producer must generate named outputs"),
+    }
+    if json_mismatch(text, .Registry) is .Some(problem) {
+        return .Err("invalid artifact registry: ${problem}")
+    }
+    let index: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("invalid artifact registry: it is not JSON")
+    }
+    let version = crucible.ir.json_compact(field(index, "version"))
+    if version != "1" {
+        return .Err("unsupported artifact registry version ${version}")
+    }
+    let artifacts = items_at(index, "artifacts")
+    for artifact in artifacts {
+        if text_at(artifact, "name") == name {
+            return .Ok(PublishedArtifact {
+                name: name.clone(),
+                path: text_at(artifact, "path"),
+                files: [text_of(file) for file in items_at(artifact, "files")],
+            })
+        }
+    }
+    let names: Vec<str> = [text_at(a, "name") for a in artifacts]
+    .Err("artifact ${crucible.lang.rust_debug(name)} was not generated; available outputs: ${std.text.join(names, ", ")}")
+}
+
+/// Copies the artifact's files into the directory `out`, which generation shares with others as
+/// any output. Only files inside the artifact are read.
+priv fn export(artifact: PublishedArtifact, out: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root = match resolved(artifact.path) {
+        .Ok(at) => at,
+        .Err(e) => return .Err("cannot read artifact ${artifact.name}: ${e}"),
+    }
+    let tree = crucible.codegen.GeneratedTree.new()
+    for relative in artifact.files {
+        if !is_plain_path(relative) {
+            return .Err("invalid artifact path ${crucible.lang.rust_debug(relative)}")
+        }
+        let source = match resolved(crucible.lang.join_display(root, relative)) {
+            .Ok(at) => at,
+            .Err(e) => return .Err(e),
+        }
+        if resolves_outside(root, relative) {
+            return .Err("artifact path escapes its output: ${relative}")
+        }
+        let contents = match read_file(source) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        tree.add(relative, contents) catch {
+            crucible.codegen.TreeError { message } => return .Err(message)
+        }
+    }
+    publish(out, tree)
+}
+
+/// Whether `path` names a file below where it is read from, without `.` or `..` first.
+priv fn is_plain_path(path: str) -> bool {
+    if path.starts_with("/") || path.contains("\\") || path == "." || path.starts_with("./") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
