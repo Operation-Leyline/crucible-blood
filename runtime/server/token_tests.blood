@@ -75,7 +75,7 @@ priv fn pay(ctx: RequestContext, input: std.json.Value) -> str needs { Idempoten
     let failure: Failure = city_not_found("card")
     match json_text_member(input, "act") ?? "" {
         "fail" => fail OpError { failure },
-        "commit" => commit_claim(ctx)?,
+        "commit" | "relay commit" => commit_claim(ctx)?,
         "commit fail" => {
             commit_claim(ctx)?
             fail OpError { failure }
@@ -91,9 +91,10 @@ priv fn pay(ctx: RequestContext, input: std.json.Value) -> str needs { Idempoten
             abandon_commit(ctx)?
             fail OpError { failure }
         }
-        // The lease ends, and another attempt takes the token before this one commits.
-        "lapse" => {
-            std.sys.Clock.Test.advance(std.time.millis(2000i64))
+        // Time passes, and another attempt tries the token before this one commits: it takes it
+        // if the lease is over.
+        "lapse" | "linger" => {
+            std.sys.Clock.Test.advance(std.time.millis(if json_text_member(input, "act") == .Some("linger") { 62000i64 } else { 2000i64 }))
             let key = IdempotencyKey { service: "example.payments#Payments", operation: "example.payments#Pay", caller: .Some("[\"\",\"u-1\",null]"), token: json_text_member(input, "token") ?? "" }
             let _ = try { IdempotencyStore.claim(key, "other", "other attempt", epoch_ms(), epoch_ms() + 60000u64)? } catch { StoreUnavailable { message: _ } => Claim.Fresh }
             commit_claim(ctx)?
@@ -138,9 +139,28 @@ priv layer Dispatcher.Payments(max_length: Option<u64>): Dispatcher needs { Idem
             .Ok(if route_id == PAY { json_field("receipt", pay(ctx, req.value)?) } else { list_payments(ctx)? })
         } catch { OpError { failure } => .Err(failure) }
         match done {
-            .Ok(value) => WireOutput.Output { value },
+            .Ok(value) => match json_text_member(req.value, "act") ?? "" {
+                "relay" | "relay commit" => WireOutput.Answered { response: ServerResponse.text(200u16, "text/plain", "relayed") },
+                "relay failure" => WireOutput.Answered { response: ServerResponse.text(502u16, "text/plain", "bad gateway") },
+                _ => WireOutput.Output { value },
+            },
             .Err(failure) => WireOutput.Failed { failure },
         }
+    }
+}
+
+/// One operation, for what a layer refuses at start.
+priv layer Dispatcher.Only(move op: crucible.wire.OperationDescriptor): Dispatcher {
+    fn service() -> crucible.wire.ServiceInfo {
+        crucible.wire.ServiceInfo { id: "example.payments#Payments", version: "2026-10-01", operations: [op.info.clone()], errors: weather_errors(), reject: .Some("ValidationError") }
+    }
+
+    fn routes(mut b: RouteTable) fails { RouteConflict } {
+        b.add_operation(PAY, op)?
+    }
+
+    fn dispatch(_route_id: u32, _ctx: RequestContext, _req: WireInput) -> WireOutput {
+        WireOutput.not_found()
     }
 }
 
@@ -174,6 +194,13 @@ priv fn payments_call(operation: str, caller: str, body: str) -> ServerResponse 
 
 priv fn pay_call(caller: str, token: str, amount: str, act: str) -> ServerResponse needs { App } {
     payments_call("Pay", caller, "{\"amount\":\"$amount\",\"act\":\"$act\",\"token\":\"$token\"}")
+}
+
+/// A payment whose request ends in one second.
+priv fn pay_by_deadline(token: str, act: str) -> ServerResponse needs { App, std.sys.Clock } {
+    let request = ServerRequest.new("POST", "/Pay").with_json("{\"amount\":\"10\",\"act\":\"$act\",\"token\":\"$token\"}").with_header("x-caller", "u-1")
+    request.meta.deadline_ns = .Some(std.sys.Clock.now() + 1000000000u64)
+    App.handle(request)
 }
 
 priv fn list_call(caller: str, filter: str, token: str, cursor: str) -> ServerResponse needs { App } {
@@ -297,6 +324,34 @@ test "PageTokens checks its limits against the model at start" {
     }
 }
 
+test "PageTokens refuses to start over anonymous callers or a token that is a map" {
+    let open = list_payments_op(.None)
+    open.auth_bearer = false
+    let mapped = list_payments_op(.None)
+    if mapped.pagination is .Some(p) {
+        let changed: crucible.wire.Pagination = p.clone()
+        changed.input_token_map = true
+        mapped.pagination = .Some(changed)
+    }
+    let cases: Vec<(crucible.wire.OperationDescriptor, PageOptions, str)> = [
+        (open.clone(), PageOptions {}, "set allow_anonymous"),
+        (open.clone(), PageOptions { allow_anonymous: true }, "started"),
+        (mapped.clone(), PageOptions {}, "is a map"),
+    ]
+    for (op, options, expected) in cases {
+        let keys: PageKeys = page_keys("k1", 7u8)?
+        let built: str = try {
+            provide { PaymentsBase, PageSealer.Keys(move keys, PageLimits {}), Dispatcher.Only(op.clone()), PaymentsStages, TypedInterceptor.PageTokens(options), App.JsonProtocol } {
+                "started"
+            }
+        } catch {
+            std.os.Errno { .. } => "no random key",
+            error => error.text(),
+        }
+        assert built.contains(expected)
+    }
+}
+
 test "a cursor over the limit, or no caller, is the service's error" {
     provide { PaymentsBase, PageSealer.Keys(page_keys("k1", 7u8)?, PageLimits { max_cursor: 4u64 }), Dispatcher.Payments(.None), PaymentsStages, TypedInterceptor.PageTokens(PageOptions {}), App.JsonProtocol } {
         assert list_call("u-1", "paid", "", "four").status == 200u16
@@ -376,7 +431,64 @@ test "a success too large to keep is refused on retry, not repeated" {
         assert pay_call("u-1", "t-1", "10", "big").status == 200u16
         let retried = pay_call("u-1", "t-1", "10", "big")
         assert retried.status == 409u16
+        assert retried.body_text().contains("its response cannot be replayed")
         assert Runs.count() == 1u64
+    }
+}
+
+test "a relayed success is refused on retry, and a relayed failure runs again" {
+    provide { PaymentsBase, PageSealer.Keys(page_keys("k1", 7u8)?, PageLimits {}), Dispatcher.Payments(.None), PaymentsStages, TypedInterceptor.Idempotency(IdempotencyOptions {}), App.JsonProtocol } {
+        for (token, act) in [("t-1", "relay"), ("t-2", "relay commit")] {
+            let first = pay_call("u-1", token, "10", act)
+            assert first.status == 200u16
+            assert first.body_text() == "relayed"
+            let retried = pay_call("u-1", token, "10", act)
+            assert retried.status == 409u16
+            assert retried.body_text().contains("its response cannot be replayed")
+        }
+        assert Runs.count() == 2u64
+        assert pay_call("u-1", "t-3", "10", "relay failure").status == 502u16
+        assert pay_call("u-1", "t-3", "10", "relay failure").status == 502u16
+        assert Runs.count() == 4u64
+    }
+}
+
+test "a claim outlives its request's deadline by the grace, and no longer" {
+    provide { PaymentsBase, PageSealer.Keys(page_keys("k1", 7u8)?, PageLimits {}), Dispatcher.Payments(.None), PaymentsStages, TypedInterceptor.Idempotency(IdempotencyOptions {}), App.JsonProtocol } {
+        // No deadline: the whole lease, so the other attempt takes nothing.
+        assert pay_call("u-1", "t-1", "10", "linger").status == 200u16
+        // Past the deadline but within the grace: answered too late, yet kept for the retry.
+        assert pay_by_deadline("t-2", "lapse").status == 500u16
+        assert pay_call("u-1", "t-2", "10", "lapse").body_text() == "{\"receipt\":\"r-2\"}"
+        let late: ServerResponse = pay_by_deadline("t-3", "linger")
+        assert late.status == 409u16
+        assert late.body_text().contains("stopped before its irreversible step")
+    }
+}
+
+test "Idempotency refuses to start where it could not keep its promise" {
+    let open = pay_op()
+    open.auth_bearer = false
+    let streaming = pay_op()
+    streaming.info.server_stream = true
+    let cases: Vec<(crucible.wire.OperationDescriptor, IdempotencyOptions, str)> = [
+        (pay_op(), IdempotencyOptions {}, "started"),
+        (pay_op(), IdempotencyOptions { retention_ms: 0u64 }, "must be positive"),
+        (pay_op(), IdempotencyOptions { lease_ms: 0u64 }, "must be positive"),
+        (open.clone(), IdempotencyOptions {}, "set allow_anonymous"),
+        (open.clone(), IdempotencyOptions { allow_anonymous: true }, "started"),
+        (streaming.clone(), IdempotencyOptions {}, "cannot replay response streams"),
+    ]
+    for (op, options, expected) in cases {
+        let built: str = try {
+            provide { PaymentsBase, Dispatcher.Only(op.clone()), PaymentsStages, TypedInterceptor.Idempotency(options), App.JsonProtocol } {
+                "started"
+            }
+        } catch {
+            std.os.Errno { .. } => "no random key",
+            error => error.text(),
+        }
+        assert built.contains(expected)
     }
 }
 
