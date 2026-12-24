@@ -77,7 +77,9 @@ ELSEWHERE = {
     "test-streaming-cloud.py": "deploys to an AWS account",
 }
 
-PASSED, BOTH, ONLY_BLOOD, BROKEN = "passed", "failed on both", "failed only with Blood", "not run"
+PASSED, BOTH, ONLY_BLOOD = "passed", "failed on both", "failed only with Blood"
+# No result, or one that says nothing about the Blood CLI: the suite did not use it, or was killed.
+BROKEN = "not run"
 
 # The reference documents the docs-site suite renders that are a model's plain output, as
 # `golden: (model, audience)`. The others are of models its Rust test edits first.
@@ -107,17 +109,25 @@ exec {binary} "$@"
 CARGO = """#!/usr/bin/env bash
 set -euo pipefail
 crucible={crucible}
-case " $* " in
-  " run "*" -p crucible-cli "*" -- "*)
+package=
+for ((i = 1; i < $#; i++)); do
+  [ "${{!i}}" != -- ] || break
+  if [ "${{!i}}" = -p ]; then
+    next=$((i + 1))
+    package="${{!next}}"
+  fi
+done
+case "${{1:-}} $package" in
+  "run crucible-cli")
     while [ "$1" != -- ]; do shift; done
     shift
     exec "$crucible" "$@" ;;
-  " build "*" -p crucible-cli "*)
+  "build crucible-cli")
     target="${{CARGO_TARGET_DIR:-target}}/debug"
     mkdir -p "$target"
     cp -f "$crucible" "$target/crucible"
     exit 0 ;;
-  " test "*" -p crucible-codegen-terraform "*)
+  "test crucible-codegen-terraform")
     crate=crates/crucible-codegen-terraform/tests
     out="$CRUCIBLE_TERRAFORM_OUT"
     rm -rf "$out" "$out-channels"
@@ -238,12 +248,17 @@ def run_suite(name: str, suite: Suite, cli: str, binary: Path, workspace: Worksp
             process.wait()
     calls = Counter(command_of(line) for line in log.read_text(encoding="utf-8").splitlines())
     problem = refused or "" if code == 0 else f"exit code {code}" if isinstance(code, int) else code
-    if not problem and not calls and not suite.no_cli:
-        problem = "passed without calling the CLI"
-    if not problem and any(fingerprints.glob("crucible-cli-*")):
-        problem = "passed, but it compiled the Rust CLI"
+    unused = ""
+    if code in (137, -signal.SIGKILL):
+        unused = "it was killed, as when memory runs out; run it again"
+    elif any(fingerprints.glob("crucible-cli-*")):
+        unused = "it compiled the Rust CLI"
+    elif not problem and not calls and not suite.no_cli:
+        unused = "it passed without calling the CLI"
+    problem = unused or problem
     return {
         "passed": not problem,
+        "used": not unused,
         "problem": problem,
         "seconds": round(time.monotonic() - start),
         "calls": dict(sorted(calls.items())),
@@ -267,12 +282,16 @@ def table(reports: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def failed(reports: list[dict]) -> int:
+    return 1 if any(item["result"] in (ONLY_BLOOD, BROKEN) for item in reports) else 0
+
+
 def print_table(directory: Path, expected: list[str]) -> int:
     reports = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(directory.rglob("*.json"))]
     missing = set(expected) - {item["suite"] for item in reports}
     reports += [{"suite": name, "result": BROKEN} for name in missing]
     print(table(reports))
-    return 1 if any(item["result"] in (ONLY_BLOOD, BROKEN) for item in reports) else 0
+    return failed(reports)
 
 
 def unknown_suites(checkout: Path) -> list[str]:
@@ -324,13 +343,15 @@ def main() -> int:
         item = {"suite": name, "reference": reference.COMMIT, "blood": attempt("blood")}
         if item["blood"]["passed"]:
             item["result"] = PASSED
+        elif not item["blood"]["used"]:
+            item["result"] = BROKEN
         else:
             item["rust"] = attempt("rust")
             item["result"] = ONLY_BLOOD if item["rust"]["passed"] else BOTH
         (report / f"{name}.json").write_text(json.dumps(item, indent=2) + "\n", encoding="utf-8")
         results.append(item)
     print(table(results))
-    return 1 if any(item["result"] == ONLY_BLOOD for item in results) else 0
+    return failed(results)
 
 
 if __name__ == "__main__":
