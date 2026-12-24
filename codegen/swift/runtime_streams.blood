@@ -1,0 +1,608 @@
+/// What a package whose operations stream their response adds to the runtime: files of Rust
+/// Crucible 0.10.1's `crucible-codegen-swift/runtime`, unchanged.
+namespace crucible.codegen.swift
+
+/// The files of the runtime that only a package with response streams has.
+priv fn stream_files() -> Vec<RuntimeFile> {
+    [
+        RuntimeFile { name: "ResponseStream", source: SOURCE_RESPONSE_STREAM.clone() },
+        RuntimeFile { name: "StreamFrames", source: SOURCE_STREAM_FRAMES.clone() },
+        RuntimeFile { name: "StreamHTTPBody", source: SOURCE_STREAM_HTTP_BODY.clone() },
+        RuntimeFile { name: "ClientRuntimeStream", source: SOURCE_CLIENT_RUNTIME_STREAM.clone() },
+    ]
+}
+
+/// `ResponseStream.swift`: the typed, single-consumer stream a caller reads.
+priv const SOURCE_RESPONSE_STREAM: str = r#"import Foundation
+
+/// One open, single-consumer response. Cancel it if you keep a reference
+/// after leaving the loop, or if you abandon it before iteration.
+public final class ResponseStream<Element: Sendable>: AsyncSequence, Sendable {
+    public struct Iterator: AsyncIteratorProtocol, Sendable {
+        fileprivate let stream: ResponseStream<Element>?
+        public mutating func next() async throws -> Element? {
+            guard let stream else { throw StreamProtocolError("A response stream has one consumer") }
+            return try await stream.cursor.next()
+        }
+    }
+
+    public let metadata: HTTPResponse
+    private let cursor: StreamCursor<Element>
+    private let body: StreamHTTPBody
+    private let state = StreamClaim()
+
+    internal init(metadata: HTTPResponse, body: StreamHTTPBody, deadline: TimeInterval,
+                  limit: Int, decode: @escaping @Sendable (JSONValue) throws -> Element,
+                  lateError: @escaping @Sendable (JSONValue) throws -> any ServiceError) {
+        self.metadata = metadata
+        self.body = body
+        cursor = StreamCursor(body: body, deadline: deadline, limit: limit, decode: decode, lateError: lateError)
+        body.armDeadline(deadline)
+    }
+
+    public func makeAsyncIterator() -> Iterator {
+        Iterator(stream: state.claim() ? self : nil)
+    }
+
+    /// Stops the request and releases its resources, including before consumption.
+    public func cancel() {
+        body.cancel()
+    }
+
+    deinit { cancel() }
+}
+
+private final class StreamClaim: @unchecked Sendable {
+    private let lock = Foundation.NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+fileprivate actor StreamCursor<Element: Sendable> {
+    let body: StreamHTTPBody
+    let deadline: TimeInterval
+    let decode: @Sendable (JSONValue) throws -> Element
+    let lateError: @Sendable (JSONValue) throws -> any ServiceError
+    var frames: StreamFrames
+    var data = Data()
+    var terminalError: (any ServiceError)?
+    var reading = false
+    var finished = false
+
+    init(body: StreamHTTPBody, deadline: TimeInterval, limit: Int,
+         decode: @escaping @Sendable (JSONValue) throws -> Element,
+         lateError: @escaping @Sendable (JSONValue) throws -> any ServiceError) {
+        self.body = body
+        self.deadline = deadline
+        self.decode = decode
+        self.lateError = lateError
+        frames = StreamFrames(limit: limit)
+    }
+
+    func next() async throws -> Element? {
+        if finished { return nil }
+        if reading {
+            let error = StreamProtocolError("Concurrent stream reads")
+            body.cancel(error)
+            throw error
+        }
+        reading = true
+        defer { reading = false }
+        do {
+            while true {
+                try check()
+                if data.isEmpty {
+                    guard let next = try await read() else {
+                        try check()
+                        try frames.finish()
+                        finished = true
+                        if let terminalError { throw terminalError }
+                        return nil
+                    }
+                    data = next
+                    continue
+                }
+                var consumed = 0
+                var item: Element?
+                for byte in data {
+                    consumed += 1
+                    guard let (event, raw) = try frames.push(byte) else { continue }
+                    let json = try JSONValue(data: raw)
+                    switch event {
+                    case "", "message":
+                        _ = try json.object
+                        item = try decode(json)
+                    case "crucible.complete":
+                        guard try json.object.isEmpty else { throw StreamProtocolError("Invalid completion") }
+                        frames.terminal = true
+                    case "crucible.error":
+                        terminalError = try lateError(json)
+                        frames.terminal = true
+                    default: throw StreamProtocolError("Unknown event")
+                    }
+                    if item != nil { break }
+                }
+                data = data.dropFirst(consumed)
+                try check()
+                if let item { return item }
+            }
+        } catch {
+            finished = true
+            do { try check() }
+            catch {
+                body.cancel(error)
+                throw error
+            }
+            if let error = error as? any ServiceError { throw error }
+            let protocolError = error as? StreamProtocolError ?? StreamProtocolError("Invalid or interrupted response stream")
+            body.cancel(protocolError)
+            throw protocolError
+        }
+    }
+
+    private func check() throws {
+        if ProcessInfo.processInfo.systemUptime >= deadline { throw TimeoutError() }
+        try Task.checkCancellation()
+        try body.checkCancellation()
+    }
+
+    private func read() async throws -> Data? {
+        do { return try await body.next() }
+        catch {
+            try check()
+            throw StreamProtocolError("Interrupted response stream", underlying: error)
+        }
+    }
+}
+"#
+
+/// `StreamFrames.swift`: the framing of the response.
+priv const SOURCE_STREAM_FRAMES: str = r#"import Foundation
+
+/// The response did not follow the Crucible JSON-over-SSE profile.
+public struct StreamProtocolError: Error, Sendable, CustomStringConvertible {
+    public let message: String
+    /// The transport error, when a network interruption invalidated the stream.
+    public let underlying: (any Error)?
+    public var description: String { "StreamProtocolError: " + message }
+    public init(_ message: String, underlying: (any Error)? = nil) {
+        self.message = message
+        self.underlying = underlying
+    }
+}
+
+internal func validateStreamProfile(_ response: HTTPResponse) throws {
+    let parts = (response.header("content-type") ?? "").split(separator: ";", omittingEmptySubsequences: false)
+    guard parts.first?.trimmingCharacters(in: .whitespaces).lowercased() == "text/event-stream",
+          response.header("content-encoding").map({ $0.trimmingCharacters(in: .whitespaces).lowercased() == "identity" }) ?? true else {
+        throw StreamProtocolError("Unsupported response media type or encoding")
+    }
+    var parameters: [String: String] = [:]
+    for part in parts.dropFirst() {
+        if part.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+        let entry = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard entry.count == 2 else { throw StreamProtocolError("Invalid media type parameter") }
+        let name = entry[0].trimmingCharacters(in: .whitespaces).lowercased()
+        let text = entry[1].trimmingCharacters(in: .whitespaces)
+        let token = text.first == "\"" && text.last == "\"" && text.count >= 2
+            ? String(text.dropFirst().dropLast()) : text
+        guard !name.isEmpty, !token.isEmpty, !token.contains("\""), parameters.updateValue(token, forKey: name) == nil else {
+            throw StreamProtocolError("Invalid or duplicate media type parameter")
+        }
+    }
+    guard parameters["crucible-stream"] == "1",
+          parameters["charset"]?.lowercased() ?? "utf-8" == "utf-8" else {
+        throw StreamProtocolError("Unsupported stream profile")
+    }
+}
+
+internal struct StreamFrames {
+    let limit: Int
+    private var size = 0
+    private var crSize = 0
+    private var cr = false
+    private var first = true
+    private var line: [UInt8] = []
+    private var event = ""
+    private var fields: [String] = []
+    var terminal = false
+
+    init(limit: Int) { self.limit = limit }
+
+    mutating func push(_ byte: UInt8) throws -> (String, Data)? {
+        if cr {
+            cr = false
+            if byte == 10 {
+                if crSize >= limit { throw StreamProtocolError("SSE frame exceeds byte limit") }
+                if size != 0 { size += 1 }
+                return nil
+            }
+        }
+        guard !terminal else { throw StreamProtocolError("Bytes after terminal event") }
+        size += 1
+        guard size <= limit else { throw StreamProtocolError("SSE frame exceeds byte limit") }
+        guard byte == 10 || byte == 13 else { line.append(byte); return nil }
+        cr = byte == 13
+        crSize = size
+        let hasBOM = first && line.starts(with: [0xef, 0xbb, 0xbf])
+        first = false
+        guard let decoded = String(bytes: line.dropFirst(hasBOM ? 3 : 0), encoding: .utf8) else {
+            throw StreamProtocolError("Invalid SSE UTF-8")
+        }
+        line.removeAll(keepingCapacity: true)
+        if decoded.isEmpty {
+            let name = event
+            let values = fields
+            event = ""
+            fields = []
+            size = 0
+            if !values.isEmpty { return (name, Data(values.joined(separator: "\n").utf8)) }
+            if !name.isEmpty && name != "message" { throw StreamProtocolError("Control event has no data") }
+            return nil
+        }
+        if decoded.first == ":" { return nil }
+        let parts = decoded.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        var value = parts.count == 2 ? parts[1] : ""
+        if value.first == " " { value = value.dropFirst() }
+        switch parts[0] {
+        case "event": event = String(value)
+        case "data": fields.append(String(value))
+        default: break
+        }
+        return nil
+    }
+
+    func finish() throws {
+        guard size == 0 else { throw StreamProtocolError("Incomplete SSE frame") }
+        guard terminal else { throw StreamProtocolError("EOF without terminal event") }
+    }
+}
+"#
+
+/// `StreamHTTPBody.swift`: a response body read as it arrives.
+priv const SOURCE_STREAM_HTTP_BODY: str = r#"import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// A single-use SSE response is opened with a dedicated session so it can
+/// cancel its own I/O without invalidating a caller's pooled unary transport.
+internal final class StreamHTTPBody: Foundation.NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = Foundation.NSLock()
+    private let limit: Int
+    private var readAheadLimit: Int
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var opening: CheckedContinuation<HTTPResponse, any Error>?
+    private var reader: CheckedContinuation<Data?, any Error>?
+    private var pending = Data()
+    private var outcome: Result<Void, any Error>?
+    private var abortReason: (any Error)?
+    private var untrack: [@Sendable () -> Void] = []
+    private var timer: Task<Void, Never>?
+
+    init(limit: Int) {
+        self.limit = limit
+        // URLSession enqueues callbacks independently of consumer demand.
+        // Stop the transfer if an idle consumer falls this far behind.
+        readAheadLimit = Swift.max(limit, 4 * 1024 * 1024)
+    }
+
+    func armDeadline(_ deadline: TimeInterval) {
+        let timer = Task { [weak self] in
+            do {
+                try await sleep(seconds: max(0, deadline - ProcessInfo.processInfo.systemUptime))
+                self?.cancel(TimeoutError())
+            } catch {}
+        }
+        lock.lock()
+        if outcome == nil {
+            self.timer = timer
+            lock.unlock()
+        } else {
+            lock.unlock()
+            timer.cancel()
+        }
+    }
+
+    func track(in registrations: StreamRegistrations) throws {
+        let untrack = try registrations.register { [weak self] in self?.cancel() }
+        lock.lock()
+        if outcome == nil {
+            self.untrack.append(untrack)
+            lock.unlock()
+        } else {
+            lock.unlock()
+            untrack()
+        }
+    }
+
+    func open(_ request: HTTPRequest, timeout: TimeInterval) async throws -> HTTPResponse {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                defer { lock.unlock() }
+                if let outcome {
+                    continuation.resume(throwing: outcome.failure ?? CancellationError())
+                    return
+                }
+                let settings = URLSessionConfiguration.ephemeral
+                settings.httpShouldSetCookies = false
+                settings.urlCache = nil
+                settings.requestCachePolicy = .reloadIgnoringLocalCacheData
+                settings.timeoutIntervalForRequest = timeout
+                settings.timeoutIntervalForResource = timeout
+                let queue = Foundation.OperationQueue()
+                queue.maxConcurrentOperationCount = 1
+                let session = URLSession(configuration: settings, delegate: self, delegateQueue: queue)
+                var native = URLRequest(url: request.url)
+                native.httpMethod = request.method
+                native.httpBody = request.body
+                for (key, value) in request.headers { native.setValue(value, forHTTPHeaderField: key) }
+                let task = session.dataTask(with: native)
+                self.opening = continuation
+                self.session = session
+                self.task = task
+                task.resume()
+            }
+        } onCancel: { self.cancel() }
+    }
+
+    func next() async throws -> Data? {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                defer { lock.unlock() }
+                if !pending.isEmpty {
+                    let pending = pending
+                    self.pending = Data()
+                    continuation.resume(returning: pending)
+                } else if let outcome {
+                    continuation.resume(with: outcome.map { nil })
+                } else {
+                    precondition(reader == nil)
+                    reader = continuation
+                }
+            }
+        } onCancel: { self.cancel() }
+    }
+
+    func cancel(_ error: any Error = CancellationError()) {
+        finish(.failure(error), abort: true)
+    }
+
+    func checkCancellation() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let abortReason { throw abortReason }
+    }
+
+    private func finish(_ result: Result<Void, any Error>, abort: Bool) {
+        lock.lock()
+        if abort {
+            pending = Data()
+            if abortReason == nil { abortReason = result.failure }
+        }
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = result
+        let open = opening
+        let read = reader
+        let session = session
+        let task = task
+        let untrack = untrack
+        let timer = timer
+        opening = nil
+        reader = nil
+        self.session = nil
+        self.task = nil
+        self.untrack.removeAll()
+        self.timer = nil
+        lock.unlock()
+        untrack.forEach { $0() }
+        timer?.cancel()
+        if abort { task?.cancel(); session?.invalidateAndCancel() }
+        else { session?.finishTasksAndInvalidate() }
+        open?.resume(throwing: result.failure ?? StreamProtocolError("Missing HTTP response"))
+        read?.resume(with: result.map { nil })
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let response = response as? HTTPURLResponse else { completionHandler(.cancel); return }
+        var headers: [String: [String]] = [:]
+        for (name, value) in response.allHeaderFields {
+            headers[String(describing: name).lowercased()] = [String(describing: value)]
+        }
+        lock.lock()
+        if !(200..<300).contains(response.statusCode) { readAheadLimit = limit }
+        let continuation = opening
+        opening = nil
+        continuation?.resume(returning: HTTPResponse(status: response.statusCode, headers: headers))
+        lock.unlock()
+        completionHandler(continuation == nil ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        receive(data)
+    }
+
+    func receive(_ data: Data) {
+        lock.lock()
+        guard outcome == nil else { lock.unlock(); return }
+        guard data.count <= readAheadLimit - pending.count else {
+            lock.unlock()
+            cancel(StreamProtocolError("Unread response data exceeds buffer limit"))
+            return
+        }
+        let continuation = reader
+        reader = nil
+        if let continuation {
+            lock.unlock()
+            continuation.resume(returning: data)
+        } else {
+            pending.append(data)
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        finish(error.map { .failure($0) } ?? .success(()), abort: false)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private extension Result {
+    var failure: Failure? {
+        if case let .failure(error) = self { return error }
+        return nil
+    }
+}
+"#
+
+/// `ClientRuntimeStream.swift`: opening a stream.
+priv const SOURCE_CLIENT_RUNTIME_STREAM: str = r#"import Foundation
+
+extension ClientRuntime {
+    func openStream<Input: WireCodable, Output: WireCodable>(_ name: String, input: Input,
+        as: Output.Type) async throws -> ResponseStream<Output> {
+        let deadline = ProcessInfo.processInfo.systemUptime + config.timeout
+        let op = try operation(name)
+        let values = try op["input"]?.text.map { try codec.encode($0, input) } ?? .object([:])
+        let prepared = try prepare(name, op, input: values)
+        guard let transport = transport as? URLSessionTransport else {
+            throw WireError("Configured transport does not support response streaming")
+        }
+        let limit = config.maxStreamEventBytes
+        let target = try op["output"]!.string
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw TimeoutError() }
+        return try await withDeadline(remaining) { [self] in
+            let safe = op["safe"]?.flag == true
+            for attempt in 1...config.maxAttempts {
+                var request = try await request(for: prepared)
+                if request.headers["accept"] == nil { request.headers["accept"] = "text/event-stream" }
+                request.headers["accept-encoding"] = "identity"
+                let body = StreamHTTPBody(limit: limit)
+                let metadata: HTTPResponse
+                do {
+                    try body.track(in: streams)
+                    try body.track(in: transport.streams)
+                    metadata = try await body.open(request, timeout: transport.timeout)
+                } catch {
+                    body.cancel()
+                    try Task.checkCancellation()
+                    if error is CancellationError { throw error }
+                    guard safe && attempt < config.maxAttempts else { throw NetworkError(underlying: error) }
+                    try await sleep(seconds: retryDelay(attempt, header: nil))
+                    continue
+                }
+                do {
+                    try Task.checkCancellation()
+                    try body.checkCancellation()
+                    if (200..<300).contains(metadata.status) {
+                        try validateStreamProfile(metadata)
+                        return ResponseStream(metadata: metadata, body: body, deadline: deadline, limit: limit,
+                            decode: { [codec] value in
+                                try codec.decode(target, codec.document(target, value, encode: false), as: Output.self)
+                            }, lateError: { [self] value in
+                                try streamError(op, metadata, value)
+                            })
+                    }
+                    let response: HTTPResponse
+                    do {
+                        response = try await readOpeningError(metadata, body: body, limit: limit)
+                    } catch let error as NetworkError {
+                        body.cancel()
+                        guard safe && attempt < config.maxAttempts else { throw error }
+                        try await sleep(seconds: retryDelay(attempt, header: metadata.header("retry-after")))
+                        continue
+                    }
+                    let error = failure(op, response)
+                    let classification = error.metadata
+                    let retry = classification.throttling || safe && (classification.retryable || [500, 502, 503, 504].contains(response.status))
+                    guard retry && attempt < config.maxAttempts else { throw error }
+                    try await sleep(seconds: retryDelay(attempt, header: response.header("retry-after")))
+                } catch {
+                    body.cancel()
+                    throw error
+                }
+            }
+            throw WireError("No request attempt")
+        }
+    }
+
+    private func readOpeningError(_ metadata: HTTPResponse, body: StreamHTTPBody, limit: Int) async throws -> HTTPResponse {
+        let encoding = metadata.header("content-encoding")?.trimmingCharacters(in: .whitespaces).lowercased() ?? "identity"
+        guard ["identity", "gzip", "deflate"].contains(encoding) else {
+            throw StreamProtocolError("Unsupported opening error encoding")
+        }
+        if let length = metadata.header("content-length").flatMap(Int.init), length > limit {
+            throw StreamProtocolError("Opening error exceeds byte limit")
+        }
+        var data = Data()
+        do {
+            // URLSession decodes gzip and deflate as it receives them.
+            while let chunk = try await body.next() {
+                try Task.checkCancellation()
+                guard chunk.count <= limit - data.count else {
+                    throw StreamProtocolError("Opening error exceeds byte limit")
+                }
+                data.append(chunk)
+            }
+        } catch {
+            try Task.checkCancellation()
+            try body.checkCancellation()
+            if let error = error as? StreamProtocolError { throw error }
+            throw openingBodyFailure(error, encoded: encoding != "identity")
+        }
+        return HTTPResponse(status: metadata.status, headers: metadata.headers, body: data)
+    }
+
+    private func streamError(_ op: JSONValue, _ response: HTTPResponse, _ envelope: JSONValue) throws -> any ServiceError {
+        guard let name = envelope["type"]?.text, !name.isEmpty,
+              let number = envelope["status"], let text = try? number.number,
+              let code = Int(text), (400...599).contains(code),
+              let fields = envelope["error"] else {
+            throw StreamProtocolError("Invalid terminal error identity or status")
+        }
+        _ = try fields.object
+        let targets = ((try? op["errors"]?.array) ?? []).compactMap(\.text)
+        let target = targets.first { id in
+            guard let shape = try? codec.shape(id) else { return false }
+            return (shape["error"]?["wireCode"]?.text ?? shape["name"]?.text) == name
+        }
+        let traits = target.flatMap { try? codec.shape($0)["error"] }
+        let metadata = ErrorMetadata(name: name, message: fields["message"]?.text ?? "HTTP \(code)",
+            status: code, requestID: response.header("x-request-id"), headers: response.headers,
+            retryable: traits?["retryable"]?.flag == true, throttling: traits?["throttling"]?.flag == true)
+        if let target {
+            return try ModeledErrors.decode(target, value: codec.document(target, fields, encode: false),
+                codec: codec, metadata: metadata)
+        }
+        return UnknownServiceError(metadata: metadata)
+    }
+}
+
+// Foundation can perform content decoding before delivering body data. Keep
+// transport errors retryable when Foundation identifies them as such.
+internal func openingBodyFailure(_ error: any Error, encoded: Bool) -> any Error {
+    let transportCodes: Set<URLError.Code> = [
+        .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .timedOut,
+    ]
+    if !encoded || (error as? URLError).map({ transportCodes.contains($0.code) }) == true {
+        return NetworkError(underlying: error)
+    }
+    return StreamProtocolError("Invalid or interrupted compressed opening error", underlying: error)
+}
+"#
