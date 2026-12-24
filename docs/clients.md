@@ -42,6 +42,30 @@ A `TokenProvider` layer of your own can fetch and renew tokens. Things to know:
 - **HTTPS needs the system's root certificates**, such as the `ca-certificates` package. An empty container has none.
 - **Enums and unions are open.** A value from a newer service arrives as `UnknownValue`.
 
+### Credentials over plain HTTP
+
+The client sends credentials only over an encrypted connection. A call that carries them to an `http` address fails with `ClientError.Invalid` before anything is sent, and is not retried:
+
+```text
+refusing to send credentials over an unencrypted connection to http://weather.internal:3000: use https, or set allow_plaintext_credentials
+```
+
+A [channel](streaming.md#a-client-for-both) with a `ws` address fails with `ChannelError.Invalid`. A reconnect that is refused closes the channel.
+
+- **Credentials are the token and any `Authorization` header**: one from `with_header`, a header member or an `Interceptor` too. As in Rust, other headers do not count, and neither does a key that `with_api_key` puts in one, such as `x-api-key`.
+- **This machine needs no setting:** `localhost`, names under `.localhost`, `127.0.0.0/8` and `[::1]`.
+- **An `anonymous` channel never gets the token**, over `ws` or `wss`. Neither does one whose authentication schemes are all something other than bearer.
+
+**This breaks services that call each other over plain `http` with a token**, also inside a private or container network. Change the address to `https`. If you accept that anyone on the network path can read and reuse the token, allow it for that client; its channels inherit the setting:
+
+```blood
+let config = crucible.client.ClientConfig.new("http://weather.internal:3000").with_allow_plaintext_credentials(true)
+```
+
+It is not enough on its own: `http.Client.Host` still refuses every `http` address, and `http.Client.Reactor` and `ChannelSockets.Live` until you allow cleartext there. Packages generated before this change need `crucible generate` again to keep the token off anonymous channels. Tests over `http.Call.Loopback` that send a token must use `crucible.test.loopback_config()` or an endpoint of this machine.
+
+The client follows no redirects. If you add `http.Client.Redirects`, the check does not see where it goes; that layer drops `Authorization` when the scheme, host or port changes, but keeps other headers. It does not see headers that other layers under `http.Call.FromClient` add either, such as those of `http.Client.Bearer`.
+
 ## Testing a service with its client
 
 [Writing a service](services.md#tests) has a test through `crucible.test.InProcess`, and [Authentication](auth.md#testing-with-tokens) one with tokens. Name the layers one by one to check every answer against the model as well. This fails when the service sends something the model does not allow:
