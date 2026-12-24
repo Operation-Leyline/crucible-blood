@@ -1,0 +1,482 @@
+/// `crucible.auth` in the pipeline, through the HTTP host: who gets in, what the others are
+/// told, and what scopes and roles then allow.
+namespace crucible.server
+
+priv const WHO_AM_I: u32 = 1
+priv const VAULT_INFO: u32 = 2
+priv const FEED: u32 = 3
+priv const FILE_REPORT: u32 = 4
+priv const READ_VAULT_DOC: u32 = 5
+
+priv const VAULT_ISSUER: str = "https://issuer.example"
+priv const VAULT_KEY: str = "vlt_live_0123456789"
+
+priv fn vault_operation(name: str, method: str, schemes: Vec<crucible.wire.AuthScheme>) -> crucible.wire.OperationDescriptor {
+    let op = weather_operation(name, method, [], [body_member("caller")])
+    op.info.id = "example.vault#$name"
+    op.info.errors.push("NotSignedIn")
+    op.info.path = [crucible.wire.Segment.Literal { text: name.clone() }]
+    op.auth_bearer = !schemes.is_empty()
+    op.auth_schemes = .Some(schemes.clone())
+    op.requirements = crucible.wire.Requirements.NoneRequired
+    op
+}
+
+priv fn read_vault_doc_op() -> crucible.wire.OperationDescriptor {
+    let op = vault_operation("ReadDoc", "POST", [crucible.wire.AuthScheme.Bearer])
+    op.info.input = [body_member("orgId"), body_member("docId")]
+    op.requirements = crucible.wire.Requirements.Clauses { clauses: [clause(crucible.wire.Mode.Check, doc_permission("write"))] }
+    op
+}
+
+priv fn vault_descriptors() -> Vec<crucible.wire.OperationDescriptor> {
+    let info = vault_operation("Info", "GET", [])
+    info.anonymous = true
+    info.requirements = crucible.wire.Requirements.Undeclared
+    [
+        vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer]),
+        info,
+        vault_operation("Feed", "GET", [crucible.wire.AuthScheme.Bearer]),
+        vault_operation("FileReport", "POST", [crucible.wire.AuthScheme.Bearer]),
+        read_vault_doc_op(),
+    ]
+}
+
+/// The service's own 401.
+priv fn not_signed_in() -> crucible.wire.ErrorInfo {
+    crucible.wire.error_info("NotSignedIn", 401u16, crucible.wire.Fault.Client, false, false, [body_member("message")])
+}
+
+/// The caller as a handler sees them.
+priv fn caller_text(ctx: RequestContext) -> str {
+    let .Some(p) = ctx.principal() else { return "nobody" }
+    "${p.scheme} ${p.issuer} ${p.id} tenant=${p.tenant ?? "-"} client=${p.client_id ?? "-"} scopes=${join_names(p.scopes)} roles=${join_names(p.roles)}"
+}
+
+priv layer Dispatcher.Vault(move descriptors: Vec<crucible.wire.OperationDescriptor>): Dispatcher {
+    fn service() -> crucible.wire.ServiceInfo {
+        let operations: Vec<crucible.wire.OperationInfo> = []
+        for d in descriptors {
+            operations.push(d.info.clone())
+        }
+        let errors: Vec<crucible.wire.ErrorInfo> = weather_errors()
+        errors.push(not_signed_in())
+        crucible.wire.ServiceInfo {
+            id: "example.vault#Vault",
+            version: "2026-10-01",
+            operations,
+            errors,
+            reject: .Some("ValidationError"),
+            permissions: [doc_permission("write")],
+            mcp_tools: .Some([crucible.wire.ToolDescriptor {
+                name: "who_am_i",
+                operation: "WhoAmI",
+                description: "The caller",
+                input_schema: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+                output_schema: .None,
+                read_only: true,
+                errors: [],
+            }]),
+        }
+    }
+
+    fn routes(mut b: RouteTable) fails { RouteConflict } {
+        let id: u32 = 1u32
+        for d in descriptors {
+            b.add_operation(id, d)?
+            id += 1u32
+        }
+    }
+
+    fn dispatch(route_id: u32, ctx: RequestContext, _req: WireInput) -> WireOutput {
+        let done: Result<str, Failure> = try {
+            if route_id == FILE_REPORT {
+                require_scopes(ctx, ["reports.write"])?
+            }
+            .Ok(caller_text(ctx))
+        } catch { OpError { failure } => .Err(failure) }
+        match done {
+            .Ok(text) => WireOutput.Output { value: json_field("caller", text) },
+            .Err(failure) => WireOutput.Failed { failure },
+        }
+    }
+
+    fn checks(route_id: u32, input: std.json.Value) -> Option<Vec<crucible.wire.Check>> {
+        if route_id != READ_VAULT_DOC {
+            return .Some([])
+        }
+        .Some([crucible.wire.Check.declared(0u16, doc_permission("write"), doc_ref(input))])
+    }
+}
+
+/// The issuer's roles are the caller's roles in the org `o-1`.
+priv layer BindingSource.Signed: BindingSource {
+    fn bindings(principal: Principal, _root: Root, _fresh: bool) -> Vec<RoleBinding> fails { Unavailable } {
+        let out: Vec<RoleBinding> = []
+        for role in principal.roles {
+            out.push(held(role, "org", ["o-1"]))
+        }
+        out
+    }
+
+    fn kind(_principal: Principal) -> Option<str> {
+        .Some("user")
+    }
+}
+
+/// Everything beneath the service but its host.
+priv bundle VaultQuiet = {
+    std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks,
+    crucible.auth.ApiKeyStore.Memory, crucible.auth.ApiKeyUsageRecorder.Null, crucible.auth.ExternalAuthenticator.None, PinnedKeysOnly,
+}
+
+priv bundle VaultBase = { VaultQuiet, std.sys.Net.Live, ChannelHub.Memory }
+
+priv bundle VaultRoles = { BindingSource.Signed, ServiceGrants.None, CustomRoles.None, Refusals.Framework }
+
+priv fn vault_issuer() -> crucible.auth.TestTokenIssuer {
+    crucible.auth.TestTokenIssuer.new(VAULT_ISSUER, "known")
+}
+
+/// API keys, then the access tokens of `vault_issuer`; `Feed` takes a credential or none.
+priv fn vault_chain() -> crucible.auth.AuthenticatorChain fails { crucible.auth.AuthError } {
+    let chain = crucible.auth.AuthenticatorChain.new()
+    errdefer crucible.auth.AuthenticatorChain.close(move chain)
+    let keys = crucible.auth.ApiKeyAuthenticator.new(crucible.auth.ApiKeyPolicy.new("vlt_"), crucible.auth.CacheSeed.fixed())?
+    chain.add_api_keys(move keys)
+    let jwt = crucible.auth.JwtAuthenticator.with_jwks(vault_issuer().access_config(["web"]), vault_issuer().jwks(), crucible.auth.CacheSeed.fixed())?
+    chain.add_jwt(move jwt)
+    chain.set_optional(["example.vault#Feed"])
+    move chain
+}
+
+/// The same issuer's tokens, for a service without `Feed`.
+priv fn open_chain() -> crucible.auth.AuthenticatorChain fails { crucible.auth.AuthError } {
+    let chain = vault_chain()?
+    chain.set_optional([])
+    move chain
+}
+
+/// An access token for `web`, with the extra members `more`.
+priv fn vault_token(issuer: crucible.auth.TestTokenIssuer, more: str) -> str fails { crucible.auth.AuthError } {
+    issuer.mint(json_of("{\"iss\":\"$VAULT_ISSUER\",\"sub\":\"ada\",\"client_id\":\"web\",\"token_use\":\"access\",\"exp\":3600$more}"))?
+}
+
+priv fn as_bearer(move r: http.TestReq, credential: str) -> http.TestReq {
+    r.header("authorization", "Bearer $credential")
+}
+
+priv fn doc_request(org: str, credential: str) -> http.TestReq {
+    as_bearer(http.TestReq.post("/ReadDoc").body_json("{\"orgId\":\"$org\",\"docId\":\"d-1\"}"), credential)
+}
+
+priv fn challenge_of(r: http.TestRes) -> str {
+    r.header("www-authenticate") ?? "none"
+}
+
+test "a verified token or API key reaches the handler as its principal" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        let token: str = vault_token(vault_issuer(), ",\"scope\":\"reports.read reports.write\",\"roles\":[\"reader\"]")?
+        let jwt: http.TestRes = server.call(as_bearer(http.TestReq.get("/WhoAmI"), token))
+        assert jwt.status == 200u16
+        assert jwt.body_text()? == "{\"caller\":\"bearer https://issuer.example ada tenant=- client=web scopes=reports.read, reports.write roles=reader\"}"
+        assert !jwt.has_header("www-authenticate")
+        crucible.auth.ApiKeyStoreMemoryCtrl.insert(crucible.auth.api_key_digest(VAULT_KEY), crucible.auth.ApiKeyRecord.new("key-1", "acme", crucible.auth.ApiKeyState.Active))
+        let key: http.TestRes = server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY))
+        assert key.status == 200u16
+        assert key.body_text()?.contains("apiKey api-key key-1 tenant=acme client=- ")
+    }
+}
+
+test "a caller without a valid credential gets 401 and its challenge" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        let missing: http.TestRes = server.get("/WhoAmI")
+        assert missing.status == 401u16
+        assert challenge_of(missing) == "Bearer"
+        assert missing.headers_all("www-authenticate").len() == 1u64
+        let forged: str = vault_token(crucible.auth.TestTokenIssuer.other_key(VAULT_ISSUER, "known"), "")?
+        for credential in ["junk", "vlt_unknown", forged] {
+            let refused: http.TestRes = server.call(as_bearer(http.TestReq.get("/WhoAmI"), credential))
+            assert refused.status == 401u16
+            assert challenge_of(refused) == "Bearer error=\"invalid_token\""
+            assert !refused.body_text()?.contains(credential)
+        }
+        // Two credentials are not one, even when each is valid.
+        crucible.auth.ApiKeyStoreMemoryCtrl.insert(crucible.auth.api_key_digest(VAULT_KEY), crucible.auth.ApiKeyRecord.new("key-1", "acme", crucible.auth.ApiKeyState.Active))
+        assert server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY)).status == 200u16
+        let twice: http.TestRes = server.call(as_bearer(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY), VAULT_KEY))
+        assert twice.status == 401u16
+        // A token ends with its hour.
+        let token: str = vault_token(vault_issuer(), "")?
+        std.sys.Clock.Test.advance(std.time.seconds(7200i64))
+        assert server.call(as_bearer(http.TestReq.get("/WhoAmI"), token)).status == 401u16
+        // Authentication comes before the body is judged.
+        assert server.call(http.TestReq.post("/ReadDoc").body_json("{")).status == 401u16
+    }
+}
+
+test "a scope the token lacks is refused with the scopes to ask for" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        let reader: str = vault_token(vault_issuer(), ",\"scope\":\"reports.read\"")?
+        let refused: http.TestRes = server.call(as_bearer(http.TestReq.post("/FileReport").body_json("{}"), reader))
+        assert refused.status == 403u16
+        assert challenge_of(refused) == "Bearer error=\"insufficient_scope\", scope=\"reports.write\""
+        let writer: str = vault_token(vault_issuer(), ",\"scope\":\"reports.write\"")?
+        let filed: http.TestRes = server.call(as_bearer(http.TestReq.post("/FileReport").body_json("{}"), writer))
+        assert filed.status == 200u16
+        assert !filed.has_header("www-authenticate")
+    }
+}
+
+test "the token's roles decide the operation's declared permission" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        let admin: str = vault_token(vault_issuer(), ",\"roles\":[\"admin\"]")?
+        assert server.call(doc_request("o-1", admin)).status == 200u16
+        // `reader` sees the doc and may not write it.
+        let reader: str = vault_token(vault_issuer(), ",\"roles\":[\"reader\"]")?
+        let refused: http.TestRes = server.call(doc_request("o-1", reader))
+        assert refused.status == 403u16
+        assert refused.body_text()?.contains("You need doc:write on this doc.")
+        assert !refused.has_header("www-authenticate")
+        // Another org's doc is not there for either.
+        assert server.call(doc_request("o-2", admin)).status == 404u16
+        assert server.call(http.TestReq.post("/ReadDoc").body_json("{\"orgId\":\"o-1\",\"docId\":\"d-1\"}")).status == 401u16
+    }
+}
+
+test "public operations take no credential, and optional ones a valid one or none" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        assert server.get("/Info").body_text()? == "{\"caller\":\"nobody\"}"
+        // A public operation does not read what it was sent.
+        let ignored: http.TestRes = server.call(as_bearer(http.TestReq.get("/Info"), "junk"))
+        assert ignored.status == 200u16
+        assert ignored.body_text()? == "{\"caller\":\"nobody\"}"
+        assert server.get("/Feed").body_text()? == "{\"caller\":\"nobody\"}"
+        let known: http.TestRes = server.call(as_bearer(http.TestReq.get("/Feed"), vault_token(vault_issuer(), "")?))
+        assert known.body_text()?.contains(" ada ")
+        let junk: http.TestRes = server.call(as_bearer(http.TestReq.get("/Feed"), "junk"))
+        assert junk.status == 401u16
+        assert challenge_of(junk) == "Bearer error=\"invalid_token\""
+    }
+}
+
+test "an authenticator that cannot answer is the service's failure, in no detail" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        crucible.auth.ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        let down: http.TestRes = server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY))
+        assert down.status == 500u16
+        assert !down.has_header("www-authenticate")
+        assert !down.body_text()?.contains("store")
+    }
+}
+
+test "a revoked key is refused once it is forgotten" {
+    provide { VaultBase, Dispatcher.Vault(vault_descriptors()), Core, VaultRoles, Authorizer.Roles(docs_catalogue()), TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol, HttpExchange } {
+        let server = http.TestServer.new()?
+        let digest: str = crucible.auth.api_key_digest(VAULT_KEY)
+        crucible.auth.ApiKeyStoreMemoryCtrl.insert(digest, crucible.auth.ApiKeyRecord.new("key-1", "acme", crucible.auth.ApiKeyState.Active))
+        assert server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY)).status == 200u16
+        assert crucible.auth.ApiKeyStoreMemoryCtrl.revoke(digest)
+        // Still served from the cache.
+        assert server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY)).status == 200u16
+        AuthenticatorControl.forget_credential(VAULT_KEY)
+        assert server.call(as_bearer(http.TestReq.get("/WhoAmI"), VAULT_KEY)).status == 401u16
+        assert AuthenticatorControl.run_refreshes() == 0u64
+    }
+}
+
+test "the service refuses to start with an operation it cannot authenticate" {
+    // Bindings of a generator that wrote no schemes.
+    let unmarked: Vec<crucible.wire.OperationDescriptor> = []
+    for d in vault_descriptors() {
+        let op: crucible.wire.OperationDescriptor = d.clone()
+        op.auth_schemes = .None
+        unmarked.push(op)
+    }
+    let cases: Vec<(bool, Vec<crucible.wire.OperationDescriptor>, str)> = [
+        (true, vault_descriptors(), "started"),
+        (false, vault_descriptors(), "example.vault#WhoAmI: no authenticator for "),
+        (true, unmarked, "example.vault#WhoAmI: authentication metadata missing"),
+    ]
+    provide { VaultQuiet, VaultRoles, Authorizer.Roles(docs_catalogue()) } {
+        for (equipped, descriptors, want) in cases {
+            let chain: crucible.auth.AuthenticatorChain = if equipped { vault_chain()? } else { crucible.auth.AuthenticatorChain.new() }
+            let why: str = try {
+                provide {
+                    Dispatcher.Vault(descriptors.clone()), Core, TypedInterceptor.Permissions(PermissionOptions {}),
+                    OperationAwareMiddleware.Authenticate(move chain), App.JsonProtocol,
+                } {
+                    "started"
+                }
+            } catch { e => e.text() }
+            assert why.contains(want)
+        }
+    }
+}
+
+test "an endpoint guard over the same authenticators protects MCP" {
+    let jwt = crucible.auth.JwtAuthenticator.with_jwks(vault_issuer().access_config(["web"]), vault_issuer().jwks(), crucible.auth.CacheSeed.fixed())?
+    let tokens = crucible.auth.McpAuthenticator.new("https://api.example/mcp", move jwt, "weather/read")?
+    let config = AppConfig { mcp: .Some(McpConfig { authorization: .Some(McpAuthorization.of(tokens)) }) }
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, PinnedKeysOnly, Dispatcher.Vault([vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer])]), ExceptionTranslator.None, VersionResolver.None, EndpointGuard.McpTokens(move tokens), Stages, App.With(config) } {
+        let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+        let refused: ServerResponse = App.handle(ping)
+        assert refused.status == 401u16
+        assert (refused.headers.get("www-authenticate") ?? "").contains("resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\"")
+        let bound: str = vault_token(vault_issuer(), ",\"aud\":\"https://api.example/mcp\",\"scope\":\"weather/read\"")?
+        assert App.handle(ping.clone().with_header("authorization", "Bearer $bound")).status == 200u16
+        // A tool's operation knows the caller the endpoint admitted.
+        let call: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"who_am_i\",\"arguments\":{}}}")
+        assert App.handle(call.with_header("authorization", "Bearer $bound")).body_text().contains("bearer https://issuer.example ada ")
+        let elsewhere: str = vault_token(vault_issuer(), ",\"aud\":\"https://other.example/mcp\",\"scope\":\"weather/read\"")?
+        assert App.handle(ping.clone().with_header("authorization", "Bearer $elsewhere")).status == 401u16
+        let narrow: str = vault_token(vault_issuer(), ",\"aud\":\"https://api.example/mcp\"")?
+        let short: ServerResponse = App.handle(ping.clone().with_header("authorization", "Bearer $narrow"))
+        assert short.status == 403u16
+        assert (short.headers.get("www-authenticate") ?? "").contains("error=\"insufficient_scope\"")
+    }
+}
+
+/// `Feed` as a write with an idempotency token, still open to callers without a credential.
+priv fn feed_with_token() -> Vec<crucible.wire.OperationDescriptor> {
+    let op: crucible.wire.OperationDescriptor = vault_operation("Feed", "POST", [crucible.wire.AuthScheme.Bearer])
+    op.info.input = [body_member("token")]
+    op.idempotency_token = .Some(crucible.wire.PaginationMember { name: "token" })
+    [op]
+}
+
+priv fn feed_call(credential: str) -> ServerResponse needs { App } {
+    let request = ServerRequest.new("POST", "/Feed").with_json("{\"token\":\"t-1\"}")
+    App.handle(if credential.is_empty() { request } else { request.with_header("authorization", "Bearer $credential") })
+}
+
+test "idempotency on an operation with optional authentication must choose how strangers share" {
+    provide { VaultQuiet, IdempotencyStore.Memory, Refusals.Framework, CallerBinding.Principal } {
+        let chain: crucible.auth.AuthenticatorChain = vault_chain()?
+        let refused: str = try {
+            provide { Dispatcher.Vault(feed_with_token()), Core, TypedInterceptor.Idempotency(IdempotencyOptions {}), OperationAwareMiddleware.Authenticate(move chain), App.JsonProtocol } {
+                "started"
+            }
+        } catch { e => e.text() }
+        assert refused.contains("anonymous callers reach Feed")
+        provide { Dispatcher.Vault(feed_with_token()), Core, TypedInterceptor.Idempotency(IdempotencyOptions { allow_anonymous: true }), OperationAwareMiddleware.Authenticate(vault_chain()?), App.JsonProtocol } {
+            let ada: str = vault_token(vault_issuer(), "")?
+            assert feed_call("").body_text() == "{\"caller\":\"nobody\"}"
+            // The same token from a known caller is another request, not a replay.
+            assert feed_call(ada).body_text().contains(" ada ")
+            assert feed_call(ada).body_text().contains(" ada ")
+            assert feed_call("junk").status == 401u16
+        }
+    }
+}
+
+/// `WhoAmI` is public now, and was not in the release before.
+priv layer Dispatcher.Opened: Dispatcher {
+    fn service() -> crucible.wire.ServiceInfo {
+        let now = vault_operation("WhoAmI", "GET", [])
+        crucible.wire.ServiceInfo { id: "example.vault#Vault", version: "2026-10-01", operations: [now.info.clone()], errors: weather_errors(), reject: .Some("ValidationError") }
+    }
+
+    fn routes(mut b: RouteTable) fails { RouteConflict } {
+        let now = vault_operation("WhoAmI", "GET", [])
+        now.anonymous = true
+        b.add_operation(WHO_AM_I, now)?
+        b.older_release("2025-01-01", .None)?
+        b.add_older("2025-01-01", 101u32, WHO_AM_I, vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer]), [Conversion {}])
+    }
+
+    fn dispatch(_route_id: u32, ctx: RequestContext, _req: WireInput) -> WireOutput {
+        WireOutput.Output { value: json_field("caller", caller_text(ctx)) }
+    }
+}
+
+test "an older release keeps the authentication it was published with" {
+    provide { VaultQuiet, Dispatcher.Opened, Core, OperationAwareMiddleware.Authenticate(open_chain()?), App.JsonProtocol } {
+        assert at_release("GET", "/WhoAmI", "2026-10-01", "").body_text() == "{\"caller\":\"nobody\"}"
+        let old: ServerResponse = at_release("GET", "/WhoAmI", "2025-01-01", "")
+        assert old.status == 401u16
+        assert old.headers.get("www-authenticate") == .Some("Bearer")
+        let known = ServerRequest.new("GET", "/WhoAmI").with_header("crucible-version", "2025-01-01").with_header("authorization", "Bearer ${vault_token(vault_issuer(), "")?}")
+        assert App.handle(known).body_text().contains(" ada ")
+    }
+}
+
+test "a chain's own refusal is answered as the service models it, with its challenge" {
+    let chain: crucible.auth.AuthenticatorChain = vault_chain()?
+    chain.set_refusal(crucible.wire.ModelledErrorValue { info: not_signed_in(), members: json_field("message", "sign in first") })
+    provide { VaultQuiet, VaultRoles, Authorizer.Roles(docs_catalogue()), Dispatcher.Vault(vault_descriptors()), Core, TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(move chain), App.JsonProtocol } {
+        let refused: ServerResponse = App.handle(ServerRequest.new("GET", "/WhoAmI"))
+        assert refused.status == 401u16
+        assert refused.body_text().contains("sign in first")
+        assert refused.headers.get("x-crucible-error") == .Some("NotSignedIn")
+        assert refused.headers.get("www-authenticate") == .Some("Bearer")
+        assert App.handle(ServerRequest.new("GET", "/Info")).status == 200u16
+    }
+}
+
+priv fn explorer_call(credential: str) -> ServerResponse needs { App } {
+    let request = ServerRequest.new("GET", "/explorer/")
+    App.handle(if credential.is_empty() { request } else { request.with_header("authorization", "Bearer $credential") })
+}
+
+test "an endpoint guard protects the endpoints it is given and no other, and logs an outage" {
+    let guard = crucible.auth.EndpointAuthenticator.new(vault_chain()?, crucible.wire.AuthScheme.Bearer)?
+    let explorer: Explorer = small_explorer()
+    explorer.guarded = true
+    let config = AppConfig { explorer: .Some(explorer), mcp: .Some(McpConfig {}) }
+    let buffer = log.Ring.Buffer.new(8u64)
+    defer buffer.close()
+    provide {
+        std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, crucible.auth.ApiKeyStore.Memory, crucible.auth.ApiKeyUsageRecorder.Null,
+        crucible.auth.ExternalAuthenticator.None, PinnedKeysOnly, log.Ring(buffer), Dispatcher.Vault([vault_operation("WhoAmI", "GET", [])]),
+        ExceptionTranslator.None, VersionResolver.None, EndpointGuard.Authenticate(move guard, ["explorer"]), Stages, App.With(config),
+    } {
+        crucible.auth.ApiKeyStoreMemoryCtrl.insert(crucible.auth.api_key_digest(VAULT_KEY), crucible.auth.ApiKeyRecord.new("key-1", "acme", crucible.auth.ApiKeyState.Active))
+        let missing: ServerResponse = explorer_call("")
+        assert missing.status == 401u16
+        assert missing.headers.get("www-authenticate") == .Some("Bearer")
+        assert explorer_call("junk").headers.get("www-authenticate") == .Some("Bearer error=\"invalid_token\"")
+        assert explorer_call(VAULT_KEY).status == 200u16
+        assert explorer_call(vault_token(vault_issuer(), "")?).status == 200u16
+        assert App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).status == 200u16
+        crucible.auth.ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        let down: ServerResponse = explorer_call("vlt_another_key")
+        assert down.status == 503u16
+        assert !down.body_text().contains("store")
+    }
+    // The refusals above are no outage: only the last request is logged.
+    let records = buffer.snapshot()
+    assert records.len() == 1u64
+    for r in records {
+        assert r.msg == "an endpoint could not authenticate a request"
+        assert "${r.fields}".contains("API key store unavailable")
+    }
+}
+
+test "an MCP tool's operation is authenticated by its own chain, whoever the guard admitted" {
+    let web = crucible.auth.JwtAuthenticator.with_jwks(vault_issuer().access_config(["web", "desk"]), vault_issuer().jwks(), crucible.auth.CacheSeed.fixed())?
+    let tokens = crucible.auth.McpAuthenticator.new("https://api.example/mcp", move web, "weather/read")?
+    let config = AppConfig { mcp: .Some(McpConfig { authorization: .Some(McpAuthorization.of(tokens)) }) }
+    provide {
+        VaultQuiet, Dispatcher.Vault([vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer])]), ExceptionTranslator.None, VersionResolver.None,
+        EndpointGuard.McpTokens(move tokens), Stages, OperationAwareMiddleware.Authenticate(open_chain()?), App.With(config),
+    } {
+        let call: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"who_am_i\",\"arguments\":{}}}")
+        let bound: str = ",\"aud\":\"https://api.example/mcp\",\"scope\":\"weather/read\""
+        let both: str = vault_token(vault_issuer(), bound)?
+        assert App.handle(call.clone().with_header("authorization", "Bearer $both")).body_text().contains("bearer https://issuer.example ada ")
+        // The endpoint trusts the client `desk`; the operations do not.
+        let desk: str = vault_issuer().mint(json_of("{\"iss\":\"$VAULT_ISSUER\",\"sub\":\"ada\",\"client_id\":\"desk\",\"token_use\":\"access\",\"exp\":3600$bound}"))?
+        let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+        assert App.handle(ping.with_header("authorization", "Bearer $desk")).status == 200u16
+        let refused: ServerResponse = App.handle(call.with_header("authorization", "Bearer $desk"))
+        assert refused.status == 401u16
+        assert !refused.body_text().contains("ada")
+    }
+}

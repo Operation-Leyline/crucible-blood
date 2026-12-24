@@ -1,0 +1,562 @@
+/// A whole sign-in through `crucible.server`: the same service and the same client, over the
+/// HTTP host's framing, over sockets, and from Lambda events.
+namespace crucible.oauth
+
+priv const LIST_PHOTOS: u32 = 1
+priv const APPROVE: u32 = 2
+priv const API_METADATA: str = "https://api.example.com/.well-known/oauth-protected-resource/mcp"
+
+priv fn photo_member(name: str) -> crucible.wire.MemberInfo {
+    crucible.wire.member_info(name, crucible.wire.Location.Body, crucible.wire.Scalar.Text)
+}
+
+/// An operation at `path`, whose segments are all literal.
+priv fn photo_operation(name: str, method: str, path: str, schemes: Vec<crucible.wire.AuthScheme>) -> crucible.wire.OperationDescriptor {
+    let info = crucible.wire.OperationInfo {
+        id: "example.photos#$name",
+        name: name.clone(),
+        method: method.clone(),
+        errors: ["ValidationError"],
+        readonly: method == "GET",
+    }
+    for part in path.split("/") {
+        if !part.is_empty() {
+            info.path.push(crucible.wire.Segment.Literal { text: part.clone() })
+        }
+    }
+    info.input = if method == "POST" { [photo_member("tx")] } else { [] }
+    info.output = [photo_member("said")]
+    let anonymous: bool = schemes.is_empty()
+    crucible.wire.OperationDescriptor { info, auth_bearer: !anonymous, auth_schemes: .Some(schemes.clone()), anonymous }
+}
+
+/// Photos beneath the protected resource, and the console's side of the consent page.
+priv fn photo_operations() -> Vec<crucible.wire.OperationDescriptor> {
+    [
+        photo_operation("ListPhotos", "GET", "/mcp/photos", [crucible.wire.AuthScheme.Bearer]),
+        photo_operation("Approve", "POST", "/console/approve", []),
+    ]
+}
+
+priv fn said(text: str) -> crucible.server.WireOutput {
+    crucible.server.WireOutput.Output { value: crucible.wire.object_from(["said"], [crucible.wire.json_str(text)]) }
+}
+
+/// Approves all that was asked for, and says where to send the browser.
+priv fn approve(input: std.json.Value) -> str needs { OAuthStore, std.sys.Clock, std.sys.Random } fails { OAuthError, OAuthSetupError } {
+    let core = api_core()?
+    let tx: str = crucible.wire.json_as_str(crucible.wire.json_get(input, "tx") ?? std.json.Value.Null) ?? ""
+    let pending = core.inspect_transaction(tx)?
+    core.approve_transaction(tx, Approval { subject: "ada", approved_scopes: pending.scopes.clone() })?.redirect_url
+}
+
+priv layer PhotoService(move operations: Vec<crucible.wire.OperationDescriptor>): crucible.server.Dispatcher needs { OAuthStore, std.sys.Clock, std.sys.Random } {
+    fn service() -> crucible.wire.ServiceInfo {
+        let infos: Vec<crucible.wire.OperationInfo> = []
+        for op in operations {
+            infos.push(op.info.clone())
+        }
+        let invalid = crucible.wire.error_info("ValidationError", 400u16, crucible.wire.Fault.Client, false, false, [photo_member("message")])
+        crucible.wire.ServiceInfo { id: "example.photos#Photos", version: "2026-10-01", operations: infos, errors: [invalid], reject: .Some("ValidationError"), mcp_tools: .Some([]) }
+    }
+
+    fn routes(mut b: crucible.server.RouteTable) fails { crucible.server.RouteConflict } {
+        let id: u32 = 1u32
+        for op in operations {
+            b.add_operation(id, op)?
+            id += 1u32
+        }
+    }
+
+    fn dispatch(route_id: u32, ctx: crucible.server.RequestContext, req: crucible.server.WireInput) -> crucible.server.WireOutput {
+        if route_id == APPROVE {
+            let decided: Option<str> = try approve(req.value)
+            return match decided {
+                .Some(url) => said(url),
+                .None => said("refused"),
+            }
+        }
+        match ctx.principal() {
+            .Some(p) => said("${p.id} ${std.text.join(p.scopes, " ")}"),
+            .None => said("nobody"),
+        }
+    }
+}
+
+/// Every grant is allowed with the scopes of its token.
+priv layer EveryGrant: GrantAuthorizer {
+    fn check_grant(grant: GrantRecord, access: AccessTokenRecord, _h: crucible.wire.Headers) -> GrantCheck {
+        GrantCheck.Allow {
+            principal: crucible.auth.Principal.new(grant.subject, API, crucible.auth.TokenKind.Access).with_scopes(access.scopes),
+        }
+    }
+}
+
+/// Lets only `peer` register.
+priv layer OnlyPeer(peer: str): DcrRateLimiter {
+    fn allow(key: str) -> bool fails { OAuthStoreError } {
+        key == peer
+    }
+}
+
+priv fn api_resource() -> ProtectedResourceMetadata fails { OAuthSetupError } {
+    ProtectedResourceMetadata.new(API_RESOURCE, "/mcp", [API], ["weather/mcp"], ["weather/photos:write"])?
+}
+
+/// Tokens the server issued for `API_RESOURCE`, and no others.
+priv fn issued_tokens() -> crucible.auth.AuthenticatorChain {
+    let chain = crucible.auth.AuthenticatorChain.new()
+    chain.add_external(API_RESOURCE, [crucible.wire.AuthScheme.Bearer])
+    move chain
+}
+
+/// Everything beneath the service but its limiter and its clock.
+priv bundle PhotoBase = {
+    CountingRandom, MemoryOAuthStore, CimdSource.None, EveryGrant, OAuthTokenAuthenticator, std.Log.Null,
+    crucible.server.NoApiKeys, crucible.server.PinnedKeysOnly, crucible.auth.ApiKeyUsageRecorder.Null,
+}
+
+priv struct Answer {
+    status: str
+    headers: crucible.wire.Headers
+    body: str
+}
+
+/// How the client reaches the service.
+priv service Wire {
+    fn send(method: str, target: str, headers: Vec<(str, str)>, body: str) -> Answer
+}
+
+priv fn test_request(method: str, target: str, headers: Vec<(str, str)>, body: str) -> http.TestReq {
+    let r = if method == "POST" { http.TestReq.post(target).body_text(body) } else { http.TestReq.get(target) }
+    for (name, value) in headers {
+        r = r.header(name, value)
+    }
+    r.host("api.example.com")
+}
+
+/// `pkg/http`'s own parser and writer over the host, in memory.
+priv layer Wire.Framed: Wire needs { http.Exchange } {
+    fn send(method: str, target: str, headers: Vec<(str, str)>, body: str) -> Answer {
+        let server = try { http.TestServer.new()? } catch { e => return no_answer("no server: $e") }
+        let r: http.TestRes = server.call(test_request(method, target, headers, body))
+        let list = crucible.wire.Headers.new()
+        for name in ["www-authenticate", "location", "cache-control", "content-type", "access-control-allow-origin"] {
+            for value in r.headers_all(name) {
+                list.push(name, value)
+            }
+        }
+        Answer { status: "${r.status}", headers: list, body: try { r.body_text()? } catch { std.Malformed { .. } => "(not text)" } }
+    }
+}
+
+priv fn no_answer(why: str) -> Answer {
+    Answer { status: why.clone(), headers: crucible.wire.Headers.new(), body: "" }
+}
+
+/// One connection a request, to `port` on the loopback address.
+priv layer Wire.Socket(port: u16): Wire needs { std.sys.Net } {
+    fn send(method: str, target: str, headers: Vec<(str, str)>, body: str) -> Answer {
+        try {
+            let request: Vec<u8> = test_request(method, target, headers, body).header("connection", "close").to_http1_bytes()?
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let sent: u64 = 0
+            while sent < request.len() {
+                sent += std.sys.Net.send_vectored2(fd, request.view_of()[sent..request.len()], b"")?
+            }
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(fd, mut got, 65536u64)? > 0 {}
+            read_answer(std.text.from_utf8_slice(got.view_of())?)
+        } catch {
+            std.sys.IoError { kind, .. } => no_answer("failed: ${kind.message()}"),
+            std.Malformed { .. } => no_answer("not text"),
+            e => no_answer("a bad request: $e"),
+        }
+    }
+}
+
+/// An HTTP/1.1 response with nothing after it.
+priv fn read_answer(text: str) -> Answer {
+    let (head, body) = split_at_first(text, "\r\n\r\n") ?? return no_answer("cut short")
+    let list = crucible.wire.Headers.new()
+    let status: str = ""
+    for line in head.split("\r\n") {
+        if status.is_empty() {
+            status = std.text.join(line.split(" "), " ").replace("HTTP/1.1 ", "")
+        } else if split_at_first(line, ":") is .Some((name, value)) {
+            list.push(crucible.wire.ascii_lowercase(name), crucible.wire.trim_text(value))
+        }
+    }
+    Answer { status: first_word(status), headers: list, body }
+}
+
+/// An HTTP API's event at payload format 2.0.
+priv fn http_api_event(method: str, target: str, headers: Vec<(str, str)>, body: str) -> str {
+    let (path, query) = split_at_first(target, "?") ?? (target.clone(), "")
+    let sent = std.json.object()
+    sent.push("host", crucible.wire.json_str("api.example.com"))
+    for (name, value) in headers {
+        sent.push(name, crucible.wire.json_str(value))
+    }
+    let asked = crucible.wire.object_from(
+        ["method", "path", "sourceIp"],
+        [crucible.wire.json_str(method), crucible.wire.json_str(path), crucible.wire.json_str("203.0.113.9")],
+    )
+    let context = crucible.wire.object_from(
+        ["domainName", "http", "requestId", "stage"],
+        [crucible.wire.json_str("abc.execute-api.us-east-1.amazonaws.com"), asked, crucible.wire.json_str("event-1"), crucible.wire.json_str("$$default")],
+    )
+    crucible.wire.json_text(crucible.wire.object_from(
+        ["version", "rawPath", "rawQueryString", "headers", "requestContext", "body", "isBase64Encoded"],
+        [crucible.wire.json_str("2.0"), crucible.wire.json_str(path), crucible.wire.json_str(query), sent.finish(), context, crucible.wire.json_str(body), crucible.wire.json_bool(false)],
+    ))
+}
+
+priv layer Wire.Lambda: Wire needs { crucible.server.App, crucible.server.Pusher, crucible.lambda.LambdaContext, std.sys.Env, std.sys.Clock, std.Log } {
+    fn send(method: str, target: str, headers: Vec<(str, str)>, body: str) -> Answer {
+        let answer: str = try { crucible.lambda.lambda_event_json(http_api_event(method, target, headers, body))? } catch { e => return no_answer("$e") }
+        let root = crucible.wire.parse_json_opt(answer) ?? std.json.Value.Null
+        let list = crucible.wire.Headers.new()
+        let sent = crucible.wire.json_get(root, "headers") ?? std.json.Value.Null
+        for name in ["www-authenticate", "location", "cache-control", "content-type", "access-control-allow-origin"] {
+            if crucible.wire.json_get(sent, name) is .Some(value) {
+                list.push(name, crucible.wire.json_as_str(value) ?? "(not text)")
+            }
+        }
+        Answer {
+            status: crucible.wire.json_text(crucible.wire.json_get(root, "statusCode") ?? std.json.Value.Null),
+            headers: list,
+            body: crucible.wire.json_as_str(crucible.wire.json_get(root, "body") ?? std.json.Value.Null) ?? "",
+        }
+    }
+}
+
+priv fn answer_header(a: Answer, name: str) -> str {
+    a.headers.get(name) ?? "(absent)"
+}
+
+priv fn send_form(path: str, form: str) -> Answer needs { Wire } {
+    Wire.send("POST", path, [("content-type", FORM)], form)
+}
+
+/// The photos, as whoever holds `token` sees them.
+priv fn photos(token: str) -> str needs { Wire } {
+    let a = Wire.send("GET", "/mcp/photos", if token.is_empty() { [] } else { [("authorization", "Bearer $token")] }, "")
+    if a.status == "200" { a.body } else { "${a.status} ${answer_header(a, "www-authenticate")}" }
+}
+
+/// A browser's visit and the user's approval: the code the callback receives.
+priv fn code_for(id: str) -> str needs { Wire } {
+    let visit = Wire.send("GET", authorization(id, WEB_CALLBACK), [], "")
+    if visit.status != "302" || !answer_header(visit, "location").starts_with("https://console.example/consent?") {
+        return "no consent page: ${visit.status}"
+    }
+    let tx: str = url_param(answer_header(visit, "location"), "tx")
+    let approved = Wire.send("POST", "/console/approve", [("content-type", JSON)], "{\"tx\":\"$tx\"}")
+    let callback: str = member(approved.body, "said")
+    if !callback.starts_with("$WEB_CALLBACK?") || url_param(callback, "state") != "one & two" || url_param(callback, "iss") != API {
+        return "no callback: ${approved.status} ${approved.body}"
+    }
+    url_param(callback, "code")
+}
+
+/// What a public client that starts with nothing but the API's address sees, a line for each
+/// step. Tokens are used but never shown.
+priv fn sign_in() -> Vec<str> needs { Wire } {
+    let seen: Vec<str> = [photos("")]
+    // RFC 9728, then RFC 8414: where to sign in.
+    let resource = Wire.send("GET", "/.well-known/oauth-protected-resource/mcp", [], "")
+    seen.push("${resource.status} ${resource.body}")
+    let server = Wire.send("GET", "/.well-known/oauth-authorization-server", [], "")
+    seen.push("${server.status} ${member(server.body, "token_endpoint")} ${answer_header(server, "cache-control")}")
+    let registered = Wire.send("POST", "/oauth/register", [("content-type", JSON)], "{\"redirect_uris\":[\"$WEB_CALLBACK\"]}")
+    seen.push("${registered.status} ${member(registered.body, "client_id").starts_with("dcr_")}")
+    let id: str = member(registered.body, "client_id")
+
+    // Without the verifier a stolen code is worth nothing, and is spent.
+    let stolen: str = "grant_type=authorization_code&client_id=$id&code=${code_for(id)}&redirect_uri=$WEB_CALLBACK&code_verifier="
+    seen.push(send_form("/oauth/token", "$stolen${"A".repeat(43)}").body.clone())
+    seen.push(send_form("/oauth/token", "$stolen$VERIFIER").body.clone())
+
+    let first = send_form("/oauth/token", "grant_type=authorization_code&client_id=$id&code=${code_for(id)}&redirect_uri=$WEB_CALLBACK&code_verifier=$VERIFIER&resource=$API_RESOURCE")
+    seen.push("${first.status} ${member(first.body, "token_type")} ${member(first.body, "scope")} ${answer_header(first, "cache-control")}")
+    seen.push(photos(member(first.body, "access_token")))
+
+    let refresh: str = "grant_type=refresh_token&client_id=$id&refresh_token=${member(first.body, "refresh_token")}"
+    let next = send_form("/oauth/token", refresh)
+    seen.push("${next.status} ${member(next.body, "refresh_token") != member(first.body, "refresh_token")}")
+    seen.push(photos(member(next.body, "access_token")))
+    // A refresh token used twice ends the whole family.
+    let replayed = send_form("/oauth/token", refresh)
+    seen.push("${replayed.status} ${replayed.body}")
+    seen.push(photos(member(next.body, "access_token")))
+    seen
+}
+
+priv fn expected_sign_in() -> Vec<str> {
+    let invalid_grant: str = "{\"error\":\"invalid_grant\"}"
+    let point: str = "scope=\"weather/mcp\""
+    [
+        "401 Bearer resource_metadata=\"$API_METADATA\", $point",
+        "200 {\"authorization_servers\":[\"$API\"],\"bearer_methods_supported\":[\"header\"],\"resource\":\"$API_RESOURCE\",\"scopes_supported\":[\"weather/mcp\",\"weather/photos:write\"]}",
+        "200 $API/oauth/token public, max-age=3600",
+        "201 true",
+        invalid_grant.clone(),
+        invalid_grant.clone(),
+        "200 Bearer weather/mcp weather/photos:write no-store",
+        "{\"said\":\"ada weather/mcp weather/photos:write\"}",
+        "200 true",
+        "{\"said\":\"ada weather/mcp weather/photos:write\"}",
+        "400 $invalid_grant",
+        "401 Bearer error=\"invalid_token\", resource_metadata=\"$API_METADATA\", $point",
+    ]
+}
+
+test "a public client signs in, calls and refreshes through the HTTP host" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Net.Live, PhotoBase, OnlyPeer("unknown"), PhotoService(photo_operations()) } {
+        let server: OAuthServer = api_server()?
+        provide {
+            crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move server), ProtectedResources([api_resource()?]),
+            crucible.server.App.JsonProtocol, crucible.server.ChannelHub.Memory, crucible.server.HttpExchange, Wire.Framed,
+        } {
+            assert std.text.join(sign_in(), "\n") == std.text.join(expected_sign_in(), "\n")
+        }
+    }
+}
+
+test "the same client signs in on Lambda, where the event names its address" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Env.Test, PhotoBase, OnlyPeer("203.0.113.9"), PhotoService(photo_operations()) } {
+        let server: OAuthServer = api_server()?
+        provide {
+            crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move server), ProtectedResources([api_resource()?]),
+            crucible.lambda.LambdaContext.Memory, crucible.lambda.LambdaStages, crucible.server.App.JsonProtocol, crucible.server.Pusher.Unavailable, Wire.Lambda,
+        } {
+            assert std.text.join(sign_in(), "\n") == std.text.join(expected_sign_in(), "\n")
+        }
+    }
+}
+
+/// A registration as a REST API sends it, with `identity` in its context.
+priv fn rest_registration(identity: str) -> str {
+    let body: str = crucible.wire.json_text(crucible.wire.json_str("{\"redirect_uris\":[\"$WEB_CALLBACK\"]}"))
+    "{\"resource\":\"/{proxy+}\",\"path\":\"/oauth/register\",\"httpMethod\":\"POST\",\"headers\":{\"host\":\"api.example.com\",\"content-type\":\"application/json\",\"x-forwarded-for\":\"203.0.113.9\"},\"requestContext\":{\"httpMethod\":\"POST\",\"stage\":\"prod\",\"path\":\"/prod/oauth/register\",\"requestId\":\"rest-1\",\"identity\":$identity},\"body\":$body,\"isBase64Encoded\":false}"
+}
+
+test "a REST API's registrations are limited by its caller's address, never by a header" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Env.Test, PhotoBase, OnlyPeer("203.0.113.9"), PhotoService(photo_operations()) } {
+        let server: OAuthServer = api_server()?
+        provide {
+            crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move server),
+            crucible.lambda.LambdaContext.Memory, crucible.lambda.LambdaStages, crucible.server.App.JsonProtocol, crucible.server.Pusher.Unavailable,
+        } {
+            for (identity, status) in [
+                ("{\"sourceIp\":\"203.0.113.9\"}", "201"),
+                ("{\"sourceIp\":\"198.51.100.7\"}", "429"),
+                ("{\"sourceIp\":\"\"}", "429"),
+                ("{}", "429"),
+            ] {
+                let answer: str = crucible.lambda.lambda_event_json(rest_registration(identity))?
+                assert answer.contains("\"statusCode\":$status")
+            }
+        }
+    }
+}
+
+priv bundle PhotoSockets = {
+    std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live,
+    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+}
+
+/// The client's half, which stops the server when it is done.
+priv fn sign_in_at(port: u16, handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = provide { Wire.Socket(port) } { sign_in() }
+    handle.shutdown()
+    seen
+}
+
+test "the same client signs in over sockets" {
+    if std.perf.steps() != 0u64 { return }
+    provide { PhotoSockets, PhotoBase, OnlyPeer("unknown"), PhotoService(photo_operations()) } {
+        let mounted: OAuthServer = api_server()?
+        provide {
+            crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move mounted), ProtectedResources([api_resource()?]),
+            crucible.server.App.JsonProtocol, crucible.server.ChannelHub.Memory, crucible.server.HttpExchange,
+        } {
+            let (server, handle): (http.BoundServer, http.ServerHandle) = crucible.server.bind_http("127.0.0.1:0")?
+            defer handle.release()
+            let port: u16 = handle.port()
+            let seen: Vec<str> = scope {
+                let client = fork { sign_in_at(port, handle) }
+                crucible.server.run_bound(move server) ?? ()
+                match std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move client) {
+                    .Ok(lines) => lines.clone(),
+                    .Err(_never) => [],
+                }
+            }
+            assert std.text.join(seen, "\n") == std.text.join(expected_sign_in(), "\n")
+        }
+    }
+}
+
+/// A request through `App`, with the headers given.
+priv fn ask(method: str, target: str, headers: Vec<(str, str)>, body: str) -> crucible.server.ServerResponse needs { crucible.server.App } {
+    let r = crucible.server.ServerRequest.new(method, target).with_header("host", "api.example.com")
+    for (name, value) in headers {
+        r = r.with_header(name, value)
+    }
+    let bytes: [u8] = body
+    crucible.server.App.handle(r.with_body(bytes))
+}
+
+test "the mounted endpoints keep the server's own refusals, and leave other requests alone" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, PhotoBase, DcrRateLimiter.Unlimited, PhotoService(photo_operations()) } {
+        let server: OAuthServer = api_server()?
+        provide {
+            crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move server), ProtectedResources([api_resource()?]),
+            crucible.server.App.JsonProtocol,
+        } {
+            let form: (str, str) = ("content-type", FORM)
+            assert ask("GET", "/oauth/token", [], "").headers.get("allow") == .Some("POST")
+            assert ask("POST", "/oauth/token", [form.clone(), ("origin", "https://evil.example")], "x=1").status == 403u16
+            let preflight = ask("OPTIONS", "/oauth/token", [("origin", WEB_ORIGIN), ("access-control-request-method", "POST")], "")
+            assert preflight.status == 204u16 && preflight.headers.get("access-control-allow-origin") == .Some(WEB_ORIGIN)
+            assert ask("GET", "/oauth/authorize", [], "").status == 400u16
+            let long = ask("POST", "/oauth/token", [form.clone()], "token=${"x".repeat(16_384)}")
+            assert long.status == 400u16 && long.body_text() == "{\"error\":\"invalid_request\"}"
+            assert long.headers.get("cache-control") == .Some("no-store")
+            // The document is public, and only read.
+            let document = ask("GET", "/.well-known/oauth-protected-resource/mcp", [("authorization", "Bearer junk")], "")
+            assert document.status == 200u16 && document.headers.get("access-control-allow-origin") == .Some("*")
+            assert ask("POST", "/.well-known/oauth-protected-resource/mcp", [], "").status == 405u16
+            // Not one of the server's paths, nor beneath the resource: the service's own answers.
+            assert ask("POST", "/oauth/token/", [form.clone()], "x=1").status == 404u16
+            assert ask("GET", "/elsewhere", [], "").headers.get("www-authenticate").is_none()
+            // An invocation has no path a client chose.
+            let invoked = crucible.server.App.handle(crucible.server.ServerRequest.invocation("Approve", "{\"tx\":\"unknown\"}"))
+            assert invoked.body_text().contains("refused")
+        }
+    }
+}
+
+test "a resource's challenge is for what lies beneath its path, and for bearer refusals" {
+    let root = ProtectedResourceMetadata.new("https://api.example.com/", "/", [API], [], [])?
+    let mcp = api_resource()?
+    assert root.path() == "/.well-known/oauth-protected-resource"
+    assert root.metadata_url() == "https://api.example.com/.well-known/oauth-protected-resource"
+    for (path, want) in [("/mcp", "/mcp"), ("/mcp/photos", "/mcp"), ("/mcpx", "/"), ("/", "/")] {
+        assert resource_of([root.clone(), mcp.clone()], path) is .Some(found) && found.endpoint == want
+    }
+    assert resource_of([mcp.clone()], "/mcpx").is_none()
+    for (status, challenge, want) in [
+        (401u16, "Bearer", "Bearer resource_metadata=\"$API_METADATA\", scope=\"weather/mcp\""),
+        (403u16, "Bearer error=\"insufficient_scope\", scope=\"a\"", "Bearer error=\"insufficient_scope\", scope=\"a\", resource_metadata=\"$API_METADATA\""),
+        (401u16, "bearer error=\"invalid_token\"", "Bearer error=\"invalid_token\", resource_metadata=\"$API_METADATA\", scope=\"weather/mcp\""),
+        (200u16, "Bearer", "Bearer"),
+        (401u16, "Basic realm=\"x\"", "Basic realm=\"x\""),
+    ] {
+        let response = crucible.server.ServerResponse.new(status).with_header("www-authenticate", challenge)
+        point_to(mcp, mut response)
+        assert response.headers.get("www-authenticate") == .Some(want.clone())
+    }
+    let role = crucible.server.ServerResponse.new(403u16)
+    point_to(mcp, mut role)
+    assert role.headers.get("www-authenticate").is_none()
+}
+
+test "an operation whose label matches an owned path keeps every other path" {
+    let page: crucible.wire.OperationDescriptor = photo_operation("ReadPage", "GET", "/oauth", [])
+    page.info.path.push(crucible.wire.Segment.Label { name: "page" })
+    page.info.input = [crucible.wire.member_info("page", crucible.wire.Location.Label, crucible.wire.Scalar.Text)]
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, PhotoBase, DcrRateLimiter.Unlimited, PhotoService([page]) } {
+        let server: OAuthServer = api_server()?
+        provide { crucible.server.Core, OAuthEndpoints(move server), crucible.server.App.JsonProtocol } {
+            assert ask("GET", "/oauth/help", [], "").body_text() == "{\"said\":\"nobody\"}"
+            let owned = ask("GET", "/oauth/token", [], "")
+            assert owned.status == 405u16 && owned.headers.get("allow") == .Some("POST")
+        }
+    }
+}
+
+/// A service that also serves `path`, and what is wrong with it.
+priv struct Clash {
+    path: str
+    resources: Vec<ProtectedResourceMetadata>
+    mcp: Option<crucible.server.McpConfig>
+    reason: str
+}
+
+priv fn clash(path: str, resources: Vec<ProtectedResourceMetadata>, reason: str) -> Clash {
+    Clash { path: path.clone(), resources: resources.clone(), mcp: .None, reason: reason.clone() }
+}
+
+priv fn clashes() -> Vec<Clash> fails { OAuthSetupError } {
+    let mcp = api_resource()?
+    let twice: str = "ProtectedResources: `/.well-known/oauth-protected-resource/mcp` is served twice"
+    let own: str = "a path of the authorization server"
+    let out: Vec<Clash> = [
+        clash("/extra", [mcp.clone()], "started"),
+        clash("/oauth/token", [], "OAuthEndpoints: the service already serves `/oauth/token`, $own"),
+        clash("/.well-known/oauth-authorization-server", [], "OAuthEndpoints: the service already serves `/.well-known/oauth-authorization-server`, $own"),
+        clash("/.well-known/oauth-protected-resource/mcp", [mcp.clone()], twice),
+        clash("/extra", [mcp.clone(), mcp.clone()], twice),
+    ]
+    let tokens = OpaqueMcpAuthenticator.new(API_RESOURCE, [API], ["weather/mcp"], [])?
+    let published = clash("/extra", [mcp], twice)
+    published.mcp = .Some(crucible.server.McpConfig { authorization: .Some(tokens.authorization()) })
+    out.push(published)
+    // An MCP endpoint that names another server at this issuer's own document.
+    let other = clash("/extra", [], "OAuthEndpoints: the service already serves `/.well-known/oauth-authorization-server`, $own")
+    other.mcp = .Some(crucible.server.McpConfig { authorization_server: .Some(crucible.server.AuthorizationServerMetadata.cognito("$API/", "auth.example")) })
+    out.push(other)
+    out
+}
+
+test "a path served twice stops the service from starting" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, PhotoBase, DcrRateLimiter.Unlimited } {
+        for c in clashes()? {
+            let operations: Vec<crucible.wire.OperationDescriptor> = photo_operations()
+            operations.push(photo_operation("Extra", "GET", c.path, []))
+            let server: OAuthServer = api_server()?
+            let why: str = try {
+                provide {
+                    PhotoService(operations), crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()),
+                    OAuthEndpoints(move server), ProtectedResources(c.resources.clone()),
+                    crucible.server.App.With(crucible.server.AppConfig { mcp: c.mcp.clone() }),
+                } {
+                    "started"
+                }
+            } catch {
+                crucible.server.BuildError.Prepare { reason } => reason,
+                other => "$other",
+            }
+            assert why == c.reason
+        }
+    }
+}
+
+test "issued tokens open the MCP endpoint, which sends others to sign in" {
+    let tokens = OpaqueMcpAuthenticator.new(API_RESOURCE, [API], ["weather/mcp"], [])?
+    let config = crucible.server.AppConfig { mcp: .Some(crucible.server.McpConfig { authorization: .Some(tokens.authorization()) }) }
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test, PhotoBase, DcrRateLimiter.Unlimited, PhotoService(photo_operations()),
+    } {
+        let server: OAuthServer = api_server()?
+        provide {
+            crucible.server.ExceptionTranslator.None, crucible.server.VersionResolver.None, OAuthMcpTokens(move tokens), crucible.server.Stages,
+            crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), OAuthEndpoints(move server), crucible.server.App.With(config),
+        } {
+            let ping: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+            let json: (str, str) = ("content-type", JSON)
+            let refused = ask("POST", "/mcp", [json.clone()], ping)
+            assert refused.status == 401u16
+            let challenge: str = refused.headers.get("www-authenticate") ?? "(absent)"
+            assert challenge.contains("resource_metadata=\"$API_METADATA\"") && challenge.contains("scope=\"weather/mcp\"")
+            assert ask("GET", "/.well-known/oauth-protected-resource/mcp", [], "").body_text().contains("\"authorization_servers\":[\"$API\"]")
+            let s = api_server()?
+            let id: str = registered_id(s)
+            let issued: str = post(s, "/oauth/token", FORM, approved_form(s, authorization(id, WEB_CALLBACK), id)?)
+            assert ask("POST", "/mcp", [json.clone(), ("authorization", "Bearer ${member(issued, "access_token")}")], ping).status == 200u16
+        }
+    }
+}
