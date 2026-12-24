@@ -84,6 +84,15 @@ class Stamp(unittest.TestCase):
         (self.root / "apps/a.blood").write_text("changed\n")
         self.assertEqual(self.built(), ".None")
 
+    def test_a_revision_file_without_the_declaration_stops_the_build(self) -> None:
+        file = self.root / REVISION
+        file.write_text(file.read_text().replace("BUILD_REVISION: Option<str> = .None", "BUILD_REVISION: std.Option<str> = .None"))
+        self.commit(self.root)
+        with self.assertRaises(subprocess.CalledProcessError) as stopped:
+            self.built()
+        self.assertIn(b"has no BUILD_REVISION to stamp", stopped.exception.stderr)
+        self.assertFalse((self.home / "new/crucible").exists())
+
     def test_source_outside_its_own_repository_names_none(self) -> None:
         self.assertEqual(self.built(), ".None")
         self.commit(self.home)
