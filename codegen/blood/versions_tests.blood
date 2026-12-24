@@ -167,6 +167,72 @@ test "an operation the current version removed is served by its own handler" {
     ]) == ""
 }
 
+/// A shop whose `v1` could drop a shelf, with the permission as `v1` named it.
+const SHELVES_V1: str = r##"
+service Shelves {
+    version "v1"
+    protocol json
+    auth bearer
+    notFound Missing
+    resources [Shelf]
+    errors [ValidationException]
+}
+error Missing {
+    status 404
+    message: string
+}
+resource Shelf {
+    id shelfId: string
+    permission read = "shelf:read"
+    permission drop = "shelf:drop"
+}
+readonly operation GetShelf on Shelf {
+    http GET "/shelves/{shelfId}"
+    requires read
+    input { $shelfId }
+}
+"##
+
+const DROP_SHELF: str = r##"
+idempotent operation DropShelf on Shelf {
+    http DELETE "/shelves/{shelfId}"
+    requires drop
+    input { $shelfId }
+}
+"##
+
+/// The shelves at `v2`, without `DropShelf`; `drop` is what is left of its permission.
+priv fn shelves(drop: str) -> crucible.ir.Service {
+    let latest = SHELVES_V1.replace("\"v1\"", "\"v2\"").replace("    permission drop = \"shelf:drop\"\n", drop)
+    let step = crucible.ir.VersionStep.Hooked {
+        kind: "remove operation"
+        operations: [shape("DropShelf")]
+        hook: .RemoveOperation { operation: shape("DropShelf") }
+        is_async: false
+        docs: .None
+    }
+    served(lowered("$SHELVES_V1$DROP_SHELF$VALIDATION_ERROR"), lowered("$latest$VALIDATION_ERROR"), [step])
+}
+
+test "a removed operation is authorized by the permission the current model has for it" {
+    // The current model calls the permission `remove`; its value is what principals hold.
+    let text = server_text(shelves("    permission remove = \"shelf:drop\"\n"), server_options())?
+    let v1 = within_namespace(text, "shelves.v1")
+    assert declaration(v1, "priv fn drop_shelf_checks(") == r##"priv fn drop_shelf_checks(value: std.json.Value) -> std.Option<std.Vec<crucible.wire.Check>> {
+    let input: DropShelfInput = DropShelfInput.from_json(value) catch { crucible.wire.DecodeError { .. } => return .None }
+    let out: std.Vec<crucible.wire.Check> = []
+    out.push(crucible.wire.Check.declared(0, shelves.permissions.shelf__remove(), crucible.wire.ResourceRef.new(shelves.permissions.shelf_resource(), [input.shelf_id.clone()])))
+    .Some(out)
+}"##
+    assert declaration(v1, "pub fn drop_shelf_operation(").contains("permission: shelves.permissions.shelf__remove()")
+    // A converted operation is authorized by the current requirements alone.
+    assert !v1.contains("get_shelf_checks(")
+}
+
+test "a removed operation whose permission is gone is refused" {
+    assert refusal(shelves(""), server_options()) == "example.test#DropShelf: release `v1` serves `DropShelf` with a legacy handler, which requires `shelf:drop` on `shelf`, which the current model no longer declares"
+}
+
 /// Orders as each release froze them: `v2` counts them, names the address's country, and can
 /// refuse one.
 const ORDERS_V1: str = r##"
@@ -298,6 +364,39 @@ test "a newer error reaches an older client as one it knows" {
     // The older error's message is required, so it cannot come from an optional member.
     assert refusal(orders([sold_out("note")]), server_options()) == "example.test#ValidationException: ValidationException requires `message`, but `note` is optional on SoldOut; an error without it could not reach older clients"
     assert refusal(orders([sold_out("absent")]), server_options()).contains("or no `absent` on SoldOut, which the step from API version v1 maps")
+}
+
+test "a newer error an older client cannot be sent is refused" {
+    // The older error gained a member the step says nothing of.
+    let gained = orders([sold_out("reason")])
+    let id = shape("ValidationException")
+    if gained.shape(id) is .Some(found) {
+        if found.to_owned() is .Structure(known) {
+            let changed = known.clone()
+            let code = changed.members[0].clone()
+            code.name = "code"
+            changed.members.push(code)
+            gained.shapes.insert(id, .Structure(changed))
+        }
+    }
+    assert refusal(gained, server_options()) == "example.test#ValidationException: ValidationException now requires `code`, which the step from API version v1 does not fill; older clients could not be sent it"
+
+    let unknown = crucible.ir.VersionStep.AddError { operation: shape("PutOrder"), error: shape("Gone"), downgrade: shape("ValidationException"), members: [], docs: .None }
+    assert refusal(orders([unknown]), server_options()) == "example.test#Gone: `add PutOrder.errors Gone downgrade ValidationException`, in the migration from API version v1, names example.test#Gone, which the current model does not have; PutOrder is not converted across it"
+    let nowhere = crucible.ir.VersionStep.AddError { operation: shape("PutOrder"), error: shape("SoldOut"), downgrade: shape("Gone"), members: [], docs: .None }
+    assert refusal(orders([nowhere]), server_options()) == "example.test#Gone: error example.test#Gone, which older clients get in place of example.test#SoldOut, is not in the current model"
+}
+
+test "an error downgrade on an operation a later version removes is refused" {
+    let service = orders([sold_out("reason")])
+    let current = lowered("${ORDERS_V2.replace("[PutOrder]", "[Ping]").replace("\"v2\"", "\"v3\"")}operation Ping { http POST \"/ping\" }$VALIDATION_ERROR")
+    let middle = lowered("$ORDERS_V2$VALIDATION_ERROR")
+    let removed = hooked("remove operation", .RemoveOperation { operation: shape("PutOrder") })
+    current.versions = [
+        service.versions[0].clone(),
+        crucible.ir.ApiVersion { name: "v2", service: Box.new(middle.clone()), release: Box.new(middle), steps: [removed] },
+    ]
+    assert refusal(current, server_options()) == "example.test#SoldOut: an error downgrade on PutOrder, which a later version removes, is not converted yet"
 }
 
 test "a crossing nothing can convert is refused" {
