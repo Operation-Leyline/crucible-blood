@@ -1,0 +1,724 @@
+/// `crucible sdk build` (Rust `crucible-cli/src/sdk/release.rs`): packages what the plan releases,
+/// runs each SDK's consumer tests against it, and records the release.
+namespace crucible.cli
+
+/// The TypeScript compiler a release build pins, whatever range the package's `devDependencies`
+/// allow: its output varies by version.
+priv const TYPESCRIPT: str = "5.9.3"
+
+/// Native build and dependency directories, and lockfiles, which a consumer's build leaves in
+/// `out` and no release ships.
+priv const NATIVE_FILES: [str; 10] = [
+    "target", "node_modules", "dist", ".build", ".git", "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+]
+
+priv fn is_native(name: str) -> bool {
+    for known in NATIVE_FILES {
+        if known == name { return true }
+    }
+    false
+}
+
+/// Whether `build` builds this unit: it has no channel, or the plan releases it.
+priv fn is_built(plan: crucible.sdk.release.SdkPlan) -> bool {
+    plan.channel.is_none() || plan.version.is_some()
+}
+
+// ── The source ───────────────────────────────────────────────────────────────────────────
+
+/// What `git` prints in the directory `root`.
+priv fn git_says(root: str, args: Vec<str>) -> Result<str, str> needs { crucible.sdk.release.CommandRunner } {
+    let command = crucible.sdk.release.CommandLine.new("git").with_args(["-C", root.clone()]).with_args(args)
+    try {
+        let output = crucible.sdk.release.CommandRunner.run(command)?
+        if output.success { .Ok(std.text.from_utf8_lossy(output.stdout)) } else { .Err("git ${std.text.join(args, " ")}: ${output.stderr_text()}") }
+    } catch {
+        crucible.sdk.release.Refused { message } => .Err(message)
+    }
+}
+
+/// The commit that reproduces `inputs`, for the release of `label`.
+priv fn release_source(file: crucible.codegen.SdkFile, label: str, inputs: Vec<str>, allow_dirty: bool) -> Result<crucible.codegen.common.ProvenanceSource, str>
+    needs { crucible.sdk.release.CommandRunner }
+{
+    let root = file.root()
+    let commit = match git_says(root, ["rev-parse", "HEAD"]) {
+        .Ok(text) => text,
+        .Err(e) => return .Err("${file.path} is not in a Git checkout: ${e}"),
+    }
+    let checkout = crucible.codegen.SourceCheckout { commit, inputs: [] }
+    for input in inputs {
+        let tracked = git_says(root, ["ls-files", "--error-unmatch", "--", input.clone()]).is_ok()
+        let modified = false
+        if tracked {
+            match git_says(root, ["status", "--porcelain=v1", "--untracked-files=all", "--", input.clone()]) {
+                .Ok(text) => modified = !std.text.trim(text).is_empty(),
+                .Err(e) => return .Err(e),
+            }
+        }
+        checkout.inputs.push(crucible.codegen.SourceInput { path: input.clone(), tracked, modified })
+    }
+    if git_says(root, ["remote", "get-url", "origin"]) is .Ok(url) {
+        if !std.text.trim(url).is_empty() { checkout.remote = .Some(url) }
+    }
+    try { .Ok(crucible.codegen.source_record(label, checkout, allow_dirty)?) } catch {
+        crucible.codegen.SdkError { message } => .Err(message)
+    }
+}
+
+// ── Packages ─────────────────────────────────────────────────────────────────────────────
+
+/// What `program` prints when it runs in `package`, trimmed. Its failure starts with `failed`.
+priv fn tool_says(package: str, program: str, args: Vec<str>, failed: str) -> Result<str, str> needs { crucible.sdk.release.CommandRunner } {
+    try {
+        let output = crucible.sdk.release.CommandRunner.run(crucible.sdk.release.CommandLine.new(program).with_args(args).in_dir(package))?
+        let out = std.text.from_utf8_lossy(output.stdout)
+        if output.success { .Ok(std.text.trim(out).clone()) } else { .Err("${failed} failed in ${package}:\n${out}${std.text.from_utf8_lossy(output.stderr)}") }
+    } catch {
+        crucible.sdk.release.Refused { message } => .Err(message)
+    }
+}
+
+priv fn npm_says(package: str, program: str, args: Vec<str>) -> Result<str, str> needs { crucible.sdk.release.CommandRunner } {
+    tool_says(package, program, args, "`${program} ${std.text.join(args, " ")}`")
+}
+
+priv fn python_says(package: str, args: Vec<str>) -> Result<str, str> needs { crucible.sdk.release.CommandRunner } {
+    tool_says(package, "python3", args, "python3 ${std.text.join(args, " ")}")
+}
+
+/// Builds the sdist first and lets `build` construct the wheel from it. The two files, sorted.
+priv fn python_pack(package: str, dist: str, mut tools: crucible.ir.StrMap<str>) -> Result<Vec<str>, str> needs { std.sys.Fs, crucible.sdk.release.CommandRunner } {
+    match python_says(package, ["--version"]) {
+        .Ok(version) => { let _ = tools.insert("python", version) },
+        .Err(e) => return .Err(e),
+    }
+    match python_says(package, ["-m", "build", "--version"]) {
+        .Ok(version) => { let _ = tools.insert("build", version) },
+        .Err(e) => return .Err(e),
+    }
+    if python_says(package, ["-m", "build", "--outdir", dist.clone()]) is .Err(e) {
+        return .Err(e)
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, str> = try { .Ok(std.sys.Fs.list(dist)?) } catch {
+        std.sys.IoError { kind, path } => .Err(io_text(std.sys.IoError { kind, path }))
+    }
+    let files: Vec<str> = match listed {
+        .Ok(entries) => [crucible.lang.join_display(dist, entry.name) for entry in entries],
+        .Err(e) => return .Err("cannot list ${dist}: ${e}"),
+    }
+    files.sort()
+    let wheels: u64 = 0
+    let sources: u64 = 0
+    for file in files {
+        if file.ends_with(".whl") { wheels += 1 }
+        if file.ends_with(".tar.gz") { sources += 1 }
+    }
+    if files.len() != 2 || wheels != 1 || sources != 1 {
+        return .Err("expected a wheel and sdist in ${dist}")
+    }
+    .Ok(files)
+}
+
+/// Installs the pinned TypeScript compiler, without scripts or a lockfile, and builds the package.
+priv fn npm_compile(package: str, mut tools: crucible.ir.StrMap<str>) -> Result<(), str> needs { std.sys.Fs, crucible.sdk.release.CommandRunner } {
+    if npm_says(package, "npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "typescript@${TYPESCRIPT}"]) is .Err(e) {
+        return .Err(e)
+    }
+    // The compiler that ran, not the one asked for.
+    let none = "npm installed no TypeScript compiler"
+    let text = match read_file(crucible.lang.join_display(package, "node_modules/typescript/package.json")) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(none),
+    }
+    let manifest: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err(none) }
+    let installed = text_at(manifest, "version")
+    if installed.is_empty() {
+        return .Err(none)
+    }
+    if installed != TYPESCRIPT {
+        return .Err("npm installed TypeScript ${installed}, not the pinned ${TYPESCRIPT}")
+    }
+    let _ = tools.insert("typescript", installed)
+    match npm_says(package, "npm", ["run", "build"]) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Packs `package` into `dir`, compiled first when `compile`: the reference is data, and is packed
+/// as it is generated. The installed `node_modules` is removed afterwards, since the release
+/// directory is uploaded between jobs.
+priv fn npm_pack(package: str, dir: str, mut tools: crucible.ir.StrMap<str>, compile: bool) -> Result<str, str> needs { std.sys.Fs, crucible.sdk.release.CommandRunner } {
+    for tool in ["node", "npm"] {
+        match npm_says(package, tool, ["--version"]) {
+            .Ok(version) => { let _ = tools.insert(tool.clone(), version) },
+            .Err(e) => return .Err(e),
+        }
+    }
+    if compile {
+        if npm_compile(package, mut tools) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let packed = match npm_says(package, "npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir.clone()]) {
+        .Ok(text) => text,
+        .Err(e) => return .Err(e),
+    }
+    let listing: std.json.Value = std.json.Value.parse(packed) catch {
+        std.json.Bad { .. } => return .Err("npm pack printed no JSON: ${json_problem(packed) ?? "it is not JSON"}")
+    }
+    let named = ""
+    if items_of(listing).get_cloned(0) is .Some(first) {
+        named = text_at(first, "filename")
+    }
+    if named.is_empty() {
+        return .Err("npm pack named no file")
+    }
+    // npm 7 and 8 printed the scoped name with its `@` and `/`.
+    while named.starts_with("@") {
+        named = crucible.lang.slice_text(named, 1, named.len())
+    }
+    let modules = crucible.lang.join_display(package, "node_modules")
+    std.sys.Fs.remove_tree(modules) catch {
+        std.sys.IoError { kind, path } => return .Err("cannot remove ${modules}: ${io_text(std.sys.IoError { kind, path })}")
+    }
+    .Ok(crucible.lang.join_display(dir, named.replace("/", "-")))
+}
+
+priv fn archive_tree(tree: str, archive: str, told: str) -> Result<(), str> needs { std.sys.Fs } {
+    crucible.sdk.release.write_tree_archive(tree, archive) catch {
+        crucible.sdk.release.Refused { message } => return .Err("cannot archive ${told}: ${message}")
+    }
+    .Ok(())
+}
+
+priv fn artifact_record(out: str, path: str) -> Result<crucible.sdk.release.ArtifactRecord, str> needs { std.sys.Fs } {
+    try { .Ok(crucible.sdk.release.ArtifactRecord.of(out, path)?) } catch {
+        crucible.sdk.release.Refused { message } => .Err("cannot hash ${path}: ${message}")
+    }
+}
+
+/// Packages outside the service repository, so Cargo adds no checkout metadata.
+priv fn cargo_pack(config: crucible.sdk.release.CargoChannelConfig, version: str, tree: str, dir: str, mut tools: crucible.ir.StrMap<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, crucible.sdk.release.CommandRunner }
+{
+    let artifact = crucible.lang.join_display(dir, "${config.package}-${version}.crate")
+    try {
+        let channel = crucible.sdk.release.Channel.open(crucible.sdk.release.ChannelConfig.Cargo(config.clone()), dir)?
+        defer channel.wipe()
+        let cargo_version = channel.package_crate(tree, version, artifact)?
+        let _ = tools.insert("cargo", cargo_version)
+        .Ok(artifact)
+    } catch {
+        e => .Err(e.text())
+    }
+}
+
+/// The `[package] name` of a generated `Cargo.toml`.
+priv fn cargo_package_name(tree: crucible.codegen.GeneratedTree) -> Option<str> {
+    let .Some(text) = tree.get("Cargo.toml") else { return .None }
+    let manifest: toml.Value = toml.parse(text) catch { toml.Error { .. } => return .None }
+    match manifest.get_table("package") {
+        .Some(package) => package.get_str("name"),
+        .None => .None,
+    }
+}
+
+/// How a unit is packaged.
+priv enum Packaging {
+    Npm
+    Python
+    Cargo(crucible.sdk.release.CargoChannelConfig)
+    /// The package tree itself, which a git channel publishes.
+    Tree
+}
+
+priv fn packaging_of(plan: crucible.sdk.release.SdkPlan, language: crucible.codegen.common.Language) -> Packaging {
+    match plan.channel {
+        .Some(.Npm(_)) => .Npm
+        .Some(.Pypi(_)) => if language == .Python { .Python } else { .Tree }
+        .Some(.Cargo(config)) => .Cargo(config.clone())
+        .Some(.Git(_)) => .Tree
+        .None => match language {
+            .Ts => .Npm
+            .Python => .Python
+            _ => .Tree
+        }
+    }
+}
+
+/// Packages the tree in `<dir>/package`, and records in `plan` what it came to.
+priv fn pack(how: Packaging, mut plan: crucible.sdk.release.SdkPlan, out: str, dir: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, crucible.sdk.release.CommandRunner }
+{
+    let package = crucible.lang.join_display(dir, "package")
+    match how {
+        .Npm => npm_pack(package, dir, mut plan.tools, true)
+        .Python => {
+            let dist = crucible.lang.join_display(dir, "dist")
+            let files = match python_pack(package, dist, mut plan.tools) {
+                .Ok(f) => f,
+                .Err(e) => return .Err(e),
+            }
+            for file in files {
+                match artifact_record(out, file) {
+                    .Ok(record) => plan.distributions.push(record),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let archive = crucible.lang.join_display(dir, "distributions.tar")
+            match archive_tree(dist, archive, archive) {
+                .Ok(_) => .Ok(archive),
+                .Err(e) => .Err(e),
+            }
+        }
+        .Cargo(config) => {
+            let tree = crucible.lang.join_display(dir, "package.tar")
+            if archive_tree(package, tree, package) is .Err(e) {
+                return .Err(e)
+            }
+            let artifact = match cargo_pack(config, plan.version ?? "", tree, dir, mut plan.tools) {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            match artifact_record(out, tree) {
+                .Ok(record) => plan.source_tree = .Some(record),
+                .Err(e) => return .Err(e),
+            }
+            .Ok(artifact)
+        }
+        .Tree => {
+            let archive = crucible.lang.join_display(dir, "package.tar")
+            match archive_tree(package, archive, package) {
+                .Ok(_) => .Ok(archive),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+/// A unit's plan once it is packaged, and the files it is made of, which `build` also writes to
+/// its `out`.
+priv struct BuiltUnit {
+    name: str
+    plan: crucible.sdk.release.SdkPlan
+    tree: crucible.codegen.GeneratedTree
+}
+
+/// Writes `tree` to `<out>/<name>/package`, packages it, and says so.
+priv fn build_unit(name: str, move plan: crucible.sdk.release.SdkPlan, move tree: crucible.codegen.GeneratedTree, how: Packaging, compile: bool, out: str, mut console: Console) -> Result<BuiltUnit, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, crucible.sdk.release.CommandRunner }
+{
+    let dir = crucible.lang.join_display(out, name)
+    let package = crucible.lang.join_display(dir, "package")
+    if publish(package, tree) is .Err(e) {
+        return .Err("cannot write ${package}: ${e}")
+    }
+    let packed = if compile { pack(how, mut plan, out, dir) } else { npm_pack(package, dir, mut plan.tools, false) }
+    let artifact = match packed {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    let record = match artifact_record(out, artifact) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    console.out.push_str("${unit_name(name, plan)}: built ${record.path} at ${plan.version ?? "no version"}\n")
+    flush(mut console)
+    plan.artifact = .Some(record)
+    .Ok(BuiltUnit { name: name.clone(), plan, tree })
+}
+
+priv fn note_source(mut plan: crucible.sdk.release.SdkPlan, source: crucible.codegen.common.ProvenanceSource) {
+    plan.source_commit = .Some(source.commit.clone())
+    plan.source_repository = source.repository.clone()
+    plan.source_dirty = source.dirty
+}
+
+/// Generates the SDK at its version with its source stamped, and packages it.
+priv fn package_sdk(file: crucible.codegen.SdkFile, planned: PlannedSdk, full: crucible.ir.Service, out: str, allow_dirty: bool, mut console: Console) -> Result<BuiltUnit, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, crucible.sdk.release.CommandRunner }
+{
+    let sdk = planned.sdk.clone()
+    let plan = planned.plan.clone()
+    let source = match release_source(file, "sdk.${sdk.name}", crucible.codegen.sdk_source_inputs(file, sdk), allow_dirty) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    note_source(mut plan, source)
+    let tree = match sdk_tree(file, sdk, full, plan.version, .Some(source)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    crucible.codegen.record_release_changes(mut tree) catch { e => return .Err("sdk.${sdk.name}: ${e.text()}") }
+    let digest: str = crucible.codegen.sdk_tree_digest(sdk.language, tree) catch {
+        crucible.codegen.common.ProvenanceError { message } => return .Err("sdk.${sdk.name}: ${message}")
+    }
+    plan.content_digest = .Some(digest)
+    if plan.package.is_none() {
+        // The name the generator chose, for commits and messages.
+        plan.package = cargo_package_name(tree)
+    }
+    let how = packaging_of(plan, sdk.language)
+    build_unit(sdk.name, plan, tree, how, true, out, mut console)
+}
+
+/// Generates the reference at its version with its source stamped, and packs it.
+priv fn package_docs(file: crucible.codegen.SdkFile, docs: crucible.codegen.DocsPackage, move plan: crucible.sdk.release.SdkPlan, full: crucible.ir.Service, versions: crucible.ir.StrMap<str>, out: str, allow_dirty: bool, mut console: Console) -> Result<BuiltUnit, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, crucible.sdk.release.CommandRunner }
+{
+    let source = match release_source(file, "docs", crucible.codegen.docs_source_inputs(file), allow_dirty) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    note_source(mut plan, source)
+    let tree = match docs_tree(file, docs, full, plan.version, versions, .Some(source)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let digest: str = crucible.codegen.tree_digest(tree) catch {
+        crucible.codegen.common.ProvenanceError { message } => return .Err("docs: ${message}")
+    }
+    plan.content_digest = .Some(digest)
+    build_unit(crucible.codegen.DOCS_NAME, plan, tree, .Npm, false, out, mut console)
+}
+
+// ── Where consumers read it ──────────────────────────────────────────────────────────────
+
+/// Refuses a file in `out` the release does not own: the consumer tests would build it, but the
+/// release would not ship it.
+priv fn only_release_files(label: str, declared: str, out: str) -> Result<(), str> needs { std.sys.Fs } {
+    let owned: Vec<str> = match read_file(crucible.lang.join_display(out, ".crucible")) {
+        .Ok(text) => try { [text_of(item) for item in items_of(std.json.Value.parse(text)?)] } catch {
+            std.json.Bad { .. } => return .Err("${label}: ${declared}/.crucible: ${json_problem(text) ?? "it is not JSON"}")
+        },
+        .Err(e) => return .Err("${label}: cannot read ${declared}/.crucible: ${e}"),
+    }
+    owned.sort()
+    let stray: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while (try pending.pop()).ok() is .Some(prefix) {
+        let dir = crucible.lang.join_display(out, prefix)
+        let listed: Result<std.os.DirListing, str> = try { .Ok(std.sys.Fs.list_lossless(dir)?) } catch {
+            std.sys.IoError { kind, path } => .Err(io_text(std.sys.IoError { kind, path }))
+        }
+        let found = match listed {
+            .Ok(l) => l,
+            .Err(e) => return .Err("cannot read ${dir}: ${e}"),
+        }
+        for entry in found.entries {
+            if prefix.is_empty() && (entry.name == ".crucible" || is_native(entry.name)) {
+                continue
+            }
+            let relative = "${prefix}${entry.name}"
+            if entry.kind == .Dir {
+                pending.push("${relative}/")
+            } else if (try owned.binary_search(relative)).is_err() {
+                stray.push(relative)
+            }
+        }
+        // No generator writes a name that is not UTF-8.
+        for name in found.invalid {
+            stray.push("${prefix}${std.text.from_utf8_lossy(name)}")
+        }
+    }
+    if stray.is_empty() {
+        return .Ok(())
+    }
+    stray.sort()
+    .Err("${label}: ${declared} holds files the release does not ship, which its tests would build: ${std.text.join(stray, ", ")}; remove them")
+}
+
+/// Points a unit's `out` at the release, so a path dependency resolves to the sources being
+/// released. `hinted` tells how to replace an export from before Crucible tracked its files.
+priv fn point_out(file: crucible.codegen.SdkFile, label: str, declared: str, tree: crucible.codegen.GeneratedTree, hinted: bool) -> Result<(), str> needs { std.sys.Fs } {
+    // Before each: writing one `out` creates directories another may alias.
+    if outs_apart(file) is .Err(e) {
+        return .Err(e)
+    }
+    let target = file.join(declared)
+    if publish(target, tree) is .Err(e) {
+        return .Err("${label}: cannot write ${declared}: ${e}${if hinted { pre_crucible_hint(e, declared) } else { "" }}")
+    }
+    only_release_files(label, declared, target)
+}
+
+// ── Consumer tests ───────────────────────────────────────────────────────────────────────
+
+/// Runs the SDK's consumer tests against the release, with its lockfiles reconciled for the run
+/// and restored after it.
+priv fn test_sdk(file: crucible.codegen.SdkFile, sdk: crucible.codegen.Sdk, built: BuiltUnit, out: str, mut console: Console) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if sdk.test_commands.is_empty() {
+        return .Ok(())
+    }
+    let version = built.plan.version ?? ""
+    let kept: Vec<KeptFile> = []
+    if !sdk.lockfiles.is_empty() {
+        let named = cargo_package_name(built.tree)
+        if named.is_none() { named = sdk.options.package.clone() }
+        let .Some(package) = named else { return .Err("sdk.${sdk.name}: no package name to reconcile") }
+        match reconcile_files([file.join(path) for path in sdk.lockfiles], package, version) {
+            .Ok(files) => kept = files,
+            .Err(e) => return .Err("sdk.${sdk.name}: ${e}"),
+        }
+        for path in sdk.lockfiles {
+            console.out.push_str("sdk.${sdk.name}: ${path} locks ${version} for the tests\n")
+        }
+    }
+    let result = run_sdk_tests(file, sdk, built.plan, out, mut console)
+    // Restored whether the tests passed or not; a restore that fails is an error, never a release.
+    let restored = restore_files(kept)
+    if result is .Err(e) {
+        if restored is .Err(problem) {
+            console.notes.push_str("sdk.${sdk.name}: ${problem}\n")
+        }
+        return .Err(e)
+    }
+    match restored {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("sdk.${sdk.name}: ${e}"),
+    }
+}
+
+/// Where the distribution whose name ends in `suffix` is, if there is one.
+priv fn distribution(plan: crucible.sdk.release.SdkPlan, suffix: str) -> Option<crucible.sdk.release.ArtifactRecord> {
+    for file in plan.distributions {
+        if file.path.ends_with(suffix) {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+priv fn located(record: crucible.sdk.release.ArtifactRecord, out: str) -> Result<str, str> {
+    try { .Ok(record.locate(out)?) } catch {
+        crucible.sdk.release.Refused { message } => .Err(message)
+    }
+}
+
+priv fn run_sdk_tests(file: crucible.codegen.SdkFile, sdk: crucible.codegen.Sdk, plan: crucible.sdk.release.SdkPlan, out: str, mut console: Console) -> Result<(), str>
+    needs { std.sys.Process, std.sys.Stdio }
+{
+    let wheel = distribution(plan, ".whl")
+    let tested = if wheel.is_some() { wheel } else { plan.artifact.clone() }
+    let .Some(record) = tested else { return .Err("sdk.${sdk.name}: nothing was built") }
+    let artifact = match located(record, out) {
+        .Ok(at) => at,
+        .Err(e) => return .Err(e),
+    }
+    let sdist: Option<str> = .None
+    if distribution(plan, ".tar.gz") is .Some(source) {
+        match located(source, out) {
+            .Ok(at) => sdist = .Some(at),
+            .Err(e) => return .Err(e),
+        }
+    }
+    for command in sdk.test_commands {
+        for word in command {
+            if sdist.is_none() && word.contains("{sdist}") {
+                return .Err("sdk.${sdk.name}: test uses {sdist}, but this build has no source distribution")
+            }
+        }
+    }
+    let package = crucible.lang.join_display(crucible.lang.join_display(out, sdk.name), "package")
+    for command in sdk.test_commands {
+        let words: Vec<str> = []
+        for word in command {
+            let filled = word.replace("{artifact}", artifact).replace("{package}", package)
+            words.push(if sdist is .Some(path) { filled.replace("{sdist}", path) } else { filled })
+        }
+        if words.is_empty() {
+            continue
+        }
+        let line = std.text.join(words, " ")
+        console.out.push_str("sdk.${sdk.name}: test: ${line}\n")
+        flush(mut console)
+        let process = std.sys.command(words[0])
+        for i in 1..words.len() {
+            std.sys.arg(mut process, words[i])
+        }
+        std.sys.in_dir(mut process, file.root())
+        // A test prints for itself.
+        process.stdout = .Inherit
+        process.stderr = .Inherit
+        let ended = match run_command_line(process) {
+            .Ok(o) => o,
+            .Err(e) => return .Err("sdk.${sdk.name}: cannot run ${words[0]}: ${e}"),
+        }
+        if !succeeded(ended) {
+            return .Err("sdk.${sdk.name}: test `${line}` failed (${status_text(ended.status)}); ${out} is left for inspection, with no ${crucible.sdk.release.RELEASE_FILE}")
+        }
+    }
+    .Ok(())
+}
+
+// ── The command ──────────────────────────────────────────────────────────────────────────
+
+/// What would fail late, told before anything is built.
+priv fn build_refusals(file: crucible.codegen.SdkFile, planned: Vec<PlannedSdk>) -> Vec<str> needs { std.sys.Fs } {
+    let refused: Vec<str> = []
+    for p in planned {
+        if !is_built(p.plan) {
+            continue
+        }
+        let sdk = p.sdk.clone()
+        if sdk.options.runtime_path.is_some() && !(p.plan.channel is .Some(.Cargo(_))) {
+            refused.push("sdk.${sdk.name}: a release refuses a local runtime_path, which no consumer can resolve; use runtime = { git, rev, version }")
+        }
+        for path in sdk.lockfiles {
+            if !is_file(file.join(path)) {
+                refused.push("sdk.${sdk.name}.lockfiles: ${path} does not exist (paths are relative to ${file.root()})")
+            }
+        }
+    }
+    refused
+}
+
+priv fn released(plan: crucible.sdk.release.SdkPlan, move artifact: crucible.sdk.release.ArtifactRecord) -> crucible.sdk.release.SdkRelease {
+    let reasons: Vec<str> = []
+    if plan.decision is .Some(decision) {
+        for reason in decision.reasons { reasons.push(reason.text()) }
+    }
+    crucible.sdk.release.SdkRelease {
+        version: plan.version.clone(),
+        channel: plan.channel.is_some(),
+        reasons,
+        config_sha256: plan.config_sha256.clone(),
+        content_digest: plan.content_digest.clone(),
+        artifact,
+        source_tree: plan.source_tree.clone(),
+        distributions: plan.distributions.clone(),
+    }
+}
+
+/// `crucible sdk build`: plans, then packages each SDK the plan releases (and each SDK without a
+/// channel), points its `out` at the release, runs its consumer tests, and records the release.
+priv fn sdk_build_command(m: CommandLine, mut console: Console) -> Result<(), str>
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let file = match sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let out = match absolute_path(option_value(m, "out") ?? "") {
+        .Ok(at) => at,
+        .Err(e) => return .Err(e),
+    }
+    let holds_files = try { !std.sys.Fs.list(out)?.is_empty() } catch { std.sys.IoError { .. } => false }
+    if holds_files {
+        return .Err("${out} is not empty; a release builds in a fresh directory")
+    }
+    let options = match plan_options(m, file) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let full = match sdk_model(file, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let selection = match selected(file, options.sdks) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let planned = match plan_sdks(file, selection.sdks, options, full) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let refused = build_refusals(file, planned)
+    if !refused.is_empty() {
+        return .Err(std.text.join(refused, "\n"))
+    }
+    // Two `out`s that alias would overwrite each other.
+    if outs_apart(file) is .Err(e) {
+        return .Err(e)
+    }
+    if make_dirs(out) is .Err(e) {
+        return .Err(e)
+    }
+    let allow_dirty = has_option(m, "allow-dirty")
+    let built: Vec<BuiltUnit> = []
+    for i in 0..planned.len() {
+        if !is_built(planned[i].plan) {
+            continue
+        }
+        match package_sdk(file, planned[i], full, out, allow_dirty, mut console) {
+            .Ok(unit) => {
+                planned[i].plan = unit.plan.clone()
+                built.push(unit)
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    // The reference last: it describes the SDKs at the versions planned.
+    let reference: Option<crucible.sdk.release.SdkPlan> = .None
+    let built_docs: Option<BuiltUnit> = .None
+    if selection.docs is .Some(docs) {
+        let versions = match described_versions(file, docs, planned) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let plan = match plan_docs(file, docs, options, full, versions) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        if is_built(plan) {
+            match package_docs(file, docs, plan, full, versions, out, allow_dirty, mut console) {
+                .Ok(unit) => {
+                    reference = .Some(unit.plan.clone())
+                    built_docs = .Some(unit)
+                }
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            reference = .Some(plan)
+        }
+    }
+    let record = plan_record(file, planned, reference)
+    let plan_path = crucible.lang.join_display(out, crucible.sdk.release.PLAN_FILE)
+    record.write(plan_path) catch {
+        crucible.sdk.release.Refused { message } => return .Err("cannot write ${crucible.sdk.release.PLAN_FILE}: ${message}")
+    }
+    let plan_digest: str = crucible.sdk.release.sha256_file(plan_path) catch {
+        crucible.sdk.release.Refused { message } => return .Err("cannot hash ${crucible.sdk.release.PLAN_FILE}: ${message}")
+    }
+    let release = crucible.sdk.release.ReleaseRecord { plan_sha256: .Some(plan_digest), sdks: crucible.ir.StrMap.new() }
+    for unit in built {
+        let .Some(sdk) = file.sdk(unit.name) else { continue }
+        let .Some(artifact) = unit.plan.artifact else { continue }
+        if point_out(file, "sdk.${sdk.name}", sdk.out, unit.tree, true) is .Err(e) {
+            return .Err(e)
+        }
+        if test_sdk(file, sdk, unit, out, mut console) is .Err(e) {
+            return .Err(e)
+        }
+        let _ = release.sdks.insert(sdk.name.clone(), released(unit.plan, artifact.clone()))
+    }
+    if built_docs is .Some(unit) {
+        if selection.docs is .Some(docs) {
+            if point_out(file, "docs", docs.out, unit.tree, false) is .Err(e) {
+                return .Err(e)
+            }
+            if unit.plan.artifact is .Some(artifact) {
+                let _ = release.sdks.insert(unit.name.clone(), released(unit.plan, artifact.clone()))
+            }
+        }
+    }
+    let release_path = crucible.lang.join_display(out, crucible.sdk.release.RELEASE_FILE)
+    release.write(release_path) catch {
+        crucible.sdk.release.Refused { message } => return .Err("cannot write ${crucible.sdk.release.RELEASE_FILE}: ${message}")
+    }
+    console.out.push_str(plan_text(record))
+    console.notes.push_str(plan_warnings(record))
+    console.out.push_str(if release.sdks.is_empty() {
+        "nothing to release: every SDK is unchanged, so nothing was built or tested; ${release_path} lists none\n"
+    } else {
+        "built and tested ${release.sdks.len()} SDK(s) in ${out}\n"
+    })
+    .Ok(())
+}

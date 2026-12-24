@@ -8,7 +8,7 @@ modifies or dirties it) and compares outputs across four parity layers:
   Layer 2: `compile --json` (FORMAT = 5) byte-for-byte IR JSON parity (normalizing `"compiler"`)
   Layer 3: `diff --json` compatibility findings & `.cru` formatter parity on versioned models
   Layer 4: whole file trees, output, refusals and exit codes of `generate <target>`, `new`,
-           `scaffold` and `export-artifact` over every model and golden directory
+           `scaffold`, `export-artifact` and `sdk` over every model and golden directory
 
 Usage:
   python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 1 --filter weather
@@ -407,7 +407,7 @@ def run_layer_4(
     rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None, targets: list[str], jobs: int
 ) -> LayerSummary:
     """What both CLIs write: see `layer4.py` for the cases."""
-    summary = LayerSummary(layer=4, title="Generated Trees, Refusals & Exit Codes (`generate`, `new`, `scaffold`, `export-artifact`)")
+    summary = LayerSummary(layer=4, title="Generated Trees, Refusals & Exit Codes (`generate`, `new`, `scaffold`, `export-artifact`, `sdk`)")
     for target, verdicts in layer4.run(rust_bin, blood_bin, rust_repo, targets, lambda name: matches_filter(name, pattern), jobs):
         counts = {"pass": 0, "known": 0, "fail": 0, "not_implemented": 0}
         for verdict in verdicts:

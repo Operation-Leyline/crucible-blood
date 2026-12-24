@@ -1,0 +1,506 @@
+/// `crucible sdk plan` (Rust `crucible-cli/src/sdk/release.rs`): reads each SDK's channel and
+/// chooses its version. `sdk build` plans the same way first.
+namespace crucible.cli
+
+/// What `plan` and `build` are asked.
+priv struct PlanOptions {
+    sdks: Vec<str>
+    first_release: Vec<str>
+    bump: crucible.ir.StrMap<crucible.sdk.release.ChangeKind>
+}
+
+/// An SDK with what the plan says of it.
+priv struct PlannedSdk {
+    sdk: crucible.codegen.Sdk
+    plan: crucible.sdk.release.SdkPlan
+}
+
+/// Why `flag` cannot name `name`.
+priv fn plan_name_problem(file: crucible.codegen.SdkFile, sdks: Vec<str>, flag: str, name: str) -> Option<str> {
+    let selected = sdks.is_empty() || sdks.contains(name)
+    if name == crucible.codegen.DOCS_NAME {
+        if file.docs is .Some(docs) {
+            return if docs.channel.is_none() {
+                .Some("${flag} ${name}: [docs] has no channel, so it is not versioned")
+            } else if !selected {
+                .Some("${flag} ${name}: [docs] is not selected by --sdk")
+            } else {
+                .None
+            }
+        }
+    }
+    match file.sdk(name) {
+        .None => .Some("${flag} ${name}: ${file.path} declares no SDK ${crucible.lang.rust_debug(name)}")
+        .Some(sdk) => if sdk.channel.is_none() {
+            .Some("${flag} ${name}: sdk.${name} has no channel, so it is not versioned")
+        } else if !selected {
+            .Some("${flag} ${name}: sdk.${name} is not selected by --sdk")
+        } else {
+            .None
+        }
+    }
+}
+
+/// Reads the options, telling every problem at once.
+priv fn plan_options(m: CommandLine, file: crucible.codegen.SdkFile) -> Result<PlanOptions, str> {
+    let errors: Vec<str> = []
+    let options = PlanOptions { sdks: option_values(m, "sdk"), first_release: crucible.codegen.common.sorted_unique(option_values(m, "first-release")), bump: crucible.ir.StrMap.new() }
+    for text in option_values(m, "bump") {
+        try {
+            let bump = crucible.sdk.release.Bump.parse(text)?
+            let _ = options.bump.insert(bump.sdk.clone(), bump.kind)
+        } catch {
+            crucible.sdk.release.Refused { message } => { errors.push(message) }
+        }
+    }
+    for name in options.first_release {
+        if plan_name_problem(file, options.sdks, "--first-release", name) is .Some(problem) { errors.push(problem) }
+    }
+    for name in options.bump.keys() {
+        if plan_name_problem(file, options.sdks, "--bump", name) is .Some(problem) { errors.push(problem) }
+    }
+    if errors.is_empty() { .Ok(options) } else { .Err(std.text.join(errors, "\n")) }
+}
+
+/// The version `text` declares as the lowest to release, under the key `at`.
+priv fn version_floor(at: str, text: Option<str>) -> Result<Option<crucible.sdk.release.Version>, str> {
+    let .Some(floor) = text else { return .Ok(.None) }
+    try { .Ok(.Some(crucible.sdk.release.Version.parse(floor)?)) } catch {
+        crucible.sdk.release.Refused { message } => .Err("${at}: ${crucible.lang.rust_debug(floor)} is not x.y.z: ${message}")
+    }
+}
+
+/// The channel of `sdk`, as `crucible.sdk.release` opens it.
+priv fn sdk_channel(sdk: crucible.codegen.Sdk) -> Result<Option<crucible.sdk.release.ChannelConfig>, str> needs { std.sys.Env } {
+    let .Some(channel) = sdk.channel else { return .Ok(.None) }
+    let what = match channel {
+        .Cargo { .. } => "a Cargo registry channel"
+        .Pypi { .. } => "a PyPI channel"
+        .Npm { .. } => "an npm channel"
+        .Git(_) => ""
+    }
+    if !what.is_empty() && sdk.options.package.is_none() {
+        return .Err("sdk.${sdk.name}: ${what} needs `package`")
+    }
+    let package = sdk.options.package ?? ""
+    let index: Option<str> = .None
+    if channel is .Cargo { registry } {
+        let config = crucible.sdk.release.CargoChannelConfig { registry: registry.clone(), package: package.clone() }
+        if !config.is_public() {
+            let variable = config.index_variable()
+            index = std.sys.Env.var(variable)
+            if index.is_none() {
+                return .Err("sdk.${sdk.name}: set ${variable} to the registry's HTTPS sparse index")
+            }
+        }
+    }
+    .Ok(.Some(crucible.sdk.release.ChannelConfig.of(channel, package, index)))
+}
+
+/// What a channel said: its description, and its last release.
+priv struct ReadChannel {
+    description: str
+    read: crucible.sdk.release.ChannelRead
+}
+
+priv fn read_channel(config: crucible.sdk.release.ChannelConfig, project: str) -> Result<ReadChannel, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner }
+{
+    try {
+        let channel = crucible.sdk.release.Channel.open(config, project)?
+        defer channel.wipe()
+        let read = channel.read_last()?
+        .Ok(ReadChannel { description: channel.describe(), read })
+    } catch {
+        e => .Err(e.text())
+    }
+}
+
+/// What breaks between the model the last release exposes, its `crucible-model.json`, and the one
+/// `line` gives this SDK now: the guard's comparison with both families at error and no exception,
+/// since an excepted finding is still a break. The second value is why the model could not be
+/// compared when the version rule must not guess: a snapshot this crucible cannot read, or an SDK
+/// line whose last release carries none, which nothing else would catch since a line's service
+/// version never changes. A current-release SDK whose last release has no snapshot compares
+/// nothing.
+priv fn model_breaks(sdk: crucible.codegen.Sdk, line: crucible.ir.Service, last: Option<str>) -> (Vec<str>, Option<str>) {
+    let .Some(text) = last else {
+        let unjudged: Option<str> = match sdk.api_version {
+            .Some(release) => .Some("this line of release ${crucible.lang.rust_debug(release)} has a last release without crucible-model.json"),
+            .None => .None,
+        }
+        return ([], unjudged)
+    }
+    let old: crucible.ir.Service = crucible.ir.read_snapshot(text) catch {
+        crucible.ir.SnapshotError { message } => return ([], .Some("the last release's crucible-model.json cannot be read (${message})"))
+    }
+    // The model as its audience sees it. No client view: the comparison takes it for the SDK
+    // family itself, and the wire family must see the sender-signed operations the server still
+    // serves. A projection that fails has failed the plan already.
+    let .Ok(current) = projected(line, sdk.audience) else { return ([], .None) }
+    let breaks: Vec<str> = []
+    for finding in crucible.policy.diff(old, current, crucible.policy.Config {}).findings {
+        if finding.severity == .Error {
+            breaks.push("${finding.rule}: ${finding.shape}: ${finding.message}")
+        }
+    }
+    (breaks, .None)
+}
+
+/// How much the generator changed for `sdk` since `last`, and why that cannot be told.
+priv fn generator_change(sdk: crucible.codegen.Sdk, last: Option<crucible.sdk.release.LastRelease>) -> (crucible.sdk.release.ChangeKind, Option<str>) {
+    let .Some(release) = last else { return (.Patch, .None) }
+    let previous: Option<u64> = match release.provenance {
+        .Some(record) => record.generator_changes,
+        .None => .None,
+    }
+    try { (crucible.sdk.release.ChangeKind.of_generator(crucible.codegen.generator_change_kind(sdk.language, previous)?), .None) } catch {
+        crucible.codegen.ChangeError { message } => (.Patch, .Some(message))
+    }
+}
+
+/// Plans `sdk` against its channel.
+priv fn plan_sdk(file: crucible.codegen.SdkFile, sdk: crucible.codegen.Sdk, options: PlanOptions, full: crucible.ir.Service) -> Result<crucible.sdk.release.SdkPlan, str>
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let name = sdk.name.clone()
+    let floor = match version_floor("sdk.${name}.version", sdk.version) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let config = match sdk_channel(sdk) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let plan = crucible.sdk.release.SdkPlan {
+        language: sdk.language.wire_name(),
+        package: sdk.options.package.clone(),
+        config: sdk.effective(file),
+        config_sha256: sdk.config_sha256(file),
+        channel: config.clone(),
+        tools: crucible.ir.StrMap.new(),
+    }
+    let .Some(place) = config else {
+        // Built and tested, never versioned against anything.
+        plan.version = if sdk.version.is_some() { sdk.version.clone() } else { crucible.codegen.development_version(sdk.language) }
+        return .Ok(plan)
+    }
+    let channel = match read_channel(place, file.root()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("sdk.${name}: ${e}"),
+    }
+    let last = channel.read.last()
+    // Unchanged: the current inputs generated at the last release's version digest the same as
+    // that release.
+    let current: Option<str> = .None
+    if last is .Some(release) {
+        let tree = match sdk_tree(file, sdk, full, .Some("${release.version}"), .None) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let digest: str = crucible.codegen.sdk_tree_digest(sdk.language, tree) catch {
+            crucible.codegen.common.ProvenanceError { message } => return .Err("sdk.${name}: ${message}")
+        }
+        current = .Some(digest)
+    }
+    // The release the SDK is a line of: never changes on an older one.
+    let line: crucible.ir.Service = sdk.model(full) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    let breaks: Vec<str> = []
+    let unjudged: Option<str> = .None
+    if last is .Some(release) {
+        let (found, why) = model_breaks(sdk, line, release.model)
+        breaks = found
+        unjudged = why
+    }
+    let (change, generator_unjudged) = generator_change(sdk, last)
+    let inputs = crucible.sdk.release.Inputs {
+        sdk: name.clone(),
+        read: channel.read.clone(),
+        current_digest: current.clone(),
+        floor,
+        change,
+        bump: bump_of(options, name),
+        first_release: options.first_release.contains(name),
+        cru_service_version: .Some(line.version.clone()),
+        model_breaks: breaks,
+        unjudged: if unjudged.is_some() { unjudged } else { generator_unjudged },
+    }
+    decided(plan, channel, current, inputs)
+}
+
+priv fn bump_of(options: PlanOptions, name: str) -> Option<crucible.sdk.release.ChangeKind> {
+    match options.bump.get(name) {
+        .Some(kind) => .Some(kind.to_owned()),
+        .None => .None,
+    }
+}
+
+/// `plan` with the version `inputs` come to.
+priv fn decided(move plan: crucible.sdk.release.SdkPlan, channel: ReadChannel, current: Option<str>, inputs: crucible.sdk.release.Inputs) -> Result<crucible.sdk.release.SdkPlan, str> {
+    let decision: crucible.sdk.release.Decision = crucible.sdk.release.choose(inputs) catch {
+        e => return .Err(e.text())
+    }
+    plan.channel_description = .Some(channel.description.clone())
+    plan.last = crucible.sdk.release.LastSummary.of(channel.read)
+    plan.compared_digest = current.clone()
+    plan.version = match decision.version {
+        .Some(version) => .Some("${version}"),
+        .None => .None,
+    }
+    plan.decision = .Some(decision)
+    .Ok(plan)
+}
+
+/// Plans every selected SDK. Every SDK's error is told in one run.
+priv fn plan_sdks(file: crucible.codegen.SdkFile, sdks: Vec<crucible.codegen.Sdk>, options: PlanOptions, full: crucible.ir.Service) -> Result<Vec<PlannedSdk>, str>
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let planned: Vec<PlannedSdk> = []
+    let errors: Vec<str> = []
+    for sdk in sdks {
+        match plan_sdk(file, sdk, options, full) {
+            .Ok(plan) => planned.push(PlannedSdk { sdk: sdk.clone(), plan }),
+            .Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() { .Ok(planned) } else { .Err(std.text.join(errors, "\n")) }
+}
+
+// ── The reference ────────────────────────────────────────────────────────────────────────
+
+/// The version of each SDK the reference describes, for its install steps: the one this plan
+/// releases, else the last one on its channel. An SDK without a channel, or with nothing released
+/// yet, has none, and the reference describes it as a development package. An SDK this run does
+/// not plan has its channel read here.
+priv fn described_versions(file: crucible.codegen.SdkFile, docs: crucible.codegen.DocsPackage, planned: Vec<PlannedSdk>) -> Result<crucible.ir.StrMap<str>, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner }
+{
+    let versions: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for sdk in crucible.codegen.visible_in(file, docs.audience) {
+        let version: Option<str> = .None
+        if planned.find_index({ p => p.sdk.name == sdk.name }) is .Some(at) {
+            let plan = planned[at].plan.clone()
+            if plan.channel.is_some() && plan.version.is_some() {
+                version = plan.version.clone()
+            } else if plan.last is .Some(last) {
+                version = .Some("${last.version}")
+            }
+        } else {
+            let config = match sdk_channel(sdk) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            if config is .Some(place) {
+                let channel = match read_channel(place, file.root()) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err("docs: sdk.${sdk.name}: ${e}"),
+                }
+                if channel.read.last() is .Some(last) {
+                    version = .Some("${last.version}")
+                }
+            }
+        }
+        if version is .Some(found) {
+            let _ = versions.insert(sdk.name.clone(), found.clone())
+        }
+    }
+    .Ok(versions)
+}
+
+/// Plans `[docs]` after the SDKs it describes, as an SDK is planned: unchanged when the reference
+/// generated at its last version, describing the SDKs at the versions this plan gives them,
+/// digests the same as that release. So an SDK release is a reference release too, and a model
+/// change that reaches no SDK still is one.
+priv fn plan_docs(file: crucible.codegen.SdkFile, docs: crucible.codegen.DocsPackage, options: PlanOptions, full: crucible.ir.Service, versions: crucible.ir.StrMap<str>) -> Result<crucible.sdk.release.SdkPlan, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner }
+{
+    let name = crucible.codegen.DOCS_NAME.clone()
+    let floor = match version_floor("docs.version", docs.version) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    // The file refuses any channel but npm for the reference.
+    let config: Option<crucible.sdk.release.ChannelConfig> = match docs.channel {
+        .Some(channel) => .Some(crucible.sdk.release.ChannelConfig.of(channel, docs.package)),
+        .None => .None,
+    }
+    let plan = crucible.sdk.release.SdkPlan {
+        language: crucible.codegen.DOCS_LANGUAGE.clone(),
+        package: .Some(docs.package.clone()),
+        config: docs.effective(file),
+        config_sha256: docs.config_sha256(file),
+        channel: config.clone(),
+        tools: crucible.ir.StrMap.new(),
+    }
+    let .Some(place) = config else {
+        // Built, never versioned against anything.
+        plan.version = .Some((docs.version ?? crucible.codegen.DOCS_DEVELOPMENT_VERSION).clone())
+        return .Ok(plan)
+    }
+    let channel = match read_channel(place, file.root()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("${name}: ${e}"),
+    }
+    let current: Option<str> = .None
+    if channel.read.last() is .Some(release) {
+        let tree = match docs_tree(file, docs, full, .Some("${release.version}"), versions, .None) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let digest: str = crucible.codegen.tree_digest(tree) catch {
+            crucible.codegen.common.ProvenanceError { message } => return .Err("${name}: ${message}")
+        }
+        current = .Some(digest)
+    }
+    // A reference breaks no caller: its version says only that it changed, so it never asks for a
+    // bump on a model break or a new service version.
+    let inputs = crucible.sdk.release.Inputs {
+        sdk: name.clone(),
+        read: channel.read.clone(),
+        current_digest: current.clone(),
+        floor,
+        bump: bump_of(options, name),
+        first_release: options.first_release.contains(name),
+    }
+    decided(plan, channel, current, inputs)
+}
+
+// ── The record ───────────────────────────────────────────────────────────────────────────
+
+priv fn plan_record(file: crucible.codegen.SdkFile, planned: Vec<PlannedSdk>, docs: Option<crucible.sdk.release.SdkPlan>) -> crucible.sdk.release.PlanRecord {
+    let sdks: crucible.ir.StrMap<crucible.sdk.release.SdkPlan> = crucible.ir.StrMap.new()
+    for p in planned {
+        let _ = sdks.insert(p.sdk.name.clone(), p.plan.clone())
+    }
+    if docs is .Some(plan) {
+        let _ = sdks.insert(crucible.codegen.DOCS_NAME.clone(), plan.clone())
+    }
+    crucible.sdk.release.PlanRecord {
+        sdk_file: leaf_of(file.path),
+        generator: crucible.sdk.release.GeneratorRecord {
+            version: crucible.revision.VERSION.clone(),
+            revision: crucible.revision.recorded_revision(),
+            changes: crucible.codegen.generator_changes(),
+        },
+        sdks,
+    }
+}
+
+/// How messages name a planned unit: `sdk.<name>`, or `docs`.
+priv fn unit_name(name: str, plan: crucible.sdk.release.SdkPlan) -> str {
+    if plan.language == crucible.codegen.DOCS_LANGUAGE { crucible.codegen.DOCS_NAME.clone() } else { "sdk.${name}" }
+}
+
+/// The first `count` characters of `text`.
+priv fn first_chars(text: str, count: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..count {
+        if end >= text.len() {
+            break
+        }
+        end += 1
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1
+        }
+    }
+    crucible.lang.slice_text(text, 0, end)
+}
+
+/// Each unit's last version, change, next version and why.
+priv fn plan_text(record: crucible.sdk.release.PlanRecord) -> str {
+    let out: str = ""
+    for entry in record.sdks.entries {
+        let plan = entry.value.clone()
+        let name = unit_name(entry.key, plan)
+        let .Some(channel) = plan.channel_description else {
+            out.push("${name}: no channel; built at ${plan.version ?? "no version"}, not released\n")
+            continue
+        }
+        out.push("${name}  ${channel}\n")
+        let last: str = ""
+        if plan.last is .Some(release) {
+            last = "${release.version}"
+            out.push("  last  ${last} (${first_chars(release.artifact, 19)})\n")
+        } else {
+            out.push("  last  none\n")
+        }
+        let .Some(decision) = plan.decision else { continue }
+        if decision.version is .Some(version) {
+            out.push("  next  ${version}\n")
+            for reason in decision.reasons {
+                out.push("        ${reason.text()}\n")
+            }
+        } else {
+            out.push("  next  unchanged since ${last}: no release\n")
+        }
+    }
+    out
+}
+
+priv fn plan_warnings(record: crucible.sdk.release.PlanRecord) -> str {
+    let out: str = ""
+    for entry in record.sdks.entries {
+        if entry.value.decision is .Some(decision) {
+            for warning in decision.warnings {
+                out.push("warning: ${warning}\n")
+            }
+        }
+    }
+    out
+}
+
+/// `crucible sdk plan`. Writes nothing.
+priv fn sdk_plan_command(m: CommandLine, mut console: Console) -> Result<(), str>
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let file = match sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let options = match plan_options(m, file) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let full = match sdk_model(file, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let selection = match selected(file, options.sdks) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let planned = match plan_sdks(file, selection.sdks, options, full) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let reference: Option<crucible.sdk.release.SdkPlan> = .None
+    if selection.docs is .Some(docs) {
+        let versions = match described_versions(file, docs, planned) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        match plan_docs(file, docs, options, full, versions) {
+            .Ok(p) => reference = .Some(p),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let record = plan_record(file, planned, reference)
+    if has_option(m, "json") {
+        console.out.push_str("${crucible.ir.json_pretty(record.to_json())}\n")
+    } else {
+        console.out.push_str(plan_text(record))
+    }
+    console.notes.push_str(plan_warnings(record))
+    .Ok(())
+}

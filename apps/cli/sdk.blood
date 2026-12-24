@@ -1,0 +1,568 @@
+/// `crucible sdk`: the SDKs a service declares in `crucible-sdk.toml` (Rust
+/// `crucible-cli/src/sdk.rs`). `config` prints their effective configuration, `describe` their
+/// surface and `generate` writes the development exports; `plan`, `build`, `verify` and `publish`
+/// release them. Every command that reads the SDK file runs only at the Crucible revision the
+/// service's `Cargo.lock` pins; `verify` and `publish` read only the release directory.
+namespace crucible.cli
+
+/// Runs `crucible sdk <command>`.
+priv fn run_sdk_command(spec: CommandSpec, m: CommandLine) -> CliOutcome
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let console = Console { out: std.bytes.Bytes.new(), notes: std.bytes.Bytes.new() }
+    let result: Result<(), str> = match last_word(spec.name) {
+        "config" => sdk_config_command(m, mut console)
+        "describe" => sdk_describe_command(m, mut console)
+        "generate" => sdk_generate_command(m, mut console)
+        "plan" => sdk_plan_command(m, mut console)
+        "build" => sdk_build_command(m, mut console)
+        "verify" => sdk_verify_command(m, mut console)
+        _ => sdk_publish_command(m, mut console)
+    }
+    outcome_of(console, result)
+}
+
+/// Prints what `console` holds now, before a step that takes long or prints for itself.
+priv fn flush(mut console: Console) needs { std.sys.Stdio } {
+    let notes = console.notes.to_str() ?? ""
+    let out = console.out.to_str() ?? ""
+    console.notes.clear()
+    console.out.clear()
+    // Output nobody reads stops no release.
+    let _ = try std.sys.Stdio.write_err_bytes(notes)
+    let _ = try std.sys.Stdio.write_out(out)
+}
+
+// ── The SDK file ─────────────────────────────────────────────────────────────────────────
+
+/// `path` from the root, links not followed, as Rust's `std::path::absolute` spells it.
+priv fn absolute_path(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let out: str = ""
+    if !path.starts_with("/") {
+        match resolved(".") {
+            .Ok(here) => out = if here == "/" { "" } else { here },
+            .Err(e) => return .Err(e),
+        }
+    } else if path.starts_with("//") && !path.starts_with("///") {
+        out = "/"
+    }
+    let parts = path_parts(path)
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    if out.is_empty() || (path.ends_with("/") && (parts.is_empty() || !out.ends_with("/"))) {
+        out.push("/")
+    }
+    .Ok(out)
+}
+
+/// The file `name` in `start` or its nearest parent, up to the repository root: the first
+/// directory holding `.git`.
+priv fn found_upward(start: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let directory = start.clone()
+    loop {
+        let candidate = crucible.lang.join_display(directory, name)
+        if is_file(candidate) {
+            return .Some(candidate)
+        }
+        if kind_at(crucible.lang.join_display(directory, ".git")).is_some() {
+            return .None
+        }
+        let above = parent_of(directory)
+        if above.is_empty() || above == directory {
+            return .None
+        }
+        directory = above
+    }
+}
+
+/// The SDK file's path, checked to be at the Crucible revision the service pins.
+priv fn sdk_path(m: CommandLine, mut console: Console) -> Result<str, str> needs { std.sys.Fs } {
+    let named = option_value(m, "file")
+    if named.is_none() {
+        let here = match resolved(".") {
+            .Ok(at) => at,
+            .Err(e) => return .Err(e),
+        }
+        named = found_upward(here, crucible.codegen.SDK_FILE_NAME)
+        if named.is_none() {
+            return .Err("no ${crucible.codegen.SDK_FILE_NAME} in ${here} or its parents up to the repository root; --file names one")
+        }
+    }
+    let path = match absolute_path(named ?? "") {
+        .Ok(at) => at,
+        .Err(e) => return .Err(e),
+    }
+    if !is_file(path) {
+        return .Err("${path} does not exist")
+    }
+    let root = parent_of(path)
+    let .Some(lock) = found_upward(root, "Cargo.lock") else {
+        console.notes.push_str("warning: no Cargo.lock in ${root} or its parents up to the repository root, so the Crucible revision is not checked\n")
+        return .Ok(path)
+    }
+    let text = match read_file(lock) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("cannot read ${lock}: ${e}"),
+    }
+    // A checkout with uncommitted changes has no verified revision.
+    crucible.codegen.check_revision(lock, text, crucible.revision.verified_revision()) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    .Ok(path)
+}
+
+/// The SDK file, found and checked whole, at the pinned Crucible revision.
+priv fn declared_sdk_file(m: CommandLine, mut console: Console) -> Result<crucible.codegen.SdkFile, str> needs { std.sys.Fs } {
+    let path = match sdk_path(m, mut console) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let text = match read_file(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("cannot read ${path}: ${e}"),
+    }
+    try { .Ok(crucible.codegen.parse_sdk_file(path, text)?) } catch {
+        crucible.codegen.SdkErrors { problems } => .Err(std.text.join(problems, "\n"))
+    }
+}
+
+/// `declared_sdk_file`, with the environment read for the SDKs `--sdk` selects only.
+priv fn sdk_file(m: CommandLine, mut console: Console) -> Result<crucible.codegen.SdkFile, str> needs { std.sys.Fs, std.sys.Env } {
+    let file = match declared_sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let names = option_values(m, "sdk")
+    let selection = match selected(file, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    // The reference names an endpoint's variable and never reads it, so `docs` alone reads no
+    // environment.
+    if !names.is_empty() && selection.sdks.is_empty() {
+        return .Ok(file)
+    }
+    let wanted: Vec<str> = [sdk.name.clone() for sdk in selection.sdks]
+    let variables: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for name in file.endpoint_variables(wanted) {
+        if std.sys.Env.var(name) is .Some(value) {
+            let _ = variables.insert(name.clone(), value)
+        }
+    }
+    file.resolve_endpoints(wanted, variables) catch {
+        crucible.codegen.SdkErrors { problems } => return .Err(std.text.join(problems, "\n"))
+    }
+    .Ok(file)
+}
+
+/// What `names` select of `file`.
+priv fn selected(file: crucible.codegen.SdkFile, names: Vec<str>) -> Result<crucible.codegen.SdkSelection, str> {
+    try { .Ok(file.selection(names)?) } catch {
+        crucible.codegen.SdkError { message } => .Err(message)
+    }
+}
+
+/// `path` with links expanded as far as it exists, and the rest of it as it is.
+priv fn resolved_so_far(path: str) -> str needs { std.sys.Fs } {
+    let existing = path.clone()
+    let missing: str = ""
+    loop {
+        if canonical(existing) is .Some(at) {
+            return if missing.is_empty() { at } else if at == "/" { missing } else { "${at}${missing}" }
+        }
+        let above = parent_of(existing)
+        if above.is_empty() || above == existing {
+            return path.clone()
+        }
+        missing = "/${leaf_of(existing)}${missing}"
+        existing = above
+    }
+}
+
+/// Refuses two outputs that are one directory now, or one inside the other. Writing one creates
+/// directories another may alias, so this is asked before each.
+priv fn outs_apart(file: crucible.codegen.SdkFile) -> Result<(), str> needs { std.sys.Fs } {
+    let found: Vec<crucible.codegen.ResolvedOut> = []
+    for out in file.outs() {
+        found.push(crucible.codegen.ResolvedOut { name: out.name.clone(), path: resolved_so_far(out.path) })
+    }
+    crucible.codegen.check_outs(found) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    .Ok(())
+}
+
+/// The file's model, lowered once with every capability; each SDK then sees its audience and
+/// checks its own language's capabilities.
+priv fn sdk_model(file: crucible.codegen.SdkFile, mut console: Console) -> Result<crucible.ir.Service, str> needs { std.sys.Fs } {
+    build_guarded(Source { model: file.join(file.model), service: file.service.clone() }, mut console)
+}
+
+// ── Configuration and description ────────────────────────────────────────────────────────
+
+/// A value of a configuration as a person reads it.
+priv fn shown_value(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        _ => crucible.ir.json_compact(v)
+    }
+}
+
+/// The rows of one unit's configuration, by key, with its digest. A channel's keys are written
+/// `channel.<key>` when `nested`, and keys without a value are left out unless it is.
+priv fn config_rows(effective: std.json.Value, digest: str, nested: bool) -> str {
+    let rows: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    let hidden: Vec<str> = if nested { ["name", "language", "model", "service"] } else { ["model", "service"] }
+    if effective is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key: str = keys[i].clone()
+            if hidden.contains(key) || (!nested && values[i] is .Null) {
+                continue
+            }
+            if nested && key == "channel" {
+                if values[i] is .Object { keys: fields, values: held } {
+                    for j in 0..fields.len() {
+                        let _ = rows.insert("channel.${fields[j]}", shown_value(held[j]))
+                    }
+                }
+                continue
+            }
+            let _ = rows.insert(key, shown_value(values[i]))
+        }
+    }
+    let _ = rows.insert("config_sha256", digest.clone())
+    let width = longest(rows.keys())
+    let out: str = ""
+    for row in rows.entries {
+        out.push("  ${padded(row.key, width)}  ${row.value}\n")
+    }
+    out
+}
+
+/// `file`'s configuration as JSON, with only what `names` select when it is not empty.
+priv fn selected_config(file: crucible.codegen.SdkFile, names: Vec<str>, selection: crucible.codegen.SdkSelection) -> std.json.Value {
+    let whole = crucible.codegen.common.JsonObject.from_value(file.to_json())
+    if !names.is_empty() {
+        let kept = crucible.codegen.common.JsonObject.new()
+        if whole.get("sdks") is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if selection.sdks.find_index({ sdk => sdk.name == keys[i] }).is_some() {
+                    kept.set(keys[i], values[i].clone())
+                }
+            }
+        }
+        whole.set("sdks", kept.build())
+        if selection.docs.is_none() {
+            whole.set("docs", .Null)
+        }
+    }
+    whole.build()
+}
+
+priv fn sdk_config_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let file = match sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let names = option_values(m, "sdk")
+    let selection = match selected(file, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if has_option(m, "json") {
+        console.out.push_str("${crucible.ir.json_pretty(selected_config(file, names, selection))}\n")
+        return .Ok(())
+    }
+    console.out.push_str("${file.path}\n  model ${file.model}\n")
+    if file.service is .Some(service) {
+        console.out.push_str("  service ${service}\n")
+    }
+    for sdk in selection.sdks {
+        console.out.push_str("\n[sdk.${sdk.name}] ${crucible.codegen.language_display(sdk.language)}\n")
+        console.out.push_str(config_rows(sdk.effective(file), sdk.config_sha256(file), true))
+    }
+    if selection.docs is .Some(docs) {
+        console.out.push_str("\n[docs] API reference\n")
+        console.out.push_str(config_rows(docs.effective(file), docs.config_sha256(file), false))
+    }
+    .Ok(())
+}
+
+/// `sdk describe` never reads the environment: it names an endpoint's variable instead.
+priv fn sdk_describe_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let file = match declared_sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let sdks: Vec<crucible.codegen.Sdk> = file.select(option_values(m, "sdk")) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    let full = match sdk_model(file, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if runtimes_found(file, full, sdks, crucible.ir.StrMap.new()) is .Err(e) {
+        return .Err(e)
+    }
+    let described: Result<str, str> = provide { crucible.cli.AllTargets } {
+        try { .Ok(crucible.codegen.render_sdks(crucible.codegen.sdks_document(file, full, sdks, crucible.ir.StrMap.new())?)) } catch {
+            crucible.codegen.SdkError { message } => .Err(message)
+        }
+    }
+    match described {
+        .Ok(text) => print_or_write(text, option_value(m, "out"), mut console),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Checks that the local runtime of each of `sdks` is a runtime package inside the SDK file's
+/// directory, for a description of `service` at `versions`: `crucible.codegen` describes an SDK
+/// without its files.
+priv fn runtimes_found(
+    file: crucible.codegen.SdkFile,
+    service: crucible.ir.Service,
+    sdks: Vec<crucible.codegen.Sdk>,
+    versions: crucible.ir.StrMap<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let root = canonical(file.root()) ?? file.root()
+    for sdk in sdks {
+        let .Some(relative) = sdk.options.runtime_path else { continue }
+        if versions.get(sdk.name).is_some() && sdk.channel is .Some(.Cargo { .. }) {
+            continue
+        }
+        let told = "sdk.${sdk.name}: sdk.${sdk.name}.runtime_path"
+        let path = file.join(relative)
+        let at = match resolved(path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("${told}: cannot locate ${path}: ${e}"),
+        }
+        if !at.starts_with(if root == "/" { "/" } else { "${root}/" }) {
+            return .Err("${told}: ${crucible.codegen.common.rust_debug(relative)} resolves outside the SDK file's directory")
+        }
+        if runtime_version(crucible.codegen.TargetKind.of_language(sdk.language), at) is .Err(e) {
+            let problem = crucible.ir.Diagnostics.new()
+            problem.push(service.id, e)
+            return .Err("sdk.${sdk.name}:\n${problem.text()}")
+        }
+    }
+    .Ok(())
+}
+
+/// `runtimes_found` for the SDKs a reference of `service` at `audience` describes.
+priv fn reference_runtimes_found(file: crucible.codegen.SdkFile, service: crucible.ir.Service, audience: crucible.ir.Audience, versions: crucible.ir.StrMap<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    runtimes_found(file, service, crucible.codegen.lines_of(service, crucible.codegen.visible_in(file, audience)), versions)
+}
+
+// ── Generation ───────────────────────────────────────────────────────────────────────────
+
+/// What an SDK's files say when they are read for a client.
+priv struct SdkReads {
+    inputs: crucible.codegen.SdkInputs
+    /// What is wrong with the local runtime, which the generator tells in its place.
+    runtime_problem: Option<str> = .None
+}
+
+/// Reads the files `sdk` copies and the runtime it builds against, at `version`.
+priv fn sdk_reads(file: crucible.codegen.SdkFile, sdk: crucible.codegen.Sdk, version: Option<str>) -> Result<SdkReads, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let root = canonical(file.root()) ?? file.root()
+    let reads = SdkReads { inputs: crucible.codegen.SdkInputs { root: root.clone() } }
+    // A release to a Cargo registry takes the published runtime.
+    let published = version.is_some() && sdk.channel is .Some(.Cargo { .. })
+    for named in sdk.input_paths(file) {
+        let runtime = named.key == "runtime_path"
+        if runtime && published {
+            continue
+        }
+        let at = match resolved(named.path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("sdk.${sdk.name}.${named.key}: cannot ${if runtime { "locate" } else { "read" }} ${named.path}: ${e}"),
+        }
+        let input = crucible.codegen.SdkInputFile { key: named.key.clone(), resolved: at.clone(), text: "" }
+        if !at.starts_with(if root == "/" { "/" } else { "${root}/" }) {
+            // The request refuses it, so nothing outside is read.
+            reads.inputs.files.push(input)
+            return .Ok(reads)
+        }
+        if runtime {
+            match runtime_version(crucible.codegen.TargetKind.of_language(sdk.language), at) {
+                .Ok(found) => input.text = found,
+                .Err(e) => {
+                    if sdk.language == .Blood {
+                        return .Err("sdk.${sdk.name}.${named.key}: ${e}")
+                    }
+                    reads.runtime_problem = .Some(e)
+                }
+            }
+        } else {
+            match read_file(at) {
+                .Ok(text) => input.text = text,
+                .Err(e) => return .Err("sdk.${sdk.name}.${named.key}: cannot read ${named.path}: ${e}"),
+            }
+        }
+        reads.inputs.files.push(input)
+    }
+    .Ok(reads)
+}
+
+/// The package files of `sdk` at `version`, or as a development export without one. `source`
+/// is the commit a release is built from.
+priv fn sdk_tree(
+    file: crucible.codegen.SdkFile,
+    sdk: crucible.codegen.Sdk,
+    full: crucible.ir.Service,
+    version: Option<str>,
+    source: Option<crucible.codegen.common.ProvenanceSource>,
+) -> Result<crucible.codegen.GeneratedTree, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let reads = match sdk_reads(file, sdk, version) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let request: crucible.codegen.GenerateOptions = sdk.request(file, reads.inputs, version) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    request.stamp.source = source.clone()
+    let model: crucible.ir.Service = sdk.model(full) catch {
+        crucible.codegen.SdkError { message } => return .Err(message)
+    }
+    if version.is_some() || source.is_some() {
+        if projected(model, sdk.audience) is .Err(e) {
+            return .Err("sdk.${sdk.name}:\n${e}")
+        }
+    }
+    let told = "cannot generate sdk.${sdk.name}"
+    try { .Ok(target_tree(crucible.codegen.TargetKind.of_language(sdk.language), model, request)?) } catch {
+        crucible.codegen.CodegenError.Refused { diagnostics } => .Err("${told}:\n${with_runtime_problem(diagnostics, reads.runtime_problem).text()}")
+        e => .Err("${told}:\n${e.text()}")
+    }
+}
+
+/// The reference package's files at `version`, describing each SDK at its version in `versions`.
+priv fn docs_tree(
+    file: crucible.codegen.SdkFile,
+    docs: crucible.codegen.DocsPackage,
+    full: crucible.ir.Service,
+    version: Option<str>,
+    versions: crucible.ir.StrMap<str>,
+    source: Option<crucible.codegen.common.ProvenanceSource>,
+) -> Result<crucible.codegen.GeneratedTree, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if reference_runtimes_found(file, full, docs.audience, versions) is .Err(e) {
+        return .Err(e)
+    }
+    let stamp = crucible.codegen.common.Stamp { config_sha256: .Some(docs.config_sha256(file)), source: source.clone() }
+    provide { crucible.cli.AllTargets } {
+        try { .Ok(crucible.codegen.docs_package(file, docs, full, version, versions, stamp)?) } catch {
+            crucible.codegen.SdkError { message } => .Err(message)
+        }
+    }
+}
+
+/// The remedy for an `out` that a pre-Crucible export left behind.
+priv fn pre_crucible_hint(error: str, out: str) -> str {
+    if error.contains("did not write") {
+        "\nhint: if ${out} holds an export from before Crucible tracked its files, delete ${out} once and run `crucible sdk generate`; it is generated output"
+    } else {
+        ""
+    }
+}
+
+/// Whether the SDK sets a common key beyond `private` and `provenance`, which every language
+/// honors through its channel rules. Every language takes the README, AGENTS.md and URLs for its
+/// generated README and AGENTS.md; only these wait for its manifest.
+priv fn has_common_keys(sdk: crucible.codegen.Sdk) -> bool {
+    let m = sdk.metadata
+    m.description.is_some() || m.license.is_some() || m.license_file.is_some() || !m.authors.is_empty() || !m.keywords.is_empty()
+}
+
+priv fn sdk_generate_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let file = match sdk_file(m, mut console) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let selection = match selected(file, option_values(m, "sdk")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let full = match sdk_model(file, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    for sdk in selection.sdks {
+        if !sdk.takes_metadata() && has_common_keys(sdk) {
+            console.notes.push_str("warning: sdk.${sdk.name}: ${crucible.codegen.language_display(sdk.language)} packages take `description`, `license`, `license_file`, `authors` and `keywords` in a later release; they are recorded in its configuration only\n")
+        }
+        let tree = match sdk_tree(file, sdk, full, .None, .None) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        // Writing an earlier SDK may have created a directory this one's `out` aliases.
+        if outs_apart(file) is .Err(e) {
+            return .Err(e)
+        }
+        let out = file.join(sdk.out)
+        if publish(out, tree) is .Err(e) {
+            return .Err("cannot write ${out}: ${e}${pre_crucible_hint(e, sdk.out)}")
+        }
+        console.out.push_str("sdk.${sdk.name}: wrote ${tree.len()} files to ${sdk.out}\n")
+    }
+    if selection.docs is .Some(docs) {
+        // A development export names no SDK release: versions are a release's to choose.
+        let tree = match docs_tree(file, docs, full, .None, crucible.ir.StrMap.new(), .None) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if outs_apart(file) is .Err(e) {
+            return .Err(e)
+        }
+        let out = file.join(docs.out)
+        if publish(out, tree) is .Err(e) {
+            return .Err("cannot write ${out}: ${e}")
+        }
+        console.out.push_str("docs: wrote ${tree.len()} files to ${docs.out}\n")
+    }
+    .Ok(())
+}
+
+// ── A built release ──────────────────────────────────────────────────────────────────────
+
+priv fn sdk_verify_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let lines: Vec<str> = crucible.sdk.release.verify_release(operand_at(m, 0)) catch {
+        crucible.sdk.release.Refused { message } => return .Err(message)
+    }
+    for line in lines {
+        console.out.push_str("${line}\n")
+    }
+    .Ok(())
+}
+
+priv fn sdk_publish_command(m: CommandLine, mut console: Console) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner }
+{
+    let release = match absolute_path(operand_at(m, 0)) {
+        .Ok(at) => at,
+        .Err(e) => return .Err(e),
+    }
+    let project = match resolved(".") {
+        .Ok(at) => at,
+        .Err(e) => return .Err(e),
+    }
+    let mode: crucible.sdk.release.Mode = if has_option(m, "execute") { .Execute } else { .DryRun }
+    let report: crucible.sdk.release.PublishReport = crucible.sdk.release.publish_release(release, option_values(m, "sdk"), project, mode) catch {
+        crucible.sdk.release.Refused { message } => return .Err(message)
+    }
+    for line in report.lines {
+        if line.starts_with("error: ") {
+            console.notes.push_str("${line}\n")
+        } else {
+            console.out.push_str("${line}\n")
+        }
+    }
+    match report.problem() {
+        .Some(problem) => .Err(problem),
+        .None => .Ok(()),
+    }
+}

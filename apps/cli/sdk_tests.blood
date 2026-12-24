@@ -1,0 +1,216 @@
+/// `crucible sdk` over files in memory, a scripted Git and a scripted consumer test. Layer 4 of
+/// the parity harness compares its output with the Rust CLI's; these hold what it cannot reach.
+namespace crucible.cli
+
+priv const COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
+priv const SDKS: str = "schema_version = 1\nmodel = \"m\"\n\n[sdk.go]\nmodule_path = \"example.com/shop\"\npackage = \"shop\"\nversion = \"1.2.3\"\nout = \"generated/go\"\ntest = [[\"check\", \"{package}\", \"{artifact}\"]]\n\n[sdk.ruby]\npackage = \"example_shop\"\nmodule_name = \"ExampleShop\"\nout = \"generated/ruby\"\n\n[sdk.blood]\npackage = \"shop_sdk\"\nversion = \"1.2.3\"\nruntime = { git = \"https://example.com/crucible-blood\", rev = \"v0.10.1\", version = \"0.10\" }\nout = \"generated/blood\"\n"
+priv const LOCKED: str = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"shop\",\n]\n\n[[package]]\nname = \"shop\"\nversion = \"0.6.1\"\n"
+
+/// No release reaches the network here.
+priv layer Unreached: crucible.sdk.release.HttpTransport {
+    fn get(_request: crucible.sdk.release.HttpRequest) -> crucible.sdk.release.HttpResponse fails { crucible.sdk.release.Refused } {
+        fail crucible.sdk.release.Refused { message: "no network" }
+    }
+    fn revoke(_url: std.url.Url, _token: crucible.sdk.release.SecretText, _roots: str) fails { crucible.sdk.release.Refused } {
+        fail crucible.sdk.release.Refused { message: "no network" }
+    }
+    fn exchange(_url: std.url.Url, _bearer: crucible.sdk.release.SecretText, _json: crucible.sdk.release.SecretText, _roots: str) -> Vec<u8> fails { crucible.sdk.release.Refused } {
+        fail crucible.sdk.release.Refused { message: "no network" }
+    }
+}
+
+/// Git in a checkout whose `status` prints `status`, without a remote.
+priv layer Checkout(status: str): crucible.sdk.release.CommandRunner {
+    fn run(command: crucible.sdk.release.CommandLine) -> crucible.sdk.release.CommandOutput fails { crucible.sdk.release.Refused } {
+        assert command.program == "git"
+        let line = std.text.join(command.args, " ")
+        let told: Option<str> = if line.contains("rev-parse HEAD") {
+            .Some("${COMMIT}\n")
+        } else if line.contains("ls-files") {
+            .Some("")
+        } else if line.contains("status --porcelain") {
+            .Some(status.clone())
+        } else {
+            .None
+        }
+        crucible.sdk.release.CommandOutput {
+            success: told.is_some(),
+            code: .Some(if told.is_some() { 0 } else { 2 }),
+            stdout: std.bytes.of_str(told ?? ""),
+        }
+    }
+}
+
+/// The consumer test, which ends with `code`.
+priv layer Consumer(code: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program.ends_with("check")
+        assert cmd.args.len() == 2
+        std.sys.Output { status: .Code { code }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, "")
+    }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `ran` for the `sdk` commands. What a build prints before its tests goes to `Stdio`.
+priv fn ran_sdk(args: Vec<str>) -> str
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock,
+        crucible.sdk.release.HttpTransport, crucible.sdk.release.CommandRunner,
+    }
+{
+    let words: Vec<str> = ["sdk"]
+    for arg in args { words.push(arg.clone()) }
+    let outcome = match asked(words) {
+        .Answer(told) => told.clone(),
+        .Run { spec, line } => run_sdk_command(spec, line),
+    }
+    "exit ${outcome.exit_code}\n${outcome.stdout}--- stderr\n${outcome.stderr}"
+}
+
+priv fn put_sdks(text: str) needs { std.sys.Fs } {
+    put_shop()
+    put("crucible-sdk.toml", text)
+    put("Cargo.lock", "version = 4\n")
+}
+
+test "sdk generate writes each SDK, and describe and config say what it is" {
+    provide { std.sys.MemFs, Consumer(0), std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Test, Unreached, Checkout("") } {
+        put_sdks(SDKS)
+        let wrote = ran_sdk(["generate", "--sdk", "go"])
+        assert wrote.starts_with("exit 0\nsdk.go: wrote ")
+        assert wrote.ends_with(" files to generated/go\n--- stderr\n")
+        assert text_of_file("generated/go/go.mod").contains("module example.com/shop")
+        assert kind_at("generated/ruby").is_none()
+        let config = ran_sdk(["config"])
+        assert config.starts_with("exit 0\n")
+        assert config.contains("example_shop")
+        assert ran_sdk(["describe", "--out", "sdks.json"]) == "exit 0\n--- stderr\n"
+        let described = text_of_file("sdks.json")
+        for language in ["go", "ruby", "blood"] {
+            assert described.contains("\"language\": \"${language}\"")
+        }
+        assert ran_sdk(["generate", "--sdk", "none"]).starts_with("exit 1\n--- stderr\n")
+    }
+}
+
+test "sdk build records what it packaged, and verify finds what changed since" {
+    provide { std.sys.MemFs, Consumer(0), std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Test, Unreached, Checkout("") } {
+        put_sdks(SDKS)
+        let built = ran_sdk(["build", "--out", "release"])
+        assert built.starts_with("exit 0\n")
+        assert built.contains("sdk.go: no channel; built at 1.2.3, not released\n")
+        assert built.contains("built and tested 3 SDK(s) in ")
+        assert text_of_file("release/plan.json").contains(COMMIT)
+        assert text_of_file("generated/go/.crucible").contains("go.mod")
+        assert ran_sdk(["verify", "release"]).starts_with("exit 0\n")
+        assert ran_sdk(["build", "--out", "release"]).contains("is not empty; a release builds in a fresh directory")
+        put("release/go/package.tar", "changed")
+        assert ran_sdk(["verify", "release"]).starts_with("exit 1\n")
+    }
+}
+
+test "sdk build releases nothing when a consumer test fails or an input is not committed" {
+    provide { std.sys.MemFs, Consumer(3), std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Test, Unreached, Checkout("") } {
+        put_sdks(SDKS)
+        let failed = ran_sdk(["build", "--out", "release"])
+        assert failed.starts_with("exit 1\n")
+        assert failed.contains("sdk.go")
+        assert kind_at("release/release.json").is_none()
+    }
+    provide { std.sys.MemFs, Consumer(0), std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Test, Unreached, Checkout(" M m/shop.cru\n") } {
+        put_sdks(SDKS)
+        assert ran_sdk(["build", "--out", "release"]).starts_with("exit 1\n")
+        assert kind_at("release/release.json").is_none()
+        assert ran_sdk(["build", "--out", "dirty", "--allow-dirty"]).starts_with("exit 0\n")
+        assert text_of_file("dirty/plan.json").contains("\"sourceDirty\": true")
+    }
+}
+
+test "sdk plan tells every option that names no released SDK at once" {
+    provide { std.sys.MemFs, Consumer(0), std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.Clock.Test, Unreached, Checkout("") } {
+        put_sdks(SDKS)
+        let told = ran_sdk(["plan", "--first-release", "go", "--bump", "none=minor", "--bump", "go=huge"])
+        assert told.starts_with("exit 1\n--- stderr\n")
+        assert told.contains("--first-release go: sdk.go has no channel, so it is not versioned")
+        assert told.contains("declares no SDK \"none\"")
+        assert told.contains("huge")
+    }
+}
+
+test "the SDK file is found above, up to the repository" {
+    provide { std.sys.MemFs } {
+        put("/a/crucible-sdk.toml", "")
+        put("/a/b/c/x", "")
+        assert found_upward("/a/b/c", "crucible-sdk.toml") == .Some("/a/crucible-sdk.toml")
+        put("/a/b/.git", "gitdir: elsewhere")
+        assert found_upward("/a/b/c", "crucible-sdk.toml").is_none()
+    }
+}
+
+test "a path is absolute as Rust spells it" {
+    provide { std.sys.MemFs } {
+        for (path, told) in [
+            ("/", "/"), ("//", "//"), ("///", "/"), ("/a/b", "/a/b"), ("/a//./b/", "/a/b/"), ("//a", "//a"), ("///a", "/a"), ("/a/../b", "/a/../b"),
+        ] {
+            assert absolute_path(path) == .Ok(told.clone())
+        }
+    }
+}
+
+test "a lockfile's own entry moves to the release version, and nothing else" {
+    assert reconcile(LOCKED, "shop", "1.2.3") == .Ok(std.text.replace(LOCKED, "0.6.1", "1.2.3"))
+    let crlf = std.text.replace(LOCKED, "\n", "\r\n")
+    assert reconcile(crlf, "shop", "1.2.3") == .Ok(std.text.replace(crlf, "0.6.1", "1.2.3"))
+    // A namesake from a registry makes Cargo write the version in each reference.
+    let registry = "\n[[package]]\nname = \"shop\"\nversion = \"0.1.0\"\nsource = \"registry+https://x\"\n"
+    let shared = "${std.text.replace(LOCKED, " \"shop\",", " \"shop 0.1.0\",\n \"shop 0.6.1\",")}${registry}"
+    assert reconcile(shared, "shop", "1.2.3") == .Ok(std.text.replace(shared, "0.6.1", "1.2.3"))
+}
+
+test "a lockfile without one entry to move is refused" {
+    let sourced = "[[package]]\nname = \"shop\"\nversion = \"0.6.1\"\nsource = \"registry+https://x\"\n"
+    let cases = [
+        ("", "it locks no path package shop"),
+        (sourced, "it locks no path package shop"),
+        ("${LOCKED}\n[[package]]\nname = \"shop\"\nversion = \"2.0.0\"\n", "it locks shop as a path package more than once"),
+        ("[[package]]\nname = \"shop\"\n", "its shop entry has no version"),
+        ("[[package]]\nname = \"shop\"\nversion = \"0.6.1\" # x\n", "its shop entry's version is not a string"),
+    ]
+    for (text, told) in cases {
+        assert reconcile(text, "shop", "1.2.3") == .Err(told.clone())
+    }
+}
+
+test "lockfiles are rewritten together or not at all, and restored" {
+    provide { std.sys.MemFs } {
+        put("a.lock", LOCKED)
+        put("b.lock", "version = 4\n")
+        match reconcile_files(["a.lock", "b.lock"], "shop", "1.2.3") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "cannot reconcile b.lock: it locks no path package shop",
+        }
+        assert text_of_file("a.lock") == LOCKED
+        match reconcile_files(["a.lock"], "shop", "1.2.3") {
+            .Ok(kept) => {
+                assert text_of_file("a.lock").contains("1.2.3")
+                assert restore_files(kept).is_ok()
+            }
+            .Err(_) => assert false,
+        }
+        assert text_of_file("a.lock") == LOCKED
+    }
+}
+
+test "a digest is cut by characters, not bytes" {
+    assert first_chars("sha256:abcdef", 9) == "sha256:ab"
+    assert first_chars("é€x", 2) == "é€"
+    assert first_chars("ab", 19) == "ab"
+}

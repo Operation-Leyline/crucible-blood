@@ -24,6 +24,8 @@ from typing import Callable, Iterable
 
 # The one intended difference between generated trees: the compiler that wrote them.
 COMPILER_RE = re.compile(rb'("compiler"\s*:\s*)"[^"]*"')
+# When `sdk publish` finished, in seconds: the one time a CLI writes.
+COMPLETED_RE = re.compile(rb'("completedAt": )[1-9]\d{9}(?!\d)')
 
 # What `crucible generate <target>` is given beside the model and the output, for any model.
 PACKAGES: dict[str, list[str]] = {
@@ -44,7 +46,7 @@ PACKAGES: dict[str, list[str]] = {
 FILE_TARGETS = ["openapi", "json-schema", "rust-server"]
 TARGETS = [*PACKAGES, "rust", "cli", "docs", "cdk", "terraform", *FILE_TARGETS]
 # The groups that are not one target's.
-GROUPS = ["args", "new", "scaffold", "export-artifact"]
+GROUPS = ["args", "new", "scaffold", "export-artifact", "sdk"]
 # The goldens' crate for a target, where its name is another.
 GOLDEN_CRATES = {"json-schema": "jsonschema", "rust-server": "rust"}
 # Names a manifest or a marker has had, which own nothing now.
@@ -72,19 +74,28 @@ class Outcome:
 
 @dataclass
 class Case:
-    """Command lines run one after another in a directory `setup` prepares."""
+    """Command lines run one after another in a directory `setup` prepares. A step that is no
+    command line changes the directory between two."""
 
     target: str
     name: str
-    commands: list[list[str]]
+    commands: list[list[str] | Callable[[Path], None]]
     setup: Callable[[Path], None] | None = None
     env: dict[str, str] = field(default_factory=dict)
+    # Where in the directory the commands run.
+    cwd: str = "."
 
 
 def read_tree(root: Path) -> dict[str, bytes]:
     """Every entry under `root`: a file's bytes and executable bit, a link's target."""
     tree: dict[str, bytes] = {}
     for directory, names, files in os.walk(root):
+        for name in [n for n in names if n.endswith(".git") and (Path(directory) / n / "objects").is_dir()]:
+            # A repository is its refs, whose commits tell the rest. Its other files are Git's own.
+            names.remove(name)
+            path = Path(directory) / name
+            refs = subprocess.run(["git", "--git-dir", str(path), "for-each-ref"], capture_output=True).stdout
+            tree[path.relative_to(root).as_posix()] = refs
         for name in sorted([*names, *files]):
             path = Path(directory) / name
             key = path.relative_to(root).as_posix()
@@ -98,7 +109,7 @@ def read_tree(root: Path) -> dict[str, bytes]:
                     contents = path.read_bytes()
                 except PermissionError:
                     contents = b"<unreadable>"
-                tree[key] = COMPILER_RE.sub(rb'\1"<compiler>"', contents)
+                tree[key] = COMPLETED_RE.sub(rb"\1<now>", COMPILER_RE.sub(rb'\1"<compiler>"', contents))
             else:
                 tree[key] = b"<special>"
     return tree
@@ -111,7 +122,11 @@ def run_side(binary: Path, case: Case, root: Path, timeout: int) -> Outcome:
     env = {**os.environ, **{k: v.replace("{root}", str(root)) for k, v in case.env.items()}}
     outcome = Outcome([], [], [], {})
     for command in case.commands:
-        ran = subprocess.run([str(binary), *command], cwd=root, env=env, capture_output=True, timeout=timeout)
+        if callable(command):
+            command(root)
+            continue
+        line = [word.replace("{root}", str(root)) for word in command]
+        ran = subprocess.run([str(binary), *line], cwd=root / case.cwd, env=env, capture_output=True, timeout=timeout)
         outcome.codes.append(ran.returncode)
         # Only a case that must name its own directory prints it.
         here = str(root).encode()
@@ -203,8 +218,8 @@ class Suite:
 
     def cases(self, target: str) -> Iterable[Case]:
         for case in self.group(target):
-            if target == "rust" and not case.name.startswith("option runtime-path"):
-                case.env = self.told
+            if target in ("rust", "sdk") and not case.name.startswith("option runtime-path"):
+                case.env = {**self.told, **case.env}
             yield case
 
     def group(self, target: str) -> Iterable[Case]:
@@ -216,6 +231,8 @@ class Suite:
             return self.scaffold_cases()
         if target == "export-artifact":
             return self.artifact_cases()
+        if target == "sdk":
+            return layer4_sdk.cases(self)
         return self.target_cases(target)
 
     def target_cases(self, target: str) -> Iterable[Case]:
@@ -851,6 +868,7 @@ out = "generated/ts-v1"
 
 [sdk.rust-v2]
 language = "rust"
+runtime = { git = "https://github.com/Operation-Leyline/crucible", rev = "0123456789abcdef0123456789abcdef01234567", version = "0.6" }
 api_version = "v2"
 out = "generated/rust-v2"
 
@@ -877,6 +895,7 @@ out = "generated/ts"
 
 [sdk.rust]
 package = "weather-sdk"
+runtime = { git = "https://github.com/Operation-Leyline/crucible", rev = "0123456789abcdef0123456789abcdef01234567", version = "0.6" }
 version = "0.2.0"
 out = "generated/rust"
 channel = { git = "git@github.com:example/weather-rs.git", install_url = "https://github.com/example/weather-rs.git", tag = "sdk-v{version}" }
@@ -977,11 +996,15 @@ class Known:
 
 
 KNOWN = [
-    Known("*", "samples*", "compiler/lang writes a small decimal without an exponent", r"0\.0{29}1(?!\d)", "1e-30"),
     Known("args", "*", "the program is called crucible, not crucible-cli", r"^crucible-cli (?=\d)", "crucible "),
+    Known("args", "*", "`blood` is a target of the Blood CLI only", r"^  blood  .*\n|(?<=, r), blood(?=[],])|(?<=^\{\n)  \"blood\": \[\n(?:    .*\n)*  \],\n"),
     Known("args", "*", "`fmt` is a command of the Blood CLI only", r"^  fmt  .*\n"),
     Known("args", "*", "`check --json` is an option of the Blood CLI only", r"^ +--json +Print the diagnostics as JSON\n"),
     Known("docs", "option sdks broken*", "each CLI words TOML syntax errors as its parser does", r"(?<=\.toml:1:18: ).*"),
+    Known("sdk", "file broken", "each CLI words TOML syntax errors as its parser does", r"(?<=\.toml:1:18: ).*"),
+    Known("sdk", "file at sdk/README.md", "each CLI words TOML syntax errors as its parser does", r"(?<=\.md:3:5: ).*"),
+    Known("sdk", "lock broken", "each CLI words TOML syntax errors as its parser does", r"(?<=is not a Cargo lockfile: )(.*\n)+"),
+    Known("sdk", "release record empty", "each CLI words JSON syntax errors in release records as its parser does", r"(?<=release\.json is not JSON: ).*"),
     Known("ts", "option middleware twice", "a middleware named twice runs once"),
     Known(
         "terraform", "bindings *.terraform list", "a list is refused as one, not as a struct's members in order",
@@ -1066,3 +1089,6 @@ def run(
                 yield target, list(pool.map(lambda case: judge(case, rust_bin, blood_bin, Path(scratch), timeout), cases))
     finally:
         suite.close()
+
+
+import layer4_sdk  # noqa: E402  (it is written with the names above)
