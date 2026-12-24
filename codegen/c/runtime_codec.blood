@@ -1,0 +1,1183 @@
+/// The runtime's arena, JSON, numbers, timestamps and codec, unchanged from Rust Crucible 0.10.1's
+/// `crucible-codegen-c/runtime/`; `runtime.blood` specializes it per service. Do not edit it here.
+namespace crucible.codegen.c
+
+priv const INTERNAL_H: str = r#"#ifndef CRUCIBLE_GENERATED_INTERNAL_H
+#define CRUCIBLE_GENERATED_INTERNAL_H
+#include "http.h"
+#include <yyjson.h>
+#if YYJSON_VERSION_HEX < 0x000D00
+#error "yyjson 0.13.0 or newer is required"
+#endif
+
+crucible_generated_status crucible_generated_fail(crucible_generated_error *error, crucible_generated_status status, const char *message);
+crucible_generated_status crucible_generated_arena_own(crucible_generated_arena *arena, void *resource, void (*destroy)(void *), crucible_generated_error *error);
+bool crucible_generated_utf8(crucible_generated_string value);
+crucible_generated_status crucible_generated_json_depth(const yyjson_val *value, unsigned depth, crucible_generated_error *error);
+crucible_generated_status crucible_generated_number_scaled(const yyjson_val *value, unsigned places, char output[64], crucible_generated_error *error);
+crucible_generated_status crucible_generated_integer_text(const char *text, int64_t minimum, int64_t maximum, int64_t *output, crucible_generated_error *error);
+crucible_generated_status crucible_generated_number_canonical(const yyjson_val *, char **, bool *, crucible_generated_error *);
+crucible_generated_status crucible_generated_json_unique(const yyjson_val *, crucible_generated_error *);
+crucible_generated_status crucible_generated_stream_json_unique(const yyjson_val *, const crucible_generated_scope *, crucible_generated_error *);
+#endif
+"#
+
+priv const ARENA_C: str = r#"#include "internal.h"
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _MSC_VER
+/* The MSVC C headers omit max_align_t; these cover every emitted native type. */
+typedef union { long double floating; int64_t integer; void *pointer; } arena_alignment;
+#else
+typedef max_align_t arena_alignment;
+#endif
+typedef struct allocation {
+    struct allocation *next;
+    arena_alignment alignment;
+} allocation;
+typedef struct cleanup { struct cleanup *next; void *resource; void (*destroy)(void *); } cleanup;
+struct crucible_generated_arena { allocation *allocations; cleanup *cleanups; };
+
+crucible_generated_status crucible_generated_fail(crucible_generated_error *error, crucible_generated_status status, const char *message) {
+    if (error) {
+        size_t length = strlen(message);
+        if (length >= sizeof(error->message)) length = sizeof(error->message) - 1;
+        memcpy(error->message, message, length);
+        error->message[length] = '\0';
+        error->status = status;
+    }
+    return status;
+}
+crucible_generated_string crucible_generated_string_view(const char *text) {
+    crucible_generated_string result = {text, text ? strlen(text) : 0};
+    return result;
+}
+bool crucible_generated_string_equal(crucible_generated_string left, crucible_generated_string right) {
+    return left.length == right.length && (left.length == 0 || (left.data && right.data && memcmp(left.data, right.data, left.length) == 0));
+}
+crucible_generated_arena *crucible_generated_arena_new(void) { return calloc(1, sizeof(crucible_generated_arena)); }
+void crucible_generated_arena_free(crucible_generated_arena *arena) {
+    if (!arena) return;
+    while (arena->cleanups) {
+        cleanup *item = arena->cleanups;
+        arena->cleanups = item->next;
+        item->destroy(item->resource);
+        free(item);
+    }
+    while (arena->allocations) {
+        allocation *item = arena->allocations;
+        arena->allocations = item->next;
+        free(item);
+    }
+    free(arena);
+}
+void *crucible_generated_arena_alloc(crucible_generated_arena *arena, size_t size, crucible_generated_error *error) {
+    allocation *item;
+    if (!arena) { crucible_generated_fail(error, crucible_generated_invalid, "Arena is required"); return NULL; }
+    if (size == 0) size = 1;
+    if (size > SIZE_MAX - sizeof(allocation)) { crucible_generated_fail(error, crucible_generated_out_of_memory, "Allocation size overflow"); return NULL; }
+    item = calloc(1, sizeof(allocation) + size);
+    if (!item) { crucible_generated_fail(error, crucible_generated_out_of_memory, "Allocation failed"); return NULL; }
+    item->next = arena->allocations;
+    arena->allocations = item;
+    return item + 1;
+}
+crucible_generated_status crucible_generated_arena_own(crucible_generated_arena *arena, void *resource, void (*destroy)(void *), crucible_generated_error *error) {
+    cleanup *item;
+    if (!arena || !destroy) return crucible_generated_fail(error, crucible_generated_invalid, "Arena and resource destructor are required");
+    item = malloc(sizeof(cleanup));
+    if (!item) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Allocation failed");
+    item->resource = resource;
+    item->destroy = destroy;
+    item->next = arena->cleanups;
+    arena->cleanups = item;
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_arena_copy(crucible_generated_arena *arena, crucible_generated_string input, crucible_generated_string *output, crucible_generated_error *error) {
+    char *data;
+    if (!output || (!input.data && input.length)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid string view");
+    if (input.length == SIZE_MAX) return crucible_generated_fail(error, crucible_generated_out_of_memory, "String size overflow");
+    data = crucible_generated_arena_alloc(arena, input.length + 1, error);
+    if (!data) return error ? error->status : crucible_generated_out_of_memory;
+    if (input.length) memcpy(data, input.data, input.length);
+    output->data = data;
+    output->length = input.length;
+    return crucible_generated_ok;
+}
+"#
+
+priv const JSON_C: str = r#"#include "internal.h"
+#include <stdlib.h>
+
+bool crucible_generated_utf8(crucible_generated_string value) {
+    size_t at = 0;
+    if (!value.data && value.length) return false;
+    while (at < value.length) {
+        unsigned char first = (unsigned char)value.data[at++];
+        unsigned remaining;
+        uint32_t point, minimum;
+        if (first < 128) continue;
+        if (first >= 0xc2 && first <= 0xdf) { remaining = 1; point = first & 31U; minimum = 0x80; }
+        else if (first >= 0xe0 && first <= 0xef) { remaining = 2; point = first & 15U; minimum = 0x800; }
+        else if (first >= 0xf0 && first <= 0xf4) { remaining = 3; point = first & 7U; minimum = 0x10000; }
+        else return false;
+        if (remaining > value.length - at) return false;
+        while (remaining--) {
+            unsigned char byte = (unsigned char)value.data[at++];
+            if ((byte & 0xc0) != 0x80) return false;
+            point = (point << 6) | (byte & 63U);
+        }
+        if (point < minimum || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return false;
+    }
+    return true;
+}
+crucible_generated_status crucible_generated_json_depth(const yyjson_val *value, unsigned depth, crucible_generated_error *error) {
+    yyjson_val *child;
+    size_t index, maximum;
+    if (depth > 255) return crucible_generated_fail(error, crucible_generated_invalid, "JSON nesting limit");
+    if (yyjson_is_arr(value)) {
+        yyjson_arr_foreach(value, index, maximum, child) {
+            crucible_generated_status status = crucible_generated_json_depth(child, depth + 1, error);
+            if (status != crucible_generated_ok) return status;
+        }
+    } else if (yyjson_is_obj(value)) {
+        yyjson_val *key;
+        yyjson_obj_foreach(value, index, maximum, key, child) {
+            crucible_generated_status status = crucible_generated_json_depth(child, depth + 1, error);
+            if (status != crucible_generated_ok) return status;
+        }
+    }
+    return crucible_generated_ok;
+}
+static void destroy_document(void *document) { yyjson_doc_free(document); }
+crucible_generated_status crucible_generated_json_parse(crucible_generated_arena *arena, crucible_generated_string text, const crucible_generated_json **output, crucible_generated_error *error) {
+    yyjson_doc *document;
+    yyjson_read_err details;
+    crucible_generated_status status;
+    if (!arena || !output || (!text.data && text.length)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid JSON arguments");
+    document = yyjson_read_opts((char *)text.data, text.length, YYJSON_READ_NUMBER_AS_RAW, NULL, &details);
+    if (!document) return crucible_generated_fail(error, details.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION ? crucible_generated_out_of_memory : crucible_generated_invalid, details.msg ? details.msg : "Invalid JSON");
+    status = crucible_generated_json_depth(yyjson_doc_get_root(document), 0, error);
+    if (status == crucible_generated_ok) status = crucible_generated_arena_own(arena, document, destroy_document, error);
+    if (status != crucible_generated_ok) { yyjson_doc_free(document); return status; }
+    *output = yyjson_doc_get_root(document);
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_json_write(crucible_generated_arena *arena, const crucible_generated_json *value, crucible_generated_string *output, crucible_generated_error *error) {
+    yyjson_write_err details;
+    size_t length;
+    char *text;
+    crucible_generated_status status;
+    if (!arena || !value || !output) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid JSON arguments");
+    status = crucible_generated_json_depth(value, 0, error);
+    if (status != crucible_generated_ok) return status;
+    text = yyjson_val_write_opts(value, 0, NULL, &length, &details);
+    if (!text) return crucible_generated_fail(error, details.code == YYJSON_WRITE_ERROR_MEMORY_ALLOCATION ? crucible_generated_out_of_memory : crucible_generated_invalid, details.msg ? details.msg : "Invalid JSON value");
+    status = crucible_generated_arena_own(arena, text, free, error);
+    if (status != crucible_generated_ok) { free(text); return status; }
+    output->data = text;
+    output->length = length;
+    return crucible_generated_ok;
+}
+crucible_generated_json_kind crucible_generated_json_type(const crucible_generated_json *value) {
+    if (yyjson_is_bool(value)) return crucible_generated_json_boolean;
+    if (yyjson_is_num(value) || yyjson_is_raw(value)) return crucible_generated_json_number;
+    if (yyjson_is_str(value)) return crucible_generated_json_string;
+    if (yyjson_is_arr(value)) return crucible_generated_json_array;
+    if (yyjson_is_obj(value)) return crucible_generated_json_object;
+    return crucible_generated_json_null;
+}
+const crucible_generated_json *crucible_generated_json_get(const crucible_generated_json *value, crucible_generated_string key) {
+    if (!key.data && key.length) return NULL;
+    return yyjson_obj_getn(value, key.data ? key.data : "", key.length);
+}
+const crucible_generated_json *crucible_generated_json_at(const crucible_generated_json *value, size_t index) { return yyjson_arr_get(value, index); }
+size_t crucible_generated_json_size(const crucible_generated_json *value) { return yyjson_is_arr(value) ? yyjson_arr_size(value) : yyjson_is_obj(value) ? yyjson_obj_size(value) : 0; }
+crucible_generated_status crucible_generated_json_text(const crucible_generated_json *value, crucible_generated_string *output, crucible_generated_error *error) {
+    if (!output || (!yyjson_is_str(value) && !yyjson_is_raw(value))) return crucible_generated_fail(error, crucible_generated_invalid, "Expected a string or exact number");
+    output->data = yyjson_is_raw(value) ? yyjson_get_raw(value) : yyjson_get_str(value);
+    output->length = yyjson_get_len(value);
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_json_boolean_value(const crucible_generated_json *value, bool *output, crucible_generated_error *error) {
+    if (!output || !yyjson_is_bool(value)) return crucible_generated_fail(error, crucible_generated_invalid, "Expected a boolean");
+    *output = yyjson_get_bool(value);
+    return crucible_generated_ok;
+}
+"#
+
+priv const NUMBER_C: str = r#"#include "internal.h"
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+
+crucible_generated_status crucible_generated_number_scaled(const yyjson_val *value, unsigned places, char output[64], crucible_generated_error *error) {
+    char native[40];
+    const char *text;
+    size_t length, at = 0, mantissa, end, digits = 0, before = 0, first = SIZE_MAX, written = 0;
+    bool negative, fraction = false, exponent_negative = false;
+    int exponent = 0;
+    int64_t point;
+    if (!value || !output || places > 20) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid exact number arguments");
+    if (yyjson_is_raw(value)) { text = yyjson_get_raw(value); length = yyjson_get_len(value); }
+    else if (yyjson_is_num(value)) {
+        char *last = yyjson_write_number(value, native);
+        if (!last) return crucible_generated_fail(error, crucible_generated_invalid, "Nonfinite number");
+        text = native; length = (size_t)(last - native);
+    } else return crucible_generated_fail(error, crucible_generated_invalid, "Expected number");
+    if (length == 0) return crucible_generated_fail(error, crucible_generated_invalid, "Empty number");
+    negative = text[0] == '-';
+    if (negative) at++;
+    mantissa = at;
+    while (at < length && text[at] != 'e' && text[at] != 'E') {
+        char c = text[at++];
+        if (c == '.') { if (fraction) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid number"); fraction = true; continue; }
+        if (c < '0' || c > '9') return crucible_generated_fail(error, crucible_generated_invalid, "Invalid number");
+        if (c != '0' && first == SIZE_MAX) first = digits;
+        digits++;
+        if (!fraction) before++;
+        if (digits > 1000000) return crucible_generated_fail(error, crucible_generated_invalid, "Number precision limit");
+    }
+    end = at;
+    if (at < length) {
+        at++;
+        if (at < length && (text[at] == '+' || text[at] == '-')) { exponent_negative = text[at] == '-'; at++; }
+        if (at == length) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid exponent");
+        while (at < length) {
+            char c = text[at++];
+            if (c < '0' || c > '9') return crucible_generated_fail(error, crucible_generated_invalid, "Invalid exponent");
+            exponent = exponent * 10 + c - '0';
+            if (exponent > 10000) return crucible_generated_fail(error, crucible_generated_invalid, "Number exponent limit");
+        }
+    }
+    if (digits == 0) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid number");
+    if (first == SIZE_MAX) { output[0] = '0'; output[1] = '\0'; return crucible_generated_ok; }
+    point = (int64_t)before + (exponent_negative ? -exponent : exponent) + places;
+    if (point <= (int64_t)first) return crucible_generated_fail(error, crucible_generated_invalid, "Number has excess fractional precision");
+    if (point - (int64_t)first > 61) return crucible_generated_fail(error, crucible_generated_invalid, "Number out of range");
+    if (negative) output[written++] = '-';
+    digits = 0;
+    for (at = mantissa; at < end; ++at) {
+        char c = text[at];
+        if (c == '.') continue;
+        if ((int64_t)digits >= point && c != '0') return crucible_generated_fail(error, crucible_generated_invalid, "Number has excess fractional precision");
+        if (digits >= first && (int64_t)digits < point) output[written++] = c;
+        digits++;
+    }
+    while ((int64_t)digits < point) { output[written++] = '0'; digits++; }
+    output[written] = '\0';
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_integer_text(const char *text, int64_t minimum, int64_t maximum, int64_t *output, crucible_generated_error *error) {
+    bool negative;
+    uint64_t magnitude = 0, limit;
+    int64_t result;
+    size_t at = 0;
+    if (!text || !output || minimum > maximum) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid integer arguments");
+    negative = text[0] == '-';
+    if (negative) at++;
+    limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    if (!text[at]) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid integer");
+    for (; text[at]; ++at) {
+        unsigned digit = (unsigned)(text[at] - '0');
+        if (digit > 9 || magnitude > (limit - digit) / 10) return crucible_generated_fail(error, crucible_generated_invalid, "Integer out of range");
+        magnitude = magnitude * 10 + digit;
+    }
+    result = negative ? magnitude == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)magnitude : (int64_t)magnitude;
+    if (result < minimum || result > maximum) return crucible_generated_fail(error, crucible_generated_invalid, "Integer out of range");
+    *output = result;
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_json_integer(const crucible_generated_json *value, int64_t minimum, int64_t maximum, int64_t *output, crucible_generated_error *error) {
+    char normalized[64];
+    crucible_generated_status status = crucible_generated_number_scaled(value, 0, normalized, error);
+    return status == crucible_generated_ok ? crucible_generated_integer_text(normalized, minimum, maximum, output, error) : status;
+}
+crucible_generated_status crucible_generated_json_double(const crucible_generated_json *value, double *output, crucible_generated_error *error) {
+    yyjson_val parsed;
+    const yyjson_val *number = value;
+    if (!value || !output) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid number arguments");
+    if (yyjson_is_raw(value)) {
+        const char *text = yyjson_get_raw(value);
+        const char *end = yyjson_read_number(text, &parsed, 0, NULL, NULL);
+        if (!end || (size_t)(end - text) != yyjson_get_len(value)) return crucible_generated_fail(error, crucible_generated_invalid, "Number out of range");
+        number = &parsed;
+    }
+    if (!yyjson_is_num(number)) return crucible_generated_fail(error, crucible_generated_invalid, "Expected number");
+    *output = yyjson_get_num(number);
+    return isfinite(*output) ? crucible_generated_ok : crucible_generated_fail(error, crucible_generated_invalid, "Nonfinite number");
+}
+
+/* Canonical coefficient/exponent text never expands a large exponent into zeroes. */
+crucible_generated_status crucible_generated_number_canonical(const yyjson_val *value, char **output, bool *integral, crucible_generated_error *error) {
+    char native[40]; const char *text; size_t length;
+    if (yyjson_is_raw(value)) { text = yyjson_get_raw(value); length = yyjson_get_len(value); }
+    else if (yyjson_is_num(value)) { char *end = yyjson_write_number(value, native); if (!end) return crucible_generated_fail(error, crucible_generated_invalid, "Nonfinite number"); text = native; length = (size_t)(end - native); }
+    else return crucible_generated_fail(error, crucible_generated_invalid, "Expected exact number");
+    if (length > (SIZE_MAX - 8) / 3) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Number size overflow");
+    char *digits = malloc(length + 2), *exponent = malloc(length + 3), *result = NULL;
+    if (!digits || !exponent) { free(digits); free(exponent); return crucible_generated_fail(error, crucible_generated_out_of_memory, "Number allocation failed"); }
+    bool negative = length && text[0] == '-', fraction = false, exponent_negative = false;
+    size_t count = 0, fractions = 0, at = negative ? 1 : 0;
+    while (at < length && text[at] != 'e' && text[at] != 'E') { char ch = text[at++]; if (ch == '.') { fraction = true; continue; } digits[count++] = ch; if (fraction) ++fractions; }
+    size_t first = 0; while (first < count && digits[first] == '0') ++first;
+    size_t last = count; while (last > first && digits[last - 1] == '0') --last;
+    size_t exp_count = 0;
+    if (at < length) { ++at; if (at < length && (text[at] == '-' || text[at] == '+')) exponent_negative = text[at++] == '-'; while (at < length && text[at] == '0') ++at; while (at < length) exponent[exp_count++] = text[at++]; }
+    if (!exp_count) { exponent[exp_count++] = '0'; exponent_negative = false; }
+    size_t trailing = count - last; bool increment = trailing >= fractions; size_t steps = increment ? trailing - fractions : fractions - trailing;
+    if (first == count) { first = 0; last = 1; digits[0] = '0'; negative = false; exponent[0] = '0'; exp_count = 1; exponent_negative = false; steps = 0; }
+    for (size_t step = 0; step < steps; ++step) {
+        bool add = increment != exponent_negative;
+        if (!add && exp_count == 1 && exponent[0] == '0') { exponent[0] = '1'; exponent_negative = true; continue; }
+        unsigned carry = 1; size_t cursor = exp_count;
+        while (cursor && carry) { --cursor; int digit = exponent[cursor] - '0' + (add ? 1 : -1); carry = digit > 9 || digit < 0; exponent[cursor] = (char)('0' + (digit + 10) % 10); }
+        if (carry) { memmove(exponent + 1, exponent, exp_count); exponent[0] = '1'; ++exp_count; }
+        while (exp_count > 1 && exponent[0] == '0') { memmove(exponent, exponent + 1, --exp_count); }
+        if (exp_count == 1 && exponent[0] == '0') exponent_negative = false;
+    }
+    size_t size = (negative ? 1 : 0) + last - first + 1 + (exponent_negative ? 1 : 0) + exp_count;
+    result = malloc(size + 1);
+    if (!result) { free(digits); free(exponent); return crucible_generated_fail(error, crucible_generated_out_of_memory, "Number allocation failed"); }
+    size_t written = 0; if (negative) result[written++] = '-'; memcpy(result + written, digits + first, last - first); written += last - first; result[written++] = 'e'; if (exponent_negative) result[written++] = '-'; memcpy(result + written, exponent, exp_count); written += exp_count; result[written] = 0;
+    *integral = !exponent_negative; *output = result; free(digits); free(exponent); return crucible_generated_ok;
+}
+static crucible_generated_status equal_json(const yyjson_val *a, const yyjson_val *b, bool *equal, crucible_generated_error *error) {
+    *equal = false;
+    bool an = yyjson_is_num(a) || yyjson_is_raw(a), bn = yyjson_is_num(b) || yyjson_is_raw(b);
+    if (an || bn) {
+        if (!an || !bn) return crucible_generated_ok;
+        char *left = NULL, *right = NULL; bool integral;
+        crucible_generated_status code = crucible_generated_number_canonical(a, &left, &integral, error);
+        if (!code) code = crucible_generated_number_canonical(b, &right, &integral, error);
+        if (!code) *equal = strcmp(left, right) == 0;
+        free(left); free(right); return code;
+    }
+    if (yyjson_is_arr(a) && yyjson_is_arr(b)) {
+        size_t count = yyjson_arr_size(a); if (count != yyjson_arr_size(b)) return crucible_generated_ok;
+        for (size_t at = 0; at < count; ++at) { bool item; crucible_generated_status code = equal_json(yyjson_arr_get(a, at), yyjson_arr_get(b, at), &item, error); if (code || !item) return code; }
+        *equal = true;
+    } else if (yyjson_is_obj(a) && yyjson_is_obj(b)) {
+        if (yyjson_obj_size(a) != yyjson_obj_size(b)) return crucible_generated_ok;
+        size_t index, count; yyjson_val *key, *value;
+        yyjson_obj_foreach(a, index, count, key, value) { const yyjson_val *other = yyjson_obj_getn(b, yyjson_get_str(key), yyjson_get_len(key)); bool item = false; if (!other) return crucible_generated_ok; crucible_generated_status code = equal_json(value, other, &item, error); if (code || !item) return code; }
+        *equal = true;
+    } else *equal = yyjson_equals(a, b);
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_json_unique(const yyjson_val *array, crucible_generated_error *error) {
+    size_t count = yyjson_arr_size(array);
+    for (size_t at = 0; at < count; ++at) for (size_t before = 0; before < at; ++before) {
+        bool equal; crucible_generated_status code = equal_json(yyjson_arr_get(array, at), yyjson_arr_get(array, before), &equal, error);
+        if (code) return code;
+        if (equal) return crucible_generated_fail(error, crucible_generated_invalid, "Set members must be unique");
+    }
+    return crucible_generated_ok;
+}
+
+/* A length-delimited key preserves exact numeric equality and ignores object
+ * field ordering. Sorting keys avoids pairwise work on peer-controlled sets. */
+typedef struct { char *bytes; size_t length, capacity; } unique_key;
+typedef struct { const yyjson_val *key, *value; size_t index; } object_member;
+
+static int compare_bytes(const char *a, size_t alen, const char *b, size_t blen) {
+    int order = memcmp(a, b, alen < blen ? alen : blen);
+    return order ? order : (alen > blen) - (alen < blen);
+}
+static int compare_members(const void *a, const void *b) {
+    const object_member *left = a, *right = b;
+    int order = compare_bytes(yyjson_get_str(left->key), yyjson_get_len(left->key), yyjson_get_str(right->key), yyjson_get_len(right->key));
+    return order ? order : (left->index > right->index) - (left->index < right->index);
+}
+static int compare_unique_keys(const void *a, const void *b) {
+    const unique_key *left = a, *right = b;
+    return compare_bytes(left->bytes, left->length, right->bytes, right->length);
+}
+
+static crucible_generated_status key_append(unique_key *key, const void *bytes, size_t length, crucible_generated_error *error) {
+    if (length > SIZE_MAX - key->length) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set key size overflow");
+    size_t needed = key->length + length;
+    if (needed > key->capacity) {
+        size_t capacity = key->capacity > SIZE_MAX / 2 ? needed : key->capacity * 2;
+        if (capacity < needed) capacity = needed;
+        char *next = realloc(key->bytes, capacity);
+        if (!next) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set key allocation failed");
+        key->bytes = next;
+        key->capacity = capacity;
+    }
+    if (length) memcpy(key->bytes + key->length, bytes, length);
+    key->length = needed;
+    return crucible_generated_ok;
+}
+static crucible_generated_status key_text(unique_key *key, const char *bytes, size_t length, crucible_generated_error *error) {
+    crucible_generated_status code = key_append(key, &length, sizeof(length), error);
+    return code ? code : key_append(key, bytes, length, error);
+}
+static crucible_generated_status make_unique_key(unique_key *, const yyjson_val *, const crucible_generated_scope *, crucible_generated_error *);
+static crucible_generated_status key_object(unique_key *key, const yyjson_val *value, const crucible_generated_scope *scope, crucible_generated_error *error) {
+    size_t index, count = yyjson_obj_size(value);
+    if (!count) return key_append(key, "}", 1, error);
+    if (count > SIZE_MAX / sizeof(object_member)) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set object size overflow");
+    object_member *members = malloc(count * sizeof(*members));
+    if (!members) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set object allocation failed");
+    const yyjson_val *name, *item;
+    yyjson_obj_foreach(value, index, count, name, item) members[index] = (object_member){name, item, index};
+    qsort(members, count, sizeof(*members), compare_members);
+    crucible_generated_status code = crucible_generated_ok;
+    for (index = 0; !code && index < count; ++index) {
+        name = members[index].key;
+        if (index && yyjson_equals(members[index - 1].key, name)) continue; /* C object lookup uses the first occurrence. */
+        code = key_append(key, ":", 1, error);
+        if (!code) code = key_text(key, yyjson_get_str(name), yyjson_get_len(name), error);
+        if (!code) code = make_unique_key(key, members[index].value, scope, error);
+    }
+    free(members);
+    return code ? code : key_append(key, "}", 1, error);
+}
+static crucible_generated_status make_unique_key(unique_key *key, const yyjson_val *value, const crucible_generated_scope *scope, crucible_generated_error *error) {
+    crucible_generated_status code = crucible_generated_scope_check(scope, error);
+    if (code) return code;
+    if (yyjson_is_num(value) || yyjson_is_raw(value)) {
+        char *number = NULL;
+        bool integral;
+        code = crucible_generated_number_canonical(value, &number, &integral, error);
+        if (!code) code = key_append(key, "n", 1, error);
+        if (!code) code = key_text(key, number, strlen(number), error);
+        free(number);
+    } else if (yyjson_is_str(value)) {
+        code = key_append(key, "s", 1, error);
+        if (!code) code = key_text(key, yyjson_get_str(value), yyjson_get_len(value), error);
+    } else if (yyjson_is_arr(value)) {
+        code = key_append(key, "[", 1, error);
+        size_t index, count;
+        const yyjson_val *item;
+        yyjson_arr_foreach(value, index, count, item) {
+            if (code) return code;
+            code = make_unique_key(key, item, scope, error);
+        }
+        if (!code) code = key_append(key, "]", 1, error);
+    } else if (yyjson_is_obj(value)) {
+        code = key_append(key, "{", 1, error);
+        if (!code) code = key_object(key, value, scope, error);
+    } else {
+        code = key_append(key, yyjson_is_null(value) ? "0" : yyjson_get_bool(value) ? "t" : "f", 1, error);
+    }
+    return code;
+}
+
+crucible_generated_status crucible_generated_stream_json_unique(const yyjson_val *array, const crucible_generated_scope *scope, crucible_generated_error *error) {
+    size_t count = yyjson_arr_size(array);
+    if (count < 2) return crucible_generated_ok;
+    if (count > SIZE_MAX / sizeof(unique_key)) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set size overflow");
+    unique_key *keys = calloc(count, sizeof(*keys));
+    if (!keys) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Set key allocation failed");
+    crucible_generated_status code = crucible_generated_ok;
+    size_t index, visited = 0;
+    const yyjson_val *value;
+    yyjson_arr_foreach(array, index, count, value) {
+        code = make_unique_key(&keys[index], value, scope, error);
+        ++visited;
+        if (code) break;
+    }
+    if (!code) {
+        qsort(keys, count, sizeof(*keys), compare_unique_keys);
+        code = crucible_generated_scope_check(scope, error);
+        for (index = 1; !code && index < count; ++index) {
+            if (!compare_unique_keys(&keys[index - 1], &keys[index]))
+                code = crucible_generated_fail(error, crucible_generated_invalid, "Set members must be unique");
+        }
+    }
+    for (index = 0; index < visited; ++index) free(keys[index].bytes);
+    free(keys);
+    return code;
+}
+"#
+
+priv const TIMESTAMP_C: str = r#"#include "internal.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+static const char *weekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static const unsigned month_start[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365};
+static bool leap(unsigned year) { return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0); }
+static int64_t year_days(unsigned year) { int64_t y = (int64_t)year - 1; return y * 365 + y / 4 - y / 100 + y / 400 - 719162; }
+static bool natural(const char *text, size_t length, unsigned *output) {
+    size_t i; unsigned value = 0;
+    for (i = 0; i < length; ++i) { unsigned digit = (unsigned)(text[i] - '0'); if (digit > 9) return false; value = value * 10 + digit; }
+    *output = value; return true;
+}
+static bool utc(unsigned year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second, int64_t *output) {
+    unsigned days;
+    if (year < 1 || year > 9999 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+    days = month_start[month] - month_start[month - 1] + (month == 2 && leap(year) ? 1U : 0U);
+    if (day < 1 || day > days) return false;
+    *output = (year_days(year) + month_start[month - 1] + (month > 2 && leap(year) ? 1 : 0) + day - 1) * 86400 + hour * 3600 + minute * 60 + second;
+    return true;
+}
+typedef struct { unsigned year, month, day, hour, minute, second, weekday; } parts;
+static bool split(int64_t seconds, parts *output) {
+    int64_t days, remaining, day_of_year;
+    unsigned low = 1, high = 10000, month = 1;
+    if (seconds < -62135596800LL || seconds > 253402300799LL) return false;
+    days = seconds / 86400; remaining = seconds % 86400;
+    if (remaining < 0) { days--; remaining += 86400; }
+    while (low + 1 < high) { unsigned middle = low + (high - low) / 2; if (year_days(middle) <= days) low = middle; else high = middle; }
+    day_of_year = days - year_days(low);
+    while (month < 12 && day_of_year >= (int64_t)month_start[month] + (month >= 2 && leap(low) ? 1 : 0)) month++;
+    output->year = low; output->month = month;
+    output->day = (unsigned)(day_of_year - month_start[month - 1] - (month > 2 && leap(low) ? 1 : 0) + 1);
+    output->hour = (unsigned)(remaining / 3600); output->minute = (unsigned)((remaining % 3600) / 60); output->second = (unsigned)(remaining % 60);
+    output->weekday = (unsigned)(((days + 4) % 7 + 7) % 7);
+    return true;
+}
+static void fraction(uint32_t nanos, char output[10]) {
+    size_t length = 9;
+    (void)snprintf(output, 10, "%09" PRIu32, nanos);
+    while (length > 0 && output[length - 1] == '0') output[--length] = '\0';
+}
+crucible_generated_status crucible_generated_timestamp_epoch(const crucible_generated_json *value, crucible_generated_timestamp *output, crucible_generated_error *error) {
+    char normalized[64], whole[64];
+    const char *digits;
+    size_t length, count;
+    bool negative;
+    unsigned nanos = 0;
+    int64_t seconds;
+    crucible_generated_status status;
+    if (!output) return crucible_generated_fail(error, crucible_generated_invalid, "Output is required");
+    status = crucible_generated_number_scaled(value, 9, normalized, error);
+    if (status != crucible_generated_ok) return status;
+    negative = normalized[0] == '-'; digits = normalized + (negative ? 1 : 0); length = strlen(digits);
+    count = length > 9 ? length - 9 : 0;
+    if (count) {
+        if (negative) whole[0] = '-';
+        memcpy(whole + (negative ? 1 : 0), digits, count); whole[count + (negative ? 1 : 0)] = '\0';
+    } else { whole[0] = '0'; whole[1] = '\0'; }
+    status = crucible_generated_integer_text(whole, INT64_MIN, INT64_MAX, &seconds, error);
+    if (status != crucible_generated_ok) return status;
+    (void)natural(digits + count, length - count, &nanos);
+    if (negative && nanos) { if (seconds == INT64_MIN) return crucible_generated_fail(error, crucible_generated_invalid, "Timestamp out of range"); seconds--; nanos = 1000000000U - nanos; }
+    output->seconds = seconds; output->nanoseconds = nanos; return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_timestamp_epoch_text(crucible_generated_timestamp value, char output[40], crucible_generated_error *error) {
+    char tail[10];
+    if (!output || value.nanoseconds >= 1000000000U) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid timestamp");
+    if (!value.nanoseconds) (void)snprintf(output, 40, "%" PRId64, value.seconds);
+    else if (value.seconds >= 0) { fraction(value.nanoseconds, tail); (void)snprintf(output, 40, "%" PRId64 ".%s", value.seconds, tail); }
+    else { fraction(1000000000U - value.nanoseconds, tail); (void)snprintf(output, 40, "-%" PRId64 ".%s", -(value.seconds + 1), tail); }
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_timestamp_text(crucible_generated_timestamp value, char output[40], crucible_generated_error *error) {
+    parts p; char tail[10];
+    if (!output || value.nanoseconds >= 1000000000U || !split(value.seconds, &p)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid text timestamp");
+    (void)snprintf(output, 40, "%04u-%02u-%02uT%02u:%02u:%02u", p.year, p.month, p.day, p.hour, p.minute, p.second);
+    if (value.nanoseconds) { fraction(value.nanoseconds, tail); strcat(output, "."); strcat(output, tail); }
+    strcat(output, "Z"); return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_timestamp_http_text(crucible_generated_timestamp value, char output[30], crucible_generated_error *error) {
+    parts p;
+    if (!output || value.nanoseconds >= 1000000000U || !split(value.seconds, &p)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid HTTP timestamp");
+    (void)snprintf(output, 30, "%s, %02u %s %04u %02u:%02u:%02u GMT", weekdays[p.weekday], p.day, months[p.month - 1], p.year, p.hour, p.minute, p.second);
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_timestamp_parse(crucible_generated_string text, crucible_generated_timestamp *output, crucible_generated_error *error) {
+    unsigned year, month, day, hour, minute, second, nanos = 0;
+    size_t at = 19;
+    int64_t seconds;
+    parts verified;
+    if (!output || !text.data || text.length < 20 || text.data[4] != '-' || text.data[7] != '-' || text.data[10] != 'T' || text.data[13] != ':' || text.data[16] != ':') goto invalid;
+    if (!natural(text.data, 4, &year) || !natural(text.data + 5, 2, &month) || !natural(text.data + 8, 2, &day) || !natural(text.data + 11, 2, &hour) || !natural(text.data + 14, 2, &minute) || !natural(text.data + 17, 2, &second) || !utc(year, month, day, hour, minute, second, &seconds)) goto invalid;
+    if (text.data[at] == '.') {
+        size_t start = ++at, length;
+        while (at < text.length && text.data[at] >= '0' && text.data[at] <= '9') at++;
+        length = at - start;
+        if (length == 0 || length > 9 || !natural(text.data + start, length, &nanos)) goto invalid;
+        while (length++ < 9) nanos *= 10;
+    }
+    if (at + 1 == text.length && text.data[at] == 'Z') {}
+    else if (at + 6 == text.length && (text.data[at] == '+' || text.data[at] == '-') && text.data[at + 3] == ':') {
+        unsigned hours, minutes; int64_t offset;
+        if (!natural(text.data + at + 1, 2, &hours) || !natural(text.data + at + 4, 2, &minutes) || hours > 23 || minutes > 59) goto invalid;
+        offset = (int64_t)(hours * 3600 + minutes * 60);
+        seconds += text.data[at] == '-' ? offset : -offset;
+    } else goto invalid;
+    if (!split(seconds, &verified)) goto invalid;
+    output->seconds = seconds; output->nanoseconds = nanos; return crucible_generated_ok;
+invalid:
+    return crucible_generated_fail(error, crucible_generated_invalid, "Invalid date-time");
+}
+crucible_generated_status crucible_generated_timestamp_http_parse(crucible_generated_string text, crucible_generated_timestamp *output, crucible_generated_error *error) {
+    unsigned year, month, day, hour, minute, second;
+    char canonical[30]; int64_t seconds;
+    if (!output || !text.data || text.length != 29 || memcmp(text.data + 3, ", ", 2) || text.data[7] != ' ' || text.data[11] != ' ' || text.data[16] != ' ' || text.data[19] != ':' || text.data[22] != ':' || memcmp(text.data + 25, " GMT", 4)) goto invalid;
+    for (month = 1; month <= 12; ++month) if (memcmp(months[month - 1], text.data + 8, 3) == 0) break;
+    if (!natural(text.data + 12, 4, &year) || !natural(text.data + 5, 2, &day) || !natural(text.data + 17, 2, &hour) || !natural(text.data + 20, 2, &minute) || !natural(text.data + 23, 2, &second) || !utc(year, month, day, hour, minute, second, &seconds)) goto invalid;
+    output->seconds = seconds; output->nanoseconds = 0;
+    if (crucible_generated_timestamp_http_text(*output, canonical, error) != crucible_generated_ok || memcmp(canonical, text.data, 29)) goto invalid;
+    return crucible_generated_ok;
+invalid:
+    return crucible_generated_fail(error, crucible_generated_invalid, "Invalid HTTP date");
+}
+"#
+
+priv const CODEC_C: str = r#"#include "internal.h"
+#include "schema.h"
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef crucible_generated_status status;
+typedef crucible_generated_shape shape;
+typedef crucible_generated_member member;
+typedef crucible_generated_arena arena;
+typedef crucible_generated_error error;
+typedef crucible_generated_string string;
+typedef crucible_generated_presence presence;
+typedef crucible_generated_timestamp_format format;
+#define OK crucible_generated_ok
+#define INVALID crucible_generated_invalid
+#define OOM crucible_generated_out_of_memory
+#define TRY(expr) do { status code_ = (expr); if (code_ != OK) return code_; } while (0)
+#define FAIL(message) crucible_generated_fail(issue, INVALID, message)
+
+static bool indirect(const shape *type) {
+    return type->kind == crucible_generated_kind_structure || type->kind == crucible_generated_kind_union || type->kind == crucible_generated_kind_list || type->kind == crucible_generated_kind_map;
+}
+static void destroy_document(void *document) { yyjson_doc_free(document); }
+static status own_value(arena *storage, const yyjson_mut_val *value, const yyjson_val **output, error *issue) {
+    yyjson_doc *document = yyjson_mut_val_imut_copy(value, NULL);
+    status code;
+    if (!document) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    code = crucible_generated_arena_own(storage, document, destroy_document, issue);
+    if (code != OK) { yyjson_doc_free(document); return code; }
+    *output = yyjson_doc_get_root(document);
+    return OK;
+}
+static status copy_value(arena *storage, const yyjson_val *value, const yyjson_val **output, error *issue) {
+    yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *copy;
+    status code;
+    if (!document) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    copy = yyjson_val_mut_copy(document, value);
+    code = copy ? own_value(storage, copy, output, issue) : crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    yyjson_mut_doc_free(document);
+    return code;
+}
+static status allocate(arena *storage, size_t count, size_t size, void **output, error *issue) {
+    if (size && count > SIZE_MAX / size) return crucible_generated_fail(issue, OOM, "Model allocation overflow");
+    *output = crucible_generated_arena_alloc(storage, count * size, issue);
+    return *output ? OK : (issue ? issue->status : OOM);
+}
+static const member *find_member(const shape *type, string name, size_t *index) {
+    size_t at;
+    for (at = 0; at < type->member_count; ++at) {
+        if (crucible_generated_string_equal(type->members[at].name, name)) { if (index) *index = at; return &type->members[at]; }
+    }
+    return NULL;
+}
+static int base64_digit(unsigned char value) {
+    if (value >= 'A' && value <= 'Z') return value - 'A';
+    if (value >= 'a' && value <= 'z') return value - 'a' + 26;
+    if (value >= '0' && value <= '9') return value - '0' + 52;
+    return value == '+' ? 62 : value == '/' ? 63 : -1;
+}
+static status decode_blob(arena *storage, const yyjson_val *value, crucible_generated_blob *output, error *issue) {
+    const char *text;
+    unsigned char *bytes;
+    size_t length, at, written = 0;
+    void *allocated;
+    if (!yyjson_is_str(value)) return FAIL("Expected base64 string");
+    text = yyjson_get_str(value); length = yyjson_get_len(value);
+    if (length % 4) return FAIL("Expected padded base64");
+    TRY(allocate(storage, length / 4, 3, &allocated, issue));
+    bytes = allocated;
+    for (at = 0; at < length; at += 4) {
+        int a = base64_digit((unsigned char)text[at]), b = base64_digit((unsigned char)text[at + 1]);
+        int c = text[at + 2] == '=' ? 0 : base64_digit((unsigned char)text[at + 2]);
+        int d = text[at + 3] == '=' ? 0 : base64_digit((unsigned char)text[at + 3]);
+        bool pad2 = text[at + 2] == '=', pad1 = text[at + 3] == '=';
+        if (a < 0 || b < 0 || c < 0 || d < 0 || (pad2 && !pad1) || ((pad1 || pad2) && at + 4 != length) || (pad2 && (b & 15)) || (pad1 && !pad2 && (c & 3))) return FAIL("Invalid base64");
+        bytes[written++] = (unsigned char)((a << 2) | (b >> 4));
+        if (!pad2) bytes[written++] = (unsigned char)((b << 4) | (c >> 2));
+        if (!pad1) bytes[written++] = (unsigned char)((c << 6) | d);
+    }
+    output->data = bytes; output->length = written;
+    return OK;
+}
+static yyjson_mut_val *encode_blob(yyjson_mut_doc *document, crucible_generated_blob value) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *text;
+    size_t length, at, written = 0;
+    yyjson_mut_val *result;
+    if (value.length > (SIZE_MAX - 2) / 4 * 3) return NULL;
+    length = ((value.length + 2) / 3) * 4;
+    text = malloc(length ? length : 1);
+    if (!text) return NULL;
+    for (at = 0; at < value.length; at += 3) {
+        unsigned a = value.data[at], b = at + 1 < value.length ? value.data[at + 1] : 0, c = at + 2 < value.length ? value.data[at + 2] : 0;
+        text[written++] = alphabet[a >> 2]; text[written++] = alphabet[((a & 3) << 4) | (b >> 4)];
+        text[written++] = at + 1 < value.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        text[written++] = at + 2 < value.length ? alphabet[c & 63] : '=';
+    }
+    result = yyjson_mut_strncpy(document, text, length);
+    free(text);
+    return result;
+}
+static status decode_into(arena *, const shape *, format, const yyjson_val *, void *, unsigned, const crucible_generated_scope *, error *);
+static status decode_slot(arena *storage, const shape *type, format timestamp_format, const yyjson_val *value, void *output, unsigned depth, const crucible_generated_scope *scope, error *issue) {
+    void *native = output;
+    if (indirect(type)) { TRY(allocate(storage, 1, type->size, &native, issue)); }
+    TRY(decode_into(storage, type, timestamp_format, value, native, depth, scope, issue));
+    if (indirect(type)) memcpy(output, &native, sizeof(native));
+    return OK;
+}
+static status decode_into(arena *storage, const shape *type, format timestamp_format, const yyjson_val *value, void *output, unsigned depth, const crucible_generated_scope *scope, error *issue) {
+    size_t at;
+    int64_t integer;
+    double number;
+    unsigned char *native = output;
+    if (depth > 255) return FAIL("Model nesting limit");
+    if (!value) return FAIL("Missing JSON value");
+    switch (type->kind) {
+    case crucible_generated_kind_unit:
+        if (!yyjson_is_obj(value) || yyjson_obj_size(value)) return FAIL("Expected unit object");
+        break;
+    case crucible_generated_kind_string: case crucible_generated_kind_enum:
+        if (!yyjson_is_str(value)) return FAIL("Expected string");
+        ((string *)output)->data = yyjson_get_str(value); ((string *)output)->length = yyjson_get_len(value);
+        break;
+    case crucible_generated_kind_big_integer: case crucible_generated_kind_big_decimal: {
+        char *canonical = NULL; bool integral;
+        TRY(crucible_generated_number_canonical(value, &canonical, &integral, issue)); free(canonical);
+        if (type->kind == crucible_generated_kind_big_integer && !integral) return FAIL("Expected integral arbitrary precision number");
+        string number_text;
+        if (yyjson_is_raw(value)) { number_text.data = yyjson_get_raw(value); number_text.length = yyjson_get_len(value); }
+        else { TRY(crucible_generated_json_write(storage, value, &number_text, issue)); }
+        memcpy(output, &number_text, sizeof(number_text)); break;
+    }
+    case crucible_generated_kind_boolean: return crucible_generated_json_boolean_value(value, output, issue);
+    case crucible_generated_kind_byte:
+        TRY(crucible_generated_json_integer(value, INT8_MIN, INT8_MAX, &integer, issue)); *(int8_t *)output = (int8_t)integer; break;
+    case crucible_generated_kind_short:
+        TRY(crucible_generated_json_integer(value, INT16_MIN, INT16_MAX, &integer, issue)); *(int16_t *)output = (int16_t)integer; break;
+    case crucible_generated_kind_int_enum:
+    case crucible_generated_kind_integer:
+        TRY(crucible_generated_json_integer(value, INT32_MIN, INT32_MAX, &integer, issue)); *(int32_t *)output = (int32_t)integer; break;
+    case crucible_generated_kind_long: return crucible_generated_json_integer(value, INT64_MIN, INT64_MAX, output, issue);
+    case crucible_generated_kind_float: case crucible_generated_kind_double:
+        if (type->kind == crucible_generated_kind_double) return crucible_generated_json_double(value, output, issue);
+        TRY(crucible_generated_json_double(value, &number, issue));
+        if (number > FLT_MAX || number < -FLT_MAX) return FAIL("Float out of range");
+        *(float *)output = (float)number; break;
+    case crucible_generated_kind_blob: return decode_blob(storage, value, output, issue);
+    case crucible_generated_kind_timestamp:
+        if (timestamp_format == crucible_generated_epoch_seconds) return crucible_generated_timestamp_epoch(value, output, issue);
+        if (!yyjson_is_str(value)) return FAIL("Expected timestamp string");
+        { string text = { yyjson_get_str(value), yyjson_get_len(value) };
+          return timestamp_format == crucible_generated_http_date ? crucible_generated_timestamp_http_parse(text, output, issue) : crucible_generated_timestamp_parse(text, output, issue); }
+    case crucible_generated_kind_document: memcpy(output, &value, sizeof(value)); break;
+    case crucible_generated_kind_structure:
+        if (!yyjson_is_obj(value)) return FAIL("Expected structure object");
+        for (at = 0; at < type->member_count; ++at) {
+            const member *field = &type->members[at];
+            const yyjson_val *item = yyjson_obj_getn(value, field->name.data, field->name.length);
+            presence state;
+            if (!item && field->default_json.data) TRY(crucible_generated_json_parse(storage, field->default_json, &item, issue));
+            if (!item) { if (!field->optional) return FAIL("Missing required member"); state = crucible_generated_absent; }
+            else if (yyjson_is_null(item) && (field->optional || field->target->kind == crucible_generated_kind_document)) state = crucible_generated_null;
+            else { TRY(decode_slot(storage, field->target, field->format, item, native + field->value_offset, depth + 1, scope, issue)); state = crucible_generated_present; }
+            memcpy(native + field->state_offset, &state, sizeof(state));
+        }
+        break;
+    case crucible_generated_kind_list: case crucible_generated_kind_map: {
+        bool map = type->kind == crucible_generated_kind_map;
+        size_t length, maximum, index;
+        void *items;
+        yyjson_val *item, *key;
+        if (map ? !yyjson_is_obj(value) : !yyjson_is_arr(value)) return FAIL("Expected collection");
+        length = map ? yyjson_obj_size(value) : yyjson_arr_size(value);
+        if (type->unique) {
+            TRY(scope ? crucible_generated_stream_json_unique(value, scope, issue) : crucible_generated_json_unique(value, issue));
+        }
+        TRY(allocate(storage, length, type->item_size, &items, issue));
+        memcpy(native + type->length_offset, &length, sizeof(length));
+        memcpy(native + type->items_offset, &items, sizeof(items));
+        if (map) {
+            yyjson_obj_foreach(value, index, maximum, key, item) {
+                unsigned char *entry = (unsigned char *)items + index * type->item_size;
+                TRY(decode_slot(storage, type->members[0].target, type->members[0].format, key, entry + type->members[0].value_offset, depth + 1, scope, issue));
+                const member *field = &type->members[1];
+                if (yyjson_is_null(item)) { if (!type->sparse) return FAIL("Dense map cannot contain null"); presence state = crucible_generated_null; memcpy(entry + field->state_offset, &state, sizeof(state)); }
+                else { TRY(decode_slot(storage, field->target, field->format, item, entry + field->value_offset, depth + 1, scope, issue)); if (type->sparse) { presence state = crucible_generated_present; memcpy(entry + field->state_offset, &state, sizeof(state)); } }
+            }
+        } else {
+            yyjson_arr_foreach(value, index, maximum, item) {
+                unsigned char *entry = (unsigned char *)items + index * type->item_size; const member *field = &type->members[0];
+                if (yyjson_is_null(item)) { if (!type->sparse) return FAIL("Dense list cannot contain null"); presence state = crucible_generated_null; memcpy(entry + field->state_offset, &state, sizeof(state)); }
+                else { TRY(decode_slot(storage, field->target, field->format, item, entry + field->value_offset, depth + 1, scope, issue)); if (type->sparse) { presence state = crucible_generated_present; memcpy(entry + field->state_offset, &state, sizeof(state)); } }
+            }
+        }
+        break;
+    }
+    case crucible_generated_kind_union: {
+        yyjson_val *key, *item;
+        string name;
+        const member *variant;
+        uint32_t tag = 0;
+        presence state = crucible_generated_present;
+        if (!yyjson_is_obj(value) || yyjson_obj_size(value) != 1) return FAIL("Union requires one member");
+        /* Iterators are explicit because yyjson retains embedded NUL key bytes. */
+        { yyjson_obj_iter iter = yyjson_obj_iter_with(value); key = yyjson_obj_iter_next(&iter); }
+        item = yyjson_obj_iter_get_val(key);
+        name.data = yyjson_get_str(key); name.length = yyjson_get_len(key);
+        variant = find_member(type, name, &at);
+        if (variant) {
+            tag = (uint32_t)(at + 1);
+            if (yyjson_is_null(item)) state = crucible_generated_null;
+            else TRY(decode_slot(storage, variant->target, variant->format, item, native + variant->value_offset, depth + 1, scope, issue));
+        } else {
+            memcpy(native + type->unknown_name_offset, &name, sizeof(name));
+            memcpy(native + type->unknown_value_offset, &item, sizeof(item));
+        }
+        memcpy(native + type->tag_offset, &tag, sizeof(tag));
+        memcpy(native + type->state_offset, &state, sizeof(state));
+        break;
+    }
+    }
+    return OK;
+}
+
+static status encode_value(yyjson_mut_doc *, const shape *, format, const void *, bool, yyjson_mut_val **, unsigned, bool, error *);
+static status add_member(yyjson_mut_doc *document, yyjson_mut_val *object, string name, yyjson_mut_val *value, error *issue) {
+    yyjson_mut_val *key;
+    if (!crucible_generated_utf8(name)) return FAIL("Invalid member name UTF-8");
+    key = yyjson_mut_strncpy(document, name.data ? name.data : "", name.length);
+    if (!key || !value || !yyjson_mut_obj_add(object, key, value)) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    return OK;
+}
+static status encode_value(yyjson_mut_doc *document, const shape *type, format timestamp_format, const void *input, bool slot, yyjson_mut_val **output, unsigned depth, bool debug, error *issue) {
+    const unsigned char *native = input;
+    yyjson_mut_val *result = NULL;
+    size_t at;
+    if (depth > 255) return FAIL("Model nesting limit");
+    if (debug && (type->sensitive || (type->kind == crucible_generated_kind_map && (type->members[0].sensitive || type->members[0].target->sensitive)))) {
+        *output = yyjson_mut_strcpy(document, "*** Sensitive Data Redacted ***");
+        return *output ? OK : crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    }
+    if (slot && indirect(type)) memcpy(&native, input, sizeof(native));
+    if (!native) return FAIL("Missing native model value");
+    switch (type->kind) {
+    case crucible_generated_kind_unit: result = yyjson_mut_obj(document); break;
+    case crucible_generated_kind_string: case crucible_generated_kind_enum: {
+        const string *text = (const string *)native;
+        if (!crucible_generated_utf8(*text)) return FAIL("Invalid string UTF-8");
+        result = yyjson_mut_strncpy(document, text->data ? text->data : "", text->length); break;
+    }
+    case crucible_generated_kind_big_integer: case crucible_generated_kind_big_decimal: {
+        const string *text = (const string *)native;
+        if (!text->data || !text->length) return FAIL("Expected arbitrary precision number token");
+        yyjson_doc *parsed = yyjson_read_opts((char *)text->data, text->length, YYJSON_READ_NUMBER_AS_RAW, NULL, NULL);
+        if (!parsed) return FAIL("Invalid arbitrary precision number token");
+        char *canonical = NULL; bool integral = false;
+        status code = crucible_generated_number_canonical(yyjson_doc_get_root(parsed), &canonical, &integral, issue);
+        free(canonical); yyjson_doc_free(parsed);
+        if (code) return code;
+        if (type->kind == crucible_generated_kind_big_integer && !integral) return FAIL("Expected integral arbitrary precision number");
+        result = yyjson_mut_rawncpy(document, text->data, text->length); break;
+    }
+    case crucible_generated_kind_boolean: result = yyjson_mut_bool(document, *(const bool *)native); break;
+    case crucible_generated_kind_byte: result = yyjson_mut_sint(document, *(const int8_t *)native); break;
+    case crucible_generated_kind_short: result = yyjson_mut_sint(document, *(const int16_t *)native); break;
+    case crucible_generated_kind_int_enum:
+    case crucible_generated_kind_integer: result = yyjson_mut_sint(document, *(const int32_t *)native); break;
+    case crucible_generated_kind_long: result = yyjson_mut_sint(document, *(const int64_t *)native); break;
+    case crucible_generated_kind_float: case crucible_generated_kind_double: {
+        double value = type->kind == crucible_generated_kind_float ? *(const float *)native : *(const double *)native;
+        if (!isfinite(value)) {
+            return FAIL("Nonfinite float");
+        }
+        result = yyjson_mut_real(document, value); break;
+    }
+    case crucible_generated_kind_blob: {
+        const crucible_generated_blob *value = (const crucible_generated_blob *)native;
+        if (!value->data && value->length) return FAIL("Invalid blob view");
+        result = encode_blob(document, *value); break;
+    }
+    case crucible_generated_kind_timestamp: {
+        char text[40];
+        crucible_generated_timestamp value = *(const crucible_generated_timestamp *)native;
+        if (timestamp_format == crucible_generated_epoch_seconds) { TRY(crucible_generated_timestamp_epoch_text(value, text, issue)); result = yyjson_mut_rawncpy(document, text, strlen(text)); }
+        else { TRY(timestamp_format == crucible_generated_http_date ? crucible_generated_timestamp_http_text(value, text, issue) : crucible_generated_timestamp_text(value, text, issue)); result = yyjson_mut_strcpy(document, text); }
+        break;
+    }
+    case crucible_generated_kind_document: {
+        const yyjson_val *value;
+        memcpy(&value, native, sizeof(value));
+        if (!value) return FAIL("Missing document value");
+        TRY(crucible_generated_json_depth(value, depth, issue));
+        result = yyjson_val_mut_copy(document, value); break;
+    }
+    case crucible_generated_kind_structure:
+        result = yyjson_mut_obj(document);
+        if (!result) break;
+        for (at = 0; at < type->member_count; ++at) {
+            const member *field = &type->members[at];
+            presence state;
+            yyjson_mut_val *value;
+            memcpy(&state, native + field->state_offset, sizeof(state));
+            if (state == crucible_generated_absent) { if (!debug && !field->optional) return FAIL("Missing required member"); continue; }
+            if (debug && (field->sensitive || (type->kind == crucible_generated_kind_map && (type->members[0].sensitive || type->members[0].target->sensitive)))) value = yyjson_mut_strcpy(document, "*** Sensitive Data Redacted ***");
+            else if (state == crucible_generated_null) { if (!field->optional && field->target->kind != crucible_generated_kind_document) return FAIL("Null required member"); value = yyjson_mut_null(document); }
+            else if (state == crucible_generated_present) { TRY(encode_value(document, field->target, field->format, native + field->value_offset, true, &value, depth + 1, debug, issue)); }
+            else return FAIL("Invalid member presence");
+            TRY(add_member(document, result, field->name, value, issue));
+        }
+        break;
+    case crucible_generated_kind_list: case crucible_generated_kind_map: {
+        bool map = type->kind == crucible_generated_kind_map;
+        size_t length;
+        const unsigned char *items;
+        memcpy(&length, native + type->length_offset, sizeof(length)); memcpy(&items, native + type->items_offset, sizeof(items));
+        if ((!items && length) || (type->item_size && length > SIZE_MAX / type->item_size)) return FAIL("Invalid collection view");
+        result = map ? yyjson_mut_obj(document) : yyjson_mut_arr(document);
+        if (!result) break;
+        for (at = 0; at < length; ++at) {
+            const unsigned char *entry = items + at * type->item_size;
+            yyjson_mut_val *value;
+            const member *field = &type->members[map ? 1 : 0];
+            presence state = crucible_generated_present;
+            if (type->sparse) memcpy(&state, entry + field->state_offset, sizeof(state));
+            if (debug && (field->sensitive || (type->kind == crucible_generated_kind_map && (type->members[0].sensitive || type->members[0].target->sensitive)))) value = yyjson_mut_strcpy(document, "*** Sensitive Data Redacted ***");
+            else if (state == crucible_generated_null) value = yyjson_mut_null(document);
+            else if (state == crucible_generated_present) { TRY(encode_value(document, field->target, field->format, entry + field->value_offset, true, &value, depth + 1, debug, issue)); }
+            else return FAIL("Sparse collection values must be present or null");
+            if (!type->sparse && yyjson_mut_is_null(value)) return FAIL("Dense collection cannot contain null");
+            if (map) {
+                yyjson_mut_val *key;
+                string name;
+                field = &type->members[0];
+                TRY(encode_value(document, field->target, field->format, entry + field->value_offset, true, &key, depth + 1, debug, issue));
+                if (!yyjson_mut_is_str(key)) return FAIL("Expected string map key");
+                name.data = yyjson_mut_get_str(key); name.length = yyjson_mut_get_len(key);
+                if (yyjson_mut_obj_getn(result, name.data, name.length)) return FAIL("Duplicate map key");
+                TRY(add_member(document, result, name, value, issue));
+            } else if (!yyjson_mut_arr_add_val(result, value)) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+        }
+        break;
+    }
+    case crucible_generated_kind_union: {
+        uint32_t tag;
+        presence state;
+        yyjson_mut_val *value;
+        string name;
+        memcpy(&tag, native + type->tag_offset, sizeof(tag)); memcpy(&state, native + type->state_offset, sizeof(state));
+        result = yyjson_mut_obj(document);
+        if (!result) break;
+        if (tag == 0) {
+            const yyjson_val *unknown;
+            memcpy(&name, native + type->unknown_name_offset, sizeof(name)); memcpy(&unknown, native + type->unknown_value_offset, sizeof(unknown));
+            if (state != crucible_generated_present || !unknown || find_member(type, name, NULL)) return FAIL("Invalid unknown union variant");
+            TRY(crucible_generated_json_depth(unknown, depth + 1, issue));
+            value = debug ? yyjson_mut_strcpy(document, "*** Sensitive Data Redacted ***") : yyjson_val_mut_copy(document, unknown);
+        } else {
+            const member *field;
+            if (tag > type->member_count) return FAIL("Invalid union tag");
+            field = &type->members[tag - 1]; name = field->name;
+            if (debug && (field->sensitive || (type->kind == crucible_generated_kind_map && (type->members[0].sensitive || type->members[0].target->sensitive)))) value = yyjson_mut_strcpy(document, "*** Sensitive Data Redacted ***");
+            else if (state == crucible_generated_null) value = yyjson_mut_null(document);
+            else if (state == crucible_generated_present) { TRY(encode_value(document, field->target, field->format, native + field->value_offset, true, &value, depth + 1, debug, issue)); }
+            else return FAIL("Union value must be present or null");
+        }
+        TRY(add_member(document, result, name, value, issue));
+        break;
+    }
+    }
+    if (!result) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    if (!debug && type->unique) {
+        yyjson_doc *copy = yyjson_mut_val_imut_copy(result, NULL);
+        if (!copy) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+        status code = crucible_generated_json_unique(yyjson_doc_get_root(copy), issue); yyjson_doc_free(copy); if (code) return code;
+    }
+    *output = result;
+    return OK;
+}
+crucible_generated_status crucible_generated_model_encode(arena *storage, const shape *type, const void *native, const crucible_generated_json **output, error *issue) {
+    yyjson_mut_doc *document;
+    yyjson_mut_val *value;
+    status code;
+    if (!storage || !type || !native || !output) return FAIL("Invalid model encode arguments");
+    document = yyjson_mut_doc_new(NULL);
+    if (!document) return crucible_generated_fail(issue, OOM, "JSON allocation failed");
+    code = encode_value(document, type, type->format, native, false, &value, 0, false, issue);
+    if (code == OK) code = own_value(storage, value, output, issue);
+    yyjson_mut_doc_free(document);
+    return code;
+}
+crucible_generated_status crucible_generated_model_decode(arena *storage, const shape *type, const crucible_generated_json *value, const void **output, error *issue) {
+    return crucible_generated_model_decode_scoped(storage, type, value, output, NULL, issue);
+}
+crucible_generated_status crucible_generated_model_decode_scoped(arena *storage, const shape *type, const crucible_generated_json *value,
+    const void **output, const crucible_generated_scope *scope, error *issue) {
+    const yyjson_val *owned;
+    void *native;
+    if (!storage || !type || !value || !output) return FAIL("Invalid model decode arguments");
+    TRY(crucible_generated_json_depth(value, 0, issue));
+    TRY(copy_value(storage, value, &owned, issue));
+    TRY(allocate(storage, 1, type->size, &native, issue));
+    TRY(decode_into(storage, type, type->format, owned, native, 0, scope, issue));
+    *output = native;
+    return OK;
+}
+
+/* Formatting runs only on the already-redacted diagnostic tree. */
+typedef struct { char *data; size_t size, capacity; } debug_buffer;
+static status debug_append(debug_buffer *out, const char *text, size_t length, error *issue) {
+    if (length > SIZE_MAX - out->size - 1) return crucible_generated_fail(issue, OOM, "Debug output too large");
+    size_t needed = out->size + length + 1;
+    if (needed > out->capacity) {
+        size_t capacity = out->capacity ? out->capacity : 128;
+        while (capacity < needed) { if (capacity > SIZE_MAX / 2) { capacity = needed; break; } capacity *= 2; }
+        char *next = realloc(out->data, capacity);
+        if (!next) return crucible_generated_fail(issue, OOM, "Debug allocation failed");
+        out->data = next; out->capacity = capacity;
+    }
+    memcpy(out->data + out->size, text, length); out->size += length; out->data[out->size] = 0;
+    return OK;
+}
+#define TEXT(text) TRY(debug_append(out, text, strlen(text), issue))
+static status debug_render(debug_buffer *out, const shape *type, const yyjson_val *value, error *issue) {
+    size_t index, count; yyjson_val *key, *item;
+    if (type && (type->kind == crucible_generated_kind_structure || type->kind == crucible_generated_kind_union) && yyjson_is_obj(value)) {
+        TRY(debug_append(out, type->name.data, type->name.length, issue)); TEXT("(");
+        yyjson_obj_foreach((yyjson_val *)value, index, count, key, item) {
+            if (index) TEXT(", ");
+            string name = {yyjson_get_str(key), yyjson_get_len(key)};
+            TRY(debug_append(out, name.data, name.length, issue)); TEXT("=");
+            const member *field = find_member(type, name, NULL);
+            TRY(debug_render(out, field ? field->target : NULL, item, issue));
+        }
+        TEXT(")");
+    } else if (type && type->kind == crucible_generated_kind_list && yyjson_is_arr(value)) {
+        TEXT("["); yyjson_arr_foreach((yyjson_val *)value, index, count, item) {
+            if (index) { TEXT(", "); }
+            TRY(debug_render(out, type->members[0].target, item, issue));
+        } TEXT("]");
+    } else if (type && type->kind == crucible_generated_kind_map && yyjson_is_obj(value)) {
+        TEXT("{"); yyjson_obj_foreach((yyjson_val *)value, index, count, key, item) {
+            if (index) { TEXT(", "); }
+            TRY(debug_append(out, yyjson_get_str(key), yyjson_get_len(key), issue)); TEXT(": ");
+            TRY(debug_render(out, type->members[1].target, item, issue));
+        } TEXT("}");
+    } else {
+        bool enumeration = type && (type->kind == crucible_generated_kind_enum || type->kind == crucible_generated_kind_int_enum);
+        if (enumeration) {
+            TRY(debug_append(out, type->name.data, type->name.length, issue)); TEXT("(value=");
+        }
+        size_t length; char *text = yyjson_val_write(value, YYJSON_WRITE_ALLOW_INF_AND_NAN, &length);
+        if (!text) return crucible_generated_fail(issue, OOM, "Debug JSON allocation failed");
+        status code = debug_append(out, text, length, issue); free(text); if (code != OK) return code;
+        if (enumeration) TEXT(")");
+    }
+    return OK;
+}
+#undef TEXT
+crucible_generated_status crucible_generated_model_debug(arena *storage, const shape *type, const void *native, string *output, error *issue) {
+    if (!storage || !type || !native || !output) return FAIL("Invalid model debug arguments");
+    yyjson_mut_doc *document = yyjson_mut_doc_new(NULL); yyjson_mut_val *value; debug_buffer buffer = {0};
+    if (!document) return crucible_generated_fail(issue, OOM, "Debug JSON allocation failed");
+    status code = encode_value(document, type, type->format, native, false, &value, 0, true, issue);
+    yyjson_doc *copy = NULL;
+    if (code == OK) {
+        copy = yyjson_mut_val_imut_copy(value, NULL);
+        if (!copy) code = crucible_generated_fail(issue, OOM, "Debug JSON allocation failed");
+        else code = debug_render(&buffer, type, yyjson_doc_get_root(copy), issue);
+    }
+    yyjson_doc_free(copy); yyjson_mut_doc_free(document);
+    if (code == OK) code = crucible_generated_arena_own(storage, buffer.data, free, issue);
+    if (code == OK) { output->data = buffer.data; output->length = buffer.size; } else free(buffer.data);
+    return code;
+}
+"#
+
+priv const ENCODING_C: str = r#"#include "features.h"
+#include <string.h>
+
+typedef crucible_generated_string string;
+static bool digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+/* scheme://authority/path?query, without fragments or user information. */
+bool crucible_generated_url_split(string text, crucible_generated_url *url) {
+    size_t at = 0;
+    *url = (crucible_generated_url){0};
+    if (!text.data) return false;
+    while (at < text.length && text.data[at] != ':') ++at;
+    if (at == 0 || at + 2 >= text.length || text.data[at + 1] != '/' || text.data[at + 2] != '/') return false;
+    url->scheme = (string){text.data, at};
+    size_t start = at + 3, end = start;
+    while (end < text.length && text.data[end] != '/' && text.data[end] != '?' && text.data[end] != '#') ++end;
+    url->authority = (string){text.data + start, end - start};
+    if (!url->authority.length || memchr(url->authority.data, '@', url->authority.length)) return false;
+    if (url->authority.data[0] == '[') {
+        size_t close = 1;
+        while (close < url->authority.length && url->authority.data[close] != ']') ++close;
+        if (close == url->authority.length || close == 1) return false;
+        url->ipv6 = true;
+        url->host = (string){url->authority.data, close + 1};
+        if (close + 1 < url->authority.length) {
+            if (url->authority.data[close + 1] != ':') return false;
+            url->port = (string){url->authority.data + close + 2, url->authority.length - close - 2};
+        }
+    } else {
+        const char *colon = memchr(url->authority.data, ':', url->authority.length);
+        size_t host = colon ? (size_t)(colon - url->authority.data) : url->authority.length;
+        url->host = (string){url->authority.data, host};
+        if (colon) url->port = (string){colon + 1, url->authority.length - host - 1};
+    }
+    if (!url->host.length) return false;
+    for (size_t i = 0; i < url->port.length; ++i) if (!digit((unsigned char)url->port.data[i])) return false;
+    size_t path = end;
+    while (end < text.length && text.data[end] != '?' && text.data[end] != '#') ++end;
+    url->path = (string){text.data + path, end - path};
+    if (end < text.length && text.data[end] == '?') {
+        size_t query = ++end;
+        while (end < text.length && text.data[end] != '#') ++end;
+        url->query = (string){text.data + query, end - query};
+    }
+    return end == text.length;
+}
+bool crucible_generated_loopback(string host) {
+    char lower[16];
+    if (host.length >= sizeof(lower)) return false;
+    for (size_t i = 0; i < host.length; ++i) lower[i] = (char)(host.data[i] >= 'A' && host.data[i] <= 'Z' ? host.data[i] + 32 : host.data[i]);
+    lower[host.length] = 0;
+    if (!strcmp(lower, "localhost") || !strcmp(lower, "[::1]")) return true;
+    /* Any 127.0.0.0/8 address is loopback. */
+    if (strncmp(lower, "127.", 4) != 0) return false;
+    unsigned parts = 0, value = 0, digits = 0;
+    for (size_t i = 4; i <= host.length; ++i) {
+        if (i == host.length || lower[i] == '.') {
+            if (!digits || value > 255) return false;
+            ++parts; value = 0; digits = 0;
+        } else if (digit((unsigned char)lower[i])) { value = value * 10 + (unsigned)(lower[i] - '0'); if (++digits > 3) return false; }
+        else return false;
+    }
+    return parts == 3;
+}
+crucible_generated_status crucible_generated_concat(crucible_generated_arena *arena, const string *parts, size_t count, string *out, crucible_generated_error *error) {
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if ((!parts[i].data && parts[i].length) || parts[i].length > SIZE_MAX - 1 - total) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid string concatenation");
+        total += parts[i].length;
+    }
+    char *buffer = crucible_generated_arena_alloc(arena, total + 1, error);
+    if (!buffer) return crucible_generated_out_of_memory;
+    size_t written = 0;
+    for (size_t i = 0; i < count; ++i) { if (parts[i].length) memcpy(buffer + written, parts[i].data, parts[i].length); written += parts[i].length; }
+    buffer[written] = 0;
+    *out = (string){buffer, total};
+    return crucible_generated_ok;
+}
+"#

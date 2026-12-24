@@ -1,0 +1,181 @@
+/// What the R package cannot say: every name that would be declared twice or not at all, and every
+/// string R cannot hold. All are collected, and nothing is renamed (Rust `crucible-codegen-r`
+/// `lib.rs`).
+namespace crucible.codegen.r
+
+/// Functions the generated code or the runtime calls: a model constructor of the same name would
+/// hide one from the whole package.
+priv fn is_called_function(name: str) -> bool {
+    for line in CALLED_FUNCTIONS {
+        for word in line.split(" ") {
+            if word == name { return true }
+        }
+    }
+    false
+}
+
+priv const CALLED_FUNCTIONS: [str; 7] = [
+    "list c structure names length stop function if else return switch for while repeat next break TRUE FALSE NULL NA Inf NaN",
+    "get attr inherits paste paste0 sprintf substr substring sub gsub grepl strsplit tolower toupper trimws unclass floor trunc abs",
+    "min max any anyDuplicated vapply lapply Filter match integer character numeric logical raw rawToChar charToRaw validUTF8",
+    "enc2utf8 bitwOr bitwAnd unname invisible readBin writeBin regexec regexpr regmatches nchar rev strrep C_crucible_now",
+    "startsWith endsWith isTRUE seq_len seq_along suppressWarnings tryCatch identical emptyenv ceiling strtoi utf8ToInt",
+    "intToUtf8 head intersect unlist setdiff setequal nzchar order sort gregexpr lengths readLines format print cat difftime",
+    "missing all isFALSE",
+]
+
+/// Every reason the package cannot be generated. `schema` is the runtime schema.
+priv fn check_package(p: RPackage, schema: std.json.Value, mut diagnostics: crucible.ir.Diagnostics) {
+    let service = p.service
+    if service.version.contains("\0") || (p.endpoint.clone() ?? "").contains("\0") {
+        diagnostics.push(service.id, "R strings cannot represent NUL in service metadata or endpoint options")
+    }
+    check_options(p, mut diagnostics)
+    // A NUL is rare enough to look for once, and to place only when there is one.
+    let holds = holds_nul(schema)
+    let object = crucible.codegen.common.JsonObject.from_value(schema.clone())
+    let shapes = crucible.codegen.common.JsonObject.from_value(object.get("shapes") ?? .Null)
+    let exported = crucible.ir.StrSet.new()
+    for name in RUNTIME_EXPORTS { exported.insert(name.clone()) }
+    exported.insert(client_name(service))
+    let pages = crucible.ir.StrSet.new()
+    for entry in service.shapes.entries {
+        if holds { check_shape_nul(entry.key, shapes.get(entry.key.text()) ?? .Null, mut diagnostics) }
+        if is_model(entry.value) { check_model(service, entry.key, entry.value, mut exported, mut pages, mut diagnostics) }
+    }
+    check_exports(service, "permission", "permissions", permission_exports(service), mut exported, pages, mut diagnostics)
+    check_permissions(service, mut diagnostics)
+    check_exports(service, "role", "roles", role_exports(service), mut exported, pages, mut diagnostics)
+    check_roles(service, mut diagnostics)
+    let operations = crucible.codegen.common.JsonObject.from_value(object.get("operations") ?? .Null)
+    let methods = crucible.ir.StrSet.from_vec(["close", "call", "pages"])
+    for op in service.operations {
+        if holds && holds_nul(operations.get(op.name()) ?? .Null) { diagnostics.push(op.id, "R strings cannot represent NUL in operation bindings") }
+        if op.method == "HEAD" && (!op.request.body.is_empty() || op.request.payload.is_some()) {
+            diagnostics.push(op.id, "R HEAD operations cannot have a request body")
+        }
+        let names: Vec<str> = [method_name(op)]
+        if pages_name(op) is .Some(name) { names.push(name.clone()) }
+        for name in names {
+            if !methods.insert(name.clone()) { diagnostics.push(op.id, "R operation method collision") }
+        }
+    }
+    if holds { check_metadata_nul(service, object, mut diagnostics) }
+}
+
+/// Reports each option R cannot take.
+priv fn check_options(p: RPackage, mut diagnostics: crucible.ir.Diagnostics) {
+    if !is_package_name(p.name) {
+        diagnostics.push(p.service.id, "R package name must contain at least two letters/digits/dots, begin with a letter, and not end with a dot")
+    }
+    let parts = p.version.replace("-", ".").split(".")
+    let numeric = parts.len() >= 2
+    for part in parts {
+        if !is_digits(part) { numeric = false }
+    }
+    if !numeric { diagnostics.push(p.service.id, "R package version must contain at least two numeric components") }
+}
+
+priv fn is_package_name(name: str) -> bool {
+    if name.len() < 2 || !std.text.is_ascii_alpha(name.byte(0)) || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '.' { return false }
+    }
+    true
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+/// Reports a constructor whose name is taken, or whose file or help page is: file names ignore
+/// case where many callers unpack them.
+priv fn check_model(
+    service: crucible.ir.Service,
+    id: crucible.ir.ShapeId,
+    shape: crucible.ir.Shape,
+    mut exported: crucible.ir.StrSet,
+    mut pages: crucible.ir.StrSet,
+    mut diagnostics: crucible.ir.Diagnostics,
+) {
+    let name = service.name_of(id)
+    let page = crucible.ir.ascii_lower(name)
+    let valid = !(page == "client" || page == "operations" || page == "runtime") && is_word(name) && !is_called_function(name)
+    if is_streaming(service) {
+        for native in STREAM_SYMBOLS {
+            if native == name { valid = false }
+        }
+    }
+    if !exported.insert(name.clone()) { valid = false } else if !pages.insert(page.clone()) { valid = false }
+    if !valid { diagnostics.push(id, "R model export name collision or invalid name") }
+    if shape is .Structure(structure) {
+        let members = crucible.ir.StrSet.new()
+        for m in structure.members {
+            if !members.insert(field(m.name)) { diagnostics.push(id.with_member(m.name), "R member name collision") }
+        }
+    }
+}
+
+/// Whether `name` holds only ASCII letters, digits and `_`.
+priv fn is_word(name: str) -> bool {
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+/// Reports a registry's exports that are taken: a model `GraphPermission` would be what a resource
+/// `Graph`'s permission list is. `page` is the registry's help page.
+priv fn check_exports(
+    service: crucible.ir.Service,
+    what: str,
+    page: str,
+    names: Vec<str>,
+    mut exported: crucible.ir.StrSet,
+    pages: crucible.ir.StrSet,
+    mut diagnostics: crucible.ir.Diagnostics,
+) {
+    for name in names {
+        if !exported.insert(name.clone()) { diagnostics.push(service.id, "the R $what export `$name` collides with a model or runtime export") }
+    }
+    if !names.is_empty() && pages.contains(page) {
+        diagnostics.push(service.id, "a model named `$page` takes the help page the R $page are documented on")
+    }
+}
+
+/// Reports a shape whose defaults or enum values hold a NUL, at the member that does.
+priv fn check_shape_nul(id: crucible.ir.ShapeId, described: std.json.Value, mut diagnostics: crucible.ir.Diagnostics) {
+    if !holds_nul(described) { return }
+    let object = crucible.codegen.common.JsonObject.from_value(described.clone())
+    match object.get("members") ?? .Null {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if holds_nul(values[i]) { diagnostics.push(id.with_member(keys[i]), "R strings cannot represent NUL in member defaults") }
+            }
+        }
+        _ => diagnostics.push(id, "R strings cannot represent NUL in enum values or defaults")
+    }
+}
+
+/// Reports a NUL in the rest of the schema, which also becomes R strings when the package loads:
+/// the permission registry. The version has been reported already.
+priv fn check_metadata_nul(service: crucible.ir.Service, schema: crucible.codegen.common.JsonObject, mut diagnostics: crucible.ir.Diagnostics) {
+    let rest = schema.clone()
+    for key in ["shapes", "operations", "version"] { rest.remove(key) }
+    if holds_nul(rest.build()) { diagnostics.push(service.id, "R strings cannot represent NUL in service metadata") }
+}
+
+/// Whether any string in `value`, or any key, holds a NUL. JSON text spells one only as `\u0000`.
+priv fn holds_nul(value: std.json.Value) -> bool {
+    let text = crucible.ir.json_compact(value)
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(found) = crucible.codegen.common.find_text(text, "\\", at) else { return false }
+        if text.is_char_boundary(std.num.min(found + 6, text.len())) && crucible.codegen.common.slice_text(text, found, std.num.min(found + 6, text.len())) == "\\u0000" { return true }
+        at = found + 2
+    }
+    false
+}

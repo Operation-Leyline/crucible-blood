@@ -1,0 +1,227 @@
+/// A snippet's input: a typed value as declarations and setter calls, nested values first so every
+/// pointer names a variable already declared (Rust `crucible-codegen-c` `snippet.rs`, `Input`).
+namespace crucible.codegen.c
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// A variable a document is parsed into.
+priv struct ParsedDocument {
+    priv name: str
+    priv json: str
+}
+
+pub struct InputWriter {
+    /// Statements at `main`'s level, in order.
+    priv lines: Vec<str> = []
+    priv documents: Vec<ParsedDocument> = []
+    /// Every variable name taken: the snippet's own and the input's.
+    priv taken: crucible.ir.StrSet
+    /// Whether a value needs `<math.h>`: a non-finite float.
+    priv math: bool = false
+}
+
+pub fn InputWriter.new(streaming: bool) -> InputWriter {
+    let taken = crucible.ir.StrSet.from_vec([
+        "config", "client", "error", "status", "result", "page", "pages", "has_page", "documents", "failure", "text",
+        "input", TOKEN_FN.clone(),
+    ])
+    if streaming {
+        taken.insert("stream")
+        taken.insert("has_item")
+    }
+    InputWriter { taken }
+}
+
+/// `hint`, or `hint_2`, `hint_3`... when another variable has it.
+pub fn InputWriter.variable(mut w: InputWriter, hint: str) -> str {
+    let name = hint.clone()
+    let at: u64 = 2
+    while !w.taken.insert(name.clone()) {
+        name = "${hint}_$at"
+        at += 1
+    }
+    name
+}
+
+/// `text` as an expression of the string type.
+priv fn string_expr(c: CPackage, text: str) -> str {
+    if text.contains("\0") { "(${c.prefix}_string)${view_of(text)}" } else { "${c.prefix}_string_view(${literal(text)})" }
+}
+
+/// The zero value of the slot the shape fills: what a null takes where the slot has no state of its
+/// own.
+priv fn zero_expr(c: CPackage, target: crucible.ir.ShapeId) -> str {
+    "(${crucible.codegen.common.trim_end(slot_type(c, target))}){0}"
+}
+
+/// The value as an expression of its slot's type, declaring the variables a nested value needs
+/// first.
+priv fn value_expr(mut w: InputWriter, c: CPackage, node: crucible.codegen.common.ValueNode, hint: str, depth: u64) -> str {
+    let p = c.prefix.clone()
+    if depth > MAX_VALUE_DEPTH { return zero_expr(c, node.target) }
+    match node.kind {
+        .Null => zero_expr(c, node.target)
+        .Unit => "(${p}_unit){0}"
+        .Boolean(value) => "$value"
+        .String(text) => string_expr(c, text)
+        .Number { kind, text } => number_expr(mut w, c, kind, text)
+        .Timestamp(instant) => "(${p}_timestamp){${instant.seconds}, ${instant.nanos}} /* ${instant.rfc3339} */"
+        .Blob(bytes) => blob_expr(mut w, p, bytes, hint)
+        .Document(value) => {
+            let name = w.variable(hint)
+            w.documents.push(ParsedDocument { name: name.clone(), json: crucible.ir.json_compact(value) })
+            name
+        }
+        .Enum(value) => "${known(native_name(c, node.target), value.name)}()"
+        .IntEnum(value) => "${known(native_name(c, node.target), value.name)}()"
+        .List(items) => list_expr(mut w, c, node.target, items, hint, depth)
+        .Map(entries) => map_expr(mut w, c, node.target, entries, hint, depth)
+        .Structure(fields) => {
+            let name = w.variable(hint)
+            write_structure(mut w, c, node.target, fields, name, depth)
+            "&$name"
+        }
+        .Union(arm) => {
+            let set = arm.view()
+            let native = native_name(c, node.target)
+            let name = w.variable(hint)
+            let arm_field = field(set.member.name)
+            let state: str = match set.value.kind {
+                .Unit => "${p}_present"
+                .Null => "${p}_null"
+                _ => "${p}_present, .value.$arm_field = ${value_expr(mut w, c, set.value, "${name}_$arm_field", depth + 1)}"
+            }
+            w.lines.push("$native $name = {.tag = ${native}_tag_$arm_field, .state = $state};")
+            "&$name"
+        }
+    }
+}
+
+priv fn number_expr(mut w: InputWriter, c: CPackage, kind: crucible.ir.SimpleKind, text: str) -> str {
+    match kind {
+        .BigInteger | .BigDecimal => string_expr(c, text)
+        .Float | .Double => {
+            if text == "NaN" || text == "Infinity" || text == "-Infinity" {
+                w.math = true
+                return if text == "NaN" { "NAN" } else if text == "Infinity" { "INFINITY" } else { "-INFINITY" }
+            }
+            let suffix: str = if kind == .Float { "f" } else { "" }
+            if text.contains(".") || text.contains("e") || text.contains("E") { "$text$suffix" } else { "$text.0$suffix" }
+        }
+        // The most negative value is no literal: its magnitude does not fit the type the minus
+        // applies to.
+        .Long => if text == "-9223372036854775808" { "INT64_MIN" } else { text.clone() }
+        .Integer => if text == "-2147483648" { "INT32_MIN" } else { text.clone() }
+        _ => text.clone()
+    }
+}
+
+/// Bytes as the text they spell, or in an array of their own.
+priv fn blob_expr(mut w: InputWriter, p: str, bytes: Vec<u8>, hint: str) -> str {
+    if bytes.is_empty() { return "(${p}_blob){NULL, 0}" }
+    if plain_text(bytes) is .Some(text) { return "(${p}_blob){(const unsigned char *)${literal(text)}, ${bytes.len()}}" }
+    let name = w.variable("${hint}_bytes")
+    let hex = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        if i > 0 { hex.push_str(", ") }
+        hex.push_str("0x")
+        hex.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    w.lines.push("static const unsigned char $name[] = {${hex.finish()}};")
+    "(${p}_blob){$name, sizeof $name}"
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for ch in text.chars() {
+        if crucible.codegen.common.is_control(ch) { return .None }
+    }
+    .Some(text)
+}
+
+/// `.state = p_present, .value = x` for one element of a sparse collection.
+priv fn sparse_element(mut w: InputWriter, c: CPackage, node: crucible.codegen.common.ValueNode, hint: str, depth: u64) -> str {
+    if node.kind is .Null { return ".state = ${c.prefix}_null" }
+    ".state = ${c.prefix}_present, .value = ${value_expr(mut w, c, node, hint, depth)}"
+}
+
+/// A list: its items in an array, and the list struct over it.
+priv fn list_expr(mut w: InputWriter, c: CPackage, target: crucible.ir.ShapeId, items: Vec<crucible.codegen.common.ValueNode>, hint: str, depth: u64) -> str {
+    let native = native_name(c, target)
+    let name = w.variable(hint)
+    let .Some(shape) = c.service.shape(target) else { return zero_expr(c, target) }
+    let .List(list) = shape else { return zero_expr(c, target) }
+    if items.is_empty() {
+        w.lines.push("$native $name = {0};")
+        return "&$name"
+    }
+    let elements: Vec<str> = []
+    for i in 0..items.len() {
+        let item_hint = "${name}_${i + 1}"
+        elements.push(if list.sparse {
+            "{${sparse_element(mut w, c, items[i], item_hint, depth + 1)}}"
+        } else {
+            value_expr(mut w, c, items[i], item_hint, depth + 1)
+        })
+    }
+    let item = if list.sparse { "${native}_item" } else { slot_type(c, list.member.target) }
+    let array = w.variable("${name}_items")
+    w.lines.push("${crucible.codegen.common.trim_end(item)} const $array[] = ${initializer(elements)};")
+    w.lines.push("$native $name = {${elements.len()}, $array};")
+    "&$name"
+}
+
+/// A map: its entries in an array, and the map struct over it.
+priv fn map_expr(mut w: InputWriter, c: CPackage, target: crucible.ir.ShapeId, entries: Vec<crucible.codegen.common.ValueEntry>, hint: str, depth: u64) -> str {
+    let native = native_name(c, target)
+    let name = w.variable(hint)
+    let .Some(shape) = c.service.shape(target) else { return zero_expr(c, target) }
+    let .Map(map) = shape else { return zero_expr(c, target) }
+    if entries.is_empty() {
+        w.lines.push("$native $name = {0};")
+        return "&$name"
+    }
+    let elements: Vec<str> = []
+    for i in 0..entries.len() {
+        let key = value_expr(mut w, c, entries[i].key, "${name}_key_${i + 1}", depth + 1)
+        let value_hint = "${name}_${i + 1}"
+        elements.push(if map.sparse {
+            "{.key = $key, ${sparse_element(mut w, c, entries[i].value, value_hint, depth + 1)}}"
+        } else {
+            "{.key = $key, .value = ${value_expr(mut w, c, entries[i].value, value_hint, depth + 1)}}"
+        })
+    }
+    let array = w.variable("${name}_entries")
+    w.lines.push("const ${native}_entry $array[] = ${initializer(elements)};")
+    w.lines.push("$native $name = {${elements.len()}, $array};")
+    "&$name"
+}
+
+/// Declares `name` as the structure and sets each member the value sets: a null through its `null_`
+/// function, the rest through `set_`.
+priv fn write_structure(mut w: InputWriter, c: CPackage, target: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>, name: str, depth: u64) {
+    let native = native_name(c, target)
+    let setters: Vec<str> = []
+    for f in fields {
+        let member = field(f.member.name)
+        if f.value.kind is .Null {
+            setters.push("${accessor(native, "null", member)}(&$name);")
+        } else {
+            let value = value_expr(mut w, c, f.value, "${name}_$member", depth + 1)
+            setters.push("${accessor(native, "set", member)}(&$name, $value);")
+        }
+    }
+    w.lines.push("$native $name = {0};")
+    push_lines(mut w.lines, setters)
+}
+
+/// An array initializer: one element per line past a single short one.
+priv fn initializer(elements: Vec<str>) -> str {
+    if elements.len() == 1 && elements[0].len() <= 60 && !elements[0].contains("\n") { return "{${elements[0]}}" }
+    let out: str = "{\n"
+    for element in elements { out.push("$INDENT$element,\n") }
+    out.push("}")
+    out
+}

@@ -1,0 +1,302 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a C17 program a caller can
+/// paste, with the package header, a bearer token callback, the client, the input built on the
+/// stack through the generated setters, the call, each output member read through its getter, and
+/// one modelled error read through its accessor (Rust `crucible-codegen-c` `snippet.rs`).
+///
+/// Inputs are plain structs whose setters borrow what they are given, so nested values are local
+/// variables declared before the struct that points at them, and nothing about the input needs
+/// freeing. What the program does free is what it creates: the client, the result (or each page and
+/// the iterator), and the arena that holds a parsed document.
+namespace crucible.codegen.c
+
+priv const INDENT: str = "    "
+
+/// The bearer token callback a snippet defines: no generated symbol takes a name without the
+/// prefix, so it cannot collide with one.
+priv const TOKEN_FN: str = "read_token"
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// Appends each line of `more`.
+priv fn push_lines(mut out: Vec<str>, more: Vec<str>) {
+    for line in more { out.push(line.clone()) }
+}
+
+/// `lines`, each one level further in.
+priv fn indented(lines: Vec<str>) -> Vec<str> {
+    ["$INDENT$line" for line in lines]
+}
+
+/// Text inside a `/* */` comment: one line, which cannot close it.
+priv fn comment(text: str) -> str {
+    crucible.codegen.common.comment_line(text).replace("*/", "* /")
+}
+
+/// The token callback, for a service with bearer auth.
+priv fn token_function(c: CPackage) -> str {
+    let p = c.prefix.clone()
+    """
+        /* The client asks for the token on every attempt, so a refreshed one is used. */
+        static ${p}_status $TOKEN_FN(void *user, const ${p}_scope *scope, ${p}_arena *arena,
+            bool *present, ${p}_string *token, ${p}_error *error) {
+            const char *value = getenv("${crucible.codegen.common.env_var(c.service, "TOKEN")}");
+            (void)user;
+            (void)scope;
+            (void)arena;
+            (void)error;
+            *present = value != NULL;
+            *token = ${p}_string_view(value);
+            return ${p}_ok;
+        }
+
+        """
+}
+
+priv fn has_token(c: CPackage) -> bool {
+    crucible.codegen.common.has_bearer(c.service, c.service.auth)
+}
+
+/// The client's configuration and construction, at `main`'s level; on failure it frees `cleanup`
+/// and returns 1.
+priv fn construct_lines(c: CPackage, cleanup: Vec<str>) -> Vec<str> {
+    let p = c.prefix.clone()
+    let client = client_type(c)
+    let out: Vec<str> = ["${client}_config config = ${client}_defaults();"]
+    if c.endpoint.is_none() {
+        out.push("config.endpoint = ${p}_string_view(getenv(\"${crucible.codegen.common.env_var(c.service, "ENDPOINT")}\"));")
+    }
+    if has_token(c) { out.push("config.token = $TOKEN_FN;") }
+    out.push("$client *client = NULL;")
+    out.push("if (${client}_new(&config, &client, &error) != ${p}_ok) {")
+    out.push("${INDENT}fprintf(stderr, \"${client}_new: %s\\n\", error.message);")
+    push_lines(mut out, indented(cleanup))
+    out.push("${INDENT}return 1;")
+    out.push("}")
+    out
+}
+
+/// A program whose `main` makes and frees the client, for the package README.
+priv fn construct_program(c: CPackage) -> str {
+    let out: str = "#include <stdio.h>\n#include <stdlib.h>\n\n"
+    if has_token(c) { out.push("${token_function(c)}\n") }
+    out.push("int main(void) {\n$INDENT${c.prefix}_error error = {0};\n")
+    for line in construct_lines(c, []) { out.push("$INDENT$line\n") }
+    out.push("$INDENT/* Call operations with the client, then free it. */\n$INDENT${client_type(c)}_free(client);\n${INDENT}return 0;\n}\n")
+    out
+}
+
+/// The program around a call: includes, the token callback, the client and the input. The page or
+/// result handling follows.
+priv struct Program {
+    priv head: str
+    /// `main`'s statements so far.
+    priv lines: Vec<str>
+    /// What `main` frees last.
+    priv cleanup: Vec<str>
+}
+
+/// Starts `main`: the error, any parsed documents, the client and the input, which `snippet_call`
+/// already holds without its idempotency and page tokens.
+priv fn start_program(c: CPackage, call: crucible.codegen.common.SnippetCall) -> Program {
+    let p = c.prefix.clone()
+    let input = InputWriter.new(call.operation.response_mode == .ServerStream)
+    let empty = true
+    if structure_fields(call.input) is .Some(fields) && call.input is .Some(node) {
+        empty = fields.is_empty()
+        write_structure(mut input, c, node.target, fields, "input", 0)
+    } else if call.operation.input is .Some(id) {
+        input.lines.push("${native_name(c, id)} input = {0};")
+    }
+    let lines: Vec<str> = ["${p}_error error = {0};"]
+    let cleanup: Vec<str> = []
+    if !input.documents.is_empty() {
+        // A document is JSON parsed into an arena the program frees last.
+        lines.push("${p}_arena *documents = ${p}_arena_new();")
+        let parses: Vec<str> = ["documents == NULL"]
+        for d in input.documents {
+            lines.push("const ${p}_json *${d.name} = NULL;")
+            parses.push("${p}_json_parse(documents, ${p}_string_view(${literal(crucible.codegen.common.source_json(d.json))}), &${d.name}, &error) != ${p}_ok")
+        }
+        lines.push("if (${std.text.join(parses, " ||\n        ")}) {")
+        lines.push("${INDENT}fprintf(stderr, \"documents: %s\\n\", error.message);")
+        lines.push("$INDENT${p}_arena_free(documents);")
+        lines.push("${INDENT}return 1;")
+        lines.push("}")
+        cleanup.push("${p}_arena_free(documents);")
+    }
+    if crucible.codegen.common.added_headers_sentence(c.service, []) is .Some(sentence) { lines.push("/* ${comment(sentence)} */") }
+    push_lines(mut lines, construct_lines(c, cleanup))
+    lines.push("")
+    if call.operation.input.is_some() {
+        if !empty { lines.push(provenance(call)) }
+        push_lines(mut lines, input.lines)
+        lines.push("")
+    }
+    let math: str = if input.math { "#include <math.h>\n" } else { "" }
+    let head = "#include \"${c.name}/client.h\"\n\n$math#include <stdio.h>\n#include <stdlib.h>\n\n"
+    if has_token(c) { head.push("${token_function(c)}\n") }
+    Program { head, lines, cleanup }
+}
+
+/// The members of a structure value.
+priv fn structure_fields(node: Option<crucible.codegen.common.ValueNode>) -> Option<Vec<crucible.codegen.common.ValueField>> {
+    let .Some(value) = node else { return .None }
+    match value.kind {
+        .Structure(fields) => .Some(fields.clone())
+        _ => .None
+    }
+}
+
+/// A comment introducing an input that sets members: which example its values come from.
+priv fn provenance(call: crucible.codegen.common.SnippetCall) -> str {
+    match call.example {
+        .Some(title) => "/* Values from the model's example ${comment("\"$title\"")}. */"
+        .None => "/* Sample values generated from the model's types and constraints. */"
+    }
+}
+
+/// The program, `tail` its last statements.
+priv fn Program.finish(program: Program, tail: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(program.head)
+    out.push_str("int main(void) {\n")
+    for lines in [program.lines.clone(), tail.clone()] {
+        for statement in lines {
+            if statement.is_empty() { out.push_str("\n") }
+            for line in crucible.codegen.common.text_lines(statement) { out.push_str("$INDENT$line\n") }
+        }
+    }
+    out.push_str("}\n")
+    out.finish()
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(c: CPackage, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(c.service, op)
+    let program = start_program(c, call)
+    let argument: str = if op.input.is_some() { "&input, " } else { "" }
+    let paginated: Option<str> = match page_functions(c, op) {
+        .Some(functions) => match call.pages {
+            .Some(pages) => .Some(program.finish(page_statements(c, op, functions, pages, argument, program.cleanup)))
+            .None => .None
+        }
+        .None => .None
+    }
+    Snippets { call: program.finish(call_statements(c, call, argument, program.cleanup)), paginated }
+}
+
+/// The call, what reads its result or its error, and the frees.
+priv fn call_statements(c: CPackage, call: crucible.codegen.common.SnippetCall, argument: str, cleanup: Vec<str>) -> Vec<str> {
+    let p = c.prefix.clone()
+    let op = call.operation.clone()
+    let name = function_name(c, op)
+    let streaming = op.response_mode == .ServerStream
+    let body: Vec<str> = ["${name}_result result = {0};"]
+    if streaming {
+        body.push("${p}_stream *stream = NULL;")
+        body.push("${p}_status status = $name(client, ${argument}NULL, NULL, NULL, &stream, &result.base, &error);")
+        body.push("if (status == ${p}_ok) {")
+        body.push("$INDENT${name}_result_free(&result);")
+        body.push("${INDENT}bool has_item = false;")
+        body.push("${INDENT}while ((status = ${name}_next(stream, &has_item, &result, &error)) == ${p}_ok && has_item) {")
+    } else {
+        body.push("${p}_status status = $name(client, ${argument}NULL, NULL, &result, &error);")
+        body.push("if (status == ${p}_ok) {")
+    }
+    let reads = Reads {}
+    if call.output is .Some(output) && op.output is .Some(id) {
+        for m in output.members { reads.member(c, ReadFrom { owner: native_name(c, id), object: "result.value", arena: "result.base.arena", stream: "stdout" }, m) }
+    }
+    if streaming {
+        if reads.lines.is_empty() { reads.lines.push("puts(\"Received a stream item\");") }
+        push_lines(mut body, indented(reads.finish(p)))
+        body.push("$INDENT$INDENT${name}_result_free(&result);")
+        body.push("$INDENT}")
+        body.push("}")
+        body.push("${p}_stream_free(stream);")
+        body.push("if (status == ${p}_ok) {")
+        body.push("$INDENT/* The complete terminal and HTTP EOF were received. */")
+    } else {
+        if reads.lines.is_empty() { reads.lines.push("puts(\"${op.name()} succeeded\");") }
+        push_lines(mut body, reads.finish(p))
+    }
+    if call.error is .Some(error) { push_lines(mut body, error_statements(c, error)) }
+    body.push("} else {")
+    body.push("${INDENT}fprintf(stderr, \"${op.name()} failed: %s\\n\", error.message);")
+    body.push("}")
+    body.push("${name}_result_free(&result);")
+    push_lines(mut body, cleanup)
+    body.push("${client_type(c)}_free(client);")
+    body.push("return status == ${p}_ok ? 0 : 1;")
+    body
+}
+
+/// The branch that reads one modelled error.
+priv fn error_statements(c: CPackage, error: crucible.codegen.common.ErrorCase) -> Vec<str> {
+    let read = "${error_accessor(c, error.id)}(&result.base)"
+    let status = "fprintf(stderr, \"${c.service.name_of(error.id)} (HTTP %d)\\n\", result.base.response.status);"
+    let reads = Reads {}
+    if error.read is .Some(m) {
+        // The status line follows the declaration, so the block has no declaration after a
+        // statement.
+        let native = native_name(c, error.id)
+        reads.lines.push("const $native *failure = $read;")
+        reads.lines.push(status)
+        reads.member(c, ReadFrom { owner: native, object: "failure", arena: "result.base.arena", stream: "stderr" }, m)
+    } else {
+        reads.lines.push(status)
+    }
+    let out: Vec<str> = ["} else if ($read != NULL) {"]
+    push_lines(mut out, reads.finish(c.prefix))
+    out
+}
+
+/// The loop over an operation's pages, and the frees.
+priv fn page_statements(
+    c: CPackage,
+    op: crucible.ir.Operation,
+    functions: PageFunctions,
+    pages: crucible.codegen.common.SnippetPages,
+    argument: str,
+    cleanup: Vec<str>,
+) -> Vec<str> {
+    let p = c.prefix.clone()
+    let name = function_name(c, op)
+    let body: Vec<str> = [
+        "/* Each page is one response; the iterator sends `${pages.paginated.input_token}` for the next. */",
+        "${p}_pages *pages = NULL;",
+        "${p}_status status = ${functions.create}(client, ${argument}NULL, NULL, &pages, &error);",
+        "bool has_page = status == ${p}_ok;",
+        "while (has_page) {",
+        "$INDENT${name}_result page = {0};",
+        "${INDENT}status = ${functions.next}(pages, &has_page, &page, &error);",
+        "${INDENT}if (status == ${p}_ok && has_page) {",
+    ]
+    let reads = Reads {}
+    if op.output is .Some(id) {
+        let native = native_name(c, id)
+        if pages.items is .Some(items) {
+            reads.member(c, ReadFrom { owner: native, object: "page.value", arena: "page.base.arena", stream: "stdout" }, items)
+        } else {
+            reads.text = true
+            reads.lines.push("if (${native}_debug(page.base.arena, page.value, &text, &error) == ${p}_ok) printf(\"%.*s\\n\", (int)text.length, text.data);")
+        }
+    } else {
+        reads.lines.push("puts(\"page\");")
+    }
+    push_lines(mut body, indented(reads.finish(p)))
+    body.push("$INDENT}")
+    body.push("$INDENT${name}_result_free(&page);")
+    body.push("${INDENT}if (status != ${p}_ok) break;")
+    body.push("}")
+    body.push("if (status != ${p}_ok) fprintf(stderr, \"${op.name()} failed: %s\\n\", error.message);")
+    body.push("${p}_pages_free(pages);")
+    push_lines(mut body, cleanup)
+    body.push("${client_type(c)}_free(client);")
+    body.push("return status == ${p}_ok ? 0 : 1;")
+    body
+}
