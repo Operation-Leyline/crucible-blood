@@ -1,0 +1,138 @@
+/// A command line, sent: what the service receives and what is written.
+namespace crucible.cli_rt
+
+priv fn member(name: str) -> crucible.wire.MemberInfo {
+    crucible.wire.member_info(name, crucible.wire.Location.Query { name: name.clone() }, crucible.wire.Scalar.Text)
+}
+
+priv fn service() -> CliService {
+    let list = crucible.wire.OperationInfo {
+        id: "test#ListCities",
+        name: "ListCities",
+        method: "GET",
+        path: [crucible.wire.Segment.Literal { text: "cities" }],
+        input: [member("nextToken")],
+        readonly: true,
+    }
+    let ping = crucible.wire.OperationInfo { id: "test#Ping", name: "Ping", method: "GET", path: [crucible.wire.Segment.Literal { text: "ping" }], readonly: true }
+    CliService {
+        name: "weather",
+        version: "1",
+        operations: [
+            ServiceOperation {
+                client: crucible.client.Operation {
+                    descriptor: crucible.wire.OperationDescriptor {
+                        info: list,
+                        auth_bearer: true,
+                        pagination: .Some(crucible.wire.Pagination { input_token: crucible.wire.PaginationMember { name: "nextToken" } }),
+                    },
+                },
+                output_token: "nextToken",
+            },
+            ServiceOperation { client: crucible.client.Operation { descriptor: crucible.wire.OperationDescriptor { info: ping, has_output: false } } },
+        ],
+        tools: [crucible.wire.ToolDescriptor { name: "ping", operation: "Ping", input_schema: r#"{"type":"object"}"# }],
+    }
+}
+
+priv const SPEC: str = r#"{"name":"weather","version":"1","env_prefix":"WEATHER","endpoint":"https://api.example.test","extended":true,
+"operations":[{"name":"list-cities","operation":"ListCities","input":"Input","paginated":true},{"name":"ping","operation":"Ping"},{"name":"gone","operation":"Gone"}],
+"shapes":{"Input":{"kind":"structure","members":[{"name":"nextToken","flag":"next-token","target":"String"}]},"String":{"kind":"string"}}}"#
+
+/// Runs a command line and answers its exit code and what it wrote to each stream.
+priv fn run(args: Vec<str>) -> str
+    needs { crucible.client.Runtime, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs }
+    fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = try {
+        match parse(SPEC, args)? {
+            .Some(invocation) => dispatch(service(), invocation)?,
+            .None => {}
+        }
+        EXIT_OK
+    } catch {
+        err => report(err),
+    }
+    "$code|${std.sys.Stdio.Capture.stdout_text()?}|${std.sys.Stdio.Capture.stderr_text()?}"
+}
+
+priv fn plan() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/cities" }, 200u16, r#"{"items":[{"id":"oslo"}],"nextToken":"b"}"#)
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/cities?nextToken=b" }, 200u16, r#"{"items":[{"id":"rome"}]}"#)
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/cities?nextToken=bad" }, 400u16, r#"{"message":"no such page"}"#)
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/ping" }, 204u16, "")
+}
+
+bundle Client = { http.Call.FromClient, crucible.client.Interceptor.None, crucible.client.Cancellation.Never, crucible.client.IdempotencyTokens.Random, std.sys.Random.Fixed, std.sys.Clock.Test }
+
+test "each output of a paginated and an empty operation" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Client, CredentialToken(Credential.of("tok")), std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture } {
+        plan()
+        let a: str = r#"{"items":[{"id":"oslo"}],"nextToken":"b"}"#
+        let b: str = r#"{"items":[{"id":"rome"}]}"#
+        assert run(["list-cities"])? == "0|[$a,$b]\n|"
+        assert run(["list-cities", "--output", "jsonl"])? == "0|$a\n$b\n|"
+        assert run(["list-cities", "--no-paginate"])? == "0|$a\n|"
+        assert run(["list-cities", "--next-token", "b"])? == "0|[$b]\n|"
+        assert run(["list-cities", "--output", "table"])? == "0|nextToken  b\n\nitems\nid\noslo\n\nitems\nid\nrome\n|"
+        assert run(["ping"])? == "0|null\n|"
+        assert run(["ping", "--output", "table"])? == "0|-\n|"
+        assert run(["gone"])? == "2||unknown operation\n"
+        for r in http.ClientStubCtrl.requests() {
+            let bearer: Option<str> = r.headers.get("authorization")
+            assert bearer == (if r.url.contains("/ping") { .None } else { .Some("Bearer tok") })
+        }
+    }
+}
+
+test "a refused request exits 1 and writes nothing to standard output" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Client, crucible.client.TokenProvider.None, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture } {
+        plan()
+        let text: str = run(["list-cities", "--next-token", "bad"])?
+        std.test.assert_msg(text.starts_with("1||"), text)
+        assert text.contains("no such page")
+        assert run(["list-cities", "--color", "sometimes"])?.starts_with("2||error: invalid value 'sometimes' for '--color <color>'")
+    }
+}
+
+test "an API key and a budget from the environment reach the request" {
+    let env = std.sys.EnvMap.from([("WEATHER_API_KEY", "key-value"), ("WEATHER_TIMEOUT_MS", "5000")])?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Client, crucible.client.TokenProvider.None, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+        plan()
+        assert run(["ping"])? == "0|null\n|"
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].headers.get("x-api-key") == .Some("key-value")
+    }
+}
+
+test "mcp calls the operation behind a tool" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Client, crucible.client.TokenProvider.None, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture } {
+        plan()
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping"}}
+"#)
+        let text: str = run(["mcp"])?
+        std.test.assert_msg(text.contains(r#"{"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"{}","type":"text"}],"isError":false,"structuredContent":{}}}"#), text)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "arguments are the process's, and must be text" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert process_args()?.len() == 0u64
+    }
+}
+
+test "the extended options are listed only where they are" {
+    let extended: str = help_text(Command.build(Spec.parse(SPEC)?)?, "weather")
+    assert extended.contains("[default: json] [possible values: json, jsonl, pretty, table]")
+    assert extended.contains("--timeout-ms <NUMBER>")
+    let script: str = completion_script(Command.build(Spec.parse(SPEC)?)?, "bash") ?? ""
+    assert script.contains("compgen -W \"auto always never\"")
+    let plain: str = help_text(Command.build(Spec.parse(WEATHER_SPEC)?)?, "weather")
+    assert !plain.contains("--color")
+    assert !plain.contains("--timeout-ms")
+}
