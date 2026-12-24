@@ -320,10 +320,115 @@ test "the service refuses to start with an operation it cannot authenticate" {
     }
 }
 
+priv const UNCHECKED: str = "no Authenticate covers Feed, FileReport, ReadDoc, WhoAmI, so "
+
+test "declared authentication that nothing checks stops the service from starting" {
+    provide { VaultQuiet, VaultRoles, Authorizer.Roles(docs_catalogue()), Dispatcher.Vault(vault_descriptors()) } {
+        let missing: str = try {
+            provide { Core, TypedInterceptor.Permissions(PermissionOptions {}), App.JsonProtocol } {
+                "started"
+            }
+        } catch { e => e.text() }
+        // Every operation that names a scheme, and not `Info`, with both ways out.
+        assert missing.starts_with(UNCHECKED)
+        assert missing.contains("list OperationAwareMiddleware.Authenticate in the same `provide` as Core")
+        assert missing.contains("set AppConfig.authenticated_upstream if a gateway or the service's own middleware authenticates")
+        // Further in than `Core`, the pipeline never meets it.
+        let inner: crucible.auth.AuthenticatorChain = vault_chain()?
+        let inside: str = provide { Core, TypedInterceptor.Permissions(PermissionOptions {}) } {
+            try {
+                provide { OperationAwareMiddleware.Authenticate(move inner), App.JsonProtocol } {
+                    "started"
+                }
+            } catch { e => e.text() }
+        }
+        assert inside.starts_with(UNCHECKED)
+        // In the same `provide` its place beside the `App` does not matter: it is still met.
+        provide { Core, TypedInterceptor.Permissions(PermissionOptions {}), App.JsonProtocol, OperationAwareMiddleware.Authenticate(vault_chain()?) } {
+            assert App.handle(ServerRequest.new("GET", "/WhoAmI")).status == 401u16
+        }
+    }
+}
+
+test "a service that says its callers are authenticated upstream starts, and checks no credential" {
+    provide { VaultQuiet, VaultRoles, Authorizer.Roles(docs_catalogue()), Dispatcher.Vault(vault_descriptors()), Core, TypedInterceptor.Permissions(PermissionOptions {}), App.With(AppConfig { authenticated_upstream: true }) } {
+        let who = ServerRequest.new("GET", "/WhoAmI")
+        assert App.handle(who).body_text() == "{\"caller\":\"nobody\"}"
+        assert App.handle(who.with_header("authorization", "Bearer junk")).body_text() == "{\"caller\":\"nobody\"}"
+        // A declared permission still needs a caller to ask about.
+        assert App.handle(ServerRequest.new("POST", "/ReadDoc").with_json("{\"orgId\":\"o-1\",\"docId\":\"d-1\"}")).status == 500u16
+    }
+}
+
+test "a service that declares no authentication, or only public operations, starts as it is" {
+    let public = vault_operation("WhoAmI", "GET", [])
+    public.anonymous = true
+    // Bindings that say nothing of schemes, for a model without `auth`.
+    let silent: crucible.wire.OperationDescriptor = public.clone()
+    silent.auth_schemes = .None
+    silent.anonymous = false
+    // The same bindings, for a model that has it.
+    let bearer: crucible.wire.OperationDescriptor = silent.clone()
+    bearer.auth_bearer = true
+    for (op, want) in [(public, "{\"caller\":\"nobody\"}"), (silent, "{\"caller\":\"nobody\"}"), (bearer, "no Authenticate covers WhoAmI, so ")] {
+        let said: str = try {
+            provide { VaultQuiet, Dispatcher.Vault([op.clone()]), Core, App.JsonProtocol } {
+                App.handle(ServerRequest.new("GET", "/WhoAmI")).body_text()
+            }
+        } catch { e => e.text() }
+        assert said.starts_with(want)
+    }
+}
+
+test "an older release's own authentication must be checked too" {
+    provide { VaultQuiet, Dispatcher.Opened } {
+        let why: str = try {
+            provide { Core, App.JsonProtocol } {
+                "started"
+            }
+        } catch { e => e.text() }
+        // The current release is public.
+        assert why.starts_with("no Authenticate covers WhoAmI (API version 2025-01-01), so ")
+        // It is served by its route alone.
+        provide { Core, App.With(AppConfig { json: false }) } {
+            assert App.handle(ServerRequest.invocation("WhoAmI", "{}")).body_text().contains("nobody")
+        }
+    }
+}
+
+/// `WhoAmI`, which is a tool, and `Feed`, which is not.
+priv fn tool_and_other() -> Vec<crucible.wire.OperationDescriptor> {
+    [vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer]), vault_operation("Feed", "GET", [crucible.wire.AuthScheme.Bearer])]
+}
+
+test "a guard stands in for Authenticate only where every request passes it" {
+    let mcp: Option<McpConfig> = .Some(McpConfig {})
+    let cases: Vec<(AppConfig, bool, str)> = [
+        (AppConfig { mcp: mcp.clone(), json: false, invoke: false }, true, "started"),
+        (AppConfig { mcp: mcp.clone(), json: false, invoke: false }, false, "no Authenticate covers WhoAmI, so "),
+        // The operations' own routes, and invocations, go past the guard.
+        (AppConfig { mcp: mcp.clone(), invoke: false }, true, "no Authenticate covers Feed, WhoAmI, so "),
+        (AppConfig { mcp: mcp.clone(), json: false }, true, "no Authenticate covers Feed, WhoAmI, so "),
+        (AppConfig { mcp: mcp.clone(), json_scope: Scope.Only { names: ["Feed"] }, invoke: false }, true, "no Authenticate covers Feed, so "),
+    ]
+    provide { VaultQuiet, Dispatcher.Vault(tool_and_other()) } {
+        for (config, guarded, want) in cases {
+            let guard = crucible.auth.EndpointAuthenticator.new(vault_chain()?, crucible.wire.AuthScheme.Bearer)?
+            let endpoints: Vec<str> = if guarded { ["mcp"] } else { ["explorer"] }
+            let said: str = try {
+                provide { ExceptionTranslator.None, VersionResolver.None, EndpointGuard.Authenticate(move guard, move endpoints), Stages, App.With(config.clone()) } {
+                    "started"
+                }
+            } catch { e => e.text() }
+            assert said.starts_with(want)
+        }
+    }
+}
+
 test "an endpoint guard over the same authenticators protects MCP" {
     let jwt = crucible.auth.JwtAuthenticator.with_jwks(vault_issuer().access_config(["web"]), vault_issuer().jwks(), crucible.auth.CacheSeed.fixed())?
     let tokens = crucible.auth.McpAuthenticator.new("https://api.example/mcp", move jwt, "weather/read")?
-    let config = AppConfig { mcp: .Some(McpConfig { authorization: .Some(McpAuthorization.of(tokens)) }) }
+    let config = AppConfig { json: false, invoke: false, mcp: .Some(McpConfig { authorization: .Some(McpAuthorization.of(tokens)) }) }
     provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, PinnedKeysOnly, Dispatcher.Vault([vault_operation("WhoAmI", "GET", [crucible.wire.AuthScheme.Bearer])]), ExceptionTranslator.None, VersionResolver.None, EndpointGuard.McpTokens(move tokens), Stages, App.With(config) } {
         let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
         let refused: ServerResponse = App.handle(ping)
