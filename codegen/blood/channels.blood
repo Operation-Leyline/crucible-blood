@@ -1,0 +1,161 @@
+/// Channels on the server (Rust `channels.rs`): a contract service the handler implements, typed
+/// sends, and a hidden operation that runs the handshake through the framework's pipeline, so
+/// authentication, permissions and middleware apply to a channel exactly as to an operation.
+namespace crucible.codegen.blood
+
+/// The service a channel's handler implements: `ChatChannel`.
+priv fn channel_name(channel: crucible.ir.Channel) -> str {
+    "${type_name(channel.id.name)}Channel"
+}
+
+/// The handshake as an operation: a `GET` of the channel's path with no input or output, with
+/// the channel's authentication and requirements.
+priv fn connect_operation(channel: crucible.ir.Channel) -> crucible.ir.Operation {
+    let segments: Vec<crucible.ir.Segment> = [.Literal(s.clone()) for s in channel.path.split("/") if !s.is_empty()]
+    crucible.ir.Operation {
+        id: crucible.ir.ShapeId.new(channel.id.ns, "${channel.id.name}Connect"),
+        internal: channel.internal,
+        auth: channel.auth.clone(),
+        anonymous: channel.anonymous,
+        method: "GET",
+        uri: crucible.ir.Uri { segments },
+        readonly: true,
+        idempotent: true,
+        requirements: channel.requirements.clone(),
+    }
+}
+
+priv fn connect_descriptor(channel: crucible.ir.Channel) -> str {
+    descriptor_name(connect_operation(channel))
+}
+
+/// Every part of one channel, and what `d` needs to serve it.
+priv fn emit_channel(c: Contract, mut w: crucible.codegen.common.CodeWriter, channel: crucible.ir.Channel, mut d: Dispatch, mut diagnostics: crucible.ir.Diagnostics) {
+    let connect = connect_operation(channel)
+    let snake = plain_snake(channel.id.name)
+    let service = channel_name(channel)
+    let received = type_name(channel.client_message.name)
+    let sent = type_name(channel.server_message.name)
+    emit_descriptor(c, mut w, connect, requirements(c, connect, mut diagnostics), false)
+    documented(c, mut w, channel.docs, channel.notes)
+    if channel.docs.is_none() && channel.notes.is_empty() { w.line("/// The channel `${channel.id.name}`.") }
+    w.open("pub fn ${snake}_channel() -> crucible.wire.ChannelInfo {")
+    w.open("crucible.wire.ChannelInfo {")
+    w.line("id: ${literal(channel.id.text())}")
+    w.line("name: ${literal(channel.id.name)}")
+    w.line("path: ${literal(channel.path)}")
+    if channel.internal { w.line("internal: true") }
+    w.line("connect: ${literal(connect.id.name)}")
+    w.line("client_message: ${literal(channel.client_message.text())}")
+    w.line("server_message: ${literal(channel.server_message.text())}")
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// What a service implements to serve `${channel.id.name}`. Which connections exist is the")
+    w.line("/// service's own record: it keeps one in `connect` and drops it in `disconnect`.")
+    w.open("pub service $service {")
+    w.line("/// Runs once, after authentication, permissions and middleware accepted the handshake; a")
+    w.line("/// failure means the connection never opens.")
+    w.line("fn connect($CONTEXT, connection: crucible.server.Connection) fails { crucible.server.OpError }")
+    w.blank()
+    w.line("/// One valid message, with the connection that sent it.")
+    w.line("fn message(connection: crucible.server.Connection, message: $received) fails { crucible.server.OpError }")
+    w.blank()
+    w.line("/// The connection closed, however it ended. Called once.")
+    w.line("fn disconnect(connection: crucible.server.Connection)")
+    w.close("}")
+    w.blank()
+
+    let send_rules = uses_rules(c, channel.server_message)
+    let validates = c.validates(channel.server_message)
+    w.line("/// Pushes `message` to a connection of `${channel.id.name}` by id, from anywhere: another request, a")
+    w.line("/// queue worker. Delivery is at most once.${if send_rules { " `rules` is `ValidationRules.new()`, made once." } else { "" }}")
+    w.open("pub fn send_$snake(connection_id: str, message: $sent${if send_rules { ", rules: ValidationRules" } else { "" }}) needs { crucible.server.Pusher } fails { crucible.server.SendError } {")
+    if validates {
+        w.line("let checks: crucible.wire.Validator = crucible.wire.Validator.new()")
+        w.line("message.validate(mut checks${if send_rules { ", rules" } else { "" }})")
+    }
+    let problem = if validates { "checks.finish()" } else { ".None" }
+    if c.fallible.contains(channel.server_message) {
+        w.line("let value: std.json.Value = message.to_json() catch { e => fail crucible.server.SendError.Message { error: crucible.wire.message_malformed(e) } }")
+        w.line("crucible.server.send_message(connection_id, value, $problem)?")
+    } else {
+        w.line("crucible.server.send_message(connection_id, message.to_json(), $problem)?")
+    }
+    w.close("}")
+    w.blank()
+
+    w.open("priv fn serve_${snake}_connect($CONTEXT, req: crucible.server.WireInput) -> crucible.server.WireOutput needs { $service } {")
+    w.open("let std.Option.Some(connection) = ctx.connection() else {")
+    w.line("return crucible.server.WireOutput.not_found()")
+    w.close("}")
+    w.open("crucible.server.run_op(")
+    w.line("ctx,")
+    w.line("req,")
+    w.line("|_| .Ok(()),")
+    w.line("|c, _| try { .Ok($service.connect(c, connection)?) } catch { crucible.server.OpError { failure } => .Err(failure) },")
+    w.line("|_| .Ok(std.json.object().finish()),")
+    w.close(")")
+    w.close("}")
+    w.blank()
+
+    let key = c.keyed.contains(channel.client_message)
+    let rules = uses_rules(c, channel.client_message)
+    let parameters: Vec<str> = ["connection: crucible.server.Connection", "event: crucible.server.ChannelEvent"]
+    let arguments: Vec<str> = ["connection", "event"]
+    if key {
+        parameters.push("key: std.crypto.SipKey")
+        arguments.push("key")
+        d.key = true
+    }
+    if rules {
+        parameters.push("rules: ValidationRules")
+        arguments.push(d.rules_of(c))
+    }
+    w.open("priv fn receive_$snake(${joined(parameters)}) -> crucible.server.ChannelReply needs { $service } {")
+    w.open("let std.Option.Some(text) = message_text(event) else {")
+    w.line("$service.disconnect(connection)")
+    w.line("return .Handled")
+    w.close("}")
+    w.line("let value: std.json.Value = crucible.wire.decode_message(text) catch { error => return .Refused { error } }")
+    w.line("let message: $received = $received.from_json(value${if key { ", key" } else { "" }}) catch { e => return .Refused { error: crucible.wire.message_malformed(e) } }")
+    if c.validates(channel.client_message) {
+        w.line("let checks: crucible.wire.Validator = crucible.wire.Validator.new()")
+        w.line("message.validate(mut checks${if rules { ", rules" } else { "" }})")
+        w.open("if checks.finish() is .Some(rejection) {")
+        w.line("return .Refused { error: crucible.wire.message_invalid(rejection) }")
+        w.close("}")
+    }
+    w.open("try {")
+    w.line("$service.message(connection, message)?")
+    w.line(".Handled")
+    w.reopen("} catch {")
+    w.line("crucible.server.OpError { failure } => .Failed { failure }")
+    w.close("}")
+    w.close("}")
+    w.blank()
+
+    let id = d.take_id()
+    d.needs.push(service)
+    d.routes.push("b.add_operation($id, ${connect_descriptor(channel)}())?")
+    d.routes.push("b.add_channel($id, ${snake}_channel())?")
+    d.dispatch.push("$id => serve_${snake}_connect(ctx, req)")
+    if has_declared_checks(connect) {
+        emit_checks(c, mut w, connect, mut diagnostics)
+        d.checks.push("$id => ${plain_snake(connect.id.name)}_checks(input)")
+    } else if !connect.requirements.clauses().is_empty() {
+        d.checks.push("$id => .Some([])")
+    }
+    d.channel.push("$id => receive_$snake(${joined(arguments)})")
+}
+
+/// The text a message event carries, for the channels of a service.
+priv fn emit_message_text(mut w: crucible.codegen.common.CodeWriter) {
+    w.open("priv fn message_text(event: crucible.server.ChannelEvent) -> std.Option<str> {")
+    w.open("match event {")
+    w.line(".Message { text } => .Some(text.clone())")
+    w.line(".Disconnect => .None")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}

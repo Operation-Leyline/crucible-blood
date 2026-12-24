@@ -1,0 +1,148 @@
+/// The older versions a server keeps serving: each release's namespace, the conversions between
+/// releases, and the hooks a migration asks the service for.
+namespace crucible.codegen.blood
+
+/// The shop as each release froze it.
+const SHOP_V1: str = r##"
+service Shop {
+    version "v1"
+    protocol json
+    operations [GetItem]
+    errors [ValidationException]
+}
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: string }
+    output {
+        label: string
+        size: Size
+    }
+}
+enum Size { SMALL, LARGE }
+"##
+
+const SHOP_V2: str = r##"
+service Shop {
+    version "v2"
+    protocol json
+    operations [GetItem]
+    errors [ValidationException]
+}
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: string }
+    output {
+        title: string
+        size: Size
+    }
+}
+enum Size { SMALL, LARGE, HUGE }
+"##
+
+priv fn shape(name: str) -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.new("example.test", name)
+}
+
+/// The shop at `v2`, still serving `v1` across `steps`.
+priv fn shop(steps: Vec<crucible.ir.VersionStep>) -> crucible.ir.Service {
+    let old = lowered("$SHOP_V1$VALIDATION_ERROR")
+    let current = lowered("$SHOP_V2$VALIDATION_ERROR")
+    current.versions = [crucible.ir.ApiVersion {
+        name: "v1"
+        service: Box.new(old.clone())
+        release: Box.new(old)
+        steps: steps.clone()
+        sunset: .Some("2027-01-31")
+    }]
+    current
+}
+
+priv fn renamed() -> crucible.ir.VersionStep {
+    .Rename { old: shape("GetItemOutput"), new: shape("GetItemOutput"), from: "label", to: "title", docs: .None }
+}
+
+priv fn added() -> crucible.ir.VersionStep {
+    .AddEnumValue { old: shape("Size"), new: shape("Size"), value: "HUGE", downgrade: "LARGE", docs: .None }
+}
+
+test "an older release is a namespace of its own types" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    let v1 = within_namespace(text, "shop.v1")
+    assert declaration(v1, "pub struct GetItemOutput {") == r##"pub struct GetItemOutput {
+    pub label: str
+    pub size: Size
+}"##
+    assert declaration(v1, "pub enum Size {") == r##"pub enum Size {
+    Small
+    Large
+}"##
+    assert declaration(within_namespace(text, "shop"), "pub struct GetItemOutput {").contains("pub title: str")
+}
+
+test "steps the framework can take become transforms" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    assert declaration(within_namespace(text, "shop.v1"), "priv fn get_item_crossing(") == r##"priv fn get_item_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        downgrade: [
+            crucible.server.Transform.Map { at: [.Field { name: "size" }], values: [crucible.server.Swap { from: "HUGE", to: "LARGE" }] },
+            crucible.server.Transform.Rename { at: [], from: "title", to: "label" },
+        ]
+    }
+}"##
+    assert !text.contains("pub service Migration {")
+}
+
+test "every release is routed, and says when it ends" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    assert missing(declaration(text, "pub layer Dispatcher:"), [
+        "b.add_operation(1, get_item_operation())?",
+        "b.older_release(\"v1\", .Some(\"2027-01-31\"))?",
+        "b.add_older(\"v1\", 2, 1, shop.v1.get_item_operation(), [shop.v1.get_item_crossing()])",
+    ]) == ""
+    let names = within_namespace(text, "shop.versions")
+    assert declaration(names, "pub enum ApiVersion {") == r##"pub enum ApiVersion {
+    V1
+    V2
+}"##
+}
+
+test "a step only the service can take is a method of its migration" {
+    let step = crucible.ir.VersionStep.Hooked {
+        kind: "retype"
+        operations: [shape("GetItem")]
+        hook: .Retype { old: shape("GetItemOutput"), new: shape("GetItemOutput"), member: "size", from: "size", by: .Hook }
+        is_async: false
+        docs: .Some("Sizes were fewer.")
+    }
+    let text = server_text(shop([renamed(), step]), server_options())?
+    let v1 = within_namespace(text, "shop.v1")
+    assert declaration(v1, "pub service Migration {") == r##"pub service Migration {
+    /// `retype GetItemOutput.size`: a response's value, as this version's clients read it.
+    ///
+    /// Needed by `GetItem`.
+    fn downgrade_get_item_output_size(value: shop.Size) -> shop.v1.Size fails { crucible.server.OpError }
+}"##
+    assert declaration(v1, "priv fn get_item_crossing(") == r##"priv fn get_item_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        downgrade: [
+            crucible.server.Transform.Hook { at: [.Field { name: "size" }], hook: "v1.downgrade_get_item_output_size" },
+            crucible.server.Transform.Rename { at: [], from: "title", to: "label" },
+        ]
+    }
+}"##
+    assert declaration(text, "pub layer Dispatcher:").contains("shop.v1.Migration")
+}
+
+test "an operation nobody serves any more is refused" {
+    let service = shop([renamed(), added()])
+    let extra = lowered("${SHOP_V1.replace("[GetItem]", "[GetItem, Drop]")}operation Drop { http POST \"/drop\" }$VALIDATION_ERROR")
+    service.versions[0].service = Box.new(extra.clone())
+    service.versions[0].release = Box.new(extra)
+    assert refusal(service, server_options()) == "example.test#Drop: Drop is not in API version v2, and the migration from v1 neither removes it with `remove operation Drop` nor retires it; nothing serves it at v1 or before"
+}
+
+test "a client is one release's alone" {
+    let text = client_text(shop([renamed(), added()]), client_options())?
+    assert !text.contains("shop_sdk.v1")
+    assert text.contains("api_version: .Some(\"v2\")")
+}

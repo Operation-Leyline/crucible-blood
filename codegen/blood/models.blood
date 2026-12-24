@@ -1,0 +1,895 @@
+/// A Blood type for every shape, and what goes with it: reading it from JSON, writing it, and
+/// checking its constraints.
+namespace crucible.codegen.blood
+
+/// Text a value hidden from logs shows as.
+priv const REDACTED: str = "*** Sensitive Data Redacted ***"
+
+/// An expression, and whether evaluating it can fail with a `DecodeError`.
+pub struct Expression {
+    pub text: str
+    pub fails: bool
+    /// What follows once the failure is handled, such as `.to_i32()`.
+    pub after: str = ""
+}
+
+/// The expression with its failure reported at `step`, a call such as `within_member("name")`.
+pub fn Expression.at(e: Expression, step: str) -> str {
+    if !e.fails { return "${e.text}${e.after}" }
+    let handled = "${e.text} catch { e => fail e.$step }"
+    if e.after.is_empty() { handled } else { "($handled)${e.after}" }
+}
+
+/// The expression with its failure passed on.
+pub fn Expression.passed(e: Expression) -> str {
+    if e.fails { "${e.text}?${e.after}" } else { "${e.text}${e.after}" }
+}
+
+/// Declares every shape of the contract, the helpers for its collections, and its rules.
+priv fn emit_models(c: Contract, mut w: crucible.codegen.common.CodeWriter, mut diagnostics: crucible.ir.Diagnostics) {
+    for id in declared_shapes(c.service) {
+        let .Some(shape) = c.service.shape(id) else { continue }
+        match shape {
+            .Unit { .. } | .Simple(_) => {}
+            .Enum(values) => emit_enum(c, mut w, id, values, mut diagnostics)
+            .IntEnum(values) => emit_int_enum(c, mut w, id, values, mut diagnostics)
+            .List(list) => emit_list(c, mut w, id, list)
+            .Map(map) => emit_map(c, mut w, id, map)
+            .Structure(s) => emit_structure(c, mut w, id, s, mut diagnostics)
+            .Union(u) => emit_union(c, mut w, id, u, mut diagnostics)
+        }
+    }
+    emit_rules(c, mut w)
+}
+
+/// What a constrained contract's validators need prepared.
+priv fn emit_rules(c: Contract, mut w: crucible.codegen.common.CodeWriter) {
+    if c.rules.is_empty() { return }
+    w.line("/// The model's patterns, compiled, and its decimal bounds: made once and shared by every")
+    w.line("/// check.")
+    w.open("pub struct ValidationRules {")
+    for r in c.rules {
+        let ty = if r.is_pattern { "regex.Matcher" } else { "crucible.compat_pure.BigDecimal" }
+        w.line("priv ${r.name}: $ty")
+    }
+    w.close("}")
+    w.blank()
+    let patterns = false
+    let bounds = false
+    for r in c.rules {
+        if r.is_pattern { patterns = true } else { bounds = true }
+    }
+    let row: Vec<str> = []
+    if patterns { row.push("regex.Refused") }
+    if bounds { row.push("crucible.wire.NumberError") }
+    w.line("/// Compiles the rules.")
+    w.open("pub fn ValidationRules.new() -> ValidationRules fails { ${std.text.join(row, ", ")} } {")
+    w.open("ValidationRules {")
+    for r in c.rules {
+        if r.is_pattern {
+            w.line("${r.name}: regex.Matcher.compile(${literal(r.text)}, regex.CompileOptions {})?")
+        } else {
+            w.line("${r.name}: crucible.wire.parse_big_decimal(${literal(r.text)})?")
+        }
+    }
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+// ---- Documentation -------------------------------------------------------
+
+/// Model documentation as `///` lines, with the model's notes after it and its doc links as code.
+priv fn documented(c: Contract, mut w: crucible.codegen.common.CodeWriter, docs: Option<str>, notes: crucible.ir.DocNotes) {
+    let escaped: Option<str> = match docs {
+        .Some(text) => .Some(escape_docs(c, text))
+        .None => .None
+    }
+    documented_text(mut w, escaped, notes)
+}
+
+/// `documented` for text Crucible composed, whose model parts are already escaped.
+priv fn documented_text(mut w: crucible.codegen.common.CodeWriter, docs: Option<str>, notes: crucible.ir.DocNotes) {
+    let parts: Vec<str> = []
+    if docs is .Some(text) {
+        if !text.trim().is_empty() { parts.push(text.trim().clone()) }
+    }
+    for note in crucible.codegen.common.note_paragraphs(notes) { parts.push(note.clone()) }
+    if parts.is_empty() { return }
+    w.line(crucible.codegen.common.trim_end(crucible.codegen.common.line_comment("", "///", std.text.join(parts, "\n\n"))))
+}
+
+/// Whether `documented` writes anything.
+priv fn has_documentation(docs: Option<str>, notes: crucible.ir.DocNotes) -> bool {
+    !(docs ?? "").trim().is_empty() || !crucible.codegen.common.note_paragraphs(notes).is_empty()
+}
+
+/// `documented`, with a line naming the shape when the model says nothing of it.
+priv fn documented_shape(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, docs: Option<str>, notes: crucible.ir.DocNotes) {
+    if !has_documentation(docs, notes) {
+        w.line("/// The model's `${id.text()}`.")
+    } else {
+        documented(c, mut w, docs, notes)
+    }
+}
+
+/// Model Markdown, escaped, with each doc link the contract has an item for as code.
+priv fn escape_docs(c: Contract, text: str) -> str {
+    crucible.codegen.common.render_doc_links(
+        c.service,
+        text,
+        { t => crucible.codegen.common.docs_escape(t) },
+        { target => doc_link(c, target) },
+    )
+}
+
+/// The item a doc link names, as inline code.
+priv fn doc_link(c: Contract, target: crucible.ir.DocTarget) -> Option<str> {
+    let label: str = match target {
+        .Service => if c.client { client_name(c.service) } else { return .None }
+        .Resource(_) => return .None
+        .Operation(id) => if c.client { "${client_name(c.service)}.${function_name(id.name)}" } else { "${type_name(id.name)}Op" }
+        .Shape(id) => type_name(id.name)
+        .Member { shape, member } => {
+            let union = if c.service.shape(shape) is .Some(owner) { owner is .Union(_) } else { false }
+            let name = if union { variant(member) } else { plain_snake(member) }
+            "${type_name(shape.name)}.$name"
+        }
+        .EnumValue { shape, value } => "${type_name(shape.name)}.${variant(value)}"
+    }
+    .Some("`$label`")
+}
+
+// ---- Enums ---------------------------------------------------------------
+
+/// The variant a client keeps a value in that its model does not have.
+priv fn unknown_variant(names: Vec<str>) -> str {
+    let taken = crucible.ir.StrSet.new()
+    for n in names { taken.insert(variant(n)) }
+    let name: str = "UnknownValue"
+    let next: u64 = 2
+    while taken.contains(name) {
+        name = "UnknownValue$next"
+        next += 1
+    }
+    name
+}
+
+priv fn emit_enum(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.EnumShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let name = type_name(id.name)
+    let names: Vec<str> = [v.name.clone() for v in shape.values]
+    let variants: Vec<str> = [variant(v.name) for v in shape.values]
+    check_distinct(id, names, variants, "variant", mut diagnostics)
+    let unknown = unknown_variant(names)
+    documented_shape(c, mut w, id, shape.docs, shape.notes)
+    let traits = if c.client { "std.Eq, std.Hash, std.Ord" } else { "std.Copy, std.Eq, std.Hash, std.Ord" }
+    w.line(if shape.sensitive { "@derive($traits)" } else { "@derive($traits, std.Show)" })
+    w.open("pub enum $name {")
+    for v in shape.values {
+        documented(c, mut w, v.docs, v.notes)
+        w.line(variant(v.name))
+    }
+    if c.client {
+        w.line("/// A value a newer service sent that this model does not have.")
+        w.line("$unknown { value: str }")
+    }
+    w.close("}")
+    w.blank()
+    if shape.sensitive { hidden_show(mut w, name) }
+    w.line("/// The value on the wire.")
+    w.open("pub fn $name.text(value: $name) -> str {")
+    w.open("match value {")
+    for v in shape.values { w.line(".${variant(v.name)} => ${literal(v.value)}") }
+    if c.client { w.line(".$unknown { value: text } => text.clone()") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// Every value the model has, as on the wire, in declaration order.")
+    w.open("pub fn $name.values() -> std.Vec<str> {")
+    w.line(literals([v.value.clone() for v in shape.values]))
+    w.close("}")
+    w.blank()
+    if c.client {
+        w.line("/// The value `text` is on the wire.")
+        w.open("pub fn $name.parse(text: str) -> $name {")
+        w.open("match text {")
+        for v in shape.values { w.line("${literal(v.value)} => .${variant(v.name)}") }
+        w.line("_ => .$unknown { value: text.clone() }")
+        w.close("}")
+        w.close("}")
+        w.blank()
+        w.line("/// Reads the enum's JSON string.")
+        w.open("pub fn $name.from_json(value: std.json.Value) -> $name fails { crucible.wire.DecodeError } {")
+        w.line("$name.parse(crucible.wire.read_str(value)?)")
+        w.close("}")
+    } else {
+        w.line("/// The value `text` is on the wire, if the model has it.")
+        w.open("pub fn $name.parse(text: str) -> std.Option<$name> {")
+        w.open("match text {")
+        for v in shape.values { w.line("${literal(v.value)} => .Some(.${variant(v.name)})") }
+        w.line("_ => .None")
+        w.close("}")
+        w.close("}")
+        w.blank()
+        w.line("/// Reads the enum's JSON string, refusing a value the model does not have.")
+        w.open("pub fn $name.from_json(value: std.json.Value) -> $name fails { crucible.wire.DecodeError } {")
+        w.line("let text: str = crucible.wire.read_enum(value, $name.values())?")
+        w.line("$name.parse(text) ?? fail crucible.wire.DecodeError.unknown_variant(text, $name.values())")
+        w.close("}")
+    }
+    w.blank()
+    w.line("/// The enum's JSON string.")
+    w.open("pub fn $name.to_json(value: $name) -> std.json.Value {")
+    w.line("crucible.wire.json_str(value.text())")
+    w.close("}")
+    w.blank()
+    if c.map_keys.contains(id) {
+        w.open("impl std.SipHash for $name {")
+        w.open("fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {")
+        w.line("std.SipHash.sip_hash(x.text(), key)")
+        w.close("}")
+        w.close("}")
+        w.blank()
+    }
+}
+
+priv fn emit_int_enum(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.IntEnumShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let name = type_name(id.name)
+    let names: Vec<str> = [v.name.clone() for v in shape.values]
+    let variants: Vec<str> = [variant(v.name) for v in shape.values]
+    check_distinct(id, names, variants, "variant", mut diagnostics)
+    let unknown = unknown_variant(names)
+    documented_shape(c, mut w, id, shape.docs, shape.notes)
+    let traits = "std.Copy, std.Eq, std.Hash, std.Ord"
+    w.line(if shape.sensitive { "@derive($traits)" } else { "@derive($traits, std.Show)" })
+    w.open("pub enum $name {")
+    for v in shape.values {
+        documented(c, mut w, v.docs, v.notes)
+        w.line(variant(v.name))
+    }
+    if c.client {
+        w.line("/// A value a newer service sent that this model does not have.")
+        w.line("$unknown { value: i32 }")
+    }
+    w.close("}")
+    w.blank()
+    if shape.sensitive { hidden_show(mut w, name) }
+    w.line("/// The number on the wire.")
+    w.open("pub fn $name.number(value: $name) -> i32 {")
+    w.open("match value {")
+    for v in shape.values { w.line(".${variant(v.name)} => ${v.value}") }
+    if c.client { w.line(".$unknown { value: number } => number") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// Reads the enum's JSON number.")
+    w.open("pub fn $name.from_json(value: std.json.Value) -> $name fails { crucible.wire.DecodeError } {")
+    if c.client {
+        w.line("let number: i64 = crucible.wire.read_integer(value, 32)?")
+    } else {
+        let values: Vec<str> = ["${v.value}" for v in shape.values]
+        w.line("let number: i64 = crucible.wire.read_int_enum(value, [${std.text.join(values, ", ")}])?")
+    }
+    w.open("match number {")
+    for v in shape.values { w.line("${v.value} => .${variant(v.name)}") }
+    w.line(if c.client { "_ => .$unknown { value: number.to_i32() }" } else { "_ => fail crucible.wire.DecodeError.data(\"unknown integer enum value\")" })
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The enum's JSON number.")
+    w.open("pub fn $name.to_json(value: $name) -> std.json.Value {")
+    w.line("crucible.wire.json_number(\"$${value.number()}\")")
+    w.close("}")
+    w.blank()
+}
+
+/// `Show` for a type whose values are never printed.
+priv fn hidden_show(mut w: crucible.codegen.common.CodeWriter, name: str) {
+    w.open("impl std.Show for $name {")
+    w.open("fn show(_x: Self, mut out: str) {")
+    w.line("out.push(${literal("$name($REDACTED)")})")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+// ---- Collections ---------------------------------------------------------
+
+/// The extra parameters reading a value of `id` takes, each after a comma.
+pub fn Contract.read_params(c: Contract, id: crucible.ir.ShapeId) -> str {
+    let out: str = ""
+    if c.unique.contains(id) { out.push(", unique: bool") }
+    if c.keyed.contains(id) { out.push(", key: std.crypto.SipKey") }
+    out
+}
+
+priv fn emit_list(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, list: crucible.ir.ListShape) {
+    let ty = c.type_of(id)
+    let helper = c.helpers.get(id) ?? return
+    let unique = c.unique.contains(id)
+    documented_shape(c, mut w, id, list.docs, list.notes)
+    w.line("///")
+    w.line("/// Reads the list from JSON.")
+    w.open("pub fn read_$helper(value: std.json.Value${c.read_params(id)}) -> $ty fails { crucible.wire.DecodeError } {")
+    w.line("let out: $ty = []")
+    w.line("let index: u64 = 0")
+    w.open("for item in crucible.wire.read_list(value, ${if unique { "unique" } else { "false" }})? {")
+    if list.sparse {
+        w.open("if item is .Null {")
+        w.line("out.push(.None)")
+        w.reopen("} else {")
+        w.line("out.push(.Some(${c.read_value(list.member, "item", true).at("within_index(index)")}))")
+        w.close("}")
+    } else {
+        w.line("out.push(${c.read_value(list.member, "item", false).at("within_index(index)")})")
+    }
+    w.line("index += 1")
+    w.close("}")
+    w.line("out")
+    w.close("}")
+    w.blank()
+    let fails = c.fallible.contains(id)
+    w.line("/// The list's JSON.")
+    let parameter = if unique { ", unique: bool" } else { "" }
+    w.open("pub fn write_$helper(value: $ty$parameter) -> std.json.Value ${row(fails)}{")
+    w.line("let items: std.Vec<std.json.Value> = []")
+    w.open("for item in value {")
+    let write = c.write_value(list.member, if list.sparse { "present" } else { "item" })
+    if simple_kind(c.service, list.member.target) == .Some(.Document) { write.after = ".clone()" }
+    if list.sparse {
+        w.open("match item {")
+        w.line(".Some(present) => items.push(${write.passed()})")
+        w.line(".None => items.push(std.json.Value.Null)")
+        w.close("}")
+    } else {
+        w.line("items.push(${write.passed()})")
+    }
+    w.close("}")
+    if unique {
+        w.open("if unique && !crucible.wire.values_unique(items) {")
+        w.line("fail crucible.wire.DecodeError.data(\"items must be unique\")")
+        w.close("}")
+    }
+    w.line("crucible.wire.list_from(move items)")
+    w.close("}")
+    w.blank()
+}
+
+priv fn row(fails: bool) -> str {
+    if fails { "fails { crucible.wire.DecodeError } " } else { "" }
+}
+
+priv fn emit_map(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, map: crucible.ir.MapShape) {
+    let ty = c.type_of(id)
+    let helper = c.helpers.get(id) ?? return
+    let secure = c.secure.contains(id)
+    let keyed_by_enum = is_enum(c.service, map.key.target)
+    documented_shape(c, mut w, id, map.docs, map.notes)
+    w.line("///")
+    w.line("/// Reads the map from JSON.")
+    w.open("pub fn read_$helper(value: std.json.Value${c.read_params(id)}) -> $ty fails { crucible.wire.DecodeError } {")
+    w.line("let entries: crucible.wire.Members = crucible.wire.read_map_entries(value)?")
+    w.line(if secure {
+        "let out: $ty = crucible.compat_pure.secure_map_with_key_and_capacity(key, entries.len())"
+    } else {
+        "let out: $ty = std.BTreeMap.new()"
+    })
+    w.open("for i in 0..entries.len() {")
+    w.line("let name: str = entries.keys.get(i).clone()")
+    w.line("let item: std.json.Value = entries.values.get(i).clone()")
+    let key: str = if keyed_by_enum {
+        "${type_name(map.key.target.name)}.from_json(crucible.wire.json_str(name)) catch { e => fail e.within_key(name) }"
+    } else {
+        "name.clone()"
+    }
+    if map.sparse {
+        let element = c.type_of(map.value.target)
+        w.open("let read: std.Option<$element> = if item is .Null {")
+        w.line(".None")
+        w.reopen("} else {")
+        w.line(".Some(${c.read_value(map.value, "item", true).at("within_key(name)")})")
+        w.close("}")
+        w.line("out.insert($key, move read)")
+    } else {
+        w.line("out.insert($key, ${c.read_value(map.value, "item", false).at("within_key(name)")})")
+    }
+    w.close("}")
+    w.line("out")
+    w.close("}")
+    w.blank()
+    w.line("/// The map's JSON, its keys in order.")
+    w.open("pub fn write_$helper(value: $ty) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    if secure {
+        w.line("let names: ${key_vec(c, map)} = value.keys()")
+        w.line("names.sort()")
+    }
+    w.line("let out = std.json.object()")
+    // `json_str` keeps no view of the map.
+    let text_value = secure && c.service.shape(map.value.target) is .Some(.Simple(s)) && s.kind == .String
+    let item = if text_value { "item.to_owned()" } else { "item" }
+    if secure {
+        w.open("for name in names {")
+        w.line("let std.Option.Some(item) = value.${if text_value { "get_view" } else { c.map_getter(map.value) }}(name) else { continue }")
+    } else {
+        w.open("for (name, item) in value.entries_cloned() {")
+    }
+    let text = if keyed_by_enum { "name.text()" } else { "name" }
+    if map.sparse {
+        w.open("match item {")
+        w.line(".Some(present) => out.push($text, ${c.write_value(map.value, "present").passed()})")
+        w.line(".None => out.push($text, std.json.Value.Null)")
+        w.close("}")
+    } else {
+        w.line("out.push($text, ${c.write_value(map.value, item).passed()})")
+    }
+    w.close("}")
+    w.line("out.finish()")
+    w.close("}")
+    w.blank()
+}
+
+/// How a map keyed by a request reads one value. A simple value is copied out: its writers and
+/// checks take it owned.
+pub fn Contract.map_getter(c: Contract, value: crucible.ir.Member) -> str {
+    if c.service.shape(value.target) is .Some(.Simple(_)) { "get_cloned" } else { "get_view" }
+}
+
+priv fn key_vec(c: Contract, map: crucible.ir.MapShape) -> str {
+    "std.Vec<${c.type_of(map.key.target)}>"
+}
+
+// ---- Values --------------------------------------------------------------
+
+/// The runtime's name for a timestamp format.
+priv fn timestamp_format(format: crucible.ir.TimestampFormat) -> str {
+    match format {
+        .DateTime => ".DateTime"
+        .EpochSeconds => ".EpochSeconds"
+        .HttpDate => ".HttpDate"
+    }
+}
+
+/// Reads `value`, an expression of a JSON value, as `member`'s target. In a collection that is
+/// not `sparse`, a document may not be null.
+pub fn Contract.read_value(c: Contract, member: crucible.ir.Member, value: str, sparse: bool) -> Expression {
+    let id = member.target
+    let key = if c.keyed.contains(id) { ", key" } else { "" }
+    let unique = if c.unique.contains(id) { ", ${member.constraints.unique_items}" } else { "" }
+    let .Some(shape) = c.service.shape(id) else { return Expression { text: "$value.clone()", fails: false } }
+    match shape {
+        .Unit { .. } => Expression { text: "crucible.wire.read_object($value, \"struct Unit\")", fails: true }
+        .List(_) | .Map(_) => Expression { text: "read_${c.helpers.get(id) ?? ""}($value$unique$key)", fails: true }
+        .Simple(s) => match s.kind {
+            .Boolean => reading("read_bool($value)")
+            .String => reading("read_str($value)")
+            .Byte => narrowed("read_integer($value, 8)", ".to_i8()")
+            .Short => narrowed("read_integer($value, 16)", ".to_i16()")
+            .Integer => narrowed("read_integer($value, 32)", ".to_i32()")
+            .Long => reading("read_integer($value, 64)")
+            .Float => reading("read_f32($value)")
+            .Double => reading("read_f64($value)")
+            .BigInteger => reading("read_big_integer($value)")
+            .BigDecimal => reading("read_big_decimal($value)")
+            .Timestamp => reading("read_timestamp($value, ${timestamp_format(c.service.document_timestamp_format(member))})")
+            .Blob => reading("read_blob($value)")
+            .Document => if sparse { Expression { text: "$value.clone()", fails: false } } else { reading("read_dense_document($value)") }
+        }
+        _ => Expression { text: "${type_name(id.name)}.from_json($value$key)", fails: true }
+    }
+}
+
+priv fn reading(call: str) -> Expression {
+    Expression { text: "crucible.wire.$call", fails: true }
+}
+
+priv fn narrowed(call: str, after: str) -> Expression {
+    Expression { text: "crucible.wire.$call", fails: true, after: after.clone() }
+}
+
+/// The JSON of `value`, an expression of `member`'s target type.
+pub fn Contract.write_value(c: Contract, member: crucible.ir.Member, value: str) -> Expression {
+    let id = member.target
+    let fails = c.fallible.contains(id)
+    let unique = if c.unique.contains(id) { ", ${member.constraints.unique_items}" } else { "" }
+    let .Some(shape) = c.service.shape(id) else { return Expression { text: "$value.clone()", fails: false } }
+    match shape {
+        .Unit { .. } => Expression { text: "std.json.object().finish()", fails: false }
+        .List(_) | .Map(_) => Expression { text: "write_${c.helpers.get(id) ?? ""}($value$unique)", fails }
+        .Simple(s) => match s.kind {
+            .Boolean => Expression { text: "crucible.wire.json_bool($value)", fails: false }
+            .String => Expression { text: "crucible.wire.json_str($value)", fails: false }
+            .Byte | .Short | .Integer | .Long => Expression { text: "crucible.wire.json_number(\"$${$value}\")", fails: false }
+            .Float => Expression { text: "finite_f32_json($value)", fails: true }
+            .Double => Expression { text: "finite_f64_json($value)", fails: true }
+            .BigInteger => Expression { text: "crucible.wire.json_number($value.text())", fails: false }
+            .BigDecimal => Expression { text: "crucible.wire.json_number(crucible.wire.decimal_text($value))", fails: false }
+            .Timestamp => Expression { text: "crucible.wire.write_timestamp($value, ${timestamp_format(c.service.document_timestamp_format(member))})", fails: true }
+            .Blob => Expression { text: "crucible.wire.blob_to_json($value)", fails: false }
+            .Document => Expression { text: value.clone(), fails: false }
+        }
+        _ => Expression { text: "$value.to_json()", fails }
+    }
+}
+
+/// A member's default: the expression of its value, and whether it stands in a declaration.
+priv struct DefaultValue {
+    pub value: Expression
+    pub constant: bool
+}
+
+/// The model's default for `member`, if the generator can spell it.
+pub fn Contract.default_value(c: Contract, member: crucible.ir.Member) -> Option<DefaultValue> {
+    let .Some(json) = member.default else { return .None }
+    let .Some(shape) = c.service.shape(member.target) else { return .None }
+    let name = type_name(member.target.name)
+    match shape {
+        .IntEnum(values) => {
+            let .Number { value: number } = json else { return .None }
+            for v in values.values {
+                if "${v.value}" == number.text { return constant_default("$name.${variant(v.name)}") }
+            }
+            .None
+        }
+        .Enum(values) => {
+            let .Str { value: text } = json else { return .None }
+            for v in values.values {
+                if v.value == text { return constant_default("$name.${variant(v.name)}") }
+            }
+            .None
+        }
+        .List(_) => constant_default("[]")
+        .Map(_) => if c.secure.contains(member.target) {
+            .Some(DefaultValue { value: Expression { text: "crucible.compat_pure.secure_map_with_key(key)", fails: false }, constant: false })
+        } else {
+            constant_default("std.BTreeMap.new()")
+        }
+        .Simple(s) => c.simple_default(member, s.kind, json)
+        _ => .None
+    }
+}
+
+priv fn constant_default(text: str) -> Option<DefaultValue> {
+    .Some(DefaultValue { value: Expression { text: text.clone(), fails: false }, constant: true })
+}
+
+/// A default read from its JSON when the value is made.
+priv fn computed_default(call: str) -> Option<DefaultValue> {
+    .Some(DefaultValue { value: reading(call), constant: false })
+}
+
+pub fn Contract.simple_default(c: Contract, member: crucible.ir.Member, kind: crucible.ir.SimpleKind, json: std.json.Value) -> Option<DefaultValue> {
+    match json {
+        .Bool { value } => if kind == .Boolean { return constant_default("$value") }
+        .Str { value } => match kind {
+            .String => return constant_default(literal(value))
+            .Blob => return computed_default("read_blob(crucible.wire.json_str(${literal(value)}))")
+            .Timestamp => return computed_default("read_timestamp(crucible.wire.json_str(${literal(value)}), .DateTime)")
+            _ => {}
+        }
+        .Number { value: number } => {
+            let text = "crucible.wire.json_number(${literal(number.text)})"
+            match kind {
+                .Byte | .Short | .Integer | .Long => return constant_default(integer_literal(number.text))
+                .Float => return computed_default("read_f32($text)")
+                .Double => return computed_default("read_f64($text)")
+                .BigInteger => return computed_default("read_big_integer($text)")
+                .BigDecimal => return computed_default("read_big_decimal($text)")
+                .Timestamp => return computed_default("read_timestamp($text, .EpochSeconds)")
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if kind != .Document { return .None }
+    .Some(DefaultValue {
+        value: Expression { text: "(crucible.wire.parse_json_opt(${literal(crucible.ir.json_compact(json))}) ?? std.json.Value.Null)", fails: false }
+        constant: false
+    })
+}
+
+/// Integer text as a literal; the least `i64` has none of its own.
+priv fn integer_literal(text: str) -> str {
+    if text == "-9223372036854775808" { "std.i64.MIN" } else { text.clone() }
+}
+
+// ---- Structures ----------------------------------------------------------
+
+/// Whether a member's field can be printed as it is: nothing in it is hidden, and its own type
+/// prints.
+pub fn Contract.prints(c: Contract, owner_sensitive: bool, member: crucible.ir.Member) -> bool {
+    if crucible.codegen.common.is_redacted(c.service, owner_sensitive, member) { return false }
+    prints_at(c, member.target, 0)
+}
+
+priv fn prints_at(c: Contract, id: crucible.ir.ShapeId, depth: u64) -> bool {
+    let .Some(shape) = c.service.shape(id) else { return false }
+    if depth > MAX_DEPTH { return false }
+    match shape {
+        .Simple(s) => !(s.kind is .Document | .Blob)
+        .List(l) => prints_at(c, l.member.target, depth + 1)
+        .Map(m) => !c.secure.contains(id) && prints_at(c, m.value.target, depth + 1)
+        _ => true
+    }
+}
+
+/// `@derive(..)` for an aggregate, and whether `Show` is among it.
+priv fn aggregate_derive(c: Contract, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) -> (str, bool) {
+    let traits: Vec<str> = []
+    if c.copyable.contains(id) { traits.push("std.Copy") }
+    if !c.keyed.contains(id) { traits.push("std.Eq") }
+    let shows = true
+    for m in shape.members {
+        if !c.prints(shape.sensitive, m) { shows = false }
+    }
+    if shows { traits.push("std.Show") }
+    (if traits.is_empty() { "" } else { "@derive(${std.text.join(traits, ", ")})" }, shows)
+}
+
+/// A line's worth of `_: T` for a value the body does not read.
+priv fn emit_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let name = type_name(id.name)
+    check_distinct(id, [m.name.clone() for m in shape.members], [field_name(m.name) for m in shape.members], "field", mut diagnostics)
+    documented_shape(c, mut w, id, shape.docs, shape.notes)
+    let (derive, shows) = aggregate_derive(c, id, shape)
+    if !derive.is_empty() { w.line(derive) }
+    if shape.members.is_empty() {
+        w.line("pub struct $name {}")
+    } else {
+        w.open("pub struct $name {")
+        for m in shape.members {
+            documented(c, mut w, crucible.codegen.common.member_documentation(m), m.notes)
+            w.line("pub ${field_name(m.name)}: ${c.field_type(id, m)}${declared_default(c, id, m, mut diagnostics)}")
+        }
+        w.close("}")
+    }
+    w.blank()
+    if !shows { structure_show(c, mut w, name, shape) }
+    read_structure(c, mut w, id, shape)
+    write_structure(c, mut w, id, shape)
+    if c.validates(id) { validate_structure(c, mut w, id, shape) }
+}
+
+/// ` = value` for a field a caller may leave out.
+priv fn declared_default(c: Contract, owner: crucible.ir.ShapeId, member: crucible.ir.Member, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    match presence(member) {
+        .Optional => return " = .None"
+        .Clearable => return " = .Absent"
+        .Required => {}
+    }
+    if member.default.is_none() { return "" }
+    match c.default_value(member) {
+        .Some(d) => if d.constant { " = ${d.value.text}" } else { "" }
+        .None => {
+            diagnostics.push(owner.with_member(member.name), "this default value is not generated yet")
+            ""
+        }
+    }
+}
+
+/// `Show` for a structure with members that must not, or cannot, print.
+priv fn structure_show(c: Contract, mut w: crucible.codegen.common.CodeWriter, name: str, shape: crucible.ir.StructureShape) {
+    let reads = false
+    for m in shape.members {
+        if c.prints(shape.sensitive, m) { reads = true }
+    }
+    w.open("impl std.Show for $name {")
+    w.open("fn show(${if reads { "x" } else { "_x" }}: Self, mut out: str) {")
+    let start = "$name { "
+    for m in shape.members {
+        let field = field_name(m.name)
+        if c.prints(shape.sensitive, m) {
+            w.line("out.push(\"$start${plain_snake(m.name)}: $${x.$field}\")")
+        } else {
+            let hidden = crucible.codegen.common.is_redacted(c.service, shape.sensitive, m)
+            w.line("out.push(${literal("$start${plain_snake(m.name)}: ${if hidden { REDACTED } else { ".." }}")})")
+        }
+        start = ", "
+    }
+    w.line("out.push(\" }\")")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn read_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) {
+    let name = type_name(id.name)
+    let key = if c.keyed.contains(id) { ", key: std.crypto.SipKey" } else { "" }
+    let known = literals([m.name.clone() for m in shape.members])
+    w.line("/// Reads the structure from its JSON object.")
+    w.open("pub fn $name.from_json(value: std.json.Value$key) -> $name fails { crucible.wire.DecodeError } {")
+    w.line("let members: crucible.wire.Members = crucible.wire.read_object(value, ${literal("struct ${id.name}")})?")
+    w.line("members.check($known, ${c.strict.contains(id)})?")
+    if shape.members.is_empty() {
+        w.line("$name {}")
+    } else {
+        w.open("$name {")
+        for m in shape.members { read_member(c, mut w, id, m) }
+        w.close("}")
+    }
+    w.close("}")
+    w.blank()
+}
+
+priv fn boxed(expression: str, is_boxed: bool) -> str {
+    if is_boxed { "std.Box.new($expression)" } else { expression.clone() }
+}
+
+priv fn read_member(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, m: crucible.ir.Member) {
+    let field = field_name(m.name)
+    let key = literal(m.name)
+    let at = "within_member($key)"
+    let is_boxed = c.is_boxed(id, m)
+    // A null document is a value where the member must be there.
+    let read = boxed(c.read_value(m, "item", true).at(at), is_boxed)
+    match presence(m) {
+        .Required => {
+            if c.default_value(m) is .Some(d) {
+                w.open("$field: match members.field($key) {")
+                w.line(".Absent => ${d.value.at(at)}")
+                w.line(".Null => ${boxed(c.read_value(m, "std.json.Value.Null", true).at(at), is_boxed)}")
+                w.line(".Value { value: item } => $read")
+                w.close("}")
+            } else {
+                w.line("$field: ${boxed(c.read_value(m, "members.required($key)?", true).at(at), is_boxed)}")
+            }
+        }
+        .Optional => {
+            w.open("$field: match members.optional($key) {")
+            w.line(".Some(item) => .Some($read)")
+            w.line(".None => .None")
+            w.close("}")
+        }
+        .Clearable => {
+            w.open("$field: match members.field($key) {")
+            w.line(".Absent => .Absent")
+            w.line(".Null => .Null")
+            w.line(".Value { value: item } => .Value { value: $read }")
+            w.close("}")
+        }
+    }
+}
+
+priv fn write_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) {
+    let name = type_name(id.name)
+    w.line("/// The structure's JSON object.")
+    let parameter = if shape.members.is_empty() { "_value" } else { "value" }
+    w.open("pub fn $name.to_json($parameter: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    w.line("let out = std.json.object()")
+    for m in shape.members {
+        let field = "value.${field_name(m.name)}"
+        let key = literal(m.name)
+        let at = "within_member($key)"
+        let open = if c.is_boxed(id, m) { ".view()" } else { "" }
+        match presence(m) {
+            .Required => w.line("out.push($key, ${c.write_value(m, "$field$open").at(at)})")
+            .Optional => {
+                w.open("if $field is .Some(item) {")
+                w.line("out.push($key, ${c.write_value(m, "item$open").at(at)})")
+                w.close("}")
+            }
+            .Clearable => {
+                w.open("match $field {")
+                w.line(".Absent => {}")
+                w.line(".Null => out.push($key, std.json.Value.Null)")
+                w.line(".Value { value: item } => out.push($key, ${c.write_value(m, "item$open").at(at)})")
+                w.close("}")
+            }
+        }
+    }
+    w.line("out.finish()")
+    w.close("}")
+    w.blank()
+}
+
+// ---- Unions --------------------------------------------------------------
+
+priv fn emit_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let name = type_name(id.name)
+    let names: Vec<str> = [m.name.clone() for m in shape.members]
+    check_distinct(id, names, [variant(m.name) for m in shape.members], "variant", mut diagnostics)
+    let unknown = unknown_variant(names)
+    documented_shape(c, mut w, id, shape.docs, shape.notes)
+    let (derive, shows) = aggregate_derive(c, id, shape)
+    if c.client {
+        // An arm this model does not have keeps its JSON, which does not print.
+        shows = false
+        derive = derive.replace(", std.Show", "").replace("std.Show", "std.Eq")
+    }
+    if !derive.is_empty() { w.line(derive) }
+    w.open("pub enum $name {")
+    for m in shape.members {
+        documented(c, mut w, m.docs, m.notes)
+        w.line(if is_unit(c.service, m.target) { variant(m.name) } else { "${variant(m.name)}(${arm_type(c, id, m)})" })
+    }
+    if c.client {
+        w.line("/// An arm a newer service sent that this model does not have.")
+        w.line("$unknown { name: str, value: std.json.Value }")
+    }
+    w.close("}")
+    w.blank()
+    if !shows { union_show(c, mut w, name, shape, unknown) }
+    read_union(c, mut w, id, shape, unknown)
+    write_union(c, mut w, id, shape, unknown)
+    if c.validates(id) { validate_union(c, mut w, id, shape, unknown) }
+}
+
+priv fn arm_type(c: Contract, id: crucible.ir.ShapeId, member: crucible.ir.Member) -> str {
+    let ty = c.type_of(member.target)
+    if c.is_boxed(id, member) { "std.Box<$ty>" } else { ty }
+}
+
+priv fn union_show(c: Contract, mut w: crucible.codegen.common.CodeWriter, name: str, shape: crucible.ir.StructureShape, unknown: str) {
+    w.open("impl std.Show for $name {")
+    w.open("fn show(x: Self, mut out: str) {")
+    w.open("match x {")
+    for m in shape.members {
+        let arm = variant(m.name)
+        if is_unit(c.service, m.target) {
+            w.line(".$arm => out.push(${literal("$name.$arm")})")
+        } else if c.prints(shape.sensitive, m) {
+            w.line(".$arm(value) => out.push(\"$name.$arm($${value})\")")
+        } else {
+            let hidden = crucible.codegen.common.is_redacted(c.service, shape.sensitive, m)
+            w.line(".$arm(_) => out.push(${literal("$name.$arm(${if hidden { REDACTED } else { ".." }})")})")
+        }
+    }
+    if c.client { w.line(".$unknown { .. } => out.push(${literal("$name.$unknown(..)")})") }
+    w.close("}")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn read_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, unknown: str) {
+    let name = type_name(id.name)
+    let key = if c.keyed.contains(id) { ", key: std.crypto.SipKey" } else { "" }
+    let known = literals([m.name.clone() for m in shape.members])
+    w.line("/// Reads the union from its JSON object, which has exactly one member.")
+    w.open("pub fn $name.from_json(value: std.json.Value$key) -> $name fails { crucible.wire.DecodeError } {")
+    if c.client {
+        w.line("let members: crucible.wire.Members = crucible.wire.read_object(value, \"a union object with exactly one member\")?")
+        w.open("if members.len() != 1 {")
+        w.line("fail crucible.wire.DecodeError.data(\"invalid length $${members.len()}, expected a union object with exactly one member\")")
+        w.close("}")
+        w.line("let name: str = members.keys.get(0).clone()")
+        w.line("let item: std.json.Value = members.values.get(0).clone()")
+    } else {
+        w.line("let (name, item) = crucible.wire.read_union(value, $known)?")
+    }
+    w.open("match name {")
+    for m in shape.members {
+        let arm = literal(m.name)
+        if is_unit(c.service, m.target) {
+            w.open("$arm => {")
+            w.line("let _ = ${c.read_value(m, "item", true).at("within_member($arm)")}")
+            w.line(".${variant(m.name)}")
+            w.close("}")
+        } else {
+            let read = boxed(c.read_value(m, "item", true).at("within_member($arm)"), c.is_boxed(id, m))
+            w.line("$arm => .${variant(m.name)}($read)")
+        }
+    }
+    w.line(if c.client { "_ => .$unknown { name, value: item }" } else { "_ => fail crucible.wire.DecodeError.unknown_variant(name, $known)" })
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+priv fn write_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, unknown: str) {
+    let name = type_name(id.name)
+    w.line("/// The union's JSON object: its one arm.")
+    w.open("pub fn $name.to_json(value: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    w.line("let out = std.json.object()")
+    w.open("match value {")
+    for m in shape.members {
+        let arm = literal(m.name)
+        let open = if c.is_boxed(id, m) { ".view()" } else { "" }
+        let binding = if is_unit(c.service, m.target) { "" } else { "(item)" }
+        w.line(".${variant(m.name)}$binding => out.push($arm, ${c.write_value(m, "item$open").at("within_member($arm)")})")
+    }
+    if c.client { w.line(".$unknown { name, value: item } => out.push(name, item)") }
+    w.close("}")
+    w.line("out.finish()")
+    w.close("}")
+    w.blank()
+}

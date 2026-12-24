@@ -1,0 +1,368 @@
+/// The programs a client's README and `crucible.sdks/1` show (Rust `snippet.rs`): one that calls
+/// an operation, one that walks its pages, and the facts of the language's guide.
+namespace crucible.codegen.blood
+
+priv const STEP: str = "    "
+
+/// Writes a value as Blood source, with the statements that must run before it.
+priv struct Renderer {
+    pub before: Vec<str> = []
+    pub names: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    /// Whether a value parses a number, which can fail.
+    pub parses: bool = false
+}
+
+priv fn renderer() -> Renderer {
+    let r = Renderer {}
+    for name in ["client", "endpoint", "token", "input", "output", "page", "pages", "events", "event"] { r.names.insert(name.clone()) }
+    r
+}
+
+/// The value as an expression of exactly its type. Lines after its first start past `indent`.
+pub fn Renderer.expr(mut r: Renderer, c: Contract, node: crucible.codegen.common.ValueNode, indent: str) -> str {
+    let inner = "$indent$STEP"
+    let ty = "${c.ns}.${type_name(node.target.name)}"
+    match node.kind {
+        .Null => "std.json.Value.Null"
+        .Unit => "()"
+        .Boolean(value) => "$value"
+        .String(text) => literal(text)
+        .Number { kind, text } => match kind {
+            .Float | .Double => if text.contains(".") || text.contains("e") || text.contains("E") { text.clone() } else { "$text.0" }
+            .BigInteger => {
+                r.parses = true
+                "crucible.wire.BigInteger.parse(${literal(text)})?"
+            }
+            .BigDecimal => {
+                r.parses = true
+                "crucible.wire.parse_big_decimal(${literal(text)})?"
+            }
+            _ => integer_literal(text)
+        }
+        .Timestamp(t) => "crucible.wire.Timestamp { seconds: ${t.seconds}, nanos: ${t.nanos} }"
+        .Blob(bytes) => match printable(bytes) {
+            .Some(text) => "crucible.wire.Blob.from_bytes(${literal(text)})"
+            .None => "crucible.wire.Blob { bytes: [${joined(["$b" for b in bytes])}] }"
+        }
+        .Document(value) => "crucible.wire.parse_json_opt(${literal(crucible.ir.json_compact(value))}) ?? std.json.Value.Null"
+        .Enum(value) => "$ty.${variant(value.name)}"
+        .IntEnum(value) => "$ty.${variant(value.name)}"
+        .List(items) => {
+            let sparse = match c.service.shape(node.target) {
+                .Some(.List(list)) => list.sparse
+                _ => false
+            }
+            if items.is_empty() { return "[]" }
+            let out: str = "[\n"
+            for item in items { out.push("$inner${r.element(c, item, inner, sparse)},\n") }
+            "$out$indent]"
+        }
+        .Map(entries) => r.map(c, node.target, entries)
+        .Structure(fields) => r.structure(c, node.target, fields, indent)
+        .Union(arm) => {
+            let field = arm.view()
+            let name = "$ty.${variant(field.member.name)}"
+            if is_unit(c.service, field.member.target) { return name }
+            let value = boxed(r.expr(c, field.value, indent), c.is_boxed(node.target, field.member))
+            "$name($value)"
+        }
+    }
+}
+
+/// An element of a list or a map.
+pub fn Renderer.element(mut r: Renderer, c: Contract, node: crucible.codegen.common.ValueNode, indent: str, sparse: bool) -> str {
+    if !sparse { return r.expr(c, node, indent) }
+    if node.kind is .Null { ".None" } else { ".Some(${r.expr(c, node, indent)})" }
+}
+
+/// A map is filled before the value that holds it.
+pub fn Renderer.map(mut r: Renderer, c: Contract, id: crucible.ir.ShapeId, entries: Vec<crucible.codegen.common.ValueEntry>) -> str {
+    if entries.is_empty() { return "std.BTreeMap.new()" }
+    let sparse = match c.service.shape(id) {
+        .Some(.Map(map)) => map.sparse
+        _ => false
+    }
+    let name = allocate(mut r.names, plain_snake(id.name))
+    let lines: Vec<str> = ["let $name: ${c.full_type_of(id)} = std.BTreeMap.new()"]
+    for e in entries {
+        let key = r.expr(c, e.key, STEP)
+        lines.push("$name.insert($key, ${r.element(c, e.value, "", sparse)})")
+    }
+    for line in lines { r.before.push(line.clone()) }
+    name
+}
+
+pub fn Renderer.structure(mut r: Renderer, c: Contract, id: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>, indent: str) -> str {
+    let name = "${c.ns}.${type_name(id.name)}"
+    let .Some(shape) = structure_of(c.service, .Some(id.clone())) else { return "$name {}" }
+    let inner = "$indent$STEP"
+    let lines: Vec<str> = []
+    for m in shape.members {
+        let at = fields.find_index { f => f.member.name == m.name }
+        let held = presence(m)
+        let value: crucible.codegen.common.ValueNode = match at {
+            .Some(i) => fields[i].value.clone()
+            // A field with no declared default is always written.
+            .None => {
+                if held != .Required || c.declares_default(m) { continue }
+                missing_value(c, id, m)
+            }
+        }
+        let null = value.kind is .Null
+        if null && held == .Optional { continue }
+        let text = match held {
+            .Clearable => if null { ".Null" } else { ".Value { value: ${boxed(r.expr(c, value, inner), c.is_boxed(id, m))} }" }
+            .Optional => ".Some(${boxed(r.expr(c, value, inner), c.is_boxed(id, m))})"
+            .Required => boxed(r.expr(c, value, inner), c.is_boxed(id, m))
+        }
+        lines.push("$inner${field_name(m.name)}: $text\n")
+    }
+    if lines.is_empty() { return "$name {}" }
+    "$name {\n${std.text.join(lines, "")}$indent}"
+}
+
+/// What a snippet says for a member its value leaves out: the default, else a sample.
+priv fn missing_value(c: Contract, owner: crucible.ir.ShapeId, m: crucible.ir.Member) -> crucible.codegen.common.ValueNode {
+    let value = match m.default {
+        .Some(json) => json.clone()
+        .None => crucible.codegen.common.sample_member(c.service, owner, m, .Full).value.clone()
+    }
+    crucible.codegen.common.member_value(c.service, m, value)
+}
+
+/// Whether the member's field declares a default, so a literal may leave it out.
+pub fn Contract.declares_default(c: Contract, m: crucible.ir.Member) -> bool {
+    let .Some(d) = c.default_value(m) else { return false }
+    d.constant
+}
+
+/// The bytes as text, when they are text a reader sees.
+priv fn printable(bytes: Vec<u8>) -> Option<str> {
+    let out: str = ""
+    for b in bytes {
+        if b < 0x20 || b > 0x7e { return .None }
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    .Some(out)
+}
+
+/// How a program makes the client.
+priv fn construct_expression(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, ns: str) -> str {
+    let client = "$ns.${client_name(service)}"
+    if opts.endpoint.is_some() { "$client.new($client.config())" } else { "$client.new(crucible.client.ClientConfig.new(endpoint))" }
+}
+
+/// Whether some operation sends a bearer token.
+priv fn has_bearer(service: crucible.ir.Service) -> bool {
+    for op in service.operations {
+        if crucible.codegen.common.sends_bearer(service, op) { return true }
+    }
+    false
+}
+
+/// Opens the layers a call runs over and declares `client`.
+priv fn open_client(mut w: crucible.codegen.common.CodeWriter, service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, ns: str) {
+    w.open("provide { http.Client.Host, http.Call.FromClient, crucible.client.Defaults } {")
+    if crucible.codegen.common.added_headers_sentence(service, default_middleware(opts)) is .Some(sentence) {
+        w.line("// ${crucible.codegen.common.comment_line(sentence)}")
+    }
+    if has_bearer(service) {
+        w.line("let token = crucible.client.BearerToken.new(std.sys.Env.var(${literal(crucible.codegen.common.env_var(service, "TOKEN"))}) ?? \"\")")
+        w.open("provide { crucible.client.TokenProvider.Fixed(move token) } {")
+    }
+    if opts.endpoint.is_none() {
+        w.line("let endpoint = std.sys.Env.var(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))}) ?? \"http://localhost:8080\"")
+    }
+    w.line("let client = ${construct_expression(service, opts, ns)}")
+}
+
+/// Closes every level of `w`.
+priv fn close_all(mut w: crucible.codegen.common.CodeWriter) {
+    while w.level() > 0 { w.close("}") }
+}
+
+/// The statements that make the client, as a README shows them.
+priv fn construct_statements(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, ns: str) -> str {
+    let w = crucible.codegen.common.CodeWriter.new(STEP)
+    open_client(mut w, service, opts, ns)
+    w.line("// Call its methods here.")
+    close_all(mut w)
+    crucible.codegen.common.trim_end(w.text())
+}
+
+/// An operation's program, and the one that walks its pages.
+priv fn operation_snippets(c: Contract, opts: crucible.codegen.GenerateOptions, op: crucible.ir.Operation, names: Derived) -> (str, Option<str>) {
+    let call = crucible.codegen.common.snippet_call(c.service, op)
+    let r = renderer()
+    let given: Vec<str> = []
+    if op.input is .Some(id) {
+        let node = call.input ?? crucible.codegen.common.ValueNode { target: id.clone(), kind: .Structure([]) }
+        let text = r.expr(c, node, "")
+        let empty = if node.kind is .Structure(fields) { fields.is_empty() } else { false }
+        if !empty {
+            given.push(match call.example {
+                .Some(title) => "// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}."
+                .None => "// Sample values generated from the model's types and constraints."
+            })
+        }
+        for line in r.before { given.push(line.clone()) }
+        given.push("let input = $text")
+    }
+    let argument = if op.input.is_some() { "input" } else { "" }
+    let handled = call.error.clone()
+    if !op.response_mode.is_unary() { handled = .None }
+
+    let w = open_program(c, opts, op, r.parses, handled, op.output.is_some())
+    for line in given { w.line(line) }
+    let invoke = "client.${function_name(op.id.name)}($argument)"
+    if op.response_mode.is_unary() {
+        write_call(mut w, c, op, handled, invoke)
+    } else {
+        w.line("// It yields each item as it comes, and closes when it ends.")
+        w.line("let events = $invoke?")
+        w.line("defer events.close()")
+        w.open("while events.next()? is .Some(event) {")
+        w.line(print_line("$${event}"))
+        w.close("}")
+    }
+    close_all(mut w)
+    let single = w.text()
+
+    let .Some(method) = names.pages else { return (single, .None) }
+    let .Some(pages) = call.pages else { return (single, .None) }
+    let .Some(output) = op.output else { return (single, .None) }
+    let paged = open_program(c, opts, op, r.parses, handled, true)
+    for line in given { paged.line(line) }
+    paged.line("// Each page is one response; the next request sends its token as `${crucible.codegen.common.comment_line(pages.paginated.input_token)}`.")
+    let fallible = op.input is .Some(id) && c.fallible.contains(id)
+    paged.line("let pages = client.$method($argument)${if fallible { "?" } else { "" }}")
+    paged.open("loop {")
+    paged.line("let answer = pages.next(client)${caught(c, handled)}")
+    paged.line("let .Some(page) = answer else { break }")
+    let shown = "$${page}"
+    if pages.items is .Some(items) {
+        if c.prints(false, items) { shown = "$${page.${field_name(items.name)}}" }
+    }
+    let _ = output
+    paged.line(print_line(shown))
+    close_all(mut paged)
+    (single, .Some(paged.text()))
+}
+
+/// The program's head: its `main`, with the errors it leaves to end the process.
+priv fn open_program(c: Contract, opts: crucible.codegen.GenerateOptions, op: crucible.ir.Operation, parses: bool, handled: Option<crucible.codegen.common.ErrorCase>, prints: bool) -> crucible.codegen.common.CodeWriter {
+    let row: Vec<str> = []
+    for id in op.errors {
+        if handled is .Some(e) && e.id == id { continue }
+        row.push("${c.ns}.${type_name(id.name)}")
+    }
+    row.push("crucible.client.ClientError")
+    if parses { row.push("crucible.wire.NumberError") }
+    if prints { row.push("std.sys.IoError") }
+    let w = crucible.codegen.common.CodeWriter.new(STEP)
+    w.line("namespace app")
+    w.blank()
+    w.open("pub fn main() fails { ${joined(row)} } {")
+    open_client(mut w, c.service, opts, c.ns)
+    w.blank()
+    w
+}
+
+/// ` catch { .. }` for the modelled error a snippet handles; anything else ends the program.
+priv fn caught(c: Contract, handled: Option<crucible.codegen.common.ErrorCase>) -> str {
+    let .Some(case) = handled else { return "?" }
+    let error = type_name(case.id.name)
+    let pattern: str = "{ .. }"
+    let message = literal(error)
+    if case.read is .Some(m) {
+        if c.prints(case.shape.sensitive, m) {
+            pattern = "{ ${field_name(m.name)}: detail, .. }"
+            message = "\"$error: $${detail}\""
+        }
+    }
+    " catch {\n$STEP${c.ns}.$error $pattern => {\n$STEP${STEP}std.sys.Stdio.eprintln($message)\n$STEP${STEP}return\n$STEP}\n${STEP}error => fail error\n}"
+}
+
+/// A print of `text`, whose `$` parts are Blood's.
+priv fn print_line(text: str) -> str {
+    "std.sys.Stdio.write_out(\"$text\\n\")?"
+}
+
+/// The call, and a print of each member it answers.
+priv fn write_call(mut w: crucible.codegen.common.CodeWriter, c: Contract, op: crucible.ir.Operation, handled: Option<crucible.codegen.common.ErrorCase>, invoke: str) {
+    let .Some(output) = structure_of(c.service, op.output) else {
+        w.line("$invoke${caught(c, handled)}")
+        return
+    }
+    w.line("let output = $invoke${caught(c, handled)}")
+    let printed = false
+    for m in output.members {
+        if !c.prints(output.sensitive, m) { continue }
+        w.line(print_line("$${output.${field_name(m.name)}}"))
+        printed = true
+    }
+    if !printed { w.line(print_line("$${output}")) }
+}
+
+// ---- The guide -----------------------------------------------------------
+
+/// The language's facts for the package's `README.md` and `AGENTS.md`.
+priv fn client_guide(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Guide {
+    let name = crucible.codegen.package_name(service, opts)
+    let ns = package_namespace(name)
+    let guide = crucible.codegen.common.Guide { language: "Blood", fence: "blood", metadata: opts.metadata.clone() }
+    let version = opts.version_for(.Blood)
+    if !version.is_empty() { guide.version = .Some(version) }
+    guide.manifest = .Some(crucible.codegen.common.ManifestEntry { fence: "blood", text: consumer_manifest(name, opts) })
+    let source = if opts.metadata.git.is_some() {
+        "Blood fetches the package from its Git tag; commit your `package.lock`."
+    } else if opts.metadata.is_private || opts.metadata.registry.is_some() {
+        "The package is private: depend on it from where your organisation releases it, with a `source`, or make its folder a member of your workspace."
+    } else {
+        "Without a `source`, the package's folder is a member of your workspace; from a Git repository, add `source: .Git { url: \"..\", tag: \"..\" }`."
+    }
+    let grants = if opts.runtime is .Path { .. } { "" } else { " Give `crucible.client` the `source` this package's `package.blood` names, and copy the `grants` there into yours, with ${crucible.codegen.common.guide_code_span(literal(name))} before each path: Blood lets only the program itself grant what its dependencies may do." }
+    guide.install_note = .Some("$source$grants")
+    guide.construct = construct_statements(service, opts, ns)
+    guide.auth = if has_bearer(service) {
+        "`crucible.client.TokenProvider.Fixed` sends one bearer token. A layer of your own for `crucible.client.TokenProvider` is asked before every attempt, so a refreshed token is used."
+    } else {
+        "The service declares no bearer authentication."
+    }
+    guide.auth.push(" The client reaches the network only through the layers you provide: `http.Call.Loopback` answers its calls from an `http.App` in the same process, and `http.Client.Stub` from planned replies, so tests open no socket.")
+    guide.pagination = "A paginated operation also has a method returning its pages (`client.{paginator}(input)`): call `next(client)` until it answers `.None`; each page is one response. `with_max_pages` limits the walk."
+    guide.errors = "A call fails with the operation's modelled errors, each a type of its own (`{operation}` can fail with `$ns.{error}`), or with `crucible.client.ClientError` for anything else: transport, decoding, timeout, cancellation, and an error the model does not declare. Handle them by type in `catch { .. }`. The operation's `_response` method answers with the HTTP status, headers and request ID, and `$ns.${exception_name(service)}.of(error)` turns its failure into one enum of every modelled error."
+    guide.retries = "`crucible.client.ClientConfig.with_retry(move config, crucible.client.RetryPolicy { .. })` changes the attempt limit (3, the first included) and backoff; `crucible.client.RetryPolicy.none()` turns retries off."
+    if streams(service) {
+        guide.streaming = "A streaming operation answers with a linear value that holds its connection: `next()` yields each item, or `.None` once the stream has completed, and `close()` releases it. Blood refuses code that forgets to close one. Only opening a stream is retried."
+    }
+    for kind in [
+        crucible.ir.SimpleKind.Boolean, .String, .Byte, .Short, .Integer, .Long, .Float, .Double, .BigInteger, .BigDecimal, .Timestamp, .Document, .Blob,
+    ] { guide.scalar_types.push(crucible.codegen.common.ScalarType { kind, native: builtin(kind) }) }
+    guide.types_note = "A list is `std.Vec<T>` and a map `std.BTreeMap<K, V>`. An optional member is a `std.Option<T>` that is `.None` unless you set it, and one a caller can clear is a `crucible.wire.Field<T>`: `.Absent`, `.Null` or `.Value { value }`. Enums and unions are open: a value a newer service sends is kept in an `UnknownValue` variant."
+    guide
+}
+
+priv fn streams(service: crucible.ir.Service) -> bool {
+    for op in service.operations {
+        if !op.response_mode.is_unary() { return true }
+    }
+    false
+}
+
+/// What a program adds to its `package.blood`.
+priv fn consumer_manifest(name: str, opts: crucible.codegen.GenerateOptions) -> str {
+    let source = match opts.metadata.git {
+        .Some(git) => "source: .Git { url: ${literal(git.url)}, tag: ${literal(git.tag)} }, "
+        .None => ""
+    }
+    let lines: Vec<str> = [
+        "caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        "deps: [",
+        "    Dep { name: ${literal(name)}, ${source}caps: $CLIENT_CAPS }",
+        "    Dep { name: \"crucible.client\", caps: $CLIENT_CAPS }",
+        "    Dep { name: \"http\", source: .Blood, caps: $CLIENT_CAPS }",
+        "]",
+    ]
+    std.text.join(lines, "\n")
+}

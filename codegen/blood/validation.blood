@@ -1,0 +1,248 @@
+/// The checks a request's constraints ask for: a `validate` for every structure and union an
+/// operation's input reaches, and for what a stream or a channel carries.
+namespace crucible.codegen.blood
+
+/// Whether `id` has a `validate` of its own.
+pub fn Contract.validates(c: Contract, id: crucible.ir.ShapeId) -> bool {
+    c.validated.contains(id) && c.checked.contains(id)
+}
+
+/// Whether a value of `member` has anything to check.
+pub fn Contract.has_checks(c: Contract, member: crucible.ir.Member) -> bool {
+    directly_checked(c.service, member) || c.checked.contains(member.target)
+}
+
+priv fn validate_header(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId) {
+    let name = type_name(id.name)
+    let rules = if c.ruled.contains(id) { ", rules: ValidationRules" } else { "" }
+    w.line("/// Records in `checks` every constraint the value breaks.")
+    w.open("pub fn $name.validate(value: $name, mut checks: crucible.wire.Validator$rules) {")
+}
+
+priv fn validate_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) {
+    validate_header(c, mut w, id)
+    for m in shape.members {
+        if !c.has_checks(m) { continue }
+        let field = "value.${field_name(m.name)}"
+        let open = if c.is_boxed(id, m) { ".view()" } else { "" }
+        match presence(m) {
+            .Required => member_checks(c, mut w, shape.sensitive, m, "$field$open")
+            .Optional => {
+                w.open("if $field is .Some(item) {")
+                member_checks(c, mut w, shape.sensitive, m, "item$open")
+                w.close("}")
+            }
+            .Clearable => {
+                w.open("if $field is .Value { value: item } {")
+                member_checks(c, mut w, shape.sensitive, m, "item$open")
+                w.close("}")
+            }
+        }
+    }
+    w.close("}")
+    w.blank()
+}
+
+priv fn validate_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, unknown: str) {
+    validate_header(c, mut w, id)
+    w.open("match value {")
+    for m in shape.members {
+        let arm = variant(m.name)
+        let open = if c.is_boxed(id, m) { ".view()" } else { "" }
+        if is_unit(c.service, m.target) {
+            w.line(".$arm => {}")
+        } else if c.has_checks(m) {
+            w.open(".$arm(item) => {")
+            member_checks(c, mut w, shape.sensitive, m, "item$open")
+            w.close("}")
+        } else {
+            w.line(".$arm(_) => {}")
+        }
+    }
+    if c.client { w.line(".$unknown { .. } => {}") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// The checks of one member at its own step. A sensitive one opens a scope in which map keys,
+/// which are client data, are not named.
+priv fn member_checks(c: Contract, mut w: crucible.codegen.common.CodeWriter, owner_sensitive: bool, m: crucible.ir.Member, value: str) {
+    let sensitive = owner_sensitive || c.service.sensitive(m)
+    if sensitive { w.line("checks.enter_sensitive()") }
+    w.line("checks.enter_member(${literal(m.name)})")
+    value_checks(c, mut w, m, value, 0)
+    w.line("checks.leave()")
+    if sensitive { w.line("checks.leave_sensitive()") }
+}
+
+priv fn suffix(depth: u64) -> str {
+    if depth == 0 { "" } else { "_$depth" }
+}
+
+/// The checks on `value`, an expression of `m`'s target type.
+priv fn value_checks(c: Contract, mut w: crucible.codegen.common.CodeWriter, m: crucible.ir.Member, value: str, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    let .Some(shape) = c.service.shape(m.target) else { return }
+    let limits = m.constraints
+    match shape {
+        .Simple(s) => {
+            if s.kind == .String {
+                if limits.length is .Some(length) { length_check(mut w, "crucible.wire.string_length($value)", length) }
+                if limits.pattern is .Some(pattern) {
+                    let translated = limits.rust_pattern() catch { crucible.ir.PatternError { .. } => .None }
+                    w.line("checks.pattern($value, ${c.rule(translated ?? "", true)}, ${literal(pattern)})")
+                }
+            }
+            if s.kind == .Blob {
+                if limits.length is .Some(length) { length_check(mut w, "$value.bytes.len()", length) }
+            }
+            if limits.range is .Some(range) { range_check(c, mut w, s.kind, value, range) }
+        }
+        .List(list) => {
+            if limits.length is .Some(length) { length_check(mut w, "$value.len()", length) }
+            if !c.has_checks(list.member) { return }
+            let index = "index${suffix(depth)}"
+            let element = "element${suffix(depth)}"
+            w.open("for $index in 0..$value.len() {")
+            if list.sparse {
+                w.line("let std.Option.Some(std.Option.Some($element)) = $value.get_view($index) else { continue }")
+            } else {
+                w.line("let std.Option.Some($element) = $value.get_view($index) else { break }")
+            }
+            w.line("checks.enter_index($index)")
+            item_checks(c, mut w, list.member, element, depth)
+            w.line("checks.leave()")
+            w.close("}")
+        }
+        .Map(map) => {
+            if limits.length is .Some(length) { length_check(mut w, "$value.len()", length) }
+            let keys = c.has_checks(map.key)
+            let values = c.has_checks(map.value)
+            if !keys && !values { return }
+            let names = "names${suffix(depth)}"
+            let name = "name${suffix(depth)}"
+            let element = "element${suffix(depth)}"
+            let secure = c.secure.contains(m.target)
+            if secure {
+                w.line("let $names: ${key_vec(c, map)} = $value.keys()")
+                w.line("$names.sort()")
+                w.open("for $name in $names {")
+            } else {
+                w.open("for ($name, ${if values { element.clone() } else { "_" }}) in $value.entries_cloned() {")
+            }
+            // A sensitive key is client data: the path says `[key]`.
+            let hidden = c.service.sensitive(map.key)
+            if hidden { w.line("checks.enter_sensitive()") }
+            w.line("checks.enter_key(${if is_enum(c.service, map.key.target) { "$name.text()" } else { name.clone() }})")
+            if keys { value_checks(c, mut w, map.key, name, depth + 1) }
+            if values {
+                let some = if map.sparse { "std.Option.Some(std.Option.Some($element))" } else { "std.Option.Some($element)" }
+                if secure {
+                    w.open("if $value.${c.map_getter(map.value)}($name) is $some {")
+                } else if map.sparse {
+                    element = "present${suffix(depth)}"
+                    w.open("if element${suffix(depth)} is std.Option.Some($element) {")
+                }
+                item_checks(c, mut w, map.value, element, depth)
+                if secure || map.sparse { w.close("}") }
+            }
+            w.line("checks.leave()")
+            if hidden { w.line("checks.leave_sensitive()") }
+            w.close("}")
+        }
+        .Structure(_) | .Union(_) => {
+            let rules = if c.ruled.contains(m.target) { ", rules" } else { "" }
+            w.line("$value.validate(mut checks$rules)")
+        }
+        _ => {}
+    }
+}
+
+/// A collection's item checks, in a sensitive scope when its items are sensitive. The entry's own
+/// step, an index or a public map key, stays outside it.
+priv fn item_checks(c: Contract, mut w: crucible.codegen.common.CodeWriter, m: crucible.ir.Member, value: str, depth: u64) {
+    let hidden = c.service.sensitive(m)
+    if hidden { w.line("checks.enter_sensitive()") }
+    value_checks(c, mut w, m, value, depth + 1)
+    if hidden { w.line("checks.leave_sensitive()") }
+}
+
+priv fn length_check(mut w: crucible.codegen.common.CodeWriter, length: str, bounds: crucible.ir.LengthBounds) {
+    w.line("checks.length($length, ${optional_number(bounds.min)}, ${optional_number(bounds.max)})")
+}
+
+priv fn range_check(c: Contract, mut w: crucible.codegen.common.CodeWriter, kind: crucible.ir.SimpleKind, value: str, range: crucible.ir.RangeBounds) {
+    match kind {
+        .BigInteger => w.line("checks.range_decimal(integer_decimal($value), ${decimal_bound(c, range.min)}, ${decimal_bound(c, range.max)})")
+        .BigDecimal => w.line("checks.range_decimal($value, ${decimal_bound(c, range.min)}, ${decimal_bound(c, range.max)})")
+        .Float => {
+            let (min, max) = range.float_bounds()
+            w.line("checks.range_float32($value, ${float_bound(min)}, ${float_bound(max)})")
+        }
+        .Double => {
+            let (min, max) = range.float_bounds()
+            w.line("checks.range_float($value, ${float_bound(min)}, ${float_bound(max)})")
+        }
+        .Byte | .Short | .Integer | .Long => {
+            // A fractional or exponent bound is the integer it admits, so the comparison is exact.
+            let (min, max) = range.integer_bounds()
+            if fits_i64(min) && fits_i64(max) {
+                let wide = if kind == .Long { value.clone() } else { "$value.to_i64()" }
+                w.line("checks.range_i64($wide, ${integer_bound(min)}, ${integer_bound(max)})")
+            } else {
+                let wide = if kind == .Long { value.clone() } else { "$value.to_i64()" }
+                w.line("checks.range_integer(std.bigint.BigInt.from_i64($wide), ${wide_bound(min)}, ${wide_bound(max)})")
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn decimal_bound(c: Contract, bound: Option<std.json.Number>) -> str {
+    match bound {
+        .Some(n) => ".Some(${c.rule(n.text, false)}.clone())"
+        .None => ".None"
+    }
+}
+
+priv fn fits_i64(bound: Option<str>) -> bool {
+    let .Some(text) = bound else { return true }
+    let _ = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    true
+}
+
+priv fn integer_bound(bound: Option<str>) -> str {
+    match bound {
+        .Some(text) => ".Some(${integer_literal(text)})"
+        .None => ".None"
+    }
+}
+
+/// A bound past 64 bits, as the big integer it is.
+priv fn wide_bound(bound: Option<str>) -> str {
+    match bound {
+        .Some(text) => "wide_integer(${literal(text)})"
+        .None => ".None"
+    }
+}
+
+/// A float bound. Past `f64`'s range it is infinite.
+priv fn float_bound(bound: Option<f64>) -> str {
+    match bound {
+        .Some(n) => ".Some(${float_literal(n)})"
+        .None => ".None"
+    }
+}
+
+/// `n` as an `f64` literal.
+priv fn float_literal(n: f64) -> str {
+    if n == std.f64.INFINITY { return "std.f64.INFINITY" }
+    if n == -std.f64.INFINITY { return "-std.f64.INFINITY" }
+    let text = "$n"
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") { text.push(".0") }
+    text
+}

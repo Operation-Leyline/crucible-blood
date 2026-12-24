@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Proves that generated Blood compiles, lints and runs.
+
+In a temporary workspace, outside this repository, it:
+
+1. generates the server and the client of the Weather model (what the Rust repository's
+   `e2e/weather-model` publishes) and of the models `*.blood.txt` here talk to;
+2. runs `blood check` and `blood lint` on them, and expects no error and no finding;
+3. runs `blood test`: generated clients call generated servers in one process, with no socket;
+4. with `--all`, does 1 and 2 for every model of the Rust repository's `tests/models`, server and
+   client, with each program the client's guide shows, under every generator option.
+
+    python3 codegen/blood/e2e/verify.py --rust-repo /path/to/crucible [--all]
+"""
+import argparse
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+CLIENT_CAPS = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
+SERVER_CAPS = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+# Model, server package, client package.
+RUN = [
+    ("weather", "weather", "weather-sdk"),
+    ("server-stream", "streams", "streams-sdk"),
+    ("runner-channel", "runner-service", "runner-service-sdk"),
+    ("version-line-renames", "shop", None),
+]
+SERVER_OPTIONS = [[], ["mcp", "explorer"], ["strict"]]
+CLIENT_OPTIONS = [[], ["endpoint", "sha256"]]
+
+
+def blood(work, *args):
+    """Runs `blood`, and answers whether it succeeded and what it said."""
+    done = subprocess.run(["blood", *args], cwd=work, capture_output=True, text=True)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def expect(work, *args):
+    ok, said = blood(work, *args)
+    findings = args[0] == "lint" and "lint[" in said
+    last = said.strip().splitlines()[-1] if said.strip() else ""
+    print(f"  blood {' '.join(args)}: {last if ok and not findings else 'FAILED'}", flush=True)
+    if not ok or findings:
+        sys.exit(said[-6000:])
+
+
+def manifest(name, caps, deps):
+    lines = "\n".join(f"        Dep {{ {dep} }}" for dep in deps)
+    return f'Package {{\n    name: "{name}"\n    version: "0.1.0"\n    caps: {caps}\n    deps: [\n{lines}\n    ]\n}}\n'
+
+
+def dep(name, caps=None, source=None):
+    return f'name: "{name}"' + (f", source: {source}" if source else "") + (f", caps: {caps}" if caps else "")
+
+
+SERVER_DEPS = [dep("crucible.compat_pure"), dep("crucible.wire"), dep("regex", source=".Blood"), dep("crucible.server", SERVER_CAPS)]
+PROGRAM_DEPS = [dep("crucible.client", CLIENT_CAPS), dep("crucible.wire"), dep("http", CLIENT_CAPS, ".Blood")]
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def prepare(work):
+    """The runtime, the generator and its driver, as one workspace."""
+    for folder in ("compiler", "codegen", "runtime", "apps/cli"):
+        shutil.copytree(f"{REPO}/{folder}", f"{work}/{folder}", ignore=shutil.ignore_patterns("*_tests.blood", "e2e"))
+    for file in ("package.lock", "workspace.blood"):
+        shutil.copy(f"{REPO}/{file}", work)
+    if os.path.isdir(f"{REPO}/.blood/pkgs"):
+        shutil.copytree(f"{REPO}/.blood/pkgs", f"{work}/.blood/pkgs")
+    write(f"{work}/workspace.blood", read(f"{work}/workspace.blood").replace('"apps/*"', '"apps/*"\n        "gen/*"'))
+    cli = read(f"{work}/apps/cli/cli.blood")
+    write(f"{work}/apps/cli/cli.blood", cli[: cli.index("/// Process entry point")])
+    shutil.copy(f"{HERE}/driver.blood.txt", f"{work}/apps/cli/driver.blood")
+    cli = read(f"{work}/apps/cli/package.blood")
+    added = "".join(f"        Dep {{ {dep(name)} }}\n" for name in ("crucible.codegen", "crucible.codegen.common", "crucible.codegen.blood") if f'"{name}"' not in cli)
+    write(f"{work}/apps/cli/package.blood", cli.replace("    deps: [\n", "    deps: [\n" + added, 1))
+
+
+def generate(work, side, model, out, options):
+    done = subprocess.run([f"{work}/driver", side, model, out, *options], capture_output=True, text=True)
+    return done.returncode == 0, done.stderr.strip()
+
+
+def renamed(text, old, new):
+    """`text` with the namespace `old` as `new`: packages of one workspace may not share one."""
+    text = re.sub(rf"(?m)^namespace {re.escape(old)}(?=[.\n])", f"namespace {new}", text)
+    return re.sub(rf'(?<![\w."#]){re.escape(old)}\.(?=[a-zA-Z])', f"{new}.", text)
+
+
+def corpus_model(work, models, side, options, path):
+    """One model of the corpus, as a package of its own. Answers why it was refused, if it was."""
+    name = f"{side[0]}_" + re.sub(r"[^a-z0-9]+", "_", os.path.relpath(path, models).lower())
+    out = f"{work}/gen/{name}"
+    ok, said = generate(work, side, path, out, options)
+    if not ok:
+        shutil.rmtree(out, ignore_errors=True)
+        return name, said or "the driver stopped"
+    if side == "server":
+        text = read(f"{out}/crucible_service.blood")
+        write(f"{out}/crucible_service.blood", renamed(text, re.search(r"(?m)^namespace (\w+)$", text).group(1), name))
+        write(f"{out}/package.blood", manifest(name, SERVER_CAPS, SERVER_DEPS))
+        return name, None
+    text = read(f"{out}/client.blood")
+    root = re.search(r"(?m)^namespace ([\w.]+)$", text).group(1)
+    write(f"{out}/client.blood", renamed(text, root, name))
+    write(f"{out}/package.blood", re.sub(r'name: "[^"]*"', f'name: "{name}"', read(f"{out}/package.blood"), count=1))
+    if os.path.isdir(f"{out}/snippets"):
+        program = f"{work}/gen/{name}_app"
+        for i, file in enumerate(sorted(os.listdir(f"{out}/snippets"))):
+            snippet = renamed(read(f"{out}/snippets/{file}"), root, name)
+            write(f"{program}/s{i}.blood", snippet.replace("namespace app\n", f"namespace {name}_app_{i}\n", 1))
+        write(f"{program}/package.blood", manifest(f"{name}_app", SERVER_CAPS, [dep(name, CLIENT_CAPS), *PROGRAM_DEPS]))
+        shutil.rmtree(f"{out}/snippets")
+    return name, None
+
+
+def corpus(work, models, side, options):
+    shutil.rmtree(f"{work}/gen", ignore_errors=True)
+    found = [d for d, _, files in os.walk(models) if "crucible.toml" in files and "[model]" in read(f"{d}/crucible.toml")]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        done = list(pool.map(lambda path: corpus_model(work, models, side, options, path), sorted(found)))
+    # A model that does not compile is one of the corpus's negative cases.
+    refused = [(name, why) for name, why in done if why]
+    print(f"{side} {' '.join(options) or '(no options)'}: {len(done) - len(refused)} of {len(done)} models generate", flush=True)
+    if side == "server" and not options:
+        for name, why in refused:
+            print(f"    {name}: {why.splitlines()[0][:150]}")
+    expect(work, "pkg", "lock")
+    expect(work, "check", "gen/")
+    expect(work, "lint", "gen/")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rust-repo", required=True, help="a checkout of Rust Crucible, which is only read")
+    parser.add_argument("--all", action="store_true", help="also generate and check every model of tests/models")
+    parser.add_argument("--keep", metavar="DIR", help="work in this new directory, and leave it")
+    args = parser.parse_args()
+    models = os.path.join(os.path.abspath(args.rust_repo), "tests/models")
+    work = args.keep or tempfile.mkdtemp(prefix="crucible-blood-e2e-")
+    os.makedirs(work, exist_ok=True)
+    if os.listdir(work):
+        sys.exit(f"{work} is not empty")
+    try:
+        prepare(work)
+        expect(work, "build", "--dev", "crucible.cli.main", "-o", f"{work}/driver")
+        deps = list(PROGRAM_DEPS) + [dep("crucible.server", SERVER_CAPS)]
+        for model, server, client in RUN:
+            for side, name in (("server", server), ("client", client)):
+                if name is None:
+                    continue
+                ok, said = generate(work, side, f"{models}/{model}", f"{work}/gen/{name}", [])
+                if not ok:
+                    sys.exit(f"{model}: {said}")
+                shutil.rmtree(f"{work}/gen/{name}/snippets", ignore_errors=True)
+                if side == "server":
+                    write(f"{work}/gen/{name}/package.blood", manifest(name, SERVER_CAPS, SERVER_DEPS))
+                deps.append(dep(name, SERVER_CAPS if side == "server" else CLIENT_CAPS))
+        write(f"{work}/gen/e2e/package.blood", manifest("e2e", SERVER_CAPS, deps))
+        for file in ("weather.blood.txt", "features.blood.txt"):
+            shutil.copy(f"{HERE}/{file}", f"{work}/gen/e2e/{file[:-4]}")
+        print("generated servers and clients:", flush=True)
+        expect(work, "pkg", "lock")
+        expect(work, "check", "gen/")
+        expect(work, "lint", "gen/")
+        expect(work, "test", "gen/e2e")
+        if args.all:
+            for side, choices in (("server", SERVER_OPTIONS), ("client", CLIENT_OPTIONS)):
+                for options in choices:
+                    corpus(work, models, side, options)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

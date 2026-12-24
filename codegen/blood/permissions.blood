@@ -1,0 +1,712 @@
+/// Typed permissions in server bindings (docs/permissions.md §6.2): the descriptions the
+/// runtime's authorization stage reads, a closed enum and a typed reference per resource, and
+/// per operation its requirements, the checks they ask of an input, and its obligations.
+namespace crucible.codegen.blood
+
+/// One permission with a value of its own, rather than another's alias.
+priv struct Primary {
+    pub resource: crucible.ir.ShapeId
+    pub owner: crucible.ir.ResourcePermissions
+    pub permission: crucible.ir.Permission
+}
+
+/// Every primary, by resource shape id and then declaration order: the bit order of a role
+/// catalogue's permission sets.
+priv fn primaries(service: crucible.ir.Service) -> Vec<Primary> {
+    let out: Vec<Primary> = []
+    for e in service.permissions.entries {
+        for p in e.value.permissions {
+            if p.alias_of.is_none() { out.push(Primary { resource: e.key.clone(), owner: e.value.clone(), permission: p.clone() }) }
+        }
+    }
+    out
+}
+
+/// Every primary, by authorization name and then value: the registry's order.
+priv fn sorted_primaries(service: crucible.ir.Service) -> Vec<Primary> {
+    let out = primaries(service)
+    out.sort_by { a, b => if a.owner.name == b.owner.name { a.permission.value.cmp(b.permission.value) } else { a.owner.name.cmp(b.owner.name) } }
+    out
+}
+
+/// `inbox__mail_send`. The double underscore keeps `Inbox.mailSend` and `InboxMail.send` apart.
+priv fn permission_function(p: Primary) -> str {
+    "${plain_snake(p.resource.name)}__${plain_snake(p.permission.symbol)}"
+}
+
+priv fn resource_function(resource: crucible.ir.ShapeId) -> str {
+    "${plain_snake(resource.name)}_resource"
+}
+
+/// The primary a clause names, if its resource declares it.
+priv fn clause_primary(service: crucible.ir.Service, clause: crucible.ir.Requirement) -> Option<Primary> {
+    let .Some(owner) = service.permissions.get(clause.resource) else { return .None }
+    let .Some(permission) = owner.permission(clause.permission) else { return .None }
+    .Some(Primary { resource: clause.resource.clone(), owner: owner.to_owned(), permission: owner.primary(permission.to_owned()) })
+}
+
+/// The `permissions` namespace, for a model that declares any.
+priv fn emit_permissions(c: Contract, mut w: crucible.codegen.common.CodeWriter, mut diagnostics: crucible.ir.Diagnostics) {
+    let s = c.service
+    let taken: crucible.ir.StrMap<crucible.ir.ShapeId> = crucible.ir.StrMap.new()
+    for name in ["Permission", "Resource"] { taken.insert(name.clone(), s.id.clone()) }
+    for e in s.permissions.entries {
+        let id = e.key.clone()
+        let name = type_name(id.name)
+        let own: Vec<str> = [resource_function(id), "${name}Permission", "${name}Ref"]
+        for p in primaries(s) {
+            if p.resource == id { own.push(permission_function(p)) }
+        }
+        for item in own {
+            check_length(id, item, 0, mut diagnostics)
+            if taken.get(item) is .Some(previous) {
+                diagnostics.push(id, "the generated permission item `$item` collides with one generated for `${previous.text()}`")
+            }
+            taken.insert(item.clone(), id.clone())
+        }
+        check_distinct(id, [p.symbol.clone() for p in e.value.permissions], [variant(p.symbol) for p in e.value.permissions], "variant", mut diagnostics)
+        check_distinct(id, e.value.identifiers.clone(), [field_name(i) for i in e.value.identifiers], "field", mut diagnostics)
+        emit_resource(c, mut w, id, e.value)
+    }
+    emit_permission_union(s, mut w)
+    emit_resource_union(s, mut w)
+}
+
+priv fn tier(t: crucible.ir.Tier) -> str {
+    match t {
+        .Public => ".Public"
+        .PermissionOnly => ".PermissionOnly"
+        .NotGrantable => ".NotGrantable"
+        .Internal => ".Internal"
+    }
+}
+
+/// A resource's description, its permissions' descriptions, their enum and its reference.
+priv fn emit_resource(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, owner: crucible.ir.ResourcePermissions) {
+    let resource = resource_function(id)
+    w.line("/// `${id.name}`, as authorization names it.")
+    w.open("pub fn $resource() -> crucible.wire.ResourceInfo {")
+    w.line("crucible.wire.ResourceInfo { name: ${literal(owner.name)}, identifiers: ${literals(owner.identifiers)}, not_found: ${literal(crucible.codegen.common.not_found_message(owner))} }")
+    w.close("}")
+    w.blank()
+    let own: Vec<Primary> = [Primary { resource: id.clone(), owner: owner.clone(), permission: p.clone() } for p in owner.permissions if p.alias_of.is_none()]
+    for p in own {
+        let aliases: Vec<str> = [a.value.clone() for a in crucible.codegen.common.permission_aliases(owner, p.permission)]
+        w.line("/// `${p.permission.value}` on `${id.name}`.")
+        w.open("pub fn ${permission_function(p)}() -> crucible.wire.PermissionInfo {")
+        w.open("crucible.wire.PermissionInfo {")
+        w.line("resource: $resource()")
+        w.line("symbol: ${literal(p.permission.symbol)}")
+        w.line("value: ${literal(p.permission.value)}")
+        if !aliases.is_empty() { w.line("aliases: ${literals(aliases)}") }
+        w.line("tier: ${tier(p.permission.tier)}")
+        w.line("denied: ${literal(crucible.codegen.common.denied_message(owner, p.permission))}")
+        w.close("}")
+        w.close("}")
+        w.blank()
+    }
+    emit_permission_enum(c, mut w, id, owner, own)
+    emit_reference(mut w, id, owner)
+}
+
+/// A permission's documentation, then `tail`.
+priv fn permission_docs(c: Contract, docs: Option<str>, tail: str) -> Option<str> {
+    let out = match docs {
+        .Some(text) => escape_docs(c, text).trim().clone()
+        .None => ""
+    }
+    if !out.is_empty() { out.push("\n\n") }
+    out.push(tail)
+    .Some(out)
+}
+
+priv fn article(noun: str) -> str {
+    let first = crucible.ir.ascii_lower(noun)
+    for vowel in ["a", "e", "i", "o", "u"] {
+        if first.starts_with(vowel) { return "an" }
+    }
+    "a"
+}
+
+priv fn emit_permission_enum(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, owner: crucible.ir.ResourcePermissions, own: Vec<Primary>) {
+    let name = "${type_name(id.name)}Permission"
+    w.line("/// The permissions ${article(id.name)} `${id.name}` accepts (`${owner.name}`). Closed: an authorizer's")
+    w.line("/// role table over it is an exhaustive `match`.")
+    if own.is_empty() {
+        w.line("pub enum $name {}")
+        w.blank()
+        return
+    }
+    w.line("@derive(std.Copy, std.Eq, std.Hash, std.Ord, std.Show)")
+    w.open("pub enum $name {")
+    for p in own {
+        documented_text(mut w, permission_docs(c, p.permission.docs, "${crucible.codegen.common.code_span(p.permission.value)}."), p.permission.notes)
+        w.line(variant(p.permission.symbol))
+    }
+    w.close("}")
+    w.blank()
+    w.line("/// Every permission, aliases excluded, in declaration order.")
+    w.open("pub fn $name.all() -> std.Vec<$name> {")
+    w.line("[${std.text.join([".${variant(p.permission.symbol)}" for p in own], ", ")}]")
+    w.close("}")
+    w.blank()
+    for alias in owner.permissions {
+        if alias.alias_of.is_none() { continue }
+        let primary = owner.primary(alias)
+        let tail = "${crucible.codegen.common.code_span(alias.value)}, an alias of ${crucible.codegen.common.code_span(primary.value)}."
+        documented_text(mut w, permission_docs(c, alias.docs, tail), crucible.codegen.common.permission_notes(alias))
+        w.open("pub fn $name.${function_name(alias.symbol)}() -> $name {")
+        w.line(".${variant(primary.symbol)}")
+        w.close("}")
+        w.blank()
+    }
+    w.line("/// The permission's description, for the runtime and the authorizer.")
+    w.open("pub fn $name.info(permission: $name) -> crucible.wire.PermissionInfo {")
+    w.open("match permission {")
+    for p in own { w.line(".${variant(p.permission.symbol)} => ${permission_function(p)}()") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The permission's value: what grants store.")
+    w.open("pub fn $name.value(permission: $name) -> str {")
+    w.open("match permission {")
+    for p in own { w.line(".${variant(p.permission.symbol)} => ${literal(p.permission.value)}") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The permission a stored value names, aliases included; `.None` for a value this model")
+    w.line("/// does not declare, such as an old grant's.")
+    w.open("pub fn $name.parse(value: str) -> std.Option<$name> {")
+    w.open("match value {")
+    for p in own {
+        let values: Vec<str> = [literal(p.permission.value)]
+        for a in crucible.codegen.common.permission_aliases(owner, p.permission) { values.push(literal(a.value)) }
+        w.line("${std.text.join(values, " | ")} => .Some(.${variant(p.permission.symbol)})")
+    }
+    w.line("_ => .None")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// `InboxRef`: one instance, or every instance under its parents, to and from the runtime's
+/// `ResourceRef`.
+priv fn emit_reference(mut w: crucible.codegen.common.CodeWriter, id: crucible.ir.ShapeId, owner: crucible.ir.ResourcePermissions) {
+    let count = owner.identifiers.len()
+    if count == 0 { return }
+    let name = "${type_name(id.name)}Ref"
+    let fields: Vec<str> = [field_name(i) for i in owner.identifiers]
+    let leaf = fields[count - 1].clone()
+    let parents: Vec<str> = []
+    for i in 0..count - 1 { parents.push(fields[i].clone()) }
+    w.line("/// One `${id.name}`, or every one under its parents: a typed `crucible.wire.ResourceRef`.")
+    w.line("@derive(std.Eq, std.Show)")
+    w.open("pub struct $name {")
+    for p in parents { w.line("pub $p: str") }
+    w.line("pub $leaf: crucible.wire.Target")
+    w.close("}")
+    w.blank()
+    let parameters: Vec<str> = ["$p: str" for p in parents]
+    let copies: Vec<str> = ["$p: $p.clone()" for p in parents]
+    let one = parameters.clone()
+    one.push("$leaf: str")
+    let one_fields = copies.clone()
+    one_fields.push("$leaf: .One { id: $leaf.clone() }")
+    w.line("/// One instance.")
+    w.open("pub fn $name.one(${std.text.join(one, ", ")}) -> $name {")
+    w.line("$name { ${std.text.join(one_fields, ", ")} }")
+    w.close("}")
+    w.blank()
+    copies.push("$leaf: .All")
+    w.line("/// Every instance${if parents.is_empty() { "" } else { " under the parents" }}, including ones created later.")
+    w.open("pub fn $name.all(${std.text.join(parameters, ", ")}) -> $name {")
+    w.line("$name { ${std.text.join(copies, ", ")} }")
+    w.close("}")
+    w.blank()
+    let targets: Vec<str> = ["crucible.wire.Target.One { id: reference.$p.clone() }" for p in parents]
+    targets.push("reference.$leaf.clone()")
+    w.line("/// The reference as the runtime's checks take it.")
+    w.open("pub fn $name.to_ref(reference: $name) -> crucible.wire.ResourceRef {")
+    w.line("crucible.wire.ResourceRef { resource: ${resource_function(id)}(), identifiers: [${std.text.join(targets, ", ")}] }")
+    w.close("}")
+    w.blank()
+    w.line("/// What a hidden instance answers, so a genuinely missing one reads alike:")
+    w.line("/// `fail reference.not_found()`.")
+    w.open("pub fn $name.not_found(reference: $name) -> crucible.server.OpError {")
+    w.line("crucible.server.OpError { failure: .Missing { missing: crucible.wire.MissingResource { reference: reference.to_ref() } } }")
+    w.close("}")
+    w.blank()
+    w.line("/// The check's resource, when it is one `${id.name}` or all of them under one parent.")
+    w.open("pub fn $name.of(reference: crucible.wire.ResourceRef) -> std.Option<$name> {")
+    w.open("if reference.resource.name != ${literal(owner.name)} || !reference.is_complete() {")
+    w.line("return .None")
+    w.close("}")
+    let read: Vec<str> = []
+    for i in 0..count {
+        w.line("let std.Option.Some(target_$i) = reference.identifiers.get_view($i) else { return .None }")
+        if i + 1 < count {
+            w.line("let std.Option.Some(parent_$i) = target_$i.as_one() else { return .None }")
+            read.push("${fields[i]}: parent_$i")
+        } else {
+            read.push("$leaf: target_$i.to_owned()")
+        }
+    }
+    w.line(".Some($name { ${std.text.join(read, ", ")} })")
+    w.close("}")
+    w.blank()
+}
+
+/// `Permission`: every resource's enum.
+priv fn emit_permission_union(service: crucible.ir.Service, mut w: crucible.codegen.common.CodeWriter) {
+    let resources: Vec<crucible.ir.ShapeId> = []
+    for e in service.permissions.entries {
+        let any = false
+        for p in e.value.permissions {
+            if p.alias_of.is_none() { any = true }
+        }
+        if any { resources.push(e.key.clone()) }
+    }
+    if resources.is_empty() { return }
+    w.line("/// Any permission of the model, by resource.")
+    w.line("@derive(std.Copy, std.Eq, std.Hash, std.Ord, std.Show)")
+    w.open("pub enum Permission {")
+    for id in resources { w.line("${type_name(id.name)}(${type_name(id.name)}Permission)") }
+    w.close("}")
+    w.blank()
+    w.line("/// Every permission, aliases excluded: by resource, then in declaration order.")
+    w.open("pub fn Permission.all() -> std.Vec<Permission> {")
+    w.line("let out: std.Vec<Permission> = []")
+    for id in resources {
+        let name = type_name(id.name)
+        w.open("for permission in ${name}Permission.all() {")
+        w.line("out.push(.$name(permission))")
+        w.close("}")
+    }
+    w.line("out")
+    w.close("}")
+    w.blank()
+    w.line("/// The permission `value`, or an alias of it, on the resource whose authorization name is")
+    w.line("/// `resource`: what a stored grant names.")
+    w.open("pub fn Permission.parse(resource: str, value: str) -> std.Option<Permission> {")
+    w.open("match resource {")
+    for id in resources {
+        let name = type_name(id.name)
+        let authorization = if service.permissions.get(id) is .Some(owner) { owner.name.clone() } else { "" }
+        w.open("${literal(authorization)} => match ${name}Permission.parse(value) {")
+        w.line(".Some(permission) => .Some(.$name(permission))")
+        w.line(".None => .None")
+        w.close("}")
+    }
+    w.line("_ => .None")
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The typed permission a check names.")
+    w.open("pub fn Permission.of(info: crucible.wire.PermissionInfo) -> std.Option<Permission> {")
+    w.line("Permission.parse(info.resource.name, info.value)")
+    w.close("}")
+    w.blank()
+    w.line("/// The permission's description.")
+    w.open("pub fn Permission.info(permission: Permission) -> crucible.wire.PermissionInfo {")
+    w.open("match permission {")
+    for id in resources { w.line(".${type_name(id.name)}(inner) => inner.info()") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The permission's value.")
+    w.open("pub fn Permission.value(permission: Permission) -> str {")
+    w.open("match permission {")
+    for id in resources { w.line(".${type_name(id.name)}(inner) => inner.value()") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// `Resource`: the typed reference a check names.
+priv fn emit_resource_union(service: crucible.ir.Service, mut w: crucible.codegen.common.CodeWriter) {
+    let resources: Vec<crucible.ir.ShapeId> = []
+    for e in service.permissions.entries {
+        if !e.value.identifiers.is_empty() { resources.push(e.key.clone()) }
+    }
+    if resources.is_empty() { return }
+    w.line("/// The instance a check names, typed by resource.")
+    w.line("@derive(std.Eq, std.Show)")
+    w.open("pub enum Resource {")
+    for id in resources { w.line("${type_name(id.name)}(${type_name(id.name)}Ref)") }
+    w.close("}")
+    w.blank()
+    w.line("/// The check's resource, typed; `.None` for one this model does not declare.")
+    w.open("pub fn Resource.of(reference: crucible.wire.ResourceRef) -> std.Option<Resource> {")
+    w.open("match reference.resource.name {")
+    for id in resources {
+        let name = type_name(id.name)
+        let authorization = if service.permissions.get(id) is .Some(owner) { owner.name.clone() } else { "" }
+        w.open("${literal(authorization)} => match ${name}Ref.of(reference) {")
+        w.line(".Some(found) => .Some(.$name(found))")
+        w.line(".None => .None")
+        w.close("}")
+    }
+    w.line("_ => .None")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+// ---- Operations ----------------------------------------------------------
+
+priv fn mode(m: crucible.ir.Mode) -> str {
+    match m {
+        .Check => ".Check"
+        .Filter => ".Filter"
+        .Handler => ".Handler"
+    }
+}
+
+/// What the operation requires, as an expression; empty when it declares nothing, which the
+/// runtime refuses.
+priv fn requirements(c: Contract, op: crucible.ir.Operation, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    match op.requirements {
+        // `Internal` exists only in a client projection; server bindings read the full contract.
+        .Undeclared | .Internal => ""
+        .Partial { .. } => {
+            diagnostics.push(op.id, "the requirements were projected for a client audience; server bindings read the full contract")
+            ""
+        }
+        .None { .. } => ".NoneRequired"
+        .Pending { reason, .. } => ".Pending { reason: ${literal(reason)} }"
+        .List { clauses, .. } => {
+            let items: Vec<str> = []
+            for clause in clauses {
+                if clause_primary(c.service, clause) is .Some(p) {
+                    items.push("crucible.wire.RequirementInfo { mode: ${mode(clause.mode)}, permission: ${c.root}.permissions.${permission_function(p)}(), conditional: ${clause.when.is_some()} }")
+                } else {
+                    diagnostics.push(op.id, "requires `${clause.permission}` on `${clause.resource.text()}`, which declares no such permission")
+                }
+            }
+            ".Clauses { clauses: [${std.text.join(items, ", ")}] }"
+        }
+    }
+}
+
+/// The function an operation's assignment is made by, when it opens one.
+priv fn assignment(op: crucible.ir.Operation) -> Option<str> {
+    let .Some(assigns) = op.assigns else { return .None }
+    if assigns.obliges() { .Some("${plain_snake(op.id.name)}_assignment()") } else { .None }
+}
+
+/// A function per `by handler` clause, for `crucible.server.discharge`, and one for `assigns`.
+///
+/// Two clauses can spell one name (`lockOn` on `Room` and `lock` on `OnRoom`): the first keeps it
+/// and a later one gets the first free ordinal, so adding a clause never renames an earlier one.
+priv fn emit_obligations(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation, mut taken: crucible.ir.StrSet, mut diagnostics: crucible.ir.Diagnostics) {
+    let index: u64 = 0
+    for clause in op.requirements.clauses() {
+        let position = index
+        index += 1
+        if clause.mode != .Handler { continue }
+        let .Some(p) = clause_primary(c.service, clause) else { continue }
+        let base = "${plain_snake(op.id.name)}_${plain_snake(clause.permission)}_on_${plain_snake(clause.resource.name)}"
+        let name = allocate(mut taken, base)
+        check_length(op.id, name, 0, mut diagnostics)
+        let text = "The obligation ${crucible.codegen.common.code_span(p.permission.value)} on `${clause.resource.name}`, which `${op.id.name}`'s handler closes with\n`crucible.server.discharge` or `crucible.server.not_applicable`."
+        if clause.docs is .Some(docs) {
+            if !docs.trim().is_empty() { text.push("\n\n${escape_docs(c, docs).trim()}") }
+        }
+        if name != base { text.push("\n\nAn earlier clause of this operation is `$base`.") }
+        documented_text(mut w, .Some(text), crucible.ir.DocNotes {})
+        w.open("pub fn $name() -> crucible.wire.Obligation {")
+        w.line("crucible.wire.Obligation { operation: ${literal(op.id.text())}, index: $position, permission: ${c.root}.permissions.${permission_function(p)}() }")
+        w.close("}")
+        w.blank()
+    }
+    let .Some(assigns) = op.assigns else { return }
+    let .Roles { roles, at, docs } = assigns else { return }
+    let (what, member) = match roles {
+        .Member(path) => ("the roles in `${std.text.join(path, ".")}`", ".Some(${literal(std.text.join(path, "."))})")
+        .Loaded => ("the stored roles it revokes", ".None")
+    }
+    let text = "The obligation `assigns` opens: $what, at or within `${at.resource.name}`. Close it with\n`crucible.server.assign_roles`, passing each role granted or revoked and the binding's scope,\nbefore any write."
+    if docs is .Some(more) {
+        if !more.trim().is_empty() { text.push("\n\n${escape_docs(c, more).trim()}") }
+    }
+    documented_text(mut w, .Some(text), crucible.ir.DocNotes {})
+    w.open("pub fn ${plain_snake(op.id.name)}_assignment() -> crucible.wire.Assignment {")
+    w.line("crucible.wire.Assignment { operation: ${literal(op.id.text())}, member: $member }")
+    w.close("}")
+    w.blank()
+}
+
+/// Whether the operation has clauses the runtime decides from the input.
+priv fn has_declared_checks(op: crucible.ir.Operation) -> bool {
+    for clause in op.requirements.clauses() {
+        if clause.mode != .Handler { return true }
+    }
+    false
+}
+
+/// `get_city_checks`: the checks the operation's declared clauses ask of an input. An input that
+/// does not decode has none, which the runtime refuses.
+priv fn emit_checks(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation, mut diagnostics: crucible.ir.Diagnostics) {
+    let reads = false
+    for clause in op.requirements.clauses() {
+        if clause.mode == .Handler { continue }
+        if clause.when.is_some() { reads = true }
+        for b in clause.bindings {
+            if b is .Member(_) { reads = true }
+        }
+    }
+    let input = op.input
+    let key = if reads { input_key(c, op) } else { false }
+    w.line("/// The checks `${op.id.name}`'s declared requirements ask of an input.")
+    w.open("priv fn ${plain_snake(op.id.name)}_checks(${if reads { "value: std.json.Value" } else { "_value: std.json.Value" }}${if key { ", key: std.crypto.SipKey" } else { "" }}) -> std.Option<std.Vec<crucible.wire.Check>> {")
+    if reads {
+        if input is .Some(id) {
+            w.line("let input: ${type_name(id.name)} = ${type_name(id.name)}.from_json(value${if key { ", key" } else { "" }}) catch { crucible.wire.DecodeError { .. } => return .None }")
+        }
+    }
+    w.line("let out: std.Vec<crucible.wire.Check> = []")
+    let index: u64 = 0
+    for clause in op.requirements.clauses() {
+        let position = index
+        index += 1
+        if clause.mode == .Handler { continue }
+        let .Some(p) = clause_primary(c.service, clause) else { continue }
+        let guarded = clause.when.is_some()
+        if clause.when is .Some(condition) { w.open("if ${condition_text(c, op, condition, mut diagnostics, 0)} {") }
+        emit_check(c, mut w, op, clause, p, position, mut diagnostics)
+        if guarded { w.close("}") }
+    }
+    w.line(".Some(out)")
+    w.close("}")
+    w.blank()
+}
+
+priv fn emit_check(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation, clause: crucible.ir.Requirement, p: Primary, index: u64, mut diagnostics: crucible.ir.Diagnostics) {
+    let info = "${c.root}.permissions.${resource_function(clause.resource)}()"
+    let all = false
+    let ids: Vec<str> = []
+    let subjects: Vec<str> = []
+    let patterns: Vec<str> = []
+    for b in clause.bindings {
+        match b {
+            .All => { all = true }
+            .Member(path) => {
+                let .Some(read) = read_path(c, op.input, path) else {
+                    diagnostics.push(op.id, "cannot bind `${std.text.join(path, ".")}`: no such input member")
+                    continue
+                }
+                let text = target_text(c, read.member, read.place)
+                if read.optional {
+                    let bound = "bound_${ids.len()}"
+                    w.line("let $bound: std.Option<str> = ${read.before}std.Option.Some($text)${read.after.replace(ABSENT, "std.Option.None")}")
+                    subjects.push(bound)
+                    patterns.push("std.Option.Some(id_${ids.len()})")
+                    ids.push("id_${ids.len()}")
+                } else {
+                    ids.push(text)
+                }
+            }
+        }
+    }
+    let constructor = if all { "all" } else { "new" }
+    let resource = "crucible.wire.ResourceRef.$constructor($info, [${std.text.join(ids, ", ")}])"
+    let permission = "${c.root}.permissions.${permission_function(p)}()"
+    if subjects.is_empty() {
+        w.line("out.push(crucible.wire.Check.declared($index, $permission, $resource))")
+        return
+    }
+    let one = subjects.len() == 1
+    let subject = std.text.join(subjects, ", ")
+    let pattern = std.text.join(patterns, ", ")
+    w.open("let resource: crucible.wire.ResourceRef = match ${if one { subject } else { "($subject)" }} {")
+    w.line("${if one { pattern } else { "($pattern)" }} => $resource")
+    // A binding the condition should have made present binds nothing, which the runtime refuses.
+    w.line("_ => crucible.wire.ResourceRef.new($info, [])")
+    w.close("}")
+    w.line("out.push(crucible.wire.Check.declared($index, $permission, resource))")
+}
+
+/// An identifier's text.
+priv fn target_text(c: Contract, member: crucible.ir.Member, place: str) -> str {
+    if is_enum(c.service, member.target) { return "$place.text()" }
+    match simple_kind(c.service, member.target) {
+        .Some(.String) => "$place.clone()"
+        _ => "\"$${$place}\""
+    }
+}
+
+/// Stands for what an absent value reads as, until the reader says.
+priv const ABSENT: str = "<absent>"
+
+/// How a member path reads from a decoded input: `before`, an expression of `place`, and
+/// `after`. A place that may be absent is inside `match`es whose other arms read `ABSENT`.
+priv struct PathRead {
+    pub before: str
+    pub place: str
+    pub after: str
+    pub optional: bool
+    /// Whether the member is there at all, for one an explicit null is a value of.
+    pub presence: Option<str>
+    pub member: crucible.ir.Member
+}
+
+priv fn read_path(c: Contract, input: Option<crucible.ir.ShapeId>, path: Vec<str>) -> Option<PathRead> {
+    let .Some(start) = input else { return .None }
+    let current = start.clone()
+    let before = ""
+    let after = ""
+    let place = "input"
+    let optional = false
+    let there: Option<str> = .None
+    let found: Option<crucible.ir.Member> = .None
+    let step: u64 = 0
+    for segment in path {
+        let .Some(shape) = c.service.shape(current) else { return .None }
+        let (structure, union) = match shape {
+            .Structure(s) => (s.clone(), false)
+            .Union(s) => (s.clone(), true)
+            _ => return .None
+        }
+        let .Some(member) = structure.member(segment) else { return .None }
+        let open = if c.is_boxed(current, member) { ".view()" } else { "" }
+        let field = "$place.${field_name(member.name)}"
+        let name = "part_$step"
+        there = .None
+        if union {
+            before.push("match $place { .${variant(member.name)}($name) => ")
+            after = ", _ => $ABSENT }$after"
+            place = "$name$open"
+            optional = true
+        } else {
+            match presence(member) {
+                .Required => { place = "$field$open" }
+                .Optional => {
+                    before.push("match $field { .Some($name) => ")
+                    after = ", .None => $ABSENT }$after"
+                    place = "$name$open"
+                    optional = true
+                }
+                .Clearable => {
+                    there = .Some("$before!($field is .Absent)${after.replace(ABSENT, "false")}")
+                    before.push("match $field { .Value { value: $name } => ")
+                    after = ", _ => $ABSENT }$after"
+                    place = "$name$open"
+                    optional = true
+                }
+            }
+        }
+        step += 1
+        current = member.target.clone()
+        found = .Some(member.to_owned())
+    }
+    let .Some(member) = found else { return .None }
+    .Some(PathRead { before, place, after, optional, presence: there, member })
+}
+
+/// A `when` condition as a `bool` expression.
+priv fn condition_text(c: Contract, op: crucible.ir.Operation, condition: crucible.ir.Condition, mut diagnostics: crucible.ir.Diagnostics, depth: u64) -> str {
+    if depth > MAX_DEPTH {
+        diagnostics.push(op.id, "a `when` condition is nested too deep")
+        return "false"
+    }
+    match condition {
+        .And(parts) => {
+            let texts: Vec<str> = []
+            for part in parts { texts.push(condition_text(c, op, part, mut diagnostics, depth + 1)) }
+            "(${std.text.join(texts, " && ")})"
+        }
+        .Or(parts) => {
+            let texts: Vec<str> = []
+            for part in parts { texts.push(condition_text(c, op, part, mut diagnostics, depth + 1)) }
+            "(${std.text.join(texts, " || ")})"
+        }
+        .Not(inner) => "!${condition_text(c, op, inner.view(), mut diagnostics, depth + 1)}"
+        .Has(path) => {
+            let .Some(read) = read_path(c, op.input, path) else {
+                unreadable(op, path, mut diagnostics)
+                return "false"
+            }
+            if read.presence is .Some(text) { return "($text)" }
+            if read.optional {
+                // The value itself is not read, only whether it is there.
+                "(${unread(read)}true${read.after.replace(ABSENT, "false")})"
+            } else {
+                "true"
+            }
+        }
+        .Equals(path, value) => compare(c, op, path, [value.clone()], mut diagnostics)
+        .In(path, values) => compare(c, op, path, values, mut diagnostics)
+    }
+}
+
+/// `read.before` with its last binding ignored.
+priv fn unread(read: PathRead) -> str {
+    let name = read.place.replace(".view()", "")
+    read.before.replace("($name)", "(_)")
+}
+
+priv fn unreadable(op: crucible.ir.Operation, path: Vec<str>, mut diagnostics: crucible.ir.Diagnostics) {
+    diagnostics.push(op.id, "`when` reads `${std.text.join(path, ".")}`, which the input lacks")
+}
+
+/// `path` equal to any of `values`: false when it is absent.
+priv fn compare(c: Contract, op: crucible.ir.Operation, path: Vec<str>, values: Vec<std.json.Value>, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let .Some(read) = read_path(c, op.input, path) else {
+        unreadable(op, path, mut diagnostics)
+        return "false"
+    }
+    let tests: Vec<str> = []
+    for value in values {
+        if equality(c, read.member, read.place, value) is .Some(equal) {
+            tests.push(equal)
+        } else {
+            diagnostics.push(op.id, "`when` compares `${std.text.join(path, ".")}` with ${crucible.ir.json_compact(value)}, which the Blood server cannot evaluate")
+        }
+    }
+    let any = if tests.is_empty() { "false" } else { std.text.join(tests, " || ") }
+    "(${read.before}$any${read.after.replace(ABSENT, "false")})"
+}
+
+/// `place == value` in the member's own type.
+priv fn equality(c: Contract, member: crucible.ir.Member, place: str, value: std.json.Value) -> Option<str> {
+    let .Some(shape) = c.service.shape(member.target) else { return .None }
+    match shape {
+        .Enum(_) => match value {
+            .Str { value: text } => .Some("$place.text() == ${literal(text)}")
+            _ => .None
+        }
+        .IntEnum(_) => match value {
+            .Number { value: n } => .Some("$place.number() == ${n.text}")
+            _ => .None
+        }
+        .Simple(s) => match value {
+            .Str { value: text } => if s.kind == .String { .Some("$place == ${literal(text)}") } else { .None }
+            .Bool { value: flag } => if s.kind == .Boolean { .Some(if flag { place.clone() } else { "!$place" }) } else { .None }
+            .Number { value: n } => number_equality(s.kind, place, n.text)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Compared in the member's own type: the literal is the nearest value of it, as the decoded
+/// input is.
+priv fn number_equality(kind: crucible.ir.SimpleKind, place: str, text: str) -> Option<str> {
+    match kind {
+        .Byte | .Short | .Integer | .Long => {
+            let _ = std.num.parse_i64(text) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            .Some("$place == ${integer_literal(text)}")
+        }
+        .Float | .Double => {
+            let n: f64 = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+            let single = n.to_f32()
+            if kind == .Float && !single.is_finite() { return .None }
+            let nearest = if kind == .Float { single.to_f64() } else { n }
+            .Some("$place${if kind == .Float { ".to_f64()" } else { "" }} == ${float_literal(nearest)}")
+        }
+        _ => .None
+    }
+}

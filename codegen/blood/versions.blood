@@ -1,0 +1,382 @@
+/// The older API versions a service still serves (Rust `versions.rs`): each one's release as its
+/// own namespace of types, the conversions the framework applies between one version and the
+/// next, and the `Migration` service of each migration whose steps need the service's hooks.
+namespace crucible.codegen.blood
+
+/// One hook a migration's `Migration` service declares: one step's conversion of one shape in one
+/// direction, whatever operations reach it.
+priv struct HookMethod {
+    pub name: str
+    pub docs: str
+    /// The types it converts between, by their full names.
+    pub input: str
+    pub output: str
+    /// The adapter's body calls: reads the value it takes, and writes the one it gives.
+    pub take: str
+    pub give: str
+    pub key: bool
+    /// Whether writing its result can fail.
+    pub fails: bool
+    /// The operations whose values reach the hook, by name.
+    pub operations: Vec<str>
+}
+
+/// Every version a service serves, oldest first and the current one last, and what the
+/// migrations between them need written.
+priv struct History {
+    pub names: Vec<str>
+    pub contracts: Vec<Contract>
+    /// Each migration's hooks, by its older version.
+    pub hooks: Vec<Vec<HookMethod>>
+    /// What each version's namespace gets for the hooks that read or write its types.
+    pub adapters: Vec<str>
+    /// Steps already reported for naming a shape neither release has.
+    pub orphans: crucible.ir.StrSet
+}
+
+/// The version constants, and every older release's namespace. `root` gets what the current
+/// contract adds for the migrations' hooks.
+priv fn emit_versions(c: Contract, opts: crucible.codegen.ServerOptions, mut root: crucible.codegen.common.CodeWriter, mut d: Dispatch, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let service = c.service.clone()
+    if service.versions.is_empty() { return "" }
+    let names: Vec<str> = [v.name.clone() for v in service.versions]
+    names.push(service.version.clone())
+    let constants = emit_version_names(service, names, mut diagnostics)
+    let h = History { names, contracts: [], hooks: [], adapters: [], orphans: crucible.ir.StrSet.new() }
+    for v in service.versions {
+        let module = older_module(service, v, mut diagnostics)
+        check_type_names(module, mut diagnostics)
+        let release: crucible.ir.Service = v.release.view().to_owned()
+        h.contracts.push(contract(module, c.root, "${c.root}.${release_namespace(v.name)}", false, opts.strict_inputs, output_reachable(release)))
+        h.hooks.push([])
+        h.adapters.push("")
+    }
+    h.contracts.push(c.clone())
+    h.adapters.push("")
+
+    let texts: Vec<str> = []
+    let older_routes: Vec<str> = []
+    // Every older version's chain reaches the same gap.
+    let gone = crucible.ir.StrSet.new()
+    let taken = crucible.ir.StrSet.new()
+    let legacy: crucible.ir.StrMap<u32> = crucible.ir.StrMap.new()
+    let crossings: crucible.ir.StrMap<bool> = crucible.ir.StrMap.new()
+    let conversions: Vec<str> = ["" for _ in service.versions]
+    for index in 0..service.versions.len() {
+        let version = service.versions[index].clone()
+        let old = h.contracts[index].clone()
+        d.routes.push("b.older_release(${literal(version.name)}, ${optional_literal(version.sunset)})?")
+        check_dropped(service, h, index, mut gone, mut diagnostics)
+        let w = crucible.codegen.common.CodeWriter.new("    ")
+        emit_models(old, mut w, mut diagnostics)
+        emit_errors(old, mut w)
+        for op in old.service.operations {
+            // The last version that has the operation serves it.
+            let last = index
+            while last + 1 < h.names.len() && h.contracts[last + 1].service.operation(op.id).is_some() { last += 1 }
+            let current = last + 1 == h.names.len()
+            if !current && !removed_operations(service.versions[last]).contains(op.id) {
+                // Dropped under an exception: the compiler warned that nothing serves it.
+                if !service.versions[last].retired.contains(op.id) && gone.insert("${op.id.text()} $last") {
+                    diagnostics.push(op.id, "${op.id.name} is not in API version ${h.names[last + 1]}, and the migration from ${h.names[last]} neither removes it with `remove operation ${op.id.name}` nor retires it; nothing serves it at ${h.names[last]} or before")
+                }
+                emit_descriptor(old, mut w, op, "", false)
+                continue
+            }
+            if last == index && !current {
+                emit_operation(old, mut w, op, false, mut diagnostics)
+                emit_obligations(old, mut w, op, mut taken, mut diagnostics)
+            } else {
+                emit_descriptor(old, mut w, op, "", false)
+                emit_decode(old, mut w, op)
+                emit_check_input(old, mut w, op)
+            }
+            let serving: u32 = 0
+            if current {
+                for position in 0..service.operations.len() {
+                    if service.operations[position].id == op.id { serving = position.to_u32() + 1 }
+                }
+            } else {
+                match legacy.get(op.id.text()) {
+                    .Some(known) => { serving = known.to_owned() }
+                    .None => {
+                        let keeper = h.contracts[last].clone()
+                        let .Some(kept) = keeper.service.operation(op.id) else { continue }
+                        serving = d.take_id()
+                        d.serve(keeper, kept.to_owned(), serving)
+                        older_routes.push("b.add_legacy($serving, ${keeper.ns}.${descriptor_name(op)}())")
+                        legacy.insert(op.id.text(), serving)
+                    }
+                }
+            }
+            let chain: Vec<str> = []
+            for step in index..last {
+                let function = "${plain_snake(op.id.name)}_crossing"
+                let name = "${h.contracts[step].ns}.$function"
+                let empty = match crossings.get(name) {
+                    .Some(known) => known.to_owned()
+                    .None => {
+                        let (text, empty) = conversion(service, mut h, step, op.id, mut diagnostics)
+                        if !empty {
+                            conversions[step] = "${conversions[step]}/// How `${op.id.name}` crosses from version `${h.names[step]}` to `${h.names[step + 1]}`.\npriv fn $function() -> crucible.server.Conversion {\n$text}\n\n"
+                        }
+                        crossings.insert(name.clone(), empty)
+                        empty
+                    }
+                }
+                // A step that changes nothing of the operation is left out.
+                if !empty { chain.push("$name()") }
+            }
+            let id = d.take_id()
+            d.check_input(old, op, id)
+            older_routes.push("b.add_older(${literal(version.name)}, $id, $serving, ${old.ns}.${descriptor_name(op)}(), [${std.text.join(chain, ", ")}])")
+        }
+        emit_redactions(old, mut w)
+        texts.push(w.text())
+    }
+    for route in older_routes { d.routes.push(route.clone()) }
+
+    let out: str = ""
+    push_namespace(mut out, "${c.root}.versions", constants)
+    for index in 0..texts.len() {
+        let old = h.contracts[index].clone()
+        let text = "${texts[index]}${conversions[index]}${h.adapters[index]}"
+        if !h.hooks[index].is_empty() {
+            for id in declared_shapes(old.service) {
+                if type_name(id.name) == "Migration" {
+                    diagnostics.push(service.id, "release `${h.names[index]}` declares `Migration`, the name of the service its migration's hooks generate; rename it in the current model and the migration")
+                }
+            }
+            text.push(emit_migration(h, index, mut d))
+        }
+        push_namespace(mut out, old.ns, "/// Release `${h.names[index]}`, as it declared its operations and shapes.\n$text")
+    }
+    root.raw(h.adapters[service.versions.len()])
+    out
+}
+
+/// `ApiVersion`: the releases by name, in order.
+priv fn emit_version_names(service: crucible.ir.Service, names: Vec<str>, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let w = crucible.codegen.common.CodeWriter.new("    ")
+    let variants: Vec<str> = []
+    let taken = crucible.ir.StrSet.new()
+    for name in names {
+        let visible = !name.is_empty()
+        for c in name.chars() {
+            if c <= ' ' || c > '~' { visible = false }
+        }
+        if !visible { diagnostics.push(service.id, "API version \"$name\" travels in a header: use visible ASCII without spaces") }
+        let variant = version_variant(name)
+        if !taken.insert(variant.clone()) { diagnostics.push(service.id, "API version \"$name\" has the same Blood name, $variant, as another") }
+        variants.push(variant)
+    }
+    w.line("/// The API versions this service serves, oldest first. A request names one in the")
+    w.line("/// `${service.version_header_name()}` header; a handler that changed behaviour compares `ApiVersion.of(ctx)`.")
+    w.line("@derive(std.Copy, std.Eq, std.Hash, std.Ord, std.Show)")
+    w.open("pub enum ApiVersion {")
+    for v in variants { w.line(v) }
+    w.close("}")
+    w.blank()
+    w.line("/// The version as a request names it.")
+    w.open("pub fn ApiVersion.name(value: ApiVersion) -> str {")
+    w.open("match value {")
+    for i in 0..names.len() { w.line(".${variants[i]} => ${literal(names[i])}") }
+    w.close("}")
+    w.close("}")
+    w.blank()
+    w.line("/// The version this build implements.")
+    w.line("pub const CURRENT: ApiVersion = ApiVersion.${variants[variants.len() - 1]}")
+    w.blank()
+    w.line("/// The version a request is served at.")
+    w.open("pub fn ApiVersion.of(ctx: crucible.server.RequestContext) -> ApiVersion {")
+    w.line("let std.Option.Some(name) = ctx.api_version.clone() else { return CURRENT }")
+    w.open("match name {")
+    for i in 0..names.len() - 1 { w.line("${literal(names[i])} => ApiVersion.${variants[i]}") }
+    w.line("_ => CURRENT")
+    w.close("}")
+    w.close("}")
+    w.text()
+}
+
+/// `2026-09-04` as `V2026_09_04`.
+priv fn version_variant(name: str) -> str {
+    crucible.codegen.common.ascii_upper(release_namespace(name))
+}
+
+/// The operations the migration from `version` keeps a handler for.
+priv fn removed_operations(version: crucible.ir.ApiVersion) -> crucible.ir.IdSet {
+    let out = crucible.ir.IdSet.new()
+    for step in version.steps {
+        if step is .Hooked { hook, .. } {
+            if hook is .RemoveOperation { operation } { out.insert(operation.clone()) }
+        }
+    }
+    out
+}
+
+/// An operation the release had that its projection leaves out was dropped since under an
+/// exception, which the migration that dropped it records as retired. Any other drop the
+/// compiler refuses: only an edited IR gets here, and nothing would serve the operation.
+priv fn check_dropped(service: crucible.ir.Service, h: History, index: u64, mut gone: crucible.ir.StrSet, mut diagnostics: crucible.ir.Diagnostics) {
+    let current = service.versions.len()
+    let release: crucible.ir.Service = service.versions[index].release.view().to_owned()
+    for released in release.operations {
+        let id = released.id.clone()
+        if h.contracts[index].service.operation(id).is_some() { continue }
+        let last = index
+        while last < current && has_frozen(service, last + 1, id) { last += 1 }
+        if last == current {
+            if gone.insert("${id.text()} current $index") {
+                diagnostics.push(id, "${id.name} is in the current model but not in API version ${h.names[index]} as it sees it; nothing serves it at ${h.names[index]}")
+            }
+            continue
+        }
+        if service.versions[last].retired.contains(id) || !gone.insert("${id.text()} $last") { continue }
+        diagnostics.push(id, "${id.name} is not in API version ${h.names[last + 1]}, and the migration from ${h.names[last]} neither removes it with `remove operation ${id.name}` nor retires it; nothing serves it at ${h.names[last]} or before")
+    }
+}
+
+priv fn has_frozen(service: crucible.ir.Service, at: u64, id: crucible.ir.ShapeId) -> bool {
+    if at >= service.versions.len() { return service.operation(id).is_some() }
+    service.versions[at].release.view().operation(id).is_some()
+}
+
+/// An older version's model, with what it states about authorization. A converted operation
+/// states nothing: its requests are authorized by the current requirements, which bind the
+/// current input they are converted to. An operation the next release removes is served on this
+/// release's input, so it keeps its own requirements, naming the current permissions.
+priv fn older_module(current: crucible.ir.Service, version: crucible.ir.ApiVersion, mut diagnostics: crucible.ir.Diagnostics) -> crucible.ir.Service {
+    let module: crucible.ir.Service = version.service.view().to_owned()
+    let release: crucible.ir.Service = version.release.view().to_owned()
+    let removed = removed_operations(version)
+    module.api_version = .None
+    module.permission_types = .None
+    let kept = false
+    let operations: Vec<crucible.ir.Operation> = []
+    for known in module.operations {
+        let op = known.clone()
+        if !removed.contains(op.id) {
+            op.requirements = .Undeclared
+            operations.push(op)
+            continue
+        }
+        if release.operation(op.id) is .Some(released) { op.requirements = released.requirements.clone() }
+        if op.requirements is .List { clauses, filtered } {
+            let mapped: Vec<crucible.ir.Requirement> = []
+            for clause in clauses {
+                let now = clause.clone()
+                try {
+                    let (resource, symbol) = crucible.ir.current_permission(current.permissions, release.permissions, clause)?
+                    now.resource = resource
+                    now.permission = symbol
+                } catch {
+                    crucible.ir.CurrentPermissionError { message } => diagnostics.push(op.id, "release `${version.name}` serves `${op.id.name}` with a legacy handler, which requires $message")
+                }
+                mapped.push(now)
+            }
+            op.requirements = .List { clauses: mapped, filtered }
+        }
+        if !(op.requirements is .Undeclared) { kept = true }
+        operations.push(op)
+    }
+    module.operations = operations
+    module.permissions = if kept { current.permissions.clone() } else { crucible.ir.IdMap.new() }
+    module
+}
+
+/// The `Migration` service, and the function that runs each of its hooks on JSON.
+priv fn emit_migration(h: History, index: u64, mut d: Dispatch) -> str {
+    let w = crucible.codegen.common.CodeWriter.new("    ")
+    let methods = h.hooks[index].clone()
+    methods.sort_by { a, b => a.name.cmp(b.name) }
+    let ns = h.contracts[index].ns.clone()
+    for m in methods {
+        let key = if m.key { ", key: std.crypto.SipKey" } else { "" }
+        w.open("priv fn run_${m.name}(value: std.json.Value$key) -> std.Result<std.json.Value, crucible.server.Failure> needs { Migration } {")
+        w.open("try {")
+        w.line("let input: ${m.input} = ${m.take}(value${if m.key { ", key" } else { "" }})?")
+        w.line(".Ok(${m.give}(Migration.${m.name}(input)?)${if m.fails { "?" } else { "" }})")
+        w.reopen("} catch {")
+        w.line("crucible.server.OpError { failure } => .Err(failure)")
+        w.line("crucible.wire.DecodeError { message, .. } => .Err(crucible.server.Failure.internal(\"migration hook ${m.name}: $$message\"))")
+        w.close("}")
+        w.close("}")
+        w.blank()
+        let hook = hook_key(h, index, m.name)
+        d.hook.push("${literal(hook)} => $ns.run_${m.name}(value${if m.key { ", key" } else { "" }})")
+        d.hooks.push(hook)
+        if m.key { d.key = true }
+    }
+    d.needs.push("$ns.Migration")
+    w.line("/// The hooks the migration from `${h.names[index]}` to `${h.names[index + 1]}` declares: the conversions the framework")
+    w.line("/// cannot write itself.")
+    w.open("pub service Migration {")
+    let first = true
+    for m in methods {
+        if !first { w.blank() }
+        first = false
+        w.line("/// ${m.docs}")
+        w.line("///")
+        w.line("/// Needed by ${name_list(m.operations)}.")
+        w.line("fn ${m.name}(value: ${m.input}) -> ${m.output} fails { crucible.server.OpError }")
+    }
+    w.close("}")
+    w.text()
+}
+
+/// "`A`, `B` and `C`", in order.
+priv fn name_list(names: Vec<str>) -> str {
+    let sorted = names.clone()
+    sorted.sort()
+    let out: str = ""
+    for i in 0..sorted.len() {
+        if i > 0 { out.push(if i + 1 == sorted.len() { " and " } else { ", " }) }
+        out.push("`${sorted[i]}`")
+    }
+    out
+}
+
+/// What `Dispatcher.hook` is asked for.
+priv fn hook_key(h: History, step: u64, method: str) -> str {
+    "${release_namespace(h.names[step])}.$method"
+}
+
+/// Records hook `method` of the migration from version `step`, converting a value of version
+/// `from` into one of version `to`, for `operation`, whose values reach it; gives its key.
+priv fn hook_method(mut h: History, step: u64, method: str, docs: str, from: (u64, crucible.ir.Member), to: (u64, crucible.ir.Member), operation: crucible.ir.ShapeId, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let hook = hook_key(h, step, method)
+    let (from_index, input) = from
+    let (to_index, output) = to
+    let older = h.contracts[from_index].clone()
+    let newer = h.contracts[to_index].clone()
+    let input_type = older.full_type_of(input.target)
+    let output_type = newer.full_type_of(output.target)
+    for position in 0..h.hooks[step].len() {
+        let known = h.hooks[step][position].clone()
+        if known.name != method { continue }
+        if known.docs != docs || known.input != input_type || known.output != output_type {
+            diagnostics.push(input.target, "two steps of the migration from `${h.names[step]}` need a hook named `$method` for different conversions; rename one of the shapes to tell them apart")
+        } else if !known.operations.contains(operation.name) {
+            known.operations.push(operation.name.clone())
+            h.hooks[step][position] = known
+        }
+        return hook
+    }
+    check_length(input.target, method, 5, mut diagnostics)
+    let key = older.keyed.contains(input.target)
+    let read = older.read_value(input, "value", false)
+    h.adapters[from_index] = "${h.adapters[from_index]}/// Reads what the migration hook `$method` takes.\npriv fn take_$method(value: std.json.Value${if key { ", key: std.crypto.SipKey" } else { "" }}) -> ${older.type_of(input.target)} fails { crucible.wire.DecodeError } {\n    ${read.passed()}\n}\n\n"
+    let write = newer.write_value(output, "value")
+    let text = if write.fails { write.passed() } else { write.text.clone() }
+    if is_document(newer.service, output.target) { text = "value.clone()" }
+    h.adapters[to_index] = "${h.adapters[to_index]}/// Writes what the migration hook `$method` gives.\npriv fn give_$method(value: ${newer.type_of(output.target)}) -> std.json.Value ${row(write.fails)}{\n    $text\n}\n\n"
+    h.hooks[step].push(HookMethod {
+        name: method.clone(), docs: docs.clone(), input: input_type, output: output_type,
+        take: "${older.ns}.take_$method", give: "${newer.ns}.give_$method", key, fails: write.fails, operations: [operation.name.clone()],
+    })
+    hook
+}
+
+priv fn is_document(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    simple_kind(service, id) == .Some(.Document)
+}

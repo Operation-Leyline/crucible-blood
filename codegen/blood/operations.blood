@@ -1,0 +1,437 @@
+/// Server operations: a contract service each operation's handler implements, the functions that
+/// read, check and answer one operation, and the dispatcher layer that puts them together.
+namespace crucible.codegen.blood
+
+priv const CONTEXT: str = "ctx: crucible.server.RequestContext"
+
+/// The service a handler of `op` implements: `GetCityOp`.
+priv fn contract_name(op: crucible.ir.Operation) -> str {
+    "${type_name(op.id.name)}Op"
+}
+
+/// What a streaming handler answers next: `WatchNext`.
+priv fn next_name(op: crucible.ir.Operation) -> str {
+    "${type_name(op.id.name)}Next"
+}
+
+/// Whether reading the operation's input takes the map key.
+priv fn input_key(c: Contract, op: crucible.ir.Operation) -> bool {
+    match op.input {
+        .Some(id) => c.keyed.contains(id)
+        .None => false
+    }
+}
+
+/// Whether checking a value of `id` takes the prepared rules.
+priv fn uses_rules(c: Contract, id: crucible.ir.ShapeId) -> bool {
+    c.validates(id) && c.ruled.contains(id)
+}
+
+/// What the dispatcher layer of a service is made of, gathered while its parts are written.
+pub struct Dispatch {
+    pub routes: Vec<str> = []
+    pub dispatch: Vec<str> = []
+    pub check: Vec<str> = []
+    pub checks: Vec<str> = []
+    pub pull: Vec<str> = []
+    pub channel: Vec<str> = []
+    pub hook: Vec<str> = []
+    pub hooks: Vec<str> = []
+    /// The services the handlers are.
+    pub needs: Vec<str> = []
+    pub key: bool = false
+    /// The prepared rules each contract's functions take: the layer's name for them, and the
+    /// expression that makes them.
+    pub rules: Vec<(str, str)> = []
+    pub patterns: bool = false
+    pub bounds: bool = false
+    pub next_id: u32 = 1
+}
+
+pub fn Dispatch.take_id(mut d: Dispatch) -> u32 {
+    let id = d.next_id
+    d.next_id += 1
+    id
+}
+
+/// Registers the rules of `c` and gives the layer's name for them.
+pub fn Dispatch.rules_of(mut d: Dispatch, c: Contract) -> str {
+    let name = if c.ns == c.root { "rules" } else { "rules_${c.ns.replace("${c.root}.", "")}" }
+    for (known, _) in d.rules {
+        if known == name { return name }
+    }
+    d.rules.push((name.clone(), "${c.ns}.ValidationRules.new()?"))
+    for r in c.rules {
+        if r.is_pattern { d.patterns = true } else { d.bounds = true }
+    }
+    name
+}
+
+/// `ctx, req, key`, with the arguments an operation's functions take beyond their own.
+priv fn joined(items: Vec<str>) -> str {
+    std.text.join(items, ", ")
+}
+
+/// Diagnoses what an operation adds to the namespace colliding with a shape, or with what every
+/// server declares.
+priv fn check_operation_names(c: Contract, mut diagnostics: crucible.ir.Diagnostics) {
+    let taken: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for name in ["Dispatcher", "ValidationRules"] { taken.insert(name.clone(), "a type every service has") }
+    for id in declared_shapes(c.service) {
+        let name = type_name(id.name)
+        if taken.get(name) is .Some(other) { diagnostics.push(id, "the shape is `$name` in Blood, which is already $other") }
+        taken.insert(name, "the shape `${id.text()}`")
+    }
+    for op in c.service.operations {
+        let own: Vec<str> = [contract_name(op)]
+        if !op.response_mode.is_unary() { own.push(next_name(op)) }
+        for name in own {
+            if taken.get(name) is .Some(other) { diagnostics.push(op.id, "the operation adds `$name` to the server, which is already $other") }
+            taken.insert(name.clone(), "a type of the operation `${op.id.name}`")
+        }
+    }
+    for channel in c.service.channels {
+        let name = channel_name(channel)
+        if taken.get(name) is .Some(other) { diagnostics.push(channel.id, "the channel adds `$name` to the server, which is already $other") }
+        taken.insert(name, "a type of the channel `${channel.id.name}`")
+    }
+    let functions: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for op in c.service.operations {
+        let name = plain_snake(op.id.name)
+        check_length(op.id, name, 16, mut diagnostics)
+        if functions.get(name) is .Some(other) { diagnostics.push(op.id, "`$other` and `${op.id.name}` are both `$name` in Blood") }
+        functions.insert(name, op.id.name.clone())
+    }
+    for channel in c.service.channels {
+        let name = plain_snake(channel.id.name)
+        check_length(channel.id, name, 16, mut diagnostics)
+        if functions.get(name) is .Some(other) { diagnostics.push(channel.id, "`$other` and `${channel.id.name}` are both `$name` in Blood") }
+        functions.insert(name, channel.id.name.clone())
+    }
+}
+
+/// Every shape needs a type of its own name.
+priv fn check_type_names(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) {
+    let taken: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for id in declared_shapes(service) {
+        let name = type_name(id.name)
+        // `Permission` and `write_` are the most a type's or a collection's name grows by.
+        check_length(id, name, 10, mut diagnostics)
+        check_length(id, plain_snake(id.name), 10, mut diagnostics)
+        if taken.get(name) is .Some(other) { diagnostics.push(id, "`$other` and `${id.text()}` are both `$name` in Blood; rename one") }
+        taken.insert(name, id.text())
+    }
+}
+
+// ---- One operation -------------------------------------------------------
+
+/// The errors a handler fails with, as a `fails` row: the operation's own, and `OpError` for a
+/// failure the model does not declare.
+priv fn failure_row(c: Contract, op: crucible.ir.Operation) -> str {
+    let row: Vec<str> = [type_name(id.name) for id in op.errors]
+    row.push("crucible.server.OpError")
+    "fails { ${joined(row)} }"
+}
+
+/// The arms that turn each error of the row into the operation's failure, `wrap`ped.
+priv fn failure_arms(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation, before: str, after: str) {
+    for id in op.errors {
+        let name = type_name(id.name)
+        let .Some(shape) = structure_of(c.service, .Some(id.clone())) else { continue }
+        let bind: Vec<str> = []
+        for i in 0..shape.members.len() { bind.push("${field_name(shape.members[i].name)}: member_$i") }
+        let fields = if bind.is_empty() { "{}" } else { "{ ${joined(bind)} }" }
+        w.line("$name $fields => $before$name.failure($name $fields)$after")
+    }
+    w.line("crucible.server.OpError { failure } => ${before}failure$after")
+}
+
+/// Documentation of an operation's handler: the model's, and what it requires.
+priv fn operation_docs(c: Contract, op: crucible.ir.Operation, internal: bool) -> Option<str> {
+    let parts: Vec<str> = []
+    if op.docs is .Some(docs) {
+        if !docs.trim().is_empty() { parts.push(escape_docs(c, docs).trim().clone()) }
+    }
+    if crucible.codegen.common.requirement_paragraph(c.service, op, internal) is .Some(paragraph) { parts.push(paragraph) }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n\n")) }
+}
+
+/// The contract service of `op`.
+priv fn emit_contract(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation) {
+    let name = function_name(op.id.name)
+    let streams = !op.response_mode.is_unary()
+    let input = if op.input is .Some(id) { ", input: ${type_name(id.name)}" } else { "" }
+    let output = if op.output is .Some(id) { type_name(id.name) } else { "()" }
+    if streams {
+        w.line("/// What `${op.id.name}`'s stream does next.")
+        w.open("pub enum ${next_name(op)} {")
+        w.line("Item($output)")
+        w.line("/// Nothing yet: the host asks again, and keeps the connection alive meanwhile.")
+        w.line("Wait")
+        w.line("End")
+        w.close("}")
+        w.blank()
+    }
+    w.line("/// What a service implements to serve `${op.id.name}`.")
+    w.open("pub service ${contract_name(op)} {")
+    let docs = operation_docs(c, op, true)
+    documented_text(mut w, docs, op.notes)
+    if streams {
+        if docs.is_some() || !op.notes.is_empty() { w.line("///") }
+        w.line("/// Opens the stream: the value it returns is the cursor's `state`, which")
+        w.line("/// `${plain_snake(op.id.name)}_next` goes on from.")
+        w.line("fn $name($CONTEXT$input) -> std.json.Value ${failure_row(c, op)}")
+        w.blank()
+        w.line("/// The next item. The host keeps `cursor` between calls and counts `position` itself.")
+        w.line("fn ${plain_snake(op.id.name)}_next(request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> ${next_name(op)} ${failure_row(c, op)}")
+    } else {
+        w.line("fn $name($CONTEXT$input)${if op.output.is_some() { " -> $output" } else { "" }} ${failure_row(c, op)}")
+    }
+    w.close("}")
+    w.blank()
+}
+
+/// `read_get_city`: the operation's input, or why it was refused.
+priv fn emit_decode(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation) {
+    let .Some(id) = op.input else { return }
+    let name = type_name(id.name)
+    let key = input_key(c, op)
+    w.open("priv fn decode_${plain_snake(op.id.name)}(value: std.json.Value${if key { ", key: std.crypto.SipKey" } else { "" }}) -> std.Result<$name, crucible.wire.Rejection> {")
+    w.open("try {")
+    w.line(".Ok($name.from_json(value${if key { ", key" } else { "" }})?)")
+    w.reopen("} catch {")
+    w.line("e => .Err(crucible.wire.decode_rejection(e, ${descriptor_name(op)}().info.input, redactions()))")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// `check_get_city`: what is wrong with an input, before anything else sees it.
+priv fn emit_check_input(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation) {
+    let .Some(id) = op.input else { return }
+    let key = input_key(c, op)
+    let rules = uses_rules(c, id)
+    let snake = plain_snake(op.id.name)
+    let parameters: Vec<str> = ["value: std.json.Value"]
+    if key { parameters.push("key: std.crypto.SipKey") }
+    if rules { parameters.push("rules: ValidationRules") }
+    w.open("priv fn check_$snake(${joined(parameters)}) -> std.Option<crucible.wire.Rejection> {")
+    w.open("match decode_$snake(value${if key { ", key" } else { "" }}) {")
+    w.line(".Err(rejection) => .Some(rejection)")
+    if c.validates(id) {
+        w.open(".Ok(input) => {")
+        w.line("let checks: crucible.wire.Validator = crucible.wire.Validator.new()")
+        w.line("input.validate(mut checks${if rules { ", rules" } else { "" }})")
+        w.line("checks.finish()")
+        w.close("}")
+    } else {
+        w.line(".Ok(_) => .None")
+    }
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// `serve_get_city`: one request through its handler.
+priv fn emit_serve(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation) {
+    let key = input_key(c, op)
+    let snake = plain_snake(op.id.name)
+    let service = contract_name(op)
+    let streams = !op.response_mode.is_unary()
+    let call = "$service.${function_name(op.id.name)}(${if op.input.is_some() { "c, input" } else { "c" }})"
+    w.open("priv fn serve_$snake($CONTEXT, req: crucible.server.WireInput${if key { ", key: std.crypto.SipKey" } else { "" }}) -> crucible.server.WireOutput needs { $service } {")
+    w.open("crucible.server.${if streams { "run_stream_op" } else { "run_op" }}(")
+    w.line("ctx,")
+    w.line("req,")
+    if op.input.is_some() {
+        w.line("|value| decode_$snake(value${if key { ", key" } else { "" }}),")
+    } else {
+        w.line("|_| .Ok(()),")
+    }
+    w.open("|c, ${if op.input.is_some() { "input" } else { "_" }}| try {")
+    w.line(".Ok($call?)")
+    w.reopen("} catch {")
+    failure_arms(c, mut w, op, ".Err(", ")")
+    w.close("},")
+    if !streams {
+        match op.output {
+            .None => w.line("|_| .Ok(std.json.object().finish()),")
+            .Some(id) => if c.fallible.contains(id) {
+                w.open("|output| try {")
+                w.line(".Ok(output.to_json()?)")
+                w.reopen("} catch {")
+                w.line("e => .Err(unwritten(${literal(op.id.name)}, e))")
+                w.close("},")
+            } else {
+                w.line("|output| .Ok(output.to_json()),")
+            }
+        }
+    }
+    w.close(")")
+    w.close("}")
+    w.blank()
+}
+
+/// `pull_watch`: the next item of a stream, checked and written.
+priv fn emit_pull(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation) {
+    let .Some(id) = op.output else { return }
+    let service = contract_name(op)
+    let snake = plain_snake(op.id.name)
+    let rules = uses_rules(c, id)
+    w.open("priv fn pull_$snake(request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor${if rules { ", rules: ValidationRules" } else { "" }}) -> crucible.server.StreamPoll needs { $service } {")
+    w.open("let next: ${next_name(op)} = $service.${snake}_next(request, mut cursor) catch {")
+    failure_arms(c, mut w, op, "return .Failed { failure: ", " }")
+    w.close("}")
+    w.open("match next {")
+    w.open(".Item(item) => {")
+    if c.validates(id) {
+        w.line("let checks: crucible.wire.Validator = crucible.wire.Validator.new()")
+        w.line("item.validate(mut checks${if rules { ", rules" } else { "" }})")
+        w.open("if checks.finish().is_some() {")
+        w.line("return .Failed { failure: crucible.server.Failure.internal(${literal("${op.id.name}: a stream item breaks the model's constraints")}) }")
+        w.close("}")
+    }
+    if c.fallible.contains(id) {
+        w.line("let value: std.json.Value = item.to_json() catch { e => return .Failed { failure: unwritten(${literal(op.id.name)}, e) } }")
+        w.line(".Item { value }")
+    } else {
+        w.line(".Item { value: item.to_json() }")
+    }
+    w.close("}")
+    w.line(".Wait => .Wait")
+    w.line(".End => .End")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
+
+/// What `d` needs to serve `op` under route `id`: its handler, checks and stream.
+pub fn Dispatch.serve(mut d: Dispatch, c: Contract, op: crucible.ir.Operation, id: u32) {
+    let ns = if c.ns == c.root { "" } else { "${c.ns}." }
+    let snake = plain_snake(op.id.name)
+    let key = input_key(c, op)
+    if key { d.key = true }
+    d.needs.push("$ns${contract_name(op)}")
+    d.dispatch.push("$id => ${ns}serve_$snake(ctx, req${if key { ", key" } else { "" }})")
+    if has_declared_checks(op) {
+        d.checks.push("$id => ${ns}${snake}_checks(input${if key && checks_read(op) { ", key" } else { "" }})")
+    } else if !op.requirements.clauses().is_empty() {
+        d.checks.push("$id => .Some([])")
+    }
+    if !op.response_mode.is_unary() {
+        let rules = if op.output is .Some(output) { uses_rules(c, output) } else { false }
+        d.pull.push("$id => ${ns}pull_$snake(request, mut cursor${if rules { ", ${d.rules_of(c)}" } else { "" }})")
+    }
+}
+
+/// Whether the operation's checks read its input.
+priv fn checks_read(op: crucible.ir.Operation) -> bool {
+    for clause in op.requirements.clauses() {
+        if clause.mode == .Handler { continue }
+        if clause.when.is_some() { return true }
+        for b in clause.bindings {
+            if b is .Member(_) { return true }
+        }
+    }
+    false
+}
+
+/// What `d` needs to check an input under route `id`.
+pub fn Dispatch.check_input(mut d: Dispatch, c: Contract, op: crucible.ir.Operation, id: u32) {
+    let .Some(input) = op.input else { return }
+    let ns = if c.ns == c.root { "" } else { "${c.ns}." }
+    let arguments: Vec<str> = ["input"]
+    if c.keyed.contains(input) {
+        d.key = true
+        arguments.push("key")
+    }
+    if uses_rules(c, input) { arguments.push(d.rules_of(c)) }
+    d.check.push("$id => ${ns}check_${plain_snake(op.id.name)}(${joined(arguments)})")
+}
+
+/// Every part of one operation the service serves with a handler of its own.
+priv fn emit_operation(c: Contract, mut w: crucible.codegen.common.CodeWriter, op: crucible.ir.Operation, mcp: bool, mut diagnostics: crucible.ir.Diagnostics) {
+    emit_descriptor(c, mut w, op, requirements(c, op, mut diagnostics), mcp)
+    emit_contract(c, mut w, op)
+    emit_decode(c, mut w, op)
+    emit_check_input(c, mut w, op)
+    if has_declared_checks(op) { emit_checks(c, mut w, op, mut diagnostics) }
+    emit_serve(c, mut w, op)
+    if !op.response_mode.is_unary() { emit_pull(c, mut w, op) }
+}
+
+// ---- The dispatcher ------------------------------------------------------
+
+priv fn emit_match(mut w: crucible.codegen.common.CodeWriter, header: str, subject: str, arms: Vec<str>, otherwise: str) {
+    if arms.is_empty() { return }
+    w.blank()
+    w.open("$header {")
+    w.open("match $subject {")
+    for arm in arms { w.line(arm) }
+    w.line("_ => $otherwise")
+    w.close("}")
+    w.close("}")
+}
+
+/// The layer that serves the contracts: what an application installs beside its handlers.
+priv fn emit_dispatcher(c: Contract, mut w: crucible.codegen.common.CodeWriter, d: Dispatch) {
+    let fails: Vec<str> = []
+    if d.key { fails.push("std.os.Errno") }
+    if d.patterns { fails.push("regex.Refused") }
+    if d.bounds { fails.push("crucible.wire.NumberError") }
+    w.line("/// Serves `${c.service.id.name}`: installed beside a handler for every operation, it is what")
+    w.line("/// `crucible.server` runs.")
+    let needs = d.needs.clone()
+    if d.key { needs.push("std.sys.Random") }
+    let row = if fails.is_empty() { "" } else { " fails { ${joined(fails)} }" }
+    if needs.len() <= 3 {
+        w.open("pub layer Dispatcher: crucible.server.Dispatcher${if needs.is_empty() { "" } else { " needs { ${joined(needs)} }" }}$row {")
+    } else {
+        w.open("pub layer Dispatcher: crucible.server.Dispatcher needs {")
+        for n in needs { w.line("$n,") }
+        w.reopen("}$row {")
+    }
+    if d.key {
+        w.line("// Maps read from a request are seeded, so a client cannot choose colliding keys.")
+        w.line("let key: std.crypto.SipKey = std.crypto.SipKey.random()?")
+    }
+    for (name, value) in d.rules { w.line("let $name: ${value.replace(".new()?", "")} = $value") }
+    if d.key || !d.rules.is_empty() { w.blank() }
+    w.open("fn service() -> crucible.wire.ServiceInfo {")
+    w.line("service_info()")
+    w.close("}")
+    w.blank()
+    w.open("fn routes(mut ${if d.routes.is_empty() { "_b" } else { "b" }}: crucible.server.RouteTable) fails { crucible.server.RouteConflict } {")
+    for route in d.routes { w.line(route) }
+    w.close("}")
+    w.blank()
+    if d.dispatch.is_empty() {
+        w.open("fn dispatch(_route_id: u32, _ctx: crucible.server.RequestContext, _req: crucible.server.WireInput) -> crucible.server.WireOutput {")
+        w.line("crucible.server.WireOutput.not_found()")
+        w.close("}")
+    } else {
+        w.open("fn dispatch(route_id: u32, $CONTEXT, req: crucible.server.WireInput) -> crucible.server.WireOutput {")
+        w.open("match route_id {")
+        for arm in d.dispatch { w.line(arm) }
+        w.line("_ => crucible.server.WireOutput.not_found()")
+        w.close("}")
+        w.close("}")
+    }
+    emit_match(mut w, "fn check(route_id: u32, input: std.json.Value) -> std.Option<crucible.wire.Rejection>", "route_id", d.check, ".None")
+    let reads = false
+    for arm in d.checks {
+        if arm.contains("(input") { reads = true }
+    }
+    emit_match(mut w, "fn checks(route_id: u32, ${if reads { "input" } else { "_input" }}: std.json.Value) -> std.Option<std.Vec<crucible.wire.Check>>", "route_id", d.checks, ".None")
+    emit_match(mut w, "fn pull(route_id: u32, request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> crucible.server.StreamPoll", "route_id", d.pull, "crucible.server.StreamPoll.End")
+    emit_match(mut w, "fn channel(channel_id: u32, connection: crucible.server.Connection, event: crucible.server.ChannelEvent) -> crucible.server.ChannelReply", "channel_id", d.channel, "crucible.server.ChannelReply.Handled")
+    emit_match(mut w, "fn hook(name: str, value: std.json.Value) -> std.Result<std.json.Value, crucible.server.Failure>", "name", d.hook, ".Err(crucible.server.Failure.internal(\"API version hook $$name is not registered\"))")
+    if !d.hooks.is_empty() {
+        w.blank()
+        w.open("fn hooks() -> std.Vec<str> {")
+        w.line(literals(d.hooks))
+        w.close("}")
+    }
+    w.close("}")
+    w.blank()
+}

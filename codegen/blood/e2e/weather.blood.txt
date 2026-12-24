@@ -1,0 +1,122 @@
+/// The generated Weather client against the generated Weather server, in one process.
+namespace e2e
+
+priv fn city(id: str) -> weather.CitySummary {
+    weather.CitySummary { id: id.clone(), name: "Lisbon", population: 545000, updated_at: .Some(crucible.wire.Timestamp { seconds: 1767323045, nanos: 0 }) }
+}
+
+pub layer Cities: weather.CreateCityOp, weather.GetCityOp, weather.GetCityPhotoOp, weather.ListCitiesOp, weather.PingOp, weather.PutCityPhotoOp, weather.StatusOp {
+    fn create_city(ctx: crucible.server.RequestContext, input: weather.CreateCityInput) -> weather.CreateCityOutput fails { weather.ConflictError } {
+        if input.name == "taken" { fail weather.ConflictError { message: "the city exists" } }
+        // The client fills a token, and sends the caller's bearer token and release.
+        assert (input.client_token ?? "").len() > 8
+        assert ctx.head.headers.get_one("authorization") == .Some("Bearer secret")
+        assert ctx.head.headers.get_one("crucible-version") == .Some("2026-10-01")
+        weather.CreateCityOutput { city: city("c-new") }
+    }
+    fn get_city(_ctx: crucible.server.RequestContext, input: weather.GetCityInput) -> weather.GetCityOutput fails { weather.NotFoundError } {
+        if input.city_id == "c-00000000" { fail weather.NotFoundError { message: "no such city", resource_id: .Some(input.city_id.clone()) } }
+        let forecast: std.BTreeMap<weather.Sky, std.json.Value> = std.BTreeMap.new()
+        forecast.insert(weather.Sky.parse("CLEAR") ?? weather.Sky.parse("clear") ?? fail weather.NotFoundError { message: "sky" }, crucible.wire.json_str("all day"))
+        weather.GetCityOutput { city: city(input.city_id), forecast: .Some(move forecast), request_id: .Some("r-1") }
+    }
+    fn get_city_photo(_ctx: crucible.server.RequestContext, _input: weather.GetCityPhotoInput) -> weather.GetCityPhotoOutput {
+        weather.GetCityPhotoOutput { caption: .Some("At dawn"), photo: .Some(crucible.wire.Blob { bytes: [0x00, 0xff, 0x10] }) }
+    }
+    fn list_cities(_ctx: crucible.server.RequestContext, input: weather.ListCitiesInput) -> weather.ListCitiesOutput fails { weather.ThrottlingError } {
+        match input.next_token {
+            .None => weather.ListCitiesOutput { cities: [city("c-1"), city("c-2")], next_token: .Some("two") }
+            .Some(token) => if token == "two" { weather.ListCitiesOutput { cities: [city("c-3")] } } else { fail weather.ThrottlingError { message: "slow down" } }
+        }
+    }
+    fn ping(_ctx: crucible.server.RequestContext) {
+        ()
+    }
+    fn put_city_photo(_ctx: crucible.server.RequestContext, input: weather.PutCityPhotoInput) -> weather.PutCityPhotoOutput {
+        weather.PutCityPhotoOutput { photo: weather.PhotoSummary { size: input.photo.bytes.len().to_i32(), thumbnail: input.photo.clone(), caption: input.caption.clone() } }
+    }
+    fn status(_ctx: crucible.server.RequestContext, _input: weather.StatusInput) -> weather.StatusOutput {
+        weather.StatusOutput {}
+    }
+}
+
+pub bundle Service = { Cities, weather.Dispatcher, crucible.server.Core, crucible.server.App.JsonProtocol, crucible.server.HttpApp }
+pub bundle InProcess = { std.sys.Clock.Test, std.sys.Random.Fixed, Service, http.Call.Loopback, crucible.client.Defaults }
+
+priv fn weather_client() -> weather_sdk.WeatherClient {
+    weather_sdk.WeatherClient.new(crucible.client.ClientConfig.new("http://weather.test"))
+}
+
+test "typed calls round-trip" {
+    provide { InProcess } {
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("secret")) } {
+        let client = weather_client()
+        let made = client.create_city(weather_sdk.CreateCityInput { name: "Lisbon" })?
+        assert made.city.id == "c-new"
+        assert made.city.population == 545000
+        assert made.city.updated_at == .Some(crucible.wire.Timestamp { seconds: 1767323045, nanos: 0 })
+        let read = client.get_city(weather_sdk.GetCityInput { city_id: "c-00000001" })?
+        assert read.request_id == .Some("r-1")
+        assert (read.forecast ?? std.BTreeMap.new()).len() == 1
+        let photo = client.get_city_photo(weather_sdk.GetCityPhotoInput { city_id: "c-00000001" })?
+        assert photo.caption == .Some("At dawn")
+        assert (photo.photo ?? crucible.wire.Blob { bytes: [] }).bytes == [0x00, 0xff, 0x10]
+        let put = client.put_city_photo(weather_sdk.PutCityPhotoInput { city_id: "c-00000001", caption: .Some("x"), photo: crucible.wire.Blob.from_bytes("abc") })?
+        assert put.photo.size == 3
+        client.ping()?
+        let _ = client.status(weather_sdk.StatusInput {})?
+        }
+    }
+}
+
+test "modelled errors arrive as their types" {
+    provide { InProcess } {
+        let client = weather_client()
+        let missing = try { client.get_city(weather_sdk.GetCityInput { city_id: "c-00000000" })?.city.id } catch {
+            weather_sdk.NotFoundError { message, resource_id } => "$message ${resource_id ?? ""}"
+            weather_sdk.ThrottlingError { .. } => "slow"
+            weather_sdk.ValidationError { .. } => "invalid"
+            e => e.text()
+        }
+        assert missing == "no such city c-00000000"
+        let taken = try { client.create_city(weather_sdk.CreateCityInput { name: "taken" })?.city.id } catch {
+            weather_sdk.ConflictError { message } => message
+            weather_sdk.ThrottlingError { .. } => "slow"
+            weather_sdk.ValidationError { .. } => "invalid"
+            e => e.text()
+        }
+        assert taken == "the city exists"
+        // The server's own validation answers with the model's error.
+        let invalid = try { client.get_city(weather_sdk.GetCityInput { city_id: "bad id" })?.city.id } catch {
+            weather_sdk.ValidationError { reason, field_list, .. } => "${reason.text()} ${(field_list ?? []).len()}"
+            weather_sdk.NotFoundError { .. } => "missing"
+            weather_sdk.ThrottlingError { .. } => "slow"
+            e => e.text()
+        }
+        assert invalid == "fieldValidationFailed 1"
+        let raw = try { "${client.get_city_response(weather_sdk.GetCityInput { city_id: "c-00000000" }, crucible.client.CallOptions {})?.metadata.status}" } catch {
+            e => match weather_sdk.WeatherException.of(e) {
+                .Some(.NotFoundError(known)) => known.message
+                _ => "other"
+            }
+        }
+        assert raw == "no such city"
+    }
+}
+
+test "pages follow the token" {
+    provide { InProcess } {
+        let client = weather_client()
+        let pages = client.list_cities_pages(weather_sdk.ListCitiesInput {})
+        let names: std.Vec<str> = []
+        loop {
+            let .Some(page) = pages.next(client)? else { break }
+            for c in page.cities { names.push(c.id.clone()) }
+        }
+        assert names == ["c-1", "c-2", "c-3"]
+        let one = client.list_cities_pages(weather_sdk.ListCitiesInput {}).with_max_pages(1)
+        assert one.next(client)?.is_some()
+        assert one.next(client)?.is_none()
+        assert one.has_more()
+    }
+}
