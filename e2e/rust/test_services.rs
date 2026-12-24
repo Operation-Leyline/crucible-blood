@@ -29,6 +29,16 @@ mod auth_versions;
 mod idempotency;
 #[path = "../tests/logging.rs"]
 mod logging;
+#[path = "../tests/mcp.rs"]
+mod mcp;
+#[path = "../tests/mcp_auth.rs"]
+mod mcp_auth;
+#[path = "../tests/mcp_browser.rs"]
+mod mcp_browser;
+#[path = "../tests/mcp_custom_tools.rs"]
+mod mcp_custom_tools;
+#[path = "../tests/mcp_oauth_server.rs"]
+mod mcp_oauth_server;
 #[path = "../tests/page_tokens.rs"]
 mod page_tokens;
 #[path = "../tests/page_tokens_versions.rs"]
@@ -66,6 +76,11 @@ fn service(name: &str) -> crucible_server_runtime_rust::Crucible {
         "desk-shadow" => permissions_not_found::e2e(true),
         "permissions-versions" => permissions_versions::e2e(),
         "idempotency" | "idempotency-tenants" => idempotency::e2e(name),
+        "mcp-browser" | "mcp-scopes" => mcp_browser::e2e(name),
+        "mcp-custom" | "mcp-custom-hidden" | "mcp-custom-limits" | "mcp-custom-plain" | "mcp-custom-secured" => mcp_custom_tools::e2e(name),
+        "mcp-oauth" => mcp_oauth_server::e2e(),
+        "mcp-tokens" => mcp_auth::e2e(),
+        "mcp-chosen" | "mcp-empty" | "mcp-limits" | "mcp-origins" | "mcp-visible" => mcp::e2e(name),
         "observability" => logging::e2e(),
         "pages" | "pages-refusals" => page_tokens::e2e(name),
         "pages-versions" => page_tokens_versions::e2e(),

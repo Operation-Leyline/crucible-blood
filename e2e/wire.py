@@ -94,6 +94,7 @@ EPOCH = re.compile(r'(\\?"createdAt\\?":)\d+(\.\d+)?')
 
 def settled(text):
     text = re.sub(r"p1\.k1\.[\w-]+", "<page token>", text)
+    text = re.sub(r"\b(dcr|otx|oac|oat|ort)_[\w-]{20,}", r"<\1>", text)
     return EPOCH.sub(r"\1<time>", TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 
@@ -374,7 +375,7 @@ def runner():
 
 CASES = {"weather": weather, "shop": shop, "runner": runner}
 # The services that remember: their cases are sent in turn. The others' each stand alone.
-STORIES = {"idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
+STORIES = {"mcp-oauth", "idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
 
 
 # What differs from Rust on purpose or by the limits of Blood 0.0.20, by `service: case: part`,
@@ -408,10 +409,6 @@ KNOWN = {
         lambda rust, blood: True,
         "`pkg/http` refuses a header over 8 KiB with a 431 of its own; Rust reads it and refuses the token",
     ),
-    r"auth-modelled: MCP with .*": (
-        lambda rust, blood: True,
-        "pull request 43 makes a credential refused over MCP an HTTP refusal here too",
-    ),
     r"weather: an expectation: .*": (
         lambda rust, blood: True,
         "`pkg/http` reads a body it was promised without `100 Continue` when it has arrived already",
@@ -424,7 +421,7 @@ KNOWN = {
         lambda rust, blood: '"errorMessage"' in rust and '"errorType":"Runtime.UnmarshalError"' in blood,
         "an event of no known source fails the invocation in both; Rust names `lambda_http`'s own types",
     ),
-    r"lambda weather: alb: the query .*%.* as received: body|lambda weather: alb: the query .*'(a b|a\+b)'.* as received: body": (
+    r"lambda weather: alb: the query .*%.* as received: body|lambda weather: alb: the query .*'(a b|a\+b|a&b=c)'.* as received: body": (
         lambda rust, blood: rust.split("?")[0] == blood.split("?")[0],
         "a load balancer passes a query as it was sent; `lambda_http` decodes the whole of it first, and so splits a value at its `%26`",
     ),
@@ -467,6 +464,18 @@ KNOWN = {
     r"runner: a message too large: body": (
         lambda rust, blood: rust.replace("<ConnectionResetError>", "") == blood,
         "Rust drops the connection with the rest of the message unread",
+    ),
+    r"mcp-browser: a (ping|broken body) to '': .*": (
+        lambda rust, blood: True,
+        "`pkg/http` refuses an empty `Host` before the service sees it",
+    ),
+    r"mcp-oauth: an authorization that is long: .*": (
+        lambda rust, blood: True,
+        "`pkg/http` refuses a request line over 8 KiB with a 414 of its own",
+    ),
+    r"mcp-oauth: (an approval|a denial|a second decision): x-request-id": (
+        lambda rust, blood: rust is None and blood == "<uuid>",
+        "the tests' own console answers outside Rust's pipeline, and inside Blood's",
     ),
 }
 

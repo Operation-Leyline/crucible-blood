@@ -49,6 +49,6 @@ pub fn e2e(name: &str) -> Crucible {
         _ => Idempotency::new(store(), caller),
     };
     let builder = weather_service::builder(Arc::new(ByName(Counted::default())));
-    let builder = if name == "idempotency" { builder.mcp(McpConfig::new()) } else { builder };
+    let builder = if name == "idempotency" { builder.mcp(McpConfig::new().allow_all_external()) } else { builder };
     builder.interceptor(idempotency).build().unwrap()
 }

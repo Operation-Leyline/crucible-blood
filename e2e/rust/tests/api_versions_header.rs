@@ -6,5 +6,5 @@ pub fn e2e(required: bool) -> Crucible {
     } else {
         named::probe::operations(Arc::new(Reader))
     };
-    Crucible::builder(operations).defaults().mcp(McpConfig::new()).build().unwrap()
+    Crucible::builder(operations).defaults().mcp(McpConfig::new().allow_all_external()).build().unwrap()
 }

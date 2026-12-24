@@ -4,6 +4,8 @@ import base64
 import http.client
 import json
 import os
+import re
+import urllib.parse
 
 from wire import JSON, exchange, request, rpc, tool
 
@@ -309,6 +311,243 @@ def permissions_versions():  # permissions_versions.rs
                 yield f"{path} at {release} with {grant!r}", released("GET", path, release, x_grant=grant)
 
 
+def every_tool(**headers):
+    """The endpoint's answers whatever it exposes."""
+    yield "initialize", rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}, **headers)
+    yield "tools/list", rpc("tools/list", {}, **headers)
+    for name in ("Ping", "Status", "GetCity", "ListCities", "CreateCity", "PutCityPhoto", "put_city_photo", "Lookup", "describe", "nothing"):
+        yield f"call {name}", tool(name, {}, **headers)
+    yield "a city that is not there", tool("GetCity", {"cityId": "c-00000099"}, **headers)
+    yield "a city that is not there, looked up", tool("Lookup", {"cityId": "c-00000099"}, **headers)
+
+
+def mcp_tools():  # mcp.rs
+    yield from every_tool()
+
+
+def mcp_limits():  # mcp.rs
+    yield from every_tool()
+    for size in (0, 250, 300, 301, 5000):
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        yield f"{size} bytes", request("POST", "/mcp", JSON, ping.ljust(size))
+    for city in ("a", "SecretCity" * 9):
+        yield f"an output for {city}", tool("CreateCity", {"name": city, "expectedRevision": 12})
+    yield "a page of nothing", tool("ListCities", {"maxResults": 1, "tags": ["none"]})
+
+
+def mcp_origins():  # mcp.rs
+    at = lambda method, body="", path="/agents/mcp", **headers: request(method, path, {**JSON, **{name.replace("_", "-"): value for name, value in headers.items()}}, body)
+    say = lambda method, params=None, id=1, **more: json.dumps({"jsonrpc": "2.0", "id": id, "method": method, **({} if params is None else {"params": params}), **more})
+    for method in ("GET", "DELETE", "PUT", "HEAD", "OPTIONS"):
+        yield method, at(method, "invalid" if method == "PUT" else "")
+    yield "the usual path", at("POST", say("ping"), path="/mcp")
+    for origin in ("https://agent.example", "https://AGENT.example", "https://agent.example/", "https://agent.example:443", "http://agent.example", "https://other.example", "null", ""):
+        yield f"the origin {origin!r}", at("POST", say("ping"), origin=origin)
+    for kind in ("application/json; charset=utf-8", "APPLICATION/JSON", "text/plain", "application/json-rpc", "", None):
+        yield f"the content type {kind!r}", at("POST", say("ping"), content_type=kind)
+    for version in ("2025-03-26", "2025-06-18", "2025-11-25", "2024-11-05", "unsupported", ""):
+        yield f"the protocol version {version!r}", at("POST", say("ping"), mcp_protocol_version=version)
+        yield f"initialize with {version!r}", at("POST", say("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))
+    for title, body in (
+        ("an unknown method", say("unknown", {})), ("an unknown tool", say("tools/call", {"name": "unknown"})), ("the operation of a renamed tool", say("tools/call", {"name": "PutCityPhoto"})), ("arguments in a list", say("tools/call", {"name": "Ping", "arguments": []})),
+        ("a cursor", say("tools/list", {"cursor": "x"})), ("initialize with nothing", say("initialize", {})), ("a list of params", say("tools/list", [])), ("text params", say("ping", "x")), ("a notification", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        ("an unknown notification", json.dumps({"jsonrpc": "2.0", "method": "notifications/other"})), ("a null id", say("ping", id=None)), ("an id that is an object", say("ping", id={})), ("a big id", say("ping", id=12345678901234567890)), ("an id that is text", say("ping", id="a")),
+        ("a response", json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})), ("no method", json.dumps({"jsonrpc": "2.0", "id": 1})), ("a method that is a number", json.dumps({"jsonrpc": "2.0", "id": 1, "method": 1})), ("no version", json.dumps({"id": 1, "method": "ping"})),
+        ("a batch", "[" + say("ping") + "]"), ("text", "invalid"), ("nothing", ""), ("a member given twice", '{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}'), ("a tool's name given twice", '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"Ping","name":"Status"}}'),
+        ("a call with metadata", say("tools/call", {"name": "Ping", "arguments": {}, "_meta": {"progressToken": 1}})), ("a call of no name", say("tools/call", {"arguments": {}})), ("a call with null arguments", say("tools/call", {"name": "Ping", "arguments": None})),
+    ):
+        yield title, at("POST", body)
+
+
+AGENT = {"host": "API.example:443", "origin": "https://agent.example"}
+
+
+def mcp_browser():  # mcp_browser.rs
+    asked = lambda *more, **headers: request("OPTIONS", "/mcp", {**AGENT, "access-control-request-method": "POST", **{name.replace("_", "-"): value for name, value in headers.items()}}).replace(b"\r\n\r\n", "".join(f"\r\n{line}" for line in more).encode() + b"\r\n\r\n")
+    yield "a preflight", asked()
+    yield "a preflight with every header", asked(access_control_request_headers="content-type, AUTHORIZATION, MCP-Protocol-Version, X-Extra")
+    yield "a preflight with an unknown header", asked(access_control_request_headers="authorization, x-unknown")
+    yield "a preflight with an unknown header on a line of its own", asked("access-control-request-headers: x-unknown", access_control_request_headers="authorization")
+    yield "a preflight with an empty header", asked(access_control_request_headers="authorization,,x-extra")
+    yield "a preflight for a private network", asked(access_control_request_private_network="true")
+    for title, headers in (
+        ("without an origin", {"origin": None}), ("from another origin", {"origin": "https://other.example"}), ("for a GET", {"access_control_request_method": "GET"}), ("for post in small letters", {"access_control_request_method": "post"}), ("without a method", {"access_control_request_method": None}),
+        ("to another host", {"host": "api.example"}), ("to a bad host", {"host": "bad.example:443"}),
+    ):
+        yield f"a preflight {title}", asked(**headers)
+    for line in ("origin: https://agent.example", "access-control-request-method: GET"):
+        yield f"a preflight with another {line}", asked(line)
+    ping = lambda **headers: rpc("ping", **{**AGENT, **headers})
+    for host in ("API.example:443", "api.example", "bad.example:443", ""):
+        yield f"a ping to {host!r}", ping(host=host, authorization="Bearer good")
+        yield f"a broken body to {host!r}", request("POST", "/mcp", {**AGENT, "host": host}, "invalid")
+    for credentials in (None, "Bearer bad", "Bearer limited", "Bearer offline", "Bearer good", "bEaReR good", "Bearer  good", "Bearer", "Bearer ", "Basic good", "good", "Bearer good, Bearer good", "Bearer g\u00f6\u00f6d"):
+        yield f"the credential {credentials!r}", ping(authorization=credentials)
+    yield "two credentials", ping(authorization="Bearer good").replace(b"authorization: Bearer good", b"authorization: Bearer good\r\nauthorization: Bearer good")
+    yield "another origin with a credential", ping(origin="https://other.example", authorization="Bearer good")
+    yield "no origin with a credential", ping(origin=None, authorization="Bearer good")
+    yield "a credential in the query", request("POST", "/mcp?access_token=good", {**AGENT}, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    yield "an operation of the service", request("GET", "/ping", AGENT)
+    for method in ("GET", "HEAD", "POST", "OPTIONS"):
+        yield f"{method} of the discovery document", request(method, "/.well-known/oauth-protected-resource/mcp", {"origin": "https://any.example"})
+    yield "a discovery document at the root", request("GET", "/.well-known/oauth-protected-resource")
+
+
+def mcp_scopes():  # mcp_browser.rs
+    yield "the discovery document", request("GET", "/.well-known/oauth-protected-resource/mcp")
+    for token in ("good", "limited"):
+        for title, raw in every_tool(authorization=f"Bearer {token}"):
+            yield f"{title} with {token}", raw
+
+
+def mcp_custom():  # mcp_custom_tools.rs
+    call = lambda args: tool("describe", args)
+    yield "the tools", rpc("tools/list")
+    for args in ({}, {"graph": "private graph"}, {"graph": {"a": [1, 2.5, None]}}, {"labels": {"private key": "private value"}}, {"labels": {"a": 1, "b": 2}}, {"labels": []}, {"labels": {"a": 1.0}}, {"labels": {"a": 1.5}}, {"more": 1}, *({"mode": mode} for mode in ("internal", "invalid", "tool", "invalid-refusal", "401", "403", "bad", "other", 5))):
+        yield f"describe {json.dumps(args)}", call(args)
+    yield "describe with a list", tool("describe", [])
+    yield "describe without arguments", rpc("tools/call", {"name": "describe"})
+    yield "an operation beside it", tool("GetCity", {"cityId": "c-00000099"})
+    yield "an operation that is not exposed", tool("Ping", {})
+
+
+def mcp_custom_secured():  # mcp_custom_tools.rs
+    at = {"host": "api.example", "origin": "https://agent.example"}
+    for token in ("full", "limited", "bad", None):
+        # Each file has its own `limited`: here the Blood service calls it `base`.
+        sent = lambda raw: raw if token != "limited" else (raw, raw.replace(b"Bearer limited", b"Bearer base"))
+        who = {**at, "authorization": token and f"Bearer {token}"}
+        yield f"the tools for {token}", sent(rpc("tools/list", **who))
+        for args in ({}, {"labels": {"s": "bad"}}, {"mode": "401"}, {"mode": "403"}, {"mode": "tool"}, {"mode": "internal"}):
+            yield f"describe {json.dumps(args)} for {token}", sent(tool("describe", args, **who))
+        yield f"an unknown tool for {token}", sent(tool("other", {}, **who))
+    for host, origin in (("other", "https://agent.example"), ("api.example", "https://other")):
+        yield f"{host} from {origin}", tool("describe", {}, host=host, origin=origin, authorization="Bearer full")
+    yield "the discovery document", request("GET", "/.well-known/oauth-protected-resource/mcp")
+
+
+def mcp_tokens():  # mcp_auth.rs, mcp_authorization_server_metadata.rs
+    resource = "https://api.example.com/mcp"
+    ping = lambda *tokens: rpc("ping", authorization="@").replace(b"authorization: @\r\n", "".join(f"authorization: Bearer {token}\r\n" for token in tokens).encode())
+    good = lambda issuer="ec", without=(), **claims: minted(issuer, "access", without, **{"aud": resource, "scope": "weather/mcp", **claims})
+    yield "no token", ping()
+    yield "a token", ping(good())
+    yield "a token twice", ping(*[good()] * 2)
+    yield "a malformed token", ping("malformed")
+    yield "a token for no resource", ping(good(without=("aud",)))
+    for claim, values in {
+        "aud": ([resource], "https://other.example", [resource, "https://other.example"], [], None, f"{resource}/"), "scope": ("openid", "openid weather/mcp", "", "weather/mcpx", ["weather/mcp"], None), "exp": (1,), "client_id": ("other",), "token_use": ("id",),
+        "iss": ("https://wrong.example",), "nbf": (9999999999,),
+    }.items():
+        for value in values:
+            yield f"a token whose {claim} is {json.dumps(value)}", ping(good(**{claim: value}))
+    yield "a token of an issuer out of reach", ping(good("down"))
+    yield "an ID token", ping(minted("ec", "id", aud=resource, scope="weather/mcp"))
+    yield "the tools", rpc("tools/list", authorization=f"Bearer {good()}")
+    yield "a tool", tool("Ping", {}, authorization=f"Bearer {good()}")
+    yield "a tool that asks for more", tool("put_city_photo", {}, authorization=f"Bearer {good()}")
+    yield "a tool whose scope the token has", tool("put_city_photo", {"cityId": "c-00000099", "photo": "YWJj"}, authorization=f"Bearer {good(scope='weather/mcp weather/photos:write')}")
+    for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration"):
+        for method in ("GET", "HEAD", "POST", "OPTIONS"):
+            yield f"{method} {path}", request(method, path, {"origin": "https://any.example"})
+
+
+def mcp_oauth(rust, blood):  # mcp_oauth_server.rs, one story
+    API, CALLBACK, FORM = "https://api.example.com", "https://client.example/callback", "application/x-www-form-urlencoded"
+    at = {"host": "api.example.com", "origin": "https://client.example"}
+    get = lambda path, **headers: request("GET", path, {"host": "API.example.com", **headers})
+    post = lambda path, body, kind=FORM, **headers: request("POST", path, {**at, "content-type": kind, **{name.replace("_", "-"): value for name, value in headers.items()}}, body)
+    register = lambda **more: post("/oauth/register", json.dumps({"redirect_uris": [CALLBACK], **more}), "application/json")
+    say = lambda method, params, token: request("POST", "/mcp", {"host": "api.example.com", "authorization": f"Bearer {token}"}, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+
+    def authorization(client, drop=(), more="", **changed):
+        fields = {
+            "client_id": client, "redirect_uri": CALLBACK, "resource": f"{API}/mcp", "scope": "weather/mcp weather/photos:write", "response_type": "code", "code_challenge_method": "S256",
+            "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "state": "one & two", **changed,
+        }
+        return "/oauth/authorize?" + urllib.parse.urlencode({name: value for name, value in fields.items() if name not in drop}) + more
+
+    # What a sign-in needs of each server is asked for here, as the answers of one are of no use to the other.
+    both = lambda ask: tuple(ask(address, clients[address]) for address in (rust, blood))
+    located = lambda address, path: re.search(r"(?im)^location: (\S+)", exchange(address, get(path))[0]).group(1)
+    query = lambda url: dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+    decide = lambda address, how, tx, subject="service-account": exchange(address, request("POST", f"/console/{how}?tx={tx}&subject={subject}"))[1].decode()
+
+    def exchanged(address, client, subject="service-account", **changed):
+        tx = query(located(address, authorization(client)))["tx"]
+        fields = {"grant_type": "authorization_code", "client_id": client, "code": query(decide(address, "approve", tx, subject))["code"], "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "redirect_uri": CALLBACK, "resource": f"{API}/mcp"}
+        return urllib.parse.urlencode({**fields, **changed})
+
+    tokens = lambda address, client, subject="service-account": json.loads(exchange(address, post("/oauth/token", exchanged(address, client, subject)))[1])
+    clients = {address: json.loads(exchange(address, register(token_endpoint_auth_method="none"))[1])["client_id"] for address in (rust, blood)}
+
+    for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"):
+        for method in ("GET", "HEAD", "POST", "OPTIONS"):
+            yield f"{method} {path}", request(method, path, at)
+    for path in ("/oauth/register", "/oauth/token", "/oauth/revoke"):
+        for method, headers, origin in (("POST", "Content-Type", at["origin"]), ("POST", "content-type", at["origin"]), ("PUT", "Content-Type", at["origin"]), ("POST", "Content-Type, X-Example", at["origin"]), ("POST", None, at["origin"]), ("POST", "Content-Type", "https://other.example"), ("POST", "Content-Type", None)):
+            yield f"a preflight of {path} for {method} with {headers} from {origin}", request("OPTIONS", path, {"host": "api.example.com", "origin": origin, "access-control-request-method": method, "access-control-request-headers": headers})
+        yield f"{path} at another host", post(path, "bad", host="api.example.com:443")
+        yield f"{path} from another origin", post(path, "bad", origin="https://other.example")
+        yield f"{path} from no origin", post(path, "bad", origin=None)
+        yield f"{path} as text", post(path, "bad", "text/plain")
+        yield f"{path} with a charset", post(path, "bad", "application/json; charset=utf-8" if path.endswith("register") else f"{FORM}; charset=utf-8")
+        yield f"{path} too long", post(path, "token=unknown&grant_type=password&pad=" + "x" * 16385, "application/json" if path.endswith("register") else FORM)
+        yield f"GET {path}", get(path)
+    for form in (
+        "grant_type=password", "grant_type=refresh_token&grant%5ftype=password", "", "grant_type=", "grant_type=authorization_code", "grant_type=refresh_token", "grant_type=refresh_token&refresh_token=ort_none", "grant_type=refresh_token&refresh_token=ort_none&client_id=dcr_none", "grant_type=authorization_code&code=%FF",
+        "grant_type=authorization_code&code=oac_none&client_id=dcr_none&redirect_uri=x&code_verifier=y&resource=z", "=",
+    ):
+        yield f"the token request {form!r}", post("/oauth/token", form)
+    for form in ("token=a&token=b", "token=a&extra=%FF", "token=unknown", "token=", "", "token=a&token_type_hint=access_token", "token=a&client_id=dcr_none"):
+        yield f"the revocation {form!r}", post("/oauth/revoke", form)
+    for title, body in (("not JSON", "bad"), ("a list", "[]"), ("nothing", "{}"), ("a null method", json.dumps({"redirect_uris": [CALLBACK], "token_endpoint_auth_method": None})), ("a secret", json.dumps({"redirect_uris": [CALLBACK], "token_endpoint_auth_method": "client_secret_basic"})),
+                        ("no callback", json.dumps({"redirect_uris": []})), ("a callback that is text", json.dumps({"redirect_uris": CALLBACK}))):
+        yield f"a registration of {title}", post("/oauth/register", body, "application/json")
+    yield "a registration with a name", register(client_name="Example client")
+    yield "one registration too many", register()
+    for title, ask in (
+        ("", {}), (" of an unknown client", {"client_id": "dcr_unknown"}), (" of a client URL that is not allowed", {"client_id": "https://other.example/id"}), (" of a known client URL", {"client_id": "https://client.example/metadata"}), (" to another callback", {"redirect_uri": "https://other.example/callback"}),
+        (" with another scope", {"scope": "forbidden weather/mcp"}), (" with no scope", {"drop": ("scope",)}), (" with an empty scope", {"scope": ""}), (" without a response type", {"drop": ("response_type",)}), (" for a token", {"response_type": "token"}), (" for another resource", {"resource": f"{API}/other"}),
+        (" for no resource", {"drop": ("resource",)}), (" without a challenge", {"drop": ("code_challenge",)}), (" with a plain challenge", {"code_challenge_method": "plain"}), (" with a short challenge", {"code_challenge": "short"}), (" without a state", {"drop": ("state",)}), (" with a long state", {"state": "x" * 1025}),
+        (" with two states", {"more": "&state=second"}), (" with an empty second state", {"more": "&state="}), (" in a fragment", {"more": "&response_mode=fragment"}), (" in the query", {"more": "&response_mode=query"}), (" with a broken escape", {"more": "&extra=%FF"}), (" with more", {"more": "&extra=1"}), (" that is long", {"more": "&pad=" + "x" * 16384}),
+    ):
+        yield f"an authorization{title}", both(lambda address, client: get(authorization(ask.get("client_id", client), ask.get("drop", ()), ask.get("more", ""), **{name: value for name, value in ask.items() if name not in ("client_id", "drop", "more")})))
+    yield "POST to the authorization page", both(lambda address, client: post(authorization(client), ""))
+    yield "an approval", both(lambda address, client: request("POST", f"/console/approve?subject=ada&tx={query(located(address, authorization(client)))['tx']}"))
+    yield "a denial", both(lambda address, client: request("POST", f"/console/deny?tx={query(located(address, authorization(client)))['tx']}"))
+    yield "a second decision", both(lambda address, client: request("POST", f"/console/deny?tx={[tx for tx in [query(located(address, authorization(client)))['tx']] if decide(address, 'deny', tx)][0]}"))
+    yield "a code", both(lambda address, client: post("/oauth/token", exchanged(address, client)))
+    yield "a code without the resource", both(lambda address, client: post("/oauth/token", re.sub("&resource=.*", "", exchanged(address, client))))
+    for name, value in (("code_verifier", "x" * 43), ("code_verifier", "short"), ("redirect_uri", "https://client.example/other"), ("client_id", "dcr_other"), ("resource", f"{API}/other"), ("code", "oac_other"), ("client_secret", "s"), ("client_assertion", "a"), ("scope", "weather/mcp")):
+        yield f"a code with the {name} {value:.12}", both(lambda address, client: post("/oauth/token", exchanged(address, client, **{name: value})))
+    yield "a code twice", both(lambda address, client: post("/oauth/token", [form for form in [exchanged(address, client)] if exchange(address, post("/oauth/token", form))][0]))
+    for credential in ("Basic dGVzdA==", "Bearer dGVzdA==", "malformed", ""):
+        yield f"a code with the credential {credential!r}", both(lambda address, client: post("/oauth/token", exchanged(address, client), authorization=credential))
+    yield "a code with a credential and a secret", both(lambda address, client: post("/oauth/token", exchanged(address, client, client_secret="s"), authorization="Basic dGVzdA=="))
+    for subject in ("service-account", "banned"):
+        access = {address: tokens(address, clients[address], subject)["access_token"] for address in (rust, blood)}
+        yield f"the tools for {subject}", tuple(say("tools/list", {}, access[address]) for address in (rust, blood))
+        yield f"who for {subject}", tuple(say("tools/call", {"name": "who", "arguments": {}}, access[address]) for address in (rust, blood))
+        yield f"a photo for {subject}", tuple(say("tools/call", {"name": "put_city_photo", "arguments": {"cityId": "c-00000099", "photo": "YWJj"}}, access[address]) for address in (rust, blood))
+    refresh = lambda token, client, more="": f"grant_type=refresh_token&client_id={client}&refresh_token={token['refresh_token']}{more}"
+    for title, more in (("", ""), (" for less", "&scope=weather/mcp"), (" for more", "&scope=weather/mcp+weather/other"), (" for no scope", "&scope=&resource"), (" with two scopes", "&scope=&scope=weather/mcp"), (" for another resource", f"&resource={API}/other")):
+        yield f"a refresh{title}", both(lambda address, client: post("/oauth/token", refresh(tokens(address, client), client, more)))
+    yield "a refresh by another client", both(lambda address, client: post("/oauth/token", refresh(tokens(address, client), "dcr_other")))
+    used = {address: tokens(address, clients[address]) for address in (rust, blood)}
+    renewed = {address: json.loads(exchange(address, post("/oauth/token", refresh(used[address], clients[address])))[1]) for address in (rust, blood)}
+    for address in (rust, blood):
+        exchange(address, post("/oauth/token", refresh(used[address], clients[address])))
+    yield "a refresh token used twice", both(lambda address, client: post("/oauth/token", refresh(used[address], client)))
+    yield "the one that replaced it", both(lambda address, client: post("/oauth/token", refresh(renewed[address], client)))
+    yield "the access token it came with", both(lambda address, _: say("ping", {}, renewed[address]["access_token"]))
+    for title, client in (("another client", "dcr_other"), ("its client", None)):
+        live = {address: tokens(address, clients[address])["access_token"] for address in (rust, blood)}
+        yield f"a revocation by {title}", both(lambda address, own: post("/oauth/revoke", f"token={live[address]}&client_id={client or own}"))
+        yield f"the token after a revocation by {title}", both(lambda address, _: say("ping", {}, live[address]))
+    yield "no token", request("POST", "/mcp", {"host": "api.example.com"}, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+
 def pages(rust, blood):  # page_tokens.rs
     for address in (rust, blood):
         for name in ("Lisbon", "Oslo", "Porto", "Quito", "Riga"):
@@ -435,5 +674,7 @@ CASES = {
     "clearable-payloads": clearable_payloads, "sparse": sparse, "audience": audience, "auth": auth, "auth-modelled": auth_modelled,
     "auth-headers": auth_headers, "auth-keys": auth_keys, "auth-versions": auth_versions, "mail": mail, "mail-story": mail_story,
     "mail-shadow": mail, "mail-refusals": mail, "conditions": conditions, "desk": desk, "desk-shadow": desk,
-    "permissions-versions": permissions_versions, "pages": pages, "pages-refusals": pages, "pages-versions": pages_versions, "idempotency": idempotency, "idempotency-tenants": idempotency, "observability": observability, "roles": roles,
+    "permissions-versions": permissions_versions, "pages": pages, "pages-refusals": pages, "pages-versions": pages_versions, "idempotency": idempotency, "idempotency-tenants": idempotency, "observability": observability, "mcp-empty": mcp_tools, "mcp-chosen": mcp_tools, "mcp-visible": mcp_tools, "mcp-limits": mcp_limits,
+    "mcp-origins": mcp_origins, "mcp-browser": mcp_browser, "mcp-scopes": mcp_scopes, "mcp-custom": mcp_custom, "mcp-custom-limits": mcp_custom, "mcp-custom-plain": mcp_custom,
+    "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "roles": roles,
 }

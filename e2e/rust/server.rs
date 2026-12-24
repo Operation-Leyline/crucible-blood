@@ -17,7 +17,7 @@ mod shop_model {
     pub fn service(unversioned: super::Unversioned) -> super::Crucible {
         super::Crucible::builder(shop::operations(super::Arc::new(versioned_shop::Shop)))
             .defaults()
-            .mcp(super::McpConfig::new())
+            .mcp(super::McpConfig::new().allow_all_external())
             .api_version(unversioned)
             .build()
             .unwrap()
@@ -133,7 +133,7 @@ fn service(name: &str) -> Crucible {
         "weather" => {
             weather_service::builder(Arc::new(weather_service::MemoryCities::default()))
                 .middleware(raw_before_fn(probe))
-                .mcp(McpConfig::new())
+                .mcp(McpConfig::new().allow_all_external())
                 .explorer(crucible_server_runtime_rust::explorer::Explorer::new(
                     weather_service::weather::DESCRIPTION,
                 ))

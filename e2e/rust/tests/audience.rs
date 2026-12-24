@@ -5,7 +5,7 @@ pub fn e2e() -> Crucible {
     Crucible::builder(api::operations(Arc::new(Handlers)))
         .defaults()
         .on_rejection(|rejection| Box::new(api::PublicFault { message: Some(rejection.summary()) }))
-        .mcp(McpConfig::new().allowed_origins(["https://example.com"]))
+        .mcp(McpConfig::new().allow_all_external().allowed_origins(["https://example.com"]))
         .explorer(Explorer::new(api::DESCRIPTION).allow_remote())
         .operation_middleware(InternalCallers)
         .build()

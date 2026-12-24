@@ -3,7 +3,7 @@ pub fn e2e(shadow: bool) -> Crucible {
     let permissions = if shadow { permissions().shadow() } else { permissions() };
     Crucible::builder(operations())
         .defaults()
-        .mcp(McpConfig::new())
+        .mcp(McpConfig::new().allow_all_external())
         .interceptor(permissions)
         .build()
         .unwrap()

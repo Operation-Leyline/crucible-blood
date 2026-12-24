@@ -1,0 +1,102 @@
+/// An authorization server beside the MCP endpoint it issues tokens for (Rust
+/// `mcp_oauth_server.rs`).
+namespace test_services
+
+priv const API: str = "https://api.example.com"
+priv const CLIENT_URL: str = "https://client.example/metadata"
+
+/// Two clients may register.
+pub layer TwoRegistrations: crucible.oauth.DcrRateLimiter {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn allow(_key: str) -> bool fails { crucible.oauth.OAuthStoreError } {
+        asked.with { mut n =>
+            n += 1
+            n <= 2
+        }
+    }
+}
+
+/// Holds the metadata document of one client, so that none is fetched.
+pub layer OneClient: crucible.oauth.CimdStore {
+    fn get_cimd(id: str) -> Option<crucible.oauth.CimdEntry> fails { crucible.oauth.OAuthStoreError } {
+        if id != CLIENT_URL { return .None }
+        let client = crucible.oauth.ClientRecord { client_id: CLIENT_URL, kind: .Cimd, client_name: .None, redirect_uris: ["https://client.example/callback"], expires_at: std.u64.MAX }
+        .Some(crucible.oauth.CimdEntry { client: .Some(client), fresh_until: std.u64.MAX })
+    }
+
+    fn put_cimd(_id: str, _now: u64, entry: crucible.oauth.CimdEntry) -> crucible.oauth.CimdEntry fails { crucible.oauth.OAuthStoreError } {
+        entry.clone()
+    }
+}
+
+/// Denies the grants of `banned`.
+pub layer NotBanned: crucible.oauth.GrantAuthorizer {
+    fn check_grant(grant: crucible.oauth.GrantRecord, access: crucible.oauth.AccessTokenRecord, _h: crucible.wire.Headers) -> crucible.oauth.GrantCheck {
+        if grant.subject == "banned" { return .Deny }
+        .Allow { principal: crucible.auth.Principal.new(grant.subject, API, .Access).with_scopes(access.scopes) }
+    }
+}
+
+/// The tool `who`: the subject of the token.
+pub layer Who: crucible.server.CustomTools {
+    fn tools() -> Vec<crucible.server.CustomTool> {
+        [crucible.server.CustomTool { name: "who", description: "Current subject", input_schema: "{\"type\":\"object\"}" }]
+    }
+
+    fn call(_name: str, ctx: crucible.server.RequestContext, _arguments: std.json.Value) -> std.json.Value fails { crucible.server.ToolCallError } {
+        crucible.wire.object_from(["subject"], [crucible.wire.json_str(ctx.caller() ?? "nobody")])
+    }
+}
+
+priv fn oauth_core() -> crucible.oauth.OAuthCore fails { crucible.oauth.OAuthSetupError } {
+    let config = crucible.oauth.OAuthConfig.new(API, "https://console.example/consent")?
+    config.resources = ["$API/mcp"]
+    config.scopes = ["weather/mcp", "weather/photos:write"]
+    crucible.oauth.OAuthCore.new(config)
+}
+
+priv fn oauth_server() -> crucible.oauth.OAuthServer needs { std.sys.Random } fails { crucible.oauth.OAuthSetupError } {
+    let options = crucible.oauth.OAuthServerOptions { allowed_hosts: .Some(["api.example.com"]), allowed_origins: ["https://client.example"], dcr: true }
+    let policy = crucible.oauth.CimdPolicy.allowlist(["https://client.example/"]) catch { e => fail crucible.oauth.OAuthSetupError { message: e.message() } }
+    crucible.oauth.OAuthServer.with_cimd(oauth_core()?, options, move policy)?
+}
+
+priv fn oauth_admission() -> crucible.auth.OpaqueMcpAuthenticator fails { crucible.auth.AuthError } {
+    crucible.auth.OpaqueMcpAuthenticator.new("$API/mcp", [API], ["weather/mcp"])?
+}
+
+priv fn oauth_mcp(tokens: crucible.auth.OpaqueMcpAuthenticator) -> crucible.server.AppConfig {
+    mcp_app(crucible.server.McpConfig { allow_annotated: true, authorization: .Some(crucible.server.McpAuthorization.of_opaque(tokens)) })
+}
+
+priv fn asked(query: str, name: str) -> str {
+    match crucible.wire.query_values(query, name).get_cloned(0) {
+        .Some(.Ok(value)) => value
+        _ => ""
+    }
+}
+
+priv fn decided(path: str, query: str) -> str needs { crucible.oauth.OAuthStore, std.sys.Clock, std.sys.Random } fails { crucible.oauth.OAuthError, crucible.oauth.OAuthSetupError } {
+    let core = oauth_core()?
+    let tx: str = asked(query, "tx")
+    if path == "/console/deny" { return core.deny_transaction(tx)?.redirect_url }
+    let pending = core.inspect_transaction(tx)?
+    core.approve_transaction(tx, crucible.oauth.Approval { subject: asked(query, "subject"), approved_scopes: pending.scopes.clone() })?.redirect_url
+}
+
+/// The console, which decides what `/oauth/authorize` sent it: `/console/approve?tx=..&subject=..`
+/// and `/console/deny?tx=..` answer where to send the browser.
+pub layer Console: crucible.server.Middleware needs { crucible.server.Middleware, crucible.oauth.OAuthStore, std.sys.Clock, std.sys.Random } {
+    fn prepare(spec: crucible.server.ServiceSpec, mut p: crucible.server.Prepare) fails { crucible.server.BuildError } {
+        crucible.server.Middleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: crucible.server.ServiceSpec, mut ctx: crucible.server.RequestContext, req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+        if !req.head.path.starts_with("/console/") { return crucible.server.Middleware.handle(spec, mut ctx, req) }
+        let to: str = try { decided(req.head.path, req.head.query)? } catch { _ => "refused" }
+        crucible.server.ServerResponse.text(200, "text/plain; charset=utf-8", to)
+    }
+
+    ..
+}

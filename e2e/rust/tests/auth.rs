@@ -19,7 +19,7 @@ fn policy(name: &str, access: bool) -> IssuerConfig {
     config
 }
 
-fn fetching(name: &str, access: bool) -> JwtAuthenticator {
+pub fn fetching(name: &str, access: bool) -> JwtAuthenticator {
     JwtAuthenticator::new(policy(name, access)).unwrap()
 }
 
@@ -42,7 +42,7 @@ pub fn e2e(name: &str) -> Crucible {
     };
     Crucible::builder(operations())
         .defaults()
-        .mcp(McpConfig::new())
+        .mcp(McpConfig::new().allow_all_external())
         .on_rejection(weather_service::weather::SERVICE.reject.unwrap())
         .operation_middleware(chain)
         .build()

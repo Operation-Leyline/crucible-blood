@@ -175,6 +175,8 @@ def rust_overlay(rust_repo):
         link = f"{work}/{entry}"
         if os.path.islink(link) and os.readlink(link) != f"{rust_repo}/{entry}":
             os.remove(link)
+            # Cargo goes by a file's date, and those of another checkout may be older.
+            shutil.rmtree(f"{work}/e2e/target", ignore_errors=True)
         if not os.path.islink(link):
             os.symlink(f"{rust_repo}/{entry}", link)
     changed = rust_changes(rust_repo)
