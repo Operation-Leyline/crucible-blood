@@ -6,18 +6,19 @@ it speaks the wire protocol through the client's own runtime.
 
 ## The Go client
 
-The client comes from the `GoClient` service, which the `Terraform` layer needs:
+The client comes from the `GoClient` service, which the `Terraform` layer needs. `codegen/go` implements
+it:
 
 ```blood
-let tree = provide { SomeGoClient, crucible.codegen.terraform.Terraform } {
+let tree = provide { crucible.codegen.go.GoClientForTerraform, crucible.codegen.terraform.Terraform } {
     crucible.codegen.emit(model, opts)?
 }
 ```
 
-No package implements `GoClient` yet: `crucible.codegen.go` is not ported. Until it is, a host has
-no layer to provide and cannot generate a provider; the compiler refuses the wiring, so there is
-no way to publish one without its client. An implementation returns the files Rust's
-`crucible_codegen_go::emit_without_permissions` does, and refuses an invalid module path.
+`GoClientForTerraform` returns the files Rust's `crucible_codegen_go::emit_without_permissions` does, and
+refuses an invalid module path. `crucible.codegen.go` depends on this package, not the reverse, so the
+host names both layers. Without a `GoClient` the compiler refuses the wiring, so there is no way to
+publish a provider without its client.
 
 ## Files
 

@@ -16,7 +16,7 @@ blood test <package-or-file>
 # Finish gate before opening a PR (all must pass with zero warnings/errors)
 blood pkg lock
 blood check
-blood lint compiler/ runtime/ apps/
+blood lint compiler/ codegen/ runtime/ apps/ tools/
 blood test
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood build crucible.cli.main -o /tmp/crucible

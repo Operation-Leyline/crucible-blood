@@ -32,8 +32,7 @@ SSE, authentication and codecs. To change it, change Rust's copy first, then cop
 
 ## Limits
 
-A service with channels is refused: the client has no WebSocket connection. `crucible.codegen.emit`
-does not see channels among the features a model uses, so `python.blood` checks for them itself.
+A service with channels is refused: the client has no WebSocket connection.
 
 ## Tests
 
