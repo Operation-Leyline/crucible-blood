@@ -45,7 +45,7 @@ crucible generate blood model --out service/crucible_service.blood
 In `service/package.blood`, set `name` to `notes` and `entry` to `notes.main`, and add this line to `deps`:
 
 ```blood
-        Dep { name: "crucible.auth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crucible.auth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 `crucible.auth` is now a direct dependency, so remove its `Grant` from `workspace.blood`.
@@ -221,7 +221,7 @@ crucible generate blood model --out service/crucible_service.blood
 `service/package.blood` has the name `albums`, the entry `albums.main`, the `crucible.auth` line above and this one:
 
 ```blood
-        Dep { name: "crucible.oauth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/oauth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.oauth", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/oauth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 In `workspace.blood`, remove the `Grant` of `crucible.auth` and add this one:
@@ -341,9 +341,160 @@ www-authenticate: Bearer resource_metadata="https://albums.example.com/.well-kno
 
 Before you use this for real:
 
-- **Protect the consent page.** `Approve` is open to anyone here. Only the user's own signed-in session may approve, and the page must show which app asks for what: `core.inspect_transaction(tx)` says both.
+- **Protect the consent page.** `Approve` is open to anyone here. Only the user's own signed-in session may approve, and the page must show which app asks for what, and where its answer goes: `core.inspect_transaction(tx)` says all three.
 - **Store in a database.** `MemoryOAuthStore` is for tests: tokens are gone after a restart, and processes do not share them. Implement `crucible.oauth.OAuthStore`.
 - **Limit registrations at your proxy or gateway.** The HTTP host does not know the caller's address, so `DcrRateLimiter` counts all callers as one there.
 - **Publish it at the address it names.** `ISSUER` and `API` must be the public HTTPS URLs.
 
-For an MCP endpoint, see [Serving MCP](https://github.com/Operation-Leyline/crucible/blob/main/docs/mcp.md#authentication-and-endpoint-admission) and `EndpointGuard.Authenticate` in [`authentication.blood`](../runtime/server/authentication.blood).
+### MCP clients
+
+Agents such as Claude, ChatGPT, VS Code and Cursor sign in to an MCP endpoint by themselves: they read which server issues its tokens, register there and open the browser. These changes to `service/main.blood` give the service above such an endpoint, with one tool.
+
+The endpoint is now the one resource that tokens are for, and Cursor's callback is allowed. A scope of an MCP endpoint has the form `identifier/scope`:
+
+```blood
+priv const API: str = "https://albums.example.com/mcp"
+priv const READ: str = "albums/read"
+priv const CURSOR: str = "cursor://anysphere.cursor-mcp/oauth/callback"
+
+priv fn oauth() -> crucible.oauth.OAuthCore fails { crucible.oauth.OAuthSetupError, crucible.oauth.OAuthError } {
+    let config = crucible.oauth.OAuthConfig.new(ISSUER, "https://albums.example.com/console/consent")?
+    config.resources = [API]
+    config.scopes = [READ]
+    config.native_callbacks = crucible.oauth.NativeCallbacks.allowlist([CURSOR])?
+    crucible.oauth.OAuthCore.new(config)
+}
+```
+
+A tool of your own, and the endpoint's configuration:
+
+```blood
+/// Says who signed in.
+pub layer Who: crucible.server.CustomTools {
+    fn tools() -> Vec<crucible.server.CustomTool> {
+        [crucible.server.CustomTool { name: "who", description: "Say whose albums these are", input_schema: "{\"type\":\"object\"}" }]
+    }
+
+    fn call(_name: str, ctx: crucible.server.RequestContext, _arguments: std.json.Value) -> std.json.Value fails { crucible.server.ToolCallError } {
+        crucible.wire.object_from(["owner"], [crucible.wire.json_str(ctx.caller() ?? "nobody")])
+    }
+}
+
+priv fn serving(tokens: crucible.auth.OpaqueMcpAuthenticator) -> crucible.server.AppConfig {
+    let mcp = crucible.server.McpConfig {
+        authorization: .Some(crucible.server.McpAuthorization.of_opaque(tokens)),
+        root_resource_metadata: true,
+    }
+    crucible.server.AppConfig { mcp: .Some(mcp) }
+}
+```
+
+`main` lists the endpoint's guard and the tool in place of `Core`, and `App.With` in place of `App.JsonProtocol`. The endpoint publishes its own metadata, so `ProtectedResources` is gone:
+
+```blood
+pub fn main() fails { crucible.oauth.OAuthSetupError, crucible.oauth.OAuthError, crucible.auth.AuthError, crucible.server.HostError, crucible.server.BuildError, std.sys.IoError, std.os.Errno } {
+    let core = oauth()?
+    let server = crucible.oauth.OAuthServer.new(core, crucible.oauth.OAuthServerOptions { dcr: true })?
+    let tokens = crucible.auth.OpaqueMcpAuthenticator.new(API, [ISSUER], [READ])?
+    let app = serving(tokens)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}), crucible.server.ChannelHub.Memory,
+        crucible.oauth.MemoryOAuthStore, crucible.oauth.CimdSource.None, crucible.oauth.DcrRateLimiter.Unlimited,
+        AnyGrant, crucible.oauth.OAuthTokenAuthenticator, crucible.oauth.OAuthBearerTokens,
+        crucible.server.NoApiKeys, crucible.server.PinnedKeysOnly, crucible.auth.ApiKeyUsageRecorder.Null,
+        Albums(core), album_service.Dispatcher,
+        crucible.server.ExceptionTranslator.None, crucible.server.VersionResolver.None,
+        crucible.server.EndpointGuard.OpaqueTokens(move tokens), crucible.server.ToolAccessPolicy.None, Who, crucible.server.ToolStages,
+        crucible.server.OperationAwareMiddleware.Authenticate(issued_tokens()), crucible.oauth.OAuthEndpoints(move server),
+        crucible.server.App.With(app), crucible.server.HttpHost, crucible.server.LambdaRunner.None,
+    } {
+        crucible.server.host_from_env()?
+    }
+}
+```
+
+Build and start it as before, then connect as Cursor would.
+
+`mcp-sign-in.sh`:
+
+```sh
+base=http://127.0.0.1:8080
+verifier=$(openssl rand -hex 32)
+challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | basenc --base64url | tr -d '=')
+callback=cursor://anysphere.cursor-mcp/oauth/callback
+
+# Where to sign in, at the root of the host. A browser asks first.
+curl -s $base/.well-known/oauth-protected-resource | jq -c .
+curl -s -o /dev/null -w '%{http_code}\n' -X OPTIONS $base/.well-known/oauth-protected-resource -H 'origin: https://client.example' \
+  -H 'access-control-request-method: GET' -H 'access-control-request-headers: mcp-protocol-version'
+# Another address of the same scheme is refused.
+curl -s $base/oauth/register -H 'content-type: application/json' -d '{"redirect_uris":["cursor://evil/callback"]}' | jq -r .error
+# What Cursor sends.
+client=$(curl -s $base/oauth/register -H 'content-type: application/json' \
+  -d "{\"redirect_uris\":[\"$callback\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"]}" | jq -r .client_id)
+consent=$(curl -s -o /dev/null -w '%{redirect_url}' -G $base/oauth/authorize -d response_type=code -d client_id=$client \
+  --data-urlencode redirect_uri=$callback -d code_challenge=$challenge -d code_challenge_method=S256 \
+  --data-urlencode resource=https://albums.example.com/mcp -d scope=albums/read -d state=s1)
+back=$(curl -s $base/console/approve -H 'content-type: application/json' -d "{\"tx\":\"${consent#*tx=}\"}" | jq -r .redirect_url)
+code=$(echo "$back" | sed 's/.*[?&]code=\([^&]*\).*/\1/')
+tokens=$(curl -s $base/oauth/token -d grant_type=authorization_code -d client_id=$client -d code=$code \
+  --data-urlencode redirect_uri=$callback -d code_verifier=$verifier)
+echo "$tokens" | jq -c keys
+curl -s $base/mcp -H "authorization: Bearer $(echo "$tokens" | jq -r .access_token)" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{}}}' | jq -c .result.structuredContent
+```
+
+```console
+$ bash mcp-sign-in.sh
+{"authorization_servers":["https://albums.example.com"],"bearer_methods_supported":["header"],"resource":"https://albums.example.com/mcp","scopes_supported":["albums/read"]}
+204
+invalid_redirect_uri
+["access_token","expires_in","refresh_token","scope","token_type"]
+{"owner":"ada"}
+```
+
+#### The metadata document at the root
+
+The endpoint's metadata is at `/.well-known/oauth-protected-resource/mcp`, which a 401 names in its `www-authenticate` header. Clients that did not get that header [look at the root last](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery#protected-resource-metadata-discovery-requirements), at `/.well-known/oauth-protected-resource`. `root_resource_metadata: true` serves the same document there too. It is off by default, because [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.1) gives that address to a resource at the root of the host. Turn it on only when the MCP endpoint is the one protected resource there.
+
+Pages of any origin may read these documents and the authorization server's. They hold no secrets, and answer a browser's `OPTIONS` with 204, allowing `GET`, `HEAD` and the `MCP-Protocol-Version` header. `McpConfig.cors` and `allowed_origins` still decide who may call the endpoint itself.
+
+#### What a client can ask for
+
+The server supports the grants `authorization_code` and `refresh_token`, the response type `code`, and clients without a secret. It accepts a client whose metadata includes those, and ignores the rest. The answer to a registration states what was registered.
+
+| Metadata | What happens |
+|---|---|
+| `grant_types` | Must include `authorization_code` when present. Other grants are ignored. Absent means `authorization_code` alone. |
+| `refresh_token` in `grant_types` | Without it the client gets no refresh token: its user signs in again when the access token ends, after `OAuthConfig.access_ttl` (five minutes). |
+| `response_types` | Must include `code` when present. |
+| `token_endpoint_auth_method` | Absent or `none`. Another method, such as `private_key_jwt`, is accepted only when `token_endpoint_auth_methods_supported` includes `none`. A shared secret (`client_secret_basic`, `client_secret_post`) is always refused. |
+| `token_endpoint_auth_methods_supported` | Must include `none` when present. |
+| `redirect_uris` | Up to ten. One that is not allowed refuses the whole registration. |
+
+Your store must keep `refresh_allowed` of a client, a consent and a code. In records from before it existed, read it as `true`: those clients keep their refresh tokens.
+
+#### Callbacks of native apps
+
+A callback is an HTTPS address, or an HTTP one on `localhost`, `127.0.0.1` or `[::1]` at any port. Some desktop apps have an address of their own scheme instead, which the operating system opens. `native_callbacks` lists the ones you allow, and is empty by default.
+
+- **An entry is one full address**, never a scheme or a host. Any app can claim a scheme, and these apps use one fixed callback.
+- **`allowlist` fails** on `http`, `https`, `javascript`, `data`, `file` and other schemes that a browser handles itself, and on fragments, user information, control characters and backslashes.
+- **Removing an entry ends its sign-ins at once**: open decisions, codes not yet exchanged, and clients that registered it before. Access already granted lasts until it expires or you revoke it. A client metadata document refused before you added an entry can stay refused for a minute.
+- **Configure the console and the OAuth endpoints alike**, when they are separate programs.
+
+The operating system does not check which app gets the code. PKCE stops an app that intercepted a code from using it, but that app can also start a sign-in of its own. Only the person on the consent page can stop that one, so the page must do this:
+
+- **Ask every time.** Never approve because the person approved the same client before.
+- **Show `redirect_uri` in full**, from `core.inspect_transaction(tx)`, with the client's id and what it asks for. Say that the address opens an app on this device. In a browser, `new URL(callback).origin` is the text `null` for these addresses, so do not show or compare the origin.
+- **Escape what you show**: the client chose its name and address. Take the final link or redirect only from the `redirect_url` that `approve_transaction` or `deny_transaction` returns, never from the page's own query.
+
+**A form needs its scheme in `form-action`.** When the page submits a form and the answer is a redirect to the app, its Content-Security-Policy must allow the scheme:
+
+```text
+Content-Security-Policy: form-action 'self' cursor:
+```
+
+Chromium applies `form-action` to redirects too. With only `'self'`, or with `cursor://anysphere.cursor-mcp`, it blocks the last step after the decision was used, and the person must start again. A page that sends the decision with `fetch` and then calls `location.assign(redirect_url)` needs no entry.
+
+More on the endpoint is in Rust's [Serving MCP](https://github.com/Operation-Leyline/crucible/blob/main/docs/mcp.md#authentication-and-endpoint-admission).

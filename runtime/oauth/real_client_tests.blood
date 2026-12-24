@@ -1,0 +1,280 @@
+/// Sign-in through the endpoints for the clients in `testdata/clients`, whose README names the
+/// source of each file. Ports `crates/crucible-oauth/src/real_client_tests.rs`.
+namespace crucible.oauth
+
+/// Registration, metadata documents of the four vendors, and these native callbacks.
+priv fn client_server(native: Vec<str>) -> OAuthServer needs { std.sys.Random } fails { OAuthError, OAuthSetupError } {
+    let config = OAuthConfig.new(API, "https://console.example/consent")?
+    config.resources = [API_RESOURCE]
+    config.scopes = ["weather/mcp"]
+    config.native_callbacks = NativeCallbacks.allowlist(native)?
+    let options = OAuthServerOptions { dcr: true, allowed_origins: [WEB_ORIGIN] }
+    let trusted = CimdPolicy.allowlist(["https://claude.ai/", "https://chatgpt.com/", "https://vscode.dev/", "https://cursor.com/"])?
+    OAuthServer.with_cimd(OAuthCore.new(config), options, trusted)?
+}
+
+/// Reads a published document exactly as the fetcher does, without the network, into the cache.
+/// The client's ID, or `.None` when the document is refused.
+priv fn published(s: OAuthServer, metadata: str) -> Option<str> needs { CimdStore } fails { OAuthStoreError } {
+    let id: str = member(metadata, "client_id")
+    let reply = response_with([("content-type", "application/json; charset=utf-8")], metadata)
+    let .Some(loaded) = read_document(reply, id, s.core().config.native_callbacks) else { return .None }
+    let entry = CimdEntry { client: .Some(loaded.client.clone()), fresh_until: 100 + loaded.max_age }
+    CimdStore.put_cimd(id, 100, entry)?
+    .Some(id)
+}
+
+/// `metadata` with these members replaced or added, as JSON text.
+priv fn changed(metadata: str, changes: Vec<(str, str)>) -> str {
+    let doc = crucible.wire.parse_json_opt(metadata) ?? return "(bad document)"
+    let std.json.Value.Object { keys, values } = doc else { return "(not an object)" }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        if (changes.filter { change => change.0 == keys.get(i) }).is_empty() {
+            parts.push("${crucible.wire.json_text(crucible.wire.json_str(keys.get(i)))}:${crucible.wire.json_text(values.get(i))}")
+        }
+    }
+    for (name, value) in changes {
+        parts.push("${crucible.wire.json_text(crucible.wire.json_str(name))}:$value")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn json_member(body: str, name: str) -> str {
+    let doc = crucible.wire.parse_json_opt(body) ?? return "(bad body)"
+    match crucible.wire.json_get(doc, name) {
+        .Some(v) => crucible.wire.json_text(v),
+        .None => "(absent)",
+    }
+}
+
+priv fn visit(s: OAuthServer, id: str, callback: str) -> OAuthHttpResponse needs { ServerEnv } {
+    get(s, authorization(id, callback).replace("+weather%2Fphotos%3Awrite", ""))
+}
+
+/// The whole session: consent, code, tokens, and one refresh. "ok", or what went wrong.
+priv fn session(s: OAuthServer, id: str, callback: str) -> str needs { ServerEnv } fails { OAuthError } {
+    let consent = visit(s, id, callback)
+    let location: str = header(consent, "location")
+    if consent.status != 302u16 || !location.starts_with("https://console.example/consent?tx=") {
+        return "${consent.status} ${consent.body} $location"
+    }
+    let tx: str = url_param(location, "tx")
+    let pending = s.core().inspect_transaction(tx)?
+    if pending.client_id != id || pending.redirect_uri != callback {
+        return "another request is pending"
+    }
+    let decision = Approval { subject: "person", approved_scopes: pending.scopes.clone() }
+    let done: str = s.core().approve_transaction(tx, decision)?.redirect_url
+    if !done.starts_with("$callback?code=") || url_param(done, "state") != "one & two" || url_param(done, "iss") != API {
+        return done
+    }
+    let form: str = "grant_type=authorization_code&code=${url_param(done, "code")}&code_verifier=$VERIFIER&client_id="
+    std.url.encode_form(mut form, id)
+    form.push("&redirect_uri=")
+    std.url.encode_form(mut form, callback)
+    let tokens: str = post(s, "/oauth/token", FORM, "$form&resource=$API_RESOURCE")
+    let again: str = "grant_type=refresh_token&refresh_token=${member(tokens, "refresh_token")}&client_id="
+    std.url.encode_form(mut again, id)
+    let next: str = post(s, "/oauth/token", FORM, again)
+    if member(next, "access_token").starts_with("oat_") && member(next, "refresh_token").starts_with("ort_") {
+        "ok"
+    } else {
+        "$tokens $next"
+    }
+}
+
+/// Whether the answer is this error, without a redirect.
+priv fn is_direct(r: OAuthHttpResponse, code: str) -> bool {
+    r.status == 400u16 && header(r, "location") == "(absent)" && r.body == "{\"error\":\"$code\"}"
+}
+
+test "published documents sign in with the default configuration" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([])?
+        pass(100)
+        let clients: Vec<(str, Vec<str>)> = [
+            (CLAUDE_DOCUMENT, ["https://claude.ai/api/mcp/auth_callback"]),
+            (CLAUDE_CODE_DOCUMENT, ["http://localhost:51234/callback", "http://127.0.0.1:51234/callback"]),
+            (CHATGPT_DOCUMENT, ["https://chatgpt.com/connector_platform_oauth_redirect"]),
+            (VSCODE_DOCUMENT, ["http://127.0.0.1:51234/", "https://vscode.dev/redirect"]),
+            (CURSOR_DOCUMENT, [CURSOR_WEB, "http://localhost:8787/callback"]),
+        ]
+        for (metadata, callbacks) in clients {
+            let id: str = published(s, metadata)? ?? "(refused)"
+            for callback in callbacks {
+                assert session(s, id, callback)? == "ok"
+            }
+            assert is_direct(visit(s, id, "https://evil.example/"), "invalid_redirect_uri")
+        }
+    }
+}
+
+test "Cursor and VS Code register, and sign in with each callback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([CURSOR_APP])?
+        pass(100)
+        for metadata in [CURSOR_REGISTRATION_DOCUMENT, VSCODE_REGISTRATION_DOCUMENT] {
+            let answer: str = post(s, "/oauth/register", JSON, metadata)
+            assert answer.starts_with("201 ")
+            let body: str = answer.replace("201 ", "")
+            for name in ["client_name", "redirect_uris", "grant_types", "response_types", "token_endpoint_auth_method"] {
+                assert json_member(body, name) == json_member(metadata, name)
+            }
+            // Report only what was registered. These were ignored.
+            assert json_member(body, "scope") == "(absent)" && json_member(body, "application_type") == "(absent)"
+            let kept = read_client_metadata(metadata) ?? fail OAuthError.InvalidClientMetadata
+            for callback in kept.registration.redirect_uris {
+                assert session(s, member(body, "client_id"), callback)? == "ok"
+            }
+        }
+        // Without the setting the whole registration is refused.
+        let strict = client_server([])?
+        assert post(strict, "/oauth/register", JSON, CURSOR_REGISTRATION_DOCUMENT) == "400 {\"error\":\"invalid_redirect_uri\"}"
+    }
+}
+
+/// The network, where every address answers with this document.
+priv layer Publishing(metadata: str): CimdSource {
+    fn fetch(_url: str) -> http.ClientResponse fails { CimdSourceError } {
+        response_with([("content-type", "application/json")], metadata)
+    }
+}
+
+test "a document fetched for an authorization can name a listed native callback" {
+    let named: str = changed(CURSOR_DOCUMENT, [("redirect_uris", "[\"$CURSOR_APP\"]")])
+    let id: str = member(named, "client_id")
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest, Publishing(named) } {
+        pass(100)
+        assert session(client_server([CURSOR_APP])?, id, CURSOR_APP)? == "ok"
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest, Publishing(named) } {
+        pass(100)
+        assert is_direct(visit(client_server([])?, id, CURSOR_APP), "invalid_client")
+    }
+}
+
+test "a metadata document can name a listed native callback, and nothing else" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([CURSOR_APP])?
+        pass(100)
+        let named: str = changed(CURSOR_DOCUMENT, [("redirect_uris", "[\"$CURSOR_APP\",\"$CURSOR_WEB\"]")])
+        let id: str = published(s, named)? ?? "(refused)"
+        assert session(s, id, CURSOR_APP)? == "ok"
+        for callback in ["cursor://anysphere.cursor-mcp/oauth/other", "CURSOR://anysphere.cursor-mcp/oauth/callback", "javascript://host/callback"] {
+            assert is_direct(visit(s, id, callback), "invalid_redirect_uri")
+            let bad: str = changed(CURSOR_DOCUMENT, [("redirect_uris", "[\"$CURSOR_APP\",\"$callback\"]")])
+            assert published(s, bad)?.is_none()
+        }
+        // The cache is shared here with a server that lists nothing. It grants nothing.
+        let strict = client_server([])?
+        assert published(strict, named)?.is_none()
+        assert is_direct(visit(strict, id, CURSOR_APP), "invalid_redirect_uri")
+        assert session(strict, id, CURSOR_WEB)? == "ok"
+    }
+}
+
+test "an error after verification returns to the native callback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([CURSOR_APP])?
+        let id: str = member(post(s, "/oauth/register", JSON, CURSOR_REGISTRATION_DOCUMENT), "client_id")
+        let target: str = authorization(id, CURSOR_APP)
+            .replace("&scope=weather%2Fmcp+weather%2Fphotos%3Awrite", "")
+            .replace("one+%26+two", "x%0D%0ASet-Cookie%3A+a%3Db")
+        let r = get(s, target)
+        assert r.status == 302u16
+        assert header(r, "location") == "$CURSOR_APP?error=invalid_scope&state=x%0D%0ASet-Cookie%3A+a%3Db&iss=https%3A%2F%2Fapi.example.com"
+        // Another omission is the request's fault, not the scope's.
+        let malformed = get(s, target.replace("&response_type=code", ""))
+        assert url_param(header(malformed, "location"), "error") == "invalid_request"
+    }
+}
+
+test "registration ignores what it does not support, and says what it kept" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([])?
+        pass(100)
+        let jwt: str = "\"urn:ietf:params:oauth:grant-type:jwt-bearer\""
+        let code: str = "[\"authorization_code\"]"
+        let cases: Vec<(Vec<(str, str)>, str)> = [
+            ([], code.clone()),
+            ([("grant_types", "[\"authorization_code\",$jwt]")], code.clone()),
+            ([("grant_types", "[$jwt,\"refresh_token\",\"authorization_code\"]")], "[\"authorization_code\",\"refresh_token\"]"),
+            (
+                [
+                    ("response_types", "[\"code\",\"none\",\"code token\"]"),
+                    ("scope", "\"unknown other\""),
+                    ("contacts", "[\"a@b.example\"]"),
+                    ("client_name#fr", "\"Exemple\""),
+                    ("jwks_uri", "\"https://client.example/keys\""),
+                    ("made_up", "{\"nested\":[1,null]}"),
+                ],
+                code.clone(),
+            ),
+            (
+                [
+                    ("token_endpoint_auth_method", "\"private_key_jwt\""),
+                    ("token_endpoint_auth_methods_supported", "[\"private_key_jwt\",\"none\"]"),
+                ],
+                code.clone(),
+            ),
+            ([("token_endpoint_auth_methods_supported", "null")], code.clone()),
+        ]
+        for (changes, grants) in cases {
+            let answer: str = post(s, "/oauth/register", JSON, changed("{\"redirect_uris\":[\"$CURSOR_WEB\"]}", changes))
+            let id: str = member(answer, "client_id")
+            assert answer == "201 {\"client_id\":\"$id\",\"client_id_issued_at\":100,\"grant_types\":$grants,\"redirect_uris\":[\"$CURSOR_WEB\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+            assert visit(s, id, CURSOR_WEB).status == 302u16
+        }
+    }
+}
+
+test "unusable metadata is refused by registration and by URL" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([])?
+        let method: str = "token_endpoint_auth_method"
+        let methods: str = "token_endpoint_auth_methods_supported"
+        let cases: Vec<Vec<(str, str)>> = [
+            [("grant_types", "[]")],
+            [("grant_types", "[\"refresh_token\"]")],
+            [("grant_types", "[\"implicit\",\"password\"]")],
+            [("grant_types", "[\"AUTHORIZATION_CODE\"]")],
+            [("grant_types", "[\"authorization_code \"]")],
+            [("grant_types", "\"authorization_code\"")],
+            [("grant_types", "[\"authorization_code\",1]")],
+            [("response_types", "[]")],
+            [("response_types", "[\"token\"]")],
+            [("response_types", "[\"code token\"]")],
+            // A client that cannot be public must not become public silently.
+            [(method.clone(), "\"private_key_jwt\"")],
+            [(method.clone(), "\"client_secret_basic\"")],
+            [(method.clone(), "\"NONE\"")],
+            [(method.clone(), "null")],
+            [(methods.clone(), "[]")],
+            [(methods.clone(), "[\"private_key_jwt\"]")],
+            [(methods.clone(), "[\"None\"]")],
+            [(methods.clone(), "\"none\"")],
+            [(methods.clone(), "[\"none\",1]")],
+            [(method.clone(), "\"client_secret_post\""), (methods.clone(), "[\"none\",\"client_secret_post\"]")],
+        ]
+        for changes in cases {
+            let metadata: str = changed(CURSOR_DOCUMENT, changes)
+            assert published(s, metadata)?.is_none()
+            assert post(s, "/oauth/register", JSON, metadata) == "400 {\"error\":\"invalid_client_metadata\"}"
+        }
+        // The unchanged document is accepted both ways.
+        assert published(s, CURSOR_DOCUMENT)?.is_some()
+        assert post(s, "/oauth/register", JSON, CURSOR_DOCUMENT).starts_with("201 ")
+    }
+}
+
+test "a token answer names a refresh token only when there is one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = client_server([])?
+        let id: str = member(post(s, "/oauth/register", JSON, "{\"redirect_uris\":[\"$WEB_CALLBACK\"]}"), "client_id")
+        let target: str = authorization(id, WEB_CALLBACK).replace("+weather%2Fphotos%3Awrite", "")
+        let answer: str = post(s, "/oauth/token", FORM, approved_form(s, target, id)?)
+        let access: str = member(answer, "access_token")
+        assert answer == "200 {\"access_token\":\"$access\",\"expires_in\":300,\"scope\":\"weather/mcp\",\"token_type\":\"Bearer\"}"
+    }
+}

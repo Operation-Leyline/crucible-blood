@@ -4,10 +4,13 @@ import base64
 import http.client
 import json
 import os
+import random
 import re
 import urllib.parse
 
 from wire import JSON, exchange, request, rpc, tool
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def released(method, path, release, body=b"", **headers):
@@ -452,36 +455,66 @@ def mcp_tokens():  # mcp_auth.rs, mcp_authorization_server_metadata.rs
             yield f"{method} {path}", request(method, path, {"origin": "https://any.example"})
 
 
+OAUTH_API, OAUTH_CALLBACK, OAUTH_FORM = "https://api.example.com", "https://client.example/callback", "application/x-www-form-urlencoded"
+OAUTH_AT = {"host": "api.example.com", "origin": "https://client.example"}
+OAUTH_DOCUMENTS = ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server")
+CURSOR_APP, CURSOR_WEB = "cursor://anysphere.cursor-mcp/oauth/callback", "https://www.cursor.com/agents/mcp/oauth/callback"
+
+
+def oauth_authorization(client, drop=(), more="", **changed):
+    fields = {
+        "client_id": client, "redirect_uri": OAUTH_CALLBACK, "resource": f"{OAUTH_API}/mcp", "scope": "weather/mcp weather/photos:write", "response_type": "code", "code_challenge_method": "S256",
+        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "state": "one & two", **changed,
+    }
+    return "/oauth/authorize?" + urllib.parse.urlencode({name: value for name, value in fields.items() if name not in drop}) + more
+
+
+def oauth_queried(query):
+    return dict(urllib.parse.parse_qsl(query))
+
+
+def oauth_query(url):
+    return oauth_queried(urllib.parse.urlsplit(url).query)
+
+
+def oauth_exchange(client, code, **changed):
+    return urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client, "code": code, "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "redirect_uri": OAUTH_CALLBACK, "resource": f"{OAUTH_API}/mcp", **changed})
+
+
+def oauth_get(path, **headers):
+    return request("GET", path, {"host": "API.example.com", **headers})
+
+
+def oauth_post(path, body, kind=OAUTH_FORM, **headers):
+    return request("POST", path, {**OAUTH_AT, "content-type": kind, **{name.replace("_", "-"): value for name, value in headers.items()}}, body)
+
+
+def oauth_located(address, path):
+    return re.search(r"(?im)^location: (\S+)", exchange(address, oauth_get(path))[0]).group(1)
+
+
+def oauth_decide(address, how, tx, subject="service-account"):
+    return exchange(address, request("POST", f"/console/{how}?tx={tx}&subject={subject}"))[1].decode()
+
+
 def mcp_oauth(rust, blood):  # mcp_oauth_server.rs, one story
-    API, CALLBACK, FORM = "https://api.example.com", "https://client.example/callback", "application/x-www-form-urlencoded"
-    at = {"host": "api.example.com", "origin": "https://client.example"}
-    get = lambda path, **headers: request("GET", path, {"host": "API.example.com", **headers})
-    post = lambda path, body, kind=FORM, **headers: request("POST", path, {**at, "content-type": kind, **{name.replace("_", "-"): value for name, value in headers.items()}}, body)
-    register = lambda **more: post("/oauth/register", json.dumps({"redirect_uris": [CALLBACK], **more}), "application/json")
+    API, CALLBACK, FORM, at = OAUTH_API, OAUTH_CALLBACK, OAUTH_FORM, OAUTH_AT
+    get, post, authorization, located, query, decide = oauth_get, oauth_post, oauth_authorization, oauth_located, oauth_query, oauth_decide
+    # Clients that refresh ask for it by name: an omitted list means codes alone.
+    register = lambda **more: post("/oauth/register", json.dumps({"redirect_uris": [CALLBACK], "grant_types": ["authorization_code", "refresh_token"], **more}), "application/json")
     say = lambda method, params, token: request("POST", "/mcp", {"host": "api.example.com", "authorization": f"Bearer {token}"}, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-
-    def authorization(client, drop=(), more="", **changed):
-        fields = {
-            "client_id": client, "redirect_uri": CALLBACK, "resource": f"{API}/mcp", "scope": "weather/mcp weather/photos:write", "response_type": "code", "code_challenge_method": "S256",
-            "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "state": "one & two", **changed,
-        }
-        return "/oauth/authorize?" + urllib.parse.urlencode({name: value for name, value in fields.items() if name not in drop}) + more
-
     # What a sign-in needs of each server is asked for here, as the answers of one are of no use to the other.
     both = lambda ask: tuple(ask(address, clients[address]) for address in (rust, blood))
-    located = lambda address, path: re.search(r"(?im)^location: (\S+)", exchange(address, get(path))[0]).group(1)
-    query = lambda url: dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-    decide = lambda address, how, tx, subject="service-account": exchange(address, request("POST", f"/console/{how}?tx={tx}&subject={subject}"))[1].decode()
 
     def exchanged(address, client, subject="service-account", **changed):
         tx = query(located(address, authorization(client)))["tx"]
-        fields = {"grant_type": "authorization_code", "client_id": client, "code": query(decide(address, "approve", tx, subject))["code"], "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "redirect_uri": CALLBACK, "resource": f"{API}/mcp"}
-        return urllib.parse.urlencode({**fields, **changed})
+        code = query(decide(address, "approve", tx, subject))["code"]
+        return urllib.parse.urlencode({**dict(urllib.parse.parse_qsl(oauth_exchange(client, code))), **changed})
 
     tokens = lambda address, client, subject="service-account": json.loads(exchange(address, post("/oauth/token", exchanged(address, client, subject)))[1])
     clients = {address: json.loads(exchange(address, register(token_endpoint_auth_method="none"))[1])["client_id"] for address in (rust, blood)}
 
-    for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"):
+    for path in OAUTH_DOCUMENTS:
         for method in ("GET", "HEAD", "POST", "OPTIONS"):
             yield f"{method} {path}", request(method, path, at)
     for path in ("/oauth/register", "/oauth/token", "/oauth/revoke"):
@@ -507,7 +540,7 @@ def mcp_oauth(rust, blood):  # mcp_oauth_server.rs, one story
     yield "a registration with a name", register(client_name="Example client")
     yield "one registration too many", register()
     for title, ask in (
-        ("", {}), (" of an unknown client", {"client_id": "dcr_unknown"}), (" of a client URL that is not allowed", {"client_id": "https://other.example/id"}), (" of a known client URL", {"client_id": "https://client.example/metadata"}), (" to another callback", {"redirect_uri": "https://other.example/callback"}),
+        ("", {}), (" of an unknown client", {"client_id": "dcr_unknown"}), (" of a client URL that is not allowed", {"client_id": "https://other.example/id"}), (" of a known client URL", {"client_id": "https://client.example/metadata"}), (" of a known client URL with a native callback", {"client_id": "https://client.example/native", "redirect_uri": CURSOR_APP}), (" to another callback", {"redirect_uri": "https://other.example/callback"}),
         (" with another scope", {"scope": "forbidden weather/mcp"}), (" with no scope", {"drop": ("scope",)}), (" with an empty scope", {"scope": ""}), (" without a response type", {"drop": ("response_type",)}), (" for a token", {"response_type": "token"}), (" for another resource", {"resource": f"{API}/other"}),
         (" for no resource", {"drop": ("resource",)}), (" without a challenge", {"drop": ("code_challenge",)}), (" with a plain challenge", {"code_challenge_method": "plain"}), (" with a short challenge", {"code_challenge": "short"}), (" without a state", {"drop": ("state",)}), (" with a long state", {"state": "x" * 1025}),
         (" with two states", {"more": "&state=second"}), (" with an empty second state", {"more": "&state="}), (" in a fragment", {"more": "&response_mode=fragment"}), (" in the query", {"more": "&response_mode=query"}), (" with a broken escape", {"more": "&extra=%FF"}), (" with more", {"more": "&extra=1"}), (" that is long", {"more": "&pad=" + "x" * 16384}),
@@ -546,6 +579,100 @@ def mcp_oauth(rust, blood):  # mcp_oauth_server.rs, one story
         yield f"a revocation by {title}", both(lambda address, own: post("/oauth/revoke", f"token={live[address]}&client_id={client or own}"))
         yield f"the token after a revocation by {title}", both(lambda address, _: say("ping", {}, live[address]))
     yield "no token", request("POST", "/mcp", {"host": "api.example.com"}, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+
+def client_metadata():
+    """What the clients of `runtime/oauth/testdata/clients` publish and send, by name, and Cursor's
+    registration with a member changed."""
+    folder = os.path.join(REPO, "runtime/oauth/testdata/clients")
+    for file in sorted(os.listdir(folder)):
+        if file.endswith(".json"):
+            yield file.removesuffix(".json"), open(os.path.join(folder, file)).read()
+    known = json.load(open(os.path.join(folder, "cursor-registration.json")))
+    jwt, method, methods = "urn:ietf:params:oauth:grant-type:jwt-bearer", "token_endpoint_auth_method", "token_endpoint_auth_methods_supported"
+    for changes in (
+        *({"grant_types": value} for value in (["authorization_code"], ["authorization_code", jwt], [jwt, "refresh_token", "authorization_code"], ["authorization_code", "Refresh_Token"], ["authorization_code"] * 2, None, [], ["refresh_token"], ["implicit", "password"], ["AUTHORIZATION_CODE"], ["authorization_code "], "authorization_code", ["authorization_code", 1], {})),
+        *({"response_types": value} for value in (["code", "none", "code token"], None, [], ["token"], ["code token"], "code")),
+        *({method: value} for value in ("private_key_jwt", "client_secret_basic", "NONE", "", None, 1)),
+        *({methods: value} for value in (["none"], None, [], ["private_key_jwt"], ["None"], "none", ["none", 1])),
+        *({method: value, methods: ["private_key_jwt", "none"]} for value in ("private_key_jwt", "client_secret_post", "client_secret_basic", "anything", None)),
+        {"scope": "unknown other", "contacts": ["a@b.example"], "client_name#fr": "Exemple", "jwks_uri": "https://client.example/keys", "made_up": {"nested": [1, None]}},
+        *({"redirect_uris": [CURSOR_WEB] * count} for count in (1, 5, 6, 10, 11)), {"redirect_uris": [CURSOR_APP, "https://evil.example"]}, {"redirect_uris": [CURSOR_APP] * 2},
+    ):
+        yield f"cursor-registration with {json.dumps(changes):.160}", json.dumps({**known, **changes})
+    yield "cursor-registration without grants", json.dumps({name: value for name, value in known.items() if name != "grant_types"})
+
+
+def callbacks():
+    """Spellings near Cursor's address and near those of the other rules, the same in every run."""
+    draw, folded = random.Random(566), "\u0430\u0435\u200b\u3002\uff0f\u0130\u212a"
+    yield from (
+        "cursor:", "cursor://", "cursor:/x", "cursor:///x", "cursor://anysphere.cursor-mcp", f"{CURSOR_APP}/", f"{CURSOR_APP}?", f"{CURSOR_APP}?x=1", f"{CURSOR_APP}#", f"{CURSOR_APP}2", f" {CURSOR_APP}", f"{CURSOR_APP} ", f"{CURSOR_APP}\n",
+        "CURSOR://anysphere.cursor-mcp/oauth/callback", "cursor://Anysphere.cursor-mcp/oauth/callback", "cursor://anysphere%2ecursor-mcp/oauth/callback", "cursor://anysphere.cursor-mcp:8787/oauth/callback", "cursor://user@anysphere.cursor-mcp/oauth/callback",
+        "cursor://anysphere.cursor-mcp/x/../oauth/callback", "cursor://anysphere.cursor-mcp//oauth/callback", "cursor:/anysphere.cursor-mcp/oauth/callback", "cursors://anysphere.cursor-mcp/oauth/callback", "http://anysphere.cursor-mcp/oauth/callback", "vscode://anysphere.cursor-mcp/oauth/callback",
+        "javascript://anysphere.cursor-mcp/oauth/callback", "example-app://sign-in/callback", "example-app://sign-in/other", "http://localhost:1/x", "http://127.0.0.1", "http://[::1]:80/", "https://localhost/", "https://127.1/", "https://example.com:443/", "https://example.com/?code=1",
+        "https://xn--bcher-kva.example/", "https://xn--dca.example/", "https://xn--0va.example/", "https://xn--igb4h.example/", "https://xn--mgba3gch31f060k.example/", "https://xn--ab-j1t.example/", "https://xn--mgbb8i611i.example/", "https://xn--mgbb8i511i.example/", "https://xn--ngb073k.example/", "https://1.xn--5dbqzzl/", "https://a.xn--5dbqzzl/",
+    )
+    for number in range(400):
+        text = draw.choice((CURSOR_APP, CURSOR_APP, CURSOR_WEB, "http://localhost:8787/callback", "https://xn--bcher-kva.example/cb"))
+        for _ in range(draw.choice((1, 1, 2))):
+            at, add = draw.randrange(len(text) + 1), draw.choice((chr(draw.randrange(1, 128)), draw.choice("./:?#%@\\[]"), draw.choice(folded), draw.choice(("%2e", "%2F", "//", "/../", "/./", "%61"))))
+            text = draw.choice((text[:at] + add + text[at:], text[:at] + text[at + 1:], text[:at] + add + text[at + 1:], text[:at] + text[at:at + 1].swapcase() + text[at + 1:]))
+        # The one address the URL standard changed since Rust's parser: see `redirect_tests`.
+        if "^" not in text:
+            yield text
+
+
+def mcp_clients(rust, blood):  # real_client_tests.rs and clients/mod.rs of crucible-oauth, mcp_oauth_server.rs
+    register = lambda metadata: oauth_post("/oauth/register", metadata, "application/json")
+    enrolled = lambda metadata: {address: json.loads(exchange(address, register(metadata))[1])["client_id"] for address in (rust, blood)}
+    both = lambda ask, clients: tuple(ask(address, clients[address]) for address in (rust, blood))
+    for path in OAUTH_DOCUMENTS:
+        for method in ("GET", "HEAD", "POST", "PUT", "OPTIONS"):
+            yield f"{method} {path}", request(method, path, {"host": "api.example.com"})
+        asked = {"host": "api.example.com", "origin": "https://unlisted.example", "access-control-request-method": "GET", "access-control-request-headers": "mcp-protocol-version"}
+        yield f"a preflight of {path} by an unlisted page", request("OPTIONS", path, asked)
+        yield f"a preflight of {path} for a POST", request("OPTIONS", path, {**asked, "access-control-request-method": "POST", "access-control-request-headers": "x-other"})
+        yield f"a preflight of {path} at another host", request("OPTIONS", path, {**asked, "host": "evil.example"})
+        yield f"{path} with a slash", request("GET", f"{path}/", {"host": "api.example.com"})
+        yield f"a preflight of {path} with a slash", request("OPTIONS", f"{path}/", asked)
+    for title, metadata in client_metadata():
+        yield f"the registration {title}", register(metadata)
+
+    def code(address, client, callback):
+        tx = oauth_query(oauth_located(address, oauth_authorization(client, redirect_uri=callback)))["tx"]
+        return oauth_query(oauth_decide(address, "approve", tx))["code"]
+
+    # Each client signs in with each of its callbacks, and refreshes.
+    known = dict(client_metadata())
+    signed = [(name, known[name], json.loads(known[name])["redirect_uris"]) for name in ("chatgpt", "claude", "claude-code", "cursor", "cursor-registration", "vscode", "vscode-registration")]
+    signed.append(("code-only", json.dumps({"redirect_uris": [CURSOR_APP, "example-app://sign-in/callback"], "grant_types": ["authorization_code"]}), [CURSOR_APP, "example-app://sign-in/callback"]))
+    signed.append(("without grants", json.dumps({"redirect_uris": [OAUTH_CALLBACK]}), [OAUTH_CALLBACK]))
+    for name, metadata, uris in signed:
+        clients = enrolled(metadata)
+        # `http://localhost/x` may be asked for at any port.
+        for uri in [*uris, *(re.sub(r"^(http://[^/:]+)(:\d+)?", r"\1:51234", uri) for uri in uris if uri.startswith("http:"))]:
+            yield f"{name}: an authorization for {uri}", both(lambda _, client: oauth_get(oauth_authorization(client, redirect_uri=uri)), clients)
+            for how in ("approve", "deny"):
+                yield f"{name}: {how} {uri}", both(lambda address, client: request("POST", f"/console/{how}?subject=ada&tx={oauth_query(oauth_located(address, oauth_authorization(client, redirect_uri=uri)))['tx']}"), clients)
+            yield f"{name}: a code for {uri}", both(lambda address, client: oauth_post("/oauth/token", oauth_exchange(client, code(address, client, uri), redirect_uri=uri)), clients)
+            tokens = {address: json.loads(exchange(address, oauth_post("/oauth/token", oauth_exchange(clients[address], code(address, clients[address], uri), redirect_uri=uri)))[1]) for address in (rust, blood)}
+            yield f"{name}: a refresh for {uri}", both(lambda address, client: oauth_post("/oauth/token", f"grant_type=refresh_token&client_id={client}&refresh_token={tokens[address].get('refresh_token', 'ort_' + 'A' * 43)}"), clients)
+            yield f"{name}: a ping for {uri}", both(lambda address, _: request("POST", "/mcp", {"host": "api.example.com", "authorization": f"Bearer {tokens[address]['access_token']}"}, {"jsonrpc": "2.0", "id": 1, "method": "ping"}), clients)
+        yield f"{name}: another callback", both(lambda _, client: oauth_get(oauth_authorization(client, redirect_uri="https://evil.example/")), clients)
+
+    app = enrolled(json.dumps({"redirect_uris": [CURSOR_APP]}))
+    for title, changed in (("another scope", {"scope": "forbidden"}), ("no scope", {"drop": ("scope",)}), ("no response type", {"drop": ("response_type",)}), ("a plain challenge", {"code_challenge_method": "plain"}), ("a hostile state", {"scope": "x", "state": "x&code=fake#\r\nLocation: https://evil.example/\"><script>"})):
+        yield f"a native callback with {title}", both(lambda _, client: oauth_get(oauth_authorization(client, **{"redirect_uri": CURSOR_APP, **changed})), app)
+    for uri in callbacks():
+        yield f"a registration for {uri!r}", register(json.dumps({"redirect_uris": [uri]}))
+        yield f"an authorization for {uri!r}", both(lambda _, client: oauth_get(oauth_authorization(client, redirect_uri=uri)), app)
+    for uri in (CURSOR_WEB, "", "CURSOR://anysphere.cursor-mcp/oauth/callback", f"{CURSOR_APP}/", f"{CURSOR_APP}?"):
+        yield f"a native code redeemed for {uri!r}", both(lambda address, client: oauth_post("/oauth/token", oauth_exchange(client, code(address, client, CURSOR_APP), redirect_uri=uri)), app)
+    for uri in (CURSOR_APP, OAUTH_CALLBACK, "javascript://host/callback", "example-app://sign-in/callback"):
+        yield f"a cached client URL for {uri}", oauth_get(oauth_authorization("https://client.example/native", redirect_uri=uri))
+    cached = {address: "https://client.example/native" for address in (rust, blood)}
+    yield "a code of the cached client", both(lambda address, client: oauth_post("/oauth/token", oauth_exchange(client, code(address, client, CURSOR_APP), redirect_uri=CURSOR_APP)), cached)
 
 
 def pages(rust, blood):  # page_tokens.rs
@@ -676,5 +803,5 @@ CASES = {
     "mail-shadow": mail, "mail-refusals": mail, "conditions": conditions, "desk": desk, "desk-shadow": desk,
     "permissions-versions": permissions_versions, "pages": pages, "pages-refusals": pages, "pages-versions": pages_versions, "idempotency": idempotency, "idempotency-tenants": idempotency, "observability": observability, "mcp-empty": mcp_tools, "mcp-chosen": mcp_tools, "mcp-visible": mcp_tools, "mcp-limits": mcp_limits,
     "mcp-origins": mcp_origins, "mcp-browser": mcp_browser, "mcp-scopes": mcp_scopes, "mcp-custom": mcp_custom, "mcp-custom-limits": mcp_custom, "mcp-custom-plain": mcp_custom,
-    "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "roles": roles,
+    "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "mcp-clients": mcp_clients, "roles": roles,
 }

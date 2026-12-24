@@ -10,7 +10,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from test_cases import minted
+from test_cases import CURSOR_APP, OAUTH_DOCUMENTS, OAUTH_FORM, client_metadata, minted, oauth_authorization, oauth_exchange, oauth_query, oauth_queried
 from wire import settled
 
 # How long a service may take over one event.
@@ -27,6 +27,8 @@ class RuntimeApi:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # Else a client that waits to acknowledge the headers holds up the body.
+            disable_nagle_algorithm = True
 
             def log_message(self, *_):
                 pass
@@ -87,12 +89,14 @@ class RuntimeApi:
     def invoke(self, event):
         """The answer to one event: where it was posted, and its parts."""
         self.count += 1
+        self.said = b"{}"
         name = f"invocation-{self.count}"
         self.events.put((name, event if isinstance(event, bytes) else json.dumps(event).encode()))
         try:
             path, headers, body = self.answers.get(timeout=PATIENCE)
         except queue.Empty:
             return {"posted": "nothing"}
+        self.said = body
         return {"posted": path.replace(name, "ID"), **parts(headers, body)}
 
     def stop(self):
@@ -328,12 +332,43 @@ def mcp():
             yield f"{source}: POST {path}", event("POST", path)
 
 
+def clients(api):
+    """The MCP clients of `runtime/oauth/testdata/clients`. `api.said` is the service's answer to the
+    event before, as it was posted: what one program issued is of no use to the other."""
+    at = {"host": "api.example.com"}
+    said = lambda: json.loads(api.said)
+    issued = lambda: json.loads(said().get("body") or "{}")
+    for source, event in SOURCES.items():
+        # An HTTP API and a Function URL give the query whole, a load balancer each value as it was
+        # sent, and a REST API each value decoded.
+        queried = {rest: oauth_queried, alb: lambda query: dict(pair.split("=", 1) for pair in query.split("&") if pair)}.get(event, str)
+        ask = lambda path, method="GET", kind=None, body=None, **headers: event(method, path.partition("?")[0], query=queried(path.partition("?")[2]), headers={**at, **({"content-type": kind} if kind else {}), **headers}, body=body)
+        for path in OAUTH_DOCUMENTS:
+            yield f"{source}: {path}", ask(path)
+            yield f"{source}: POST {path}", ask(path, "POST")
+            yield f"{source}: a preflight of {path}", ask(path, "OPTIONS", origin="https://unlisted.example", **{"access-control-request-method": "GET", "access-control-request-headers": "mcp-protocol-version"})
+        for title, metadata in client_metadata():
+            yield f"{source}: the registration {title}", ask("/oauth/register", "POST", "application/json", metadata)
+        for grants in (["authorization_code", "refresh_token"], ["authorization_code"]):
+            who = f"{source}: a client for {' and '.join(grants)}"
+            yield who, ask("/oauth/register", "POST", "application/json", json.dumps({"redirect_uris": [CURSOR_APP], "grant_types": grants}))
+            client = issued().get("client_id", "")
+            yield f"{who}, authorized", ask(oauth_authorization(client, redirect_uri=CURSOR_APP, state="given"))
+            sent = {name.lower(): value for name, value in (said().get("headers") or {}).items()}
+            sent.update({name.lower(): value[0] for name, value in (said().get("multiValueHeaders") or {}).items()})
+            yield f"{who}, approved", ask(f"/console/approve?subject=ada&tx={oauth_query(sent.get('location', '')).get('tx')}", "POST")
+            yield f"{who}, with its code", ask("/oauth/token", "POST", OAUTH_FORM, oauth_exchange(client, oauth_query(said().get("body", "")).get("code"), redirect_uri=CURSOR_APP))
+            yield f"{who}, refreshed", ask("/oauth/token", "POST", OAUTH_FORM, f"grant_type=refresh_token&client_id={client}&refresh_token={issued().get('refresh_token', 'ort_none')}")
+            yield f"{who}, at another callback", ask(oauth_authorization(client, redirect_uri=f"{CURSOR_APP}/", state="given"))
+
+
 # Name: (program, service, whether its answers are streamed, events).
 SUITES = {
     "lambda weather": ("weather_service", "weather", False, weather),
     "lambda streaming": ("weather_service", "weather", True, streamed),
     "lambda runner": ("weather_service", "runner", False, runner),
     "lambda mcp": ("test_services", "mcp-tokens", False, mcp),
+    "lambda clients": ("test_services", "mcp-clients", False, clients),
 }
 
 
@@ -344,7 +379,7 @@ def answers(servers, program, name):
     try:
         process = servers.start(program, service, **api.environment(streaming))
         found = []
-        for title, event in events():
+        for title, event in events(*[api][: events.__code__.co_argcount]):
             found.append((title, api.invoke(event)))
             if process.poll() is not None:
                 found.append((title, {"posted": f"the service ended with {process.returncode}"}))

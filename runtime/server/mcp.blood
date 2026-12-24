@@ -34,6 +34,11 @@ pub struct McpConfig {
     pub guarded: bool = false
     /// The OAuth 2.0 resource this endpoint is; `EndpointGuard` verifies its tokens.
     pub authorization: Option<McpAuthorization> = .None
+    /// Also serve the protected resource metadata at the host's root,
+    /// `/.well-known/oauth-protected-resource`, where MCP clients look last. Requires
+    /// `authorization`. Leave it off when the host's root is a protected resource of its own: RFC
+    /// 9728 gives it that address.
+    pub root_resource_metadata: bool = false
     /// Serve RFC 8414 metadata for the authorization server clients are sent to.
     pub authorization_server: Option<AuthorizationServerMetadata> = .None
     /// The service's id unless set.
@@ -93,6 +98,8 @@ priv struct McpDocument {
 @derive(std.Eq, std.Show)
 priv struct McpDiscovery {
     document: McpDocument
+    /// Whether the document is at the host's root too.
+    root: bool
     metadata_url: str
     /// What the endpoint itself asks for, without its tools' own scopes.
     scopes: str
@@ -167,8 +174,14 @@ priv fn build_mcp(service: crucible.wire.ServiceInfo, config: McpConfig, custom:
         }
     }
     let discovery: Option<McpDiscovery> = match config.authorization {
-        .Some(authorization) => .Some(build_discovery(authorization, issuer, config.path, scopes)?),
+        .Some(authorization) => .Some(build_discovery(authorization, issuer, config, scopes)?),
         .None => .None,
+    }
+    if discovery is .Some(d) && d.serves(config.path) {
+        fail mcp_refusal("MCP path collides with the protected resource metadata path")
+    }
+    if config.root_resource_metadata && discovery.is_none() {
+        fail mcp_refusal("MCP root_resource_metadata requires authorization")
     }
     for d in modelled {
         let served: bool = match service.operation(d.operation) {
@@ -243,7 +256,14 @@ priv fn json_strings(items: Vec<str>) -> std.json.Value {
     crucible.wire.list_from(move out)
 }
 
-priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, endpoint: str, tool_scopes: Vec<str>) -> McpDiscovery fails { BuildError } {
+priv const PROTECTED_RESOURCE_ROOT: str = "/.well-known/oauth-protected-resource"
+
+priv fn McpDiscovery.serves(d: McpDiscovery, path: str) -> bool {
+    path == d.document.path || (d.root && path == PROTECTED_RESOURCE_ROOT)
+}
+
+priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, config: McpConfig, tool_scopes: Vec<str>) -> McpDiscovery fails { BuildError } {
+    let endpoint: str = config.path.clone()
     let canonical: bool = match https_url(authorization.resource) {
         .Some(url) => url.userinfo.is_empty() && url.query.is_none() && url.fragment.is_none() && url.path == endpoint && url.text == authorization.resource,
         .None => false,
@@ -287,11 +307,12 @@ priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, en
     b.push("authorization_servers", json_strings(servers))
     b.push("scopes_supported", json_strings(sorted_unique(supported)))
     b.push("bearer_methods_supported", json_strings(["header"]))
-    let path = "/.well-known/oauth-protected-resource$endpoint"
+    let path = "$PROTECTED_RESOURCE_ROOT$endpoint"
     // The resource is `origin` then `endpoint`, checked above.
     let origin: str = without_suffix(authorization.resource, endpoint)
     McpDiscovery {
         document: McpDocument { path: path.clone(), body: crucible.wire.canonical_json(b.finish()) },
+        root: config.root_resource_metadata,
         metadata_url: "$origin$path",
         scopes: joined,
     }
@@ -320,10 +341,8 @@ priv fn owned_by_mcp(spec: ServiceSpec, head: RequestHead) -> bool {
     if head.path == mcp.config.path {
         return true
     }
-    if mcp.discovery is .Some(discovery) {
-        if head.path == discovery.document.path {
-            return true
-        }
+    if mcp.discovery is .Some(discovery) && discovery.serves(head.path) {
+        return true
     }
     match mcp.metadata {
         .Some(document) => head.path == document.path,
@@ -335,10 +354,24 @@ priv fn method_refused(allow: str) -> ServerResponse {
     ServerResponse.new(405u16).with_header("allow", allow)
 }
 
+/// The answer to a browser that asks whether a page may read a discovery document. It asks because
+/// MCP clients add `MCP-Protocol-Version`. Any origin may, as with the documents themselves: they
+/// are public, and no response depends on credentials.
+pub fn discovery_preflight() -> ServerResponse {
+    ServerResponse.new(204u16)
+        .with_header("access-control-allow-origin", "*")
+        .with_header("access-control-allow-methods", "GET, HEAD")
+        .with_header("access-control-allow-headers", "MCP-Protocol-Version")
+        .with_header("access-control-max-age", "600")
+}
+
 /// A public document with no credentials, which browser clients may read.
 priv fn metadata_answer(method: str, document: McpDocument) -> ServerResponse {
+    if method == "OPTIONS" {
+        return discovery_preflight()
+    }
     if method != "GET" && method != "HEAD" {
-        return method_refused("GET, HEAD")
+        return method_refused("GET, HEAD, OPTIONS")
     }
     ServerResponse.json(200u16, document.body)
         .with_header("cache-control", "public, max-age=3600")
@@ -348,10 +381,8 @@ priv fn metadata_answer(method: str, document: McpDocument) -> ServerResponse {
 /// What the endpoint answers before the request reaches the pipeline; `.None` lets it in.
 priv fn admit_mcp(spec: ServiceSpec, ctx: RequestContext, head: RequestHead) -> Option<ServerResponse> needs { EndpointGuard } {
     let .Some(mcp) = spec.mcp else { return .None }
-    if mcp.discovery is .Some(discovery) {
-        if head.path == discovery.document.path {
-            return .Some(metadata_answer(head.method, discovery.document))
-        }
+    if mcp.discovery is .Some(discovery) && discovery.serves(head.path) {
+        return .Some(metadata_answer(head.method, discovery.document))
     }
     if mcp.metadata is .Some(document) {
         if head.path == document.path {

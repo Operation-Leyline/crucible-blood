@@ -124,6 +124,19 @@ priv fn protected_mcp() -> AppConfig {
 
 priv bundle GuardedWeather = { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, ExceptionTranslator.None, VersionResolver.None, EndpointGuard.Token, Stages }
 
+priv const DISCOVERY_ROOT: str = "/.well-known/oauth-protected-resource"
+
+/// Whether a page of any origin may read the document, with no word about credentials.
+priv fn is_discovery_preflight(r: ServerResponse) -> bool {
+    r.status == 204u16
+        && r.body_text() == ""
+        && r.headers.get("access-control-allow-origin") == .Some("*")
+        && r.headers.get("access-control-allow-methods") == .Some("GET, HEAD")
+        && r.headers.get("access-control-allow-headers") == .Some("MCP-Protocol-Version")
+        && r.headers.get("access-control-max-age") == .Some("600")
+        && !r.headers.contains("access-control-allow-credentials")
+}
+
 test "a protected endpoint sends clients to its authorization server" {
     provide { GuardedWeather, App.With(protected_mcp()) } {
         let ping: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
@@ -137,7 +150,33 @@ test "a protected endpoint sends clients to its authorization server" {
         assert server.status == 200u16
         assert server.body_text().contains("\"code_challenge_methods_supported\":[\"S256\"]")
         assert server.headers.get("access-control-allow-origin") == .Some("*")
-        assert App.handle(ServerRequest.new("POST", "/.well-known/oauth-authorization-server/pool")).status == 405u16
+        // The root belongs to whichever resource claims it, so it is opt-in.
+        assert App.handle(ServerRequest.new("GET", DISCOVERY_ROOT)).status == 400u16
+        for path in ["$DISCOVERY_ROOT/mcp", "/.well-known/oauth-authorization-server/pool"] {
+            assert is_discovery_preflight(App.handle(ServerRequest.new("OPTIONS", path)))
+            let posted: ServerResponse = App.handle(ServerRequest.new("POST", path))
+            assert posted.status == 405u16 && posted.headers.get("allow") == .Some("GET, HEAD, OPTIONS")
+        }
+    }
+}
+
+test "the host's root serves the resource's metadata when it is asked to" {
+    let config = protected_mcp()
+    let mcp: McpConfig = config.mcp.clone() ?? McpConfig {}
+    mcp.root_resource_metadata = true
+    config.mcp = .Some(mcp)
+    provide { GuardedWeather, App.With(config) } {
+        let named: ServerResponse = App.handle(ServerRequest.new("GET", "$DISCOVERY_ROOT/mcp"))
+        let root: ServerResponse = App.handle(ServerRequest.new("GET", DISCOVERY_ROOT))
+        assert root.status == 200u16 && root.body_text() == named.body_text() && root.headers == named.headers
+        assert is_discovery_preflight(App.handle(ServerRequest.new("OPTIONS", DISCOVERY_ROOT)))
+        assert App.handle(ServerRequest.new("DELETE", DISCOVERY_ROOT)).headers.get("allow") == .Some("GET, HEAD, OPTIONS")
+        for path in ["$DISCOVERY_ROOT/", "$DISCOVERY_ROOT/other"] {
+            assert App.handle(ServerRequest.new("GET", path)).status == 400u16
+        }
+        // Challenges still name the address the resource owns.
+        let refused: ServerResponse = App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+        assert (refused.headers.get("www-authenticate") ?? "").contains("$DISCOVERY_ROOT/mcp\"")
     }
 }
 
@@ -148,6 +187,15 @@ test "an endpoint that claims protection it lacks refuses to start" {
         (McpConfig { authorization: .Some(McpAuthorization { resource: "http://api.example/mcp", authorization_servers: ["https://a.example"] }) }, "canonical HTTPS URL"),
         (McpConfig { authorization: .Some(McpAuthorization { resource: "https://api.example/mcp", authorization_servers: [] }) }, "at least one issuer"),
         (McpConfig { authorization: .Some(McpAuthorization { resource: "https://api.example/mcp", authorization_servers: ["https://a.example"], required_scopes: ["two words"] }) }, "RFC 6749 scope tokens"),
+        (McpConfig { root_resource_metadata: true }, "MCP root_resource_metadata requires authorization"),
+        (
+            McpConfig {
+                path: DISCOVERY_ROOT,
+                authorization: .Some(McpAuthorization { resource: "https://api.example$DISCOVERY_ROOT", authorization_servers: ["https://a.example"] }),
+                root_resource_metadata: true,
+            },
+            "MCP path collides with the protected resource metadata path",
+        ),
     ]
     for (config, want) in configs {
         let why: str = try {

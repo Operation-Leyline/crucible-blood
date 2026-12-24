@@ -181,8 +181,8 @@ Add `"tasks-sdk"` to the members of `workspace.blood`, and this to `service/pack
 ```blood
     test_deps: [
         Dep { name: "task_service_sdk", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "5f61eb0960440486f84052e3aead3248d6a3af1e", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 ```
 
