@@ -104,6 +104,20 @@ def renamed(text, old, new):
     return re.sub(rf'(?<![\w."#]){re.escape(old)}\.(?=[a-zA-Z])', f"{new}.", text)
 
 
+def programs(work, name, root):
+    """The programs a client's guide shows, as a package beside the client `name`, whose namespace was `root`."""
+    shown = f"{work}/gen/{name}/snippets"
+    if not os.path.isdir(shown):
+        return
+    ns = re.sub(r"\W", "_", name)
+    program = f"{work}/gen/{name}_app"
+    for i, file in enumerate(sorted(os.listdir(shown))):
+        snippet = renamed(read(f"{shown}/{file}"), root, ns)
+        write(f"{program}/s{i}.blood", snippet.replace("namespace app\n", f"namespace {ns}_app_{i}\n", 1))
+    write(f"{program}/package.blood", manifest(f"{name}_app", SERVER_CAPS, [dep(name, CLIENT_CAPS), *PROGRAM_DEPS]))
+    shutil.rmtree(shown)
+
+
 def golden(work, update):
     """The model whose whole output the unit tests assert, generated beside the others."""
     tests, files = f"{HERE}/../golden_tests.blood", f"{HERE}/../golden_files_tests.blood"
@@ -115,9 +129,14 @@ def golden(work, update):
         ok, said = generate(work, side, f"{work}/golden", f"{work}/gen/{name}", [])
         if not ok:
             sys.exit(f"golden: {said}")
-        shutil.rmtree(f"{work}/gen/{name}/snippets", ignore_errors=True)
         text += f'\nconst DEPOT_{side.upper()}: str = r##"{read(f"{work}/gen/{name}/{file}.blood")}"##\n'
     write(f"{work}/gen/depot/package.blood", manifest("depot", SERVER_CAPS, SERVER_DEPS))
+    shown = ""
+    for file in sorted(os.listdir(f"{work}/gen/depot-sdk/snippets")):
+        title = file[: -len(".txt")].replace("example.test_", "example.test#").replace("_pages", ", pages")
+        shown += f"=====> {title}\n" + read(f"{work}/gen/depot-sdk/snippets/{file}")
+    text += f'\nconst DEPOT_PROGRAMS: str = r##"{shown}"##\n'
+    programs(work, "depot-sdk", "depot_sdk")
     if update:
         write(files, text)
     elif read(files) != text:
@@ -141,13 +160,7 @@ def corpus_model(work, models, side, options, path):
     root = re.search(r"(?m)^namespace ([\w.]+)$", text).group(1)
     write(f"{out}/client.blood", renamed(text, root, name))
     write(f"{out}/package.blood", re.sub(r'name: "[^"]*"', f'name: "{name}"', read(f"{out}/package.blood"), count=1))
-    if os.path.isdir(f"{out}/snippets"):
-        program = f"{work}/gen/{name}_app"
-        for i, file in enumerate(sorted(os.listdir(f"{out}/snippets"))):
-            snippet = renamed(read(f"{out}/snippets/{file}"), root, name)
-            write(f"{program}/s{i}.blood", snippet.replace("namespace app\n", f"namespace {name}_app_{i}\n", 1))
-        write(f"{program}/package.blood", manifest(f"{name}_app", SERVER_CAPS, [dep(name, CLIENT_CAPS), *PROGRAM_DEPS]))
-        shutil.rmtree(f"{out}/snippets")
+    programs(work, name, root)
     return name, None
 
 
