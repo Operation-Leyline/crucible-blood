@@ -1,0 +1,163 @@
+/// Compiling the test suite's `.cru` packages and generating from them.
+namespace crucible.codegen.cli
+
+/// Why a test's model or text is not what the test needs.
+priv struct Unusable {
+    why: str
+}
+
+priv fn unusable(why: str) -> Unusable {
+    Unusable { why: why.clone() }
+}
+
+/// Files written one after another, each under a `=== path ===` line.
+priv fn read_files(text: str) -> Vec<crucible.codegen.GeneratedFile> {
+    let out: Vec<crucible.codegen.GeneratedFile> = []
+    let path = ""
+    let body = std.text.Builder.new()
+    for line in text.replace("␍", "\r").split("\n") {
+        if line.starts_with("=== ") && line.ends_with(" ===") {
+            if !path.is_empty() { out.push(generated_file(path, body.finish())) }
+            path = crucible.codegen.common.slice_text(line, 4, line.len() - 4)
+            body = std.text.Builder.new()
+        } else {
+            body.push_str(line)
+            body.push_str("\n")
+        }
+    }
+    // The last line has no newline after it: `split` gave an empty one.
+    let last = body.finish()
+    out.push(generated_file(path, crucible.codegen.common.slice_text(last, 0, last.len() - 1)))
+    out
+}
+
+/// The files of the package `name`.
+priv fn package_files(name: str) -> Vec<crucible.codegen.GeneratedFile> fails { Unusable } {
+    for entry in model_packages() {
+        let (found, text) = entry
+        if found == name { return read_files(text) }
+    }
+    fail unusable("no package named $name")
+}
+
+/// The service `files` declare.
+priv fn compiled(files: Vec<crucible.codegen.GeneratedFile>) -> crucible.ir.Service fails { Unusable } {
+    let .Some(first) = files.get_view(0) else { fail unusable("the package has a manifest") }
+    let .Some(model) = crucible.lang.read_manifest(first.contents) else { fail unusable("the manifest has a [model] table") }
+    let sources: Vec<crucible.lang.SourceFile> = [crucible.lang.SourceFile { path: f.path.clone(), text: f.contents.clone() } for f in files if f.path.ends_with(".cru")]
+    let package = crucible.lang.Package.new(model.r#namespace, sources)
+    package.naming = model.naming.clone()
+    package.imports = model.imports.clone()
+    package.exports = model.exports.clone()
+    if model.baseline is .Some(baseline) {
+        let store = crucible.lang.ReleaseStore.empty("releases")
+        for file in files {
+            let .Some(name) = crucible.codegen.common.strip_prefix(file.path, "releases/") else { continue }
+            if name == crucible.lang.RELEASE_LOCK { store.lock = .Text(file.contents.clone()) }
+            if name.ends_with(".json") { store.files.push(crucible.lang.ReleaseFile { name, text: .Text(file.contents.clone()) }) }
+        }
+        if !store.files.is_empty() {
+            package.releases = .Some(store)
+            package.baseline = .Some(baseline.clone())
+        }
+    }
+    let result = crucible.lang.compile(package, .None)
+    let .Some(service) = result.service else { fail unusable("the package compiles:\n${result.render()}") }
+    service.clone()
+}
+
+/// The service of the package `name`.
+priv fn load(name: str) -> crucible.ir.Service fails { Unusable } {
+    compiled(package_files(name)?)?
+}
+
+/// Weather with `old` replaced by `new` in its sources, which must hold it.
+priv fn edited(old: str, new: str) -> crucible.ir.Service fails { Unusable } {
+    let files = package_files("weather")?
+    if !files.any({ f => f.contents.contains(old) }) { fail unusable("weather has no `$old`") }
+    compiled([generated_file(f.path, f.contents.replace(old, new)) for f in files])?
+}
+
+/// The options the golden package was generated with.
+priv fn weather_options() -> crucible.codegen.GenerateOptions {
+    crucible.codegen.GenerateOptions {
+        bin_name: .Some("weather")
+        package_version: .Some("0.1.0")
+        endpoint: .Some("http://localhost:8080")
+        runtime: checkout("../crucible")
+    }
+}
+
+/// The runtimes of the Crucible checkout at `path`.
+priv fn checkout(path: str) -> crucible.codegen.RuntimeDependency {
+    .Path { path: path.clone(), version: crucible.revision.VERSION.clone() }
+}
+
+/// What the pipeline makes, as `crucible generate cli` runs it.
+priv fn emitted(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    provide { Cli } { crucible.codegen.emit(service, opts)? }
+}
+
+/// One generated file.
+priv fn file_of(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, path: str) -> str fails { Unusable, crucible.codegen.CodegenError } {
+    let .Some(text) = emitted(service, opts)?.get(path) else { fail unusable("the package has $path") }
+    text
+}
+
+/// Each diagnostic of the refusal, as a line; empty where a package is generated.
+priv fn refusal(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> Vec<str> {
+    match (try emitted(service, opts)) {
+        .Ok(_) => []
+        .Err(.Refused { diagnostics }) => [d.text() for d in diagnostics.items]
+        .Err(e) => [e.text()]
+    }
+}
+
+/// `schema.json`, read back.
+priv fn schema_of(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> std.json.Value fails { Unusable, crucible.codegen.CodegenError } {
+    let text = file_of(service, opts, "schema.json")?
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unusable("schema.json is JSON") }
+}
+
+/// The value at `path` below `value`: a member of an object, or of a list the object whose
+/// `name` is the step.
+priv fn at(value: std.json.Value, path: Vec<str>) -> std.json.Value fails { Unusable } {
+    let here = value.clone()
+    for step in path {
+        let next: Option<std.json.Value> = .None
+        if here is .List { .. } {
+            for item in items_of(here)? {
+                if text_at(item, "name") == step { next = .Some(item.clone()) }
+            }
+        } else if crucible.ir.json_get(here, step) is .Some(found) {
+            next = .Some(found.to_owned())
+        }
+        let .Some(found) = next else { fail unusable("the descriptor has ${std.text.join(path, " > ")}") }
+        here = found
+    }
+    here
+}
+
+/// The string `key` has, or nothing.
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    match crucible.ir.json_get(value, key) {
+        .Some(found) => crucible.ir.json_str(found) ?? ""
+        .None => ""
+    }
+}
+
+/// The items of a list.
+priv fn items_of(value: std.json.Value) -> Vec<std.json.Value> fails { Unusable } {
+    let .List { items } = value else { fail unusable("the descriptor has a list") }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+/// Fails with `text` unless it holds `part`.
+priv fn assert_holds(text: str, part: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(text.contains(part), "`$part` is in:\n$text")
+}
+
+/// Fails with `text` if it holds `part`.
+priv fn assert_lacks(text: str, part: str) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(!text.contains(part), "`$part` is not in:\n$text")
+}
