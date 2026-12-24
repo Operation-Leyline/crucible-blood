@@ -15,6 +15,8 @@ let tree = provide { crucible.codegen.cdk.Cdk } { crucible.codegen.emit(model, o
 | `cdk.blood` | The `Cdk` layer, `package.json` and the README |
 | `options.blood` | The metadata, its reader and its checks |
 | `constructs.blood` | `src/index.ts`: interfaces, properties and constructs |
+| `channels.blood` | `src/channels.ts`: one construct for each WebSocket channel |
+| `channels_runtime.blood` | The fixed parts of that file, byte for byte Rust's |
 | `names.blood` | jsii member names and TypeScript types |
 | `schema.blood` | The descriptions values are checked against at synthesis |
 | `reach.blood` | The shapes properties reach, and those the CDK cannot carry |

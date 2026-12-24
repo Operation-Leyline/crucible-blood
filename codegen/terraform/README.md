@@ -28,6 +28,7 @@ publish a provider without its client.
 | `binding.blood` | The opt-in policy and the properties a provider can manage |
 | `lifecycle.blood` | Create, read, update and delete, and the checks that they agree |
 | `descriptor.blood` | What the plugin reads about each resource |
+| `channels_module.blood` | The Terraform module for the model's WebSocket channels |
 | `provider_runtime.blood` | `internal/provider/terraform.go`, byte for byte Rust's |
 
 The tests compare `go.mod`, `main.go` and `internal/provider/terraform.go` with Rust's golden tree,

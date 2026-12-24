@@ -120,6 +120,8 @@ public struct ClientConfig: Sendable {
     /// The time one call may take in total, in seconds, covering every attempt
     /// and retry delay. Exceeding it throws ``TimeoutError``.
     public var timeout: TimeInterval
+    /// The byte limit for an SSE frame or opening error body. At least 256 bytes.
+    public var maxStreamEventBytes: Int
     /// The ceiling of the first retry delay, in seconds. Delays use exponential
     /// backoff with full jitter, doubling this value per attempt up to
     /// `maxDelay`; a `Retry-After` response header takes precedence.
@@ -130,14 +132,26 @@ public struct ClientConfig: Sendable {
     public var headers: [String: String]
     /// Request rewriters, run in order on every attempt.
     public var middleware: [@Sendable (HTTPRequest) async throws -> HTTPRequest]
-    /// Invalid values (a non-positive `timeout`, fewer than one attempt,
-    /// negative delays) are rejected when a client is created, not here.
+    /// Creates a configuration with the default stream byte limit.
     public init(endpoint: String? = nil, transport: (any HTTPTransport)? = nil,
                 token: (@Sendable () async throws -> String?)? = nil,
                 maxAttempts: Int = 3, timeout: TimeInterval = 30, baseDelay: TimeInterval = 0.1, maxDelay: TimeInterval = 20,
                 headers: [String: String] = [:], middleware: [@Sendable (HTTPRequest) async throws -> HTTPRequest] = []) {
+        self.init(endpoint: endpoint, transport: transport, token: token, maxAttempts: maxAttempts,
+            timeout: timeout, baseDelay: baseDelay, maxDelay: maxDelay, headers: headers, middleware: middleware,
+            maxStreamEventBytes: 1024 * 1024)
+    }
+
+    /// The client initializer validates the timeout, attempt limit, retry
+    /// delays, and stream byte limit.
+    public init(endpoint: String? = nil, transport: (any HTTPTransport)? = nil,
+                token: (@Sendable () async throws -> String?)? = nil,
+                maxAttempts: Int = 3, timeout: TimeInterval = 30, baseDelay: TimeInterval = 0.1, maxDelay: TimeInterval = 20,
+                headers: [String: String] = [:], middleware: [@Sendable (HTTPRequest) async throws -> HTTPRequest] = [],
+                maxStreamEventBytes: Int) {
         self.endpoint = endpoint; self.transport = transport; self.token = token; self.maxAttempts = maxAttempts
         self.timeout = timeout; self.baseDelay = baseDelay; self.maxDelay = maxDelay; self.headers = headers; self.middleware = middleware
+        self.maxStreamEventBytes = maxStreamEventBytes
     }
 }
 
@@ -195,8 +209,11 @@ import FoundationNetworking
 public final class URLSessionTransport: HTTPTransport, Sendable {
     private let session: URLSession
     private let delegate: SessionDelegate
+    internal let streams = StreamRegistrations()
+    internal let timeout: TimeInterval
     /// `timeout` is the per-request and per-resource limit, in seconds.
     public init(timeout: TimeInterval = 30) {
+        self.timeout = timeout
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
@@ -211,8 +228,11 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
         session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
     }
     /// Cancels in-flight requests and releases the session.
-    public func close() { session.invalidateAndCancel() }
-    deinit { session.invalidateAndCancel() }
+    public func close() {
+        streams.close()
+        session.invalidateAndCancel()
+    }
+    deinit { close() }
     public func send(_ request: HTTPRequest, readBody: Bool) async throws -> HTTPResponse {
         var native = URLRequest(url: request.url)
         native.httpMethod = request.method; native.httpBody = request.body
@@ -227,6 +247,42 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
                 } else { delegate.unregister(task) }
             }
         } onCancel: { call.cancel() }
+    }
+}
+
+internal final class StreamRegistrations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: [UUID: @Sendable () -> Void] = [:]
+    private var closed = false
+
+    func checkOpen() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CancellationError() }
+    }
+
+    func register(_ cancel: @escaping @Sendable () -> Void) throws -> @Sendable () -> Void {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CancellationError() }
+        let key = UUID()
+        active[key] = cancel
+        return { [weak self] in self?.unregister(key) }
+    }
+
+    private func unregister(_ key: UUID) {
+        lock.lock()
+        active.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func close() {
+        lock.lock()
+        closed = true
+        let callbacks = active
+        active.removeAll()
+        lock.unlock()
+        callbacks.values.forEach { $0() }
     }
 }
 
@@ -389,8 +445,9 @@ internal final class ClientRuntime: Sendable {
     let config: ClientConfig
     private let endpoint: String
     private let apiVersionHeader: String
-    private let transport: any HTTPTransport
+    let transport: any HTTPTransport
     private let owned: URLSessionTransport?
+    let streams = StreamRegistrations()
     let codec: WireCodec
     init(_ config: ClientConfig, endpoint: String) throws {
         self.config = config
@@ -408,6 +465,9 @@ internal final class ClientRuntime: Sendable {
               config.baseDelay.isFinite, config.baseDelay >= 0, config.maxDelay.isFinite, config.maxDelay >= 0 else {
             throw WireError("Invalid timeout, retry delays or attempt limit")
         }
+        guard config.maxStreamEventBytes >= 256 else {
+            throw WireError("maxStreamEventBytes must be at least 256")
+        }
         self.endpoint = endpoint
         if let injected = config.transport { transport = injected; owned = nil }
         else {
@@ -417,8 +477,12 @@ internal final class ClientRuntime: Sendable {
             transport = native; owned = native
         }
     }
-    func close() { owned?.close() }
+    func close() {
+        streams.close()
+        owned?.close()
+    }
     func operation(_ name: String) throws -> JSONValue {
+        try streams.checkOpen()
         guard let operation = codec.schema["operations"]?[name] else { throw WireError("Unknown operation: \(name)") }
         return operation
     }
@@ -522,17 +586,7 @@ internal final class ClientRuntime: Sendable {
             let safe = op["safe"]?.flag == true
             for attempt in 1...config.maxAttempts {
                 try Task.checkCancellation()
-                var request = prepared.request
-                let authenticated = try await authenticate(&request, operation: op)
-                for middleware in config.middleware { try Task.checkCancellation(); request = try await middleware(request) }
-                request.headers = Self.headers(request.headers)
-                guard let components = URLComponents(url: request.url, resolvingAgainstBaseURL: false),
-                      ["http", "https"].contains(components.scheme ?? ""), components.host != nil,
-                      components.user == nil, components.password == nil else { throw WireError("Invalid middleware URL") }
-                if (authenticated || request.headers["authorization"] != nil) && !Self.secure(request.url) {
-                    throw WireError("Credentials require HTTPS or loopback HTTP; refusing plaintext")
-                }
-                try Task.checkCancellation()
+                let request = try await request(for: prepared)
                 let response: HTTPResponse
                 do {
                     let bindings = op["response"]!
@@ -555,6 +609,21 @@ internal final class ClientRuntime: Sendable {
             }
             throw WireError("No request attempt")
         }
+    }
+    func request(for prepared: Prepared) async throws -> HTTPRequest {
+        let op = prepared.operation
+        var request = prepared.request
+        let authenticated = try await authenticate(&request, operation: op)
+        for middleware in config.middleware { try Task.checkCancellation(); request = try await middleware(request) }
+        request.headers = Self.headers(request.headers)
+        guard let components = URLComponents(url: request.url, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(components.scheme ?? ""), components.host != nil,
+              components.user == nil, components.password == nil else { throw WireError("Invalid middleware URL") }
+        if (authenticated || request.headers["authorization"] != nil) && !Self.secure(request.url) {
+            throw WireError("Credentials require HTTPS or loopback HTTP; refusing plaintext")
+        }
+        try Task.checkCancellation()
+        return request
     }
     private func success(_ op: JSONValue, _ response: HTTPResponse) throws -> JSONValue {
         let bindings = op["response"]!
@@ -580,7 +649,7 @@ internal final class ClientRuntime: Sendable {
             }
         }
     }
-    private func failure(_ op: JSONValue, _ response: HTTPResponse) -> any ServiceError {
+    func failure(_ op: JSONValue, _ response: HTTPResponse) -> any ServiceError {
         var body = (try? JSONValue(data: response.body).object) ?? [:]
         let name = response.header("x-crucible-error") ?? body["__type"]?.text
         let declared = ((try? op["errors"]?.array) ?? []).compactMap(\.text)

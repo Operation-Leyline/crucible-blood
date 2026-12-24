@@ -23,7 +23,7 @@ supported release's reference side by side. Hosts may also call:
 |---|---|
 | `docs.blood` | the generator, file name collisions, `changes.json`, `upgrade_guide` |
 | `all_releases.blood` | every release at once, and the root index |
-| `index_page.blood` | `SUMMARY.md` and `index.md` |
+| `index_page.blood` | `SUMMARY.md` and `index.md`, its WebSocket channels included |
 | `operation_page.blood`, `shape_page.blood` | one page an operation, one a data type |
 | `access_pages.blood` | `permissions.md` and `roles.md` |
 | `release_pages.blood`, `upgrade.blood` | the changelog and the upgrade guides |
