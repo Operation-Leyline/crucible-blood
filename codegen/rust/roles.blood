@@ -1,0 +1,275 @@
+/// Roles in the server bindings (docs/roles.md §7.1): the `'static` `CATALOGUE` the runtime's
+/// `RoleAuthorizer` reads, and closed `Role` and `Scope` enums whose methods are one-line reads
+/// of it. Everything that decides stays in the runtime; what a role grants and which resources a
+/// scope covers are the IR's, tabulated here (Rust `roles.rs`).
+namespace crucible.codegen.rust
+
+priv const R: str = "::crucible_server_runtime_rust::__generated::roles"
+
+/// `pub mod roles { .. }` for a model that declares roles, scopes or `custom` roles (a
+/// custom-only service, `roles [] custom`, included); for any other model nothing, so its
+/// bindings are as before roles existed.
+priv fn roles_module(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let custom = service.role_settings.custom
+    if service.roles.is_empty() && service.role_scopes.is_empty() && !custom { return "" }
+    check_distinct(service.id, [r.symbol.clone() for r in service.roles], { n => variant(n) }, "role variant", mut diagnostics)
+    check_distinct(service.id, [s.symbol.clone() for s in service.role_scopes], { n => variant(n) }, "scope variant", mut diagnostics)
+    let out = role_catalogue(service, primaries_in_order(service), mut diagnostics)
+    // An enum with no variant cannot index the catalogue, so a model with no predefined role (or
+    // no scope) has no closed enum for it; with `custom`, `Role` still names the custom roles.
+    if !service.roles.is_empty() {
+        out.push(role_enum(service, if custom { "PredefinedRole" } else { "Role" }))
+        if custom { out.push(open_role()) }
+    } else if custom {
+        out.push(custom_only_role())
+    }
+    if !service.role_scopes.is_empty() { out.push(scope_enum(service)) }
+    out.push(role_authorizer(service))
+    "\n/// The model's roles and scopes (docs/roles.md): closed enums over\n/// [`CATALOGUE`], the table the runtime's `RoleAuthorizer` decides from.\n#[allow(deprecated, unreachable_patterns, clippy::all)]\npub mod roles {\n${indented(out, 1)}}\n"
+}
+
+/// `authorizer(source)`, through the runtime's macro: bounded by `BindingSource`, plus
+/// `ServiceGrants` when any role grants `by service` and `CustomRoles` with `custom`, so the
+/// hooks this model needs are the service's compile-time obligations (docs/roles.md §7.2).
+/// Without the runtime's `roles` feature the macro generates nothing.
+priv fn role_authorizer(service: crucible.ir.Service) -> str {
+    let by_service = service.roles.any { r => !r.by_service.is_empty() }
+    let custom = service.role_settings.custom
+    let (hatches, bounds) = if by_service && custom {
+        ("BothHatches", ", ServiceGrants, CustomRoles")
+    } else if by_service {
+        ("ServiceHatch", ", ServiceGrants")
+    } else if custom {
+        ("CustomHatch", ", CustomRoles")
+    } else {
+        ("NoHatches", "")
+    }
+    "\n$R::authorizer!(CATALOGUE, $hatches$bounds);\n"
+}
+
+/// The positions of the permissions a role grants among `bits`.
+priv struct GrantBits {
+    /// Ascending words of 64 bits, full width.
+    words: Vec<u64>
+    values: Vec<str>
+}
+
+priv fn no_bits(bits: Vec<PrimaryBit>) -> GrantBits {
+    GrantBits { words: [0 for _ in 0..(bits.len() + 63) / 64], values: [] }
+}
+
+priv fn set_bit(mut set: GrantBits, bits: Vec<PrimaryBit>, bit: u64) {
+    let word = bit / 64
+    if set.words.get_cloned(word) is .Some(old) {
+        set.words[word] = old | (1 << (bit % 64))
+    }
+    if bits.get_view(bit) is .Some(found) { set.values.push(found.permission.value.clone()) }
+}
+
+/// A `PermissionSet` literal of `set`, full width.
+priv fn permission_set(set: GrantBits) -> str {
+    if set.values.is_empty() { return "$R::PermissionSet::EMPTY" }
+    "$R::PermissionSet::from_words(&[${std.text.join([ hex_word(w) for w in set.words ], ", ")}])"
+}
+
+priv fn hex_word(word: u64) -> str {
+    let digits: str = ""
+    let started = false
+    for i in 0..16 {
+        let nibble = (word >> (60 - i * 4)) & 15
+        if nibble != 0 || started || i == 15 {
+            started = true
+            digits.push("0123456789abcdef"[nibble..nibble + 1])
+        }
+    }
+    "0x$digits"
+}
+
+/// The bits of a role's grants; diagnoses a permission the model does not declare.
+priv fn grant_bits(service: crucible.ir.Service, role: crucible.ir.Role, bits: Vec<PrimaryBit>, grants: Vec<crucible.ir.GrantedPermission>, mut diagnostics: crucible.ir.Diagnostics) -> GrantBits {
+    let out = no_bits(bits)
+    for grant in grants {
+        let found = for bit in 0..bits.len() {
+            if bits[bit].resource == grant.resource && bits[bit].permission.symbol == grant.permission {
+                set_bit(mut out, bits, bit)
+                break true
+            }
+        } else { false }
+        if !found {
+            diagnostics.push(service.id, "role `${role.symbol}` grants `${grant.permission}` on `${grant.resource.text()}`, which declares no such permission")
+        }
+    }
+    out
+}
+
+priv fn role_description(docs: Option<str>) -> str {
+    literal(crucible.codegen.common.trimmed_docs(docs))
+}
+
+/// Where `symbol` is among `symbols`, as the catalogue's tables refer to it.
+priv fn symbol_indexes(wanted: Vec<str>, symbols: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for symbol in wanted {
+        for i in 0..symbols.len() {
+            if symbols[i] == symbol {
+                out.push("$i")
+                break
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// The values of the enum that names the kinds of principal.
+priv fn principal_kinds(service: crucible.ir.Service) -> Vec<crucible.ir.EnumValue> {
+    let .Some(id) = service.role_settings.principals else { return [] }
+    if service.shapes.get(id) is .Some(.Enum(values)) { values.values.clone() } else { [] }
+}
+
+priv fn role_catalogue(service: crucible.ir.Service, bits: Vec<PrimaryBit>, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let principals = principal_kinds(service)
+    let out: str = "/// Every role and scope of the service, in catalogue order, with what\n/// each role grants as a bitset over `permissions` (`Permission::ALL`).\npub static CATALOGUE: "
+    out.push("$R::RoleCatalogue = $R::RoleCatalogue {\n    roles: &[\n")
+    for role in service.roles { out.push(role_info(service, role, bits, principals, mut diagnostics)) }
+    out.push("    ],\n    scopes: &[\n")
+    for scope in service.role_scopes { out.push(scope_info(service, scope, mut diagnostics)) }
+    out.push("    ],\n    permissions: &[\n")
+    let grantable = no_bits(bits)
+    for bit in 0..bits.len() {
+        out.push("        &${bits[bit].path},\n")
+        // The rule granted-by and the compatibility check use too.
+        if crucible.ir.grantable(bits[bit].permission) { set_bit(mut grantable, bits, bit) }
+    }
+    let kinds = std.text.join([ literal(p.value) for p in principals ], ", ")
+    out.push("    ],\n    principals: &[$kinds],\n    custom: ${service.role_settings.custom},\n    grantable: ${permission_set(grantable)},\n};\n")
+    out
+}
+
+/// Whether `items` begins with `prefix`.
+priv fn starts_with_all(items: Vec<str>, prefix: Vec<str>) -> bool {
+    if prefix.len() > items.len() { return false }
+    for i in 0..prefix.len() {
+        if items[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn resource_infos(service: crucible.ir.Service, ids: Vec<crucible.ir.ShapeId>) -> str {
+    std.text.join([ "&${resource_info_path(service, id)}" for id in ids ], ", ")
+}
+
+/// Diagnoses what `scope` covers whose identifiers its own do not begin.
+priv fn check_coverage(service: crucible.ir.Service, scope: crucible.ir.Scope, identifiers: Vec<str>, covered: Vec<crucible.ir.ShapeId>, mut diagnostics: crucible.ir.Diagnostics) {
+    for id in covered {
+        let theirs: Vec<str> = match service.permissions.get(id) {
+            .Some(p) => p.identifiers.clone()
+            .None => []
+        }
+        if !starts_with_all(theirs, identifiers) {
+            diagnostics.push(service.id, "scope `${scope.symbol}`'s instance is named by [${std.text.join(identifiers, ", ")}], which does not begin the identifiers of `${id.text()}` it covers ([${std.text.join(theirs, ", ")}]), so coverage cannot be decided by comparing identifiers")
+        }
+    }
+}
+
+priv fn scope_info(service: crucible.ir.Service, scope: crucible.ir.Scope, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let (kind, resource) = match scope.on {
+        .Service => ("Service", "")
+        .Instance(id) => ("Instance", service.name_of(id))
+        .Every(id) => ("Every", service.name_of(id))
+    }
+    let identifiers = crucible.ir.scope_identifiers(service, scope.on)
+    let coverage = crucible.ir.scope_coverage(service, scope.on)
+    check_coverage(service, scope, identifiers, coverage.instances, mut diagnostics)
+    check_coverage(service, scope, identifiers, coverage.every, mut diagnostics)
+    // The scopes whose instances a binding here covers: where an assigner holding its role here
+    // may write a binding (§4.5).
+    let covered_scopes: Vec<str> = []
+    for index in 0..service.role_scopes.len() {
+        let .Some(other) = service.role_scopes.get_view(index) else { continue }
+        if !crucible.ir.scope_covers_scope(service, scope.on, other.on) { continue }
+        let theirs = crucible.ir.scope_identifiers(service, other.on)
+        if !starts_with_all(theirs, identifiers) {
+            diagnostics.push(service.id, "scope `${scope.symbol}`'s instance is named by [${std.text.join(identifiers, ", ")}], which does not begin the identifiers of scope `${other.symbol}` it covers ([${std.text.join(theirs, ", ")}])")
+        }
+        covered_scopes.push("$index")
+    }
+    let named = std.text.join([ literal(i) for i in identifiers ], ", ")
+    "        $R::ScopeInfo {\n            symbol: ${literal(scope.symbol)},\n            value: ${literal(scope.value)},\n            description: ${role_description(scope.docs)},\n            internal: ${scope.internal},\n            kind: $R::ScopeKind::$kind,\n            resource: ${literal(resource)},\n            identifiers: &[$named],\n            instances: &[${resource_infos(service, coverage.instances)}],\n            every: &[${resource_infos(service, coverage.every)}],\n            covers_scopes: &[${std.text.join(covered_scopes, ", ")}],\n        },\n"
+}
+
+priv fn role_info(service: crucible.ir.Service, role: crucible.ir.Role, bits: Vec<PrimaryBit>, principals: Vec<crucible.ir.EnumValue>, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let grants = grant_bits(service, role, bits, role.effective, mut diagnostics)
+    let decided = [ crucible.ir.GrantedPermission { resource: g.resource.clone(), permission: g.permission.clone() } for g in role.by_service ]
+    let by_service = grant_bits(service, role, bits, decided, mut diagnostics)
+    let holders: Vec<str> = []
+    for name in role.holders {
+        let value = name.clone()
+        for p in principals {
+            if p.name == name {
+                value = p.value.clone()
+                break
+            }
+        }
+        holders.push(literal(value))
+    }
+    let comment = "        // ${role.symbol}: grants [${std.text.join(grants.values, ", ")}]"
+    if !by_service.values.is_empty() { comment.push("; by service [${std.text.join(by_service.values, ", ")}]") }
+    let scopes = symbol_indexes(role.scopes, [s.symbol.clone() for s in service.role_scopes])
+    let assigned_by = symbol_indexes(role.assigned_by, [r.symbol.clone() for r in service.roles])
+    "$comment\n        $R::RoleInfo {\n            symbol: ${literal(role.symbol)},\n            value: ${literal(role.value)},\n            description: ${role_description(role.docs)},\n            internal: ${role.internal},\n            scopes: &[$scopes],\n            holders: &[${std.text.join(holders, ", ")}],\n            assigned_by: &[$assigned_by],\n            grants: ${permission_set(grants)},\n            by_service: ${permission_set(by_service)},\n        },\n"
+}
+
+/// A variant's documentation: the model's, then its value.
+priv fn variant_docs(docs: Option<str>, value: str) -> str {
+    "${model_docs(docs)}`$value`."
+}
+
+/// The closed enum over the catalogue's roles: `Role`, or `PredefinedRole` beside an open `Role`
+/// when the service declares `custom`.
+priv fn role_enum(service: crucible.ir.Service, name: str) -> str {
+    let out: str = "\n/// The roles of the catalogue, in its order. Closed: a stored value the\n/// model does not declare parses to `None`, and grants nothing.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\npub enum $name {\n"
+    let named: Vec<str> = []
+    let arms: str = ""
+    for role in service.roles {
+        out.push(documented_text("    ", variant_docs(role.docs, role.value), role.notes))
+        out.push("    ${variant(role.symbol)},\n")
+        named.push("Self::${variant(role.symbol)}")
+        arms.push(parse_arm(role.value, role.symbol))
+    }
+    out.push("}\n\n")
+    let all = std.text.join(named, ", ")
+    out.push("impl $name {\n    /// Every role, in catalogue order.\n    pub const ALL: &'static [Self] = &[$all];\n    /// Its index in `CATALOGUE.roles`.\n    pub const fn index(self) -> usize {\n        self as usize\n    }\n    /// Its entry in the catalogue.\n    pub fn info(self) -> &'static $R::RoleInfo {\n        &CATALOGUE.roles[self as usize]\n    }\n    /// Its value: what bindings store.\n    pub fn as_str(self) -> &'static str {\n        self.info().value\n    }\n    /// The role a stored value names; `None` for one the model does not\n    /// declare.\n    pub fn parse(value: &str) -> ::std::option::Option<Self> {\n        match value {\n$arms            _ => ::std::option::Option::None,\n        }\n    }\n    /// What it grants of `permission`: outright, by the service's\n    /// decision (`by service`), or not at all.\n    pub fn allows(self, permission: impl ::std::convert::Into<&'static $P::PermissionInfo>) -> $R::Grant {\n        CATALOGUE.allows(self as usize, permission.into())\n    }\n    /// The scopes it may be bound at, as the model lists them.\n    pub fn scopes(self) -> impl ::std::iter::Iterator<Item = Scope> {\n        self.info().scopes.iter().map(|scope| Scope::ALL[usize::from(*scope)])\n    }\n    /// The kinds of principal (values of the `principals` enum) that may\n    /// hold it; empty for every kind.\n    pub fn holders(self) -> &'static [&'static str] {\n        self.info().holders\n    }\n    /// Whether a binding of it at `scope`, held by a principal of kind\n    /// `holder`, grants anything.\n    pub fn valid_for(self, scope: Scope, holder: &str) -> bool {\n        CATALOGUE.valid_for(self as usize, scope.index(), ::std::option::Option::Some(holder))\n    }\n    /// The roles whose holders alone may grant or revoke it; none when\n    /// whoever the binding operation admits may.\n    pub fn assigned_by(self) -> impl ::std::iter::Iterator<Item = Self> {\n        self.info().assigned_by.iter().map(|role| Self::ALL[usize::from(*role)])\n    }\n    /// Whether a principal of kind `kind` holding `assigner` may grant or\n    /// revoke it at the scope instance `at`: it names no assigners, or one\n    /// of the assigner's bindings holds an assigning role, valid where it\n    /// is bound, at a scope instance that covers `at`.\n    pub fn may_assign(self, assigner: &[$R::RoleBinding], kind: ::std::option::Option<&str>, at: $R::ScopeRef<'_>) -> bool {\n        CATALOGUE.may_assign(assigner, kind, self as usize, at)\n    }\n    /// The model's documentation for it.\n    pub fn description(self) -> &'static str {\n        self.info().description\n    }\n}\n\nimpl ::std::fmt::Display for $name {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        f.write_str(self.as_str())\n    }\n}\n")
+    out
+}
+
+priv fn parse_arm(value: str, symbol: str) -> str {
+    "            ${literal(value)} => ::std::option::Option::Some(Self::${variant(symbol)}),\n"
+}
+
+/// `Role` for a service with `custom` roles: one of the catalogue's, or a custom role's id.
+priv fn open_role() -> str {
+    "\n/// A role a binding names: one of the catalogue's, or a custom role the\n/// service defines (`roles [..] custom`), whose permissions its\n/// `BindingSource::custom_role` supplies.\n#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]\npub enum Role {\n    Predefined(PredefinedRole),\n    Custom(::std::string::String),\n}\n\nimpl Role {\n    /// The role a stored value names: a predefined one, or else custom.\n    pub fn parse(value: &str) -> Self {\n        match PredefinedRole::parse(value) {\n            ::std::option::Option::Some(role) => Self::Predefined(role),\n            ::std::option::Option::None => Self::Custom(value.to_owned()),\n        }\n    }\n    /// Its value: what bindings store.\n    pub fn as_str(&self) -> &str {\n        match self {\n            Self::Predefined(role) => role.as_str(),\n            Self::Custom(id) => id,\n        }\n    }\n    /// The catalogue's role, unless it is custom.\n    pub fn predefined(&self) -> ::std::option::Option<PredefinedRole> {\n        match self {\n            Self::Predefined(role) => ::std::option::Option::Some(*role),\n            Self::Custom(_) => ::std::option::Option::None,\n        }\n    }\n}\n\nimpl ::std::convert::From<PredefinedRole> for Role {\n    fn from(role: PredefinedRole) -> Self {\n        Self::Predefined(role)\n    }\n}\n\nimpl ::std::fmt::Display for Role {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        f.write_str(self.as_str())\n    }\n}\n"
+}
+
+/// `Role` for a service whose roles are all custom (`roles [] custom`): it declares no
+/// predefined role, so every value a binding names is a custom role's id, whose permissions its
+/// `CustomRoles::custom_role` supplies.
+priv fn custom_only_role() -> str {
+    "\n/// A role a binding names. The service declares no predefined role (`roles\n/// [] custom`): every role is one it defines, whose permissions its\n/// `CustomRoles::custom_role` supplies.\n#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]\npub enum Role {\n    Custom(::std::string::String),\n}\n\nimpl Role {\n    /// The role a stored value names: always custom.\n    pub fn parse(value: &str) -> Self {\n        Self::Custom(value.to_owned())\n    }\n    /// Its value: what bindings store.\n    pub fn as_str(&self) -> &str {\n        match self {\n            Self::Custom(id) => id,\n        }\n    }\n}\n\nimpl ::std::fmt::Display for Role {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        f.write_str(self.as_str())\n    }\n}\n"
+}
+
+priv fn scope_enum(service: crucible.ir.Service) -> str {
+    let out: str = "\n/// The scopes a role may be bound at, in the service's order. Closed: a\n/// stored value the model does not declare parses to `None`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\npub enum Scope {\n"
+    let named: Vec<str> = []
+    let arms: str = ""
+    for scope in service.role_scopes {
+        out.push(documented_text("    ", variant_docs(scope.docs, scope.value), scope.notes))
+        out.push("    ${variant(scope.symbol)},\n")
+        named.push("Self::${variant(scope.symbol)}")
+        arms.push(parse_arm(scope.value, scope.symbol))
+    }
+    out.push("}\n\n")
+    let all = std.text.join(named, ", ")
+    out.push("impl Scope {\n    /// Every scope, in the service's order.\n    pub const ALL: &'static [Self] = &[$all];\n    /// Its index in `CATALOGUE.scopes`.\n    pub const fn index(self) -> usize {\n        self as usize\n    }\n    /// Its entry in the catalogue: its kind, resource and coverage.\n    pub fn info(self) -> &'static $R::ScopeInfo {\n        &CATALOGUE.scopes[self as usize]\n    }\n    /// Its value: what bindings store.\n    pub fn as_str(self) -> &'static str {\n        self.info().value\n    }\n    /// The scope a stored value names; `None` for one the model does not\n    /// declare.\n    pub fn parse(value: &str) -> ::std::option::Option<Self> {\n        match value {\n$arms            _ => ::std::option::Option::None,\n        }\n    }\n    /// What its instance names: the service, one resource instance, or\n    /// every instance under a parent.\n    pub fn kind(self) -> $R::ScopeKind {\n        self.info().kind\n    }\n    /// The model's documentation for it.\n    pub fn description(self) -> &'static str {\n        self.info().description\n    }\n}\n\nimpl ::std::fmt::Display for Scope {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        f.write_str(self.as_str())\n    }\n}\n")
+    out
+}

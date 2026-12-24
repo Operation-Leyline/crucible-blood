@@ -1,0 +1,505 @@
+/// The `model` module: a Rust type per shape, serde attributes for the wire, and `Validate` for
+/// every shape an operation input reaches (Rust `models.rs`).
+namespace crucible.codegen.rust
+
+/// Structures and unions: `debug.blood` writes their `Debug` on server and client alike, so a
+/// handler logging `?input` cannot print `@sensitive` data.
+priv const DERIVE: str = "#[derive(Clone, PartialEq, ::crucible_server_runtime_rust::__generated::serde::Serialize, ::crucible_server_runtime_rust::__generated::serde::Deserialize)]\n#[serde(crate = \"::crucible_server_runtime_rust::__generated::serde\")]\n"
+
+/// The structures that refuse unknown members: those marked `@crucible.protocols#strict`, and
+/// with `all_inputs` every structure an input reaches; none of `lenient`, which a frozen
+/// release's outputs reached.
+priv fn effective_strict(service: crucible.ir.Service, all_inputs: bool, lenient: crucible.ir.IdSet) -> crucible.ir.IdSet {
+    let inputs = if all_inputs { input_reachable(service) } else { crucible.ir.IdSet.new() }
+    let out = crucible.ir.IdSet.new()
+    for entry in service.shapes.entries {
+        let .Structure(shape) = entry.value else { continue }
+        if (shape.strict || inputs.contains(entry.key)) && !lenient.contains(entry.key) {
+            let _ = out.insert(entry.key.clone())
+        }
+    }
+    out
+}
+
+/// The body of `mod model { ... }`.
+priv fn emit_models(service: crucible.ir.Service, strict: crucible.ir.IdSet, client: bool, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let boxed = boxed_members(service)
+    let builders = builder_names(service)
+    let validated = reachable(service, validated_roots(service))
+    let patterns = Patterns { names: crucible.ir.StrMap.new() }
+    let links = child_links(client)
+    let out: str = ""
+    let defaults: str = ""
+    let validations: str = ""
+    for id in model_shapes(service) {
+        let name = service.name_of(id)
+        let .Some(shape) = service.shape(id) else { continue }
+        out.push("\n")
+        match shape {
+            .Unit { .. } => {}
+            .Simple(simple) => {
+                out.push(documented(service, links, "", simple.docs, simple.notes))
+                out.push("pub type $name = ${builtin(simple.kind)};\n")
+            }
+            .List(list) => {
+                out.push(documented(service, links, "", list.docs, list.notes))
+                out.push("pub type $name = ::std::vec::Vec<${element_type(service, list.member, list.sparse)}>;\n")
+            }
+            .Map(map) => {
+                out.push(documented(service, links, "", map.docs, map.notes))
+                let key = rust_type(service, map.key.target, "")
+                out.push("pub type $name = ::std::collections::BTreeMap<$key, ${element_type(service, map.value, map.sparse)}>;\n")
+            }
+            .IntEnum(values) => {
+                check_distinct(id, [v.name.clone() for v in values.values], { text => variant(text) }, "variant", mut diagnostics)
+                out.push(int_enumeration(service, name, values, client))
+            }
+            .Enum(values) => {
+                check_enum_values(id, name, values, mut diagnostics)
+                out.push(if client { open_enumeration(service, name, values) } else { closed_enumeration(service, name, values) })
+            }
+            .Structure(s) => {
+                check_distinct(id, [m.name.clone() for m in s.members], { text => field(text) }, "field", mut diagnostics)
+                out.push(documented(service, links, "", s.docs, s.notes))
+                out.push(DERIVE)
+                if strict.contains(id) { out.push("#[serde(deny_unknown_fields)]\n") }
+                if client { out.push(NON_EXHAUSTIVE) }
+                out.push("pub struct $name {\n")
+                for member in s.members {
+                    out.push(member_field(service, id, member, boxed.contains(id.with_member(member.name)), "", mut defaults, client, mut diagnostics))
+                }
+                out.push("}\n")
+                out.push(debug_structure(service, name, s))
+                if client { out.push(emit_builder(service, id, s, boxed, "", builder_name(builders, id, name))) }
+            }
+            .Union(union) => {
+                check_distinct(id, [m.name.clone() for m in union.members], { text => variant(text) }, "variant", mut diagnostics)
+                out.push(if client { open_union(service, id, name, union, boxed) } else { closed_union(service, id, name, union, boxed) })
+            }
+        }
+        if shape.sensitive() && (shape is .Enum(_) | .IntEnum(_)) {
+            out.push("impl ::std::fmt::Debug for $name { fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result { f.write_str(\"$name(*** Sensitive Data Redacted ***)\") } }\n")
+        }
+        if validated.contains(id) { validations.push(validate_impl(service, id, shape, client, mut patterns)) }
+    }
+    if !defaults.is_empty() { out.push("\nmod defaults {\n$defaults}\n") }
+    out.push(pattern_statics(patterns))
+    out.push(validations)
+    out
+}
+
+/// A collection's element type: `Option` where the collection is sparse.
+priv fn element_type(service: crucible.ir.Service, member: crucible.ir.Member, sparse: bool) -> str {
+    let item = rust_type(service, member.target, "")
+    if sparse { "::std::option::Option<$item>" } else { item }
+}
+
+/// Shapes with a type of their own, by name: everything but the prelude and errors.
+priv fn model_shapes(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    by_name(service, [entry.key.clone() for entry in service.shapes.entries if !entry.key.is_prelude() && !is_error(service, entry.key)])
+}
+
+/// Diagnoses enum values that share a Rust variant.
+priv fn check_enum_values(id: crucible.ir.ShapeId, name: str, values: crucible.ir.EnumShape, mut diagnostics: crucible.ir.Diagnostics) {
+    let seen = crucible.ir.StrSet.new()
+    for value in values.values {
+        let spelled = variant(value.name)
+        if !seen.insert(spelled.clone()) {
+            diagnostics.push(id.with_member(value.name), "two values of $name are both `$spelled` in Rust")
+        }
+    }
+}
+
+/// The server's string enum.
+priv fn closed_enumeration(service: crucible.ir.Service, name: str, values: crucible.ir.EnumShape) -> str {
+    let links = child_links(false)
+    let out = documented(service, links, "", values.docs, values.notes)
+    let debug = if values.sensitive { "" } else { "Debug, " }
+    out.push("#[derive(${debug}Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, $RT::serde::Serialize, $RT::serde::Deserialize)]\n#[serde(crate = \"$RT::serde\")]\n")
+    out.push("pub enum $name {\n")
+    for value in values.values {
+        out.push(documented(service, links, "    ", value.docs, value.notes))
+        out.push("    #[serde(rename = ${literal(value.value)})]\n    ${variant(value.name)},\n")
+    }
+    out.push("}\n\n")
+    let all = std.text.join([literal(value.value) for value in values.values], ", ")
+    out.push("impl $name {\n    /// Every value on the wire, in declaration order.\n    pub const VALUES: &'static [&'static str] = &[$all];\n\n    /// The value on the wire.\n    pub fn as_str(&self) -> &'static str {\n        match self {\n")
+    for value in values.values {
+        out.push("            Self::${variant(value.name)} => ${literal(value.value)},\n")
+    }
+    out.push("        }\n    }\n}\n")
+    out
+}
+
+/// The server's union.
+priv fn closed_union(service: crucible.ir.Service, id: crucible.ir.ShapeId, name: str, shape: crucible.ir.StructureShape, boxed: crucible.ir.IdSet) -> str {
+    let links = child_links(false)
+    let out = documented(service, links, "", shape.docs, shape.notes)
+    out.push(DERIVE)
+    out.push("pub enum $name {\n")
+    for member in shape.members {
+        out.push(documented(service, links, "    ", member.docs, member.notes))
+        let adapter = match arm_codec(service, member, boxed.contains(id.with_member(member.name))) {
+            .Some(found) => "#[serde(with = \"$RT::codec::Adapter::<$found>\")] "
+            .None => ""
+        }
+        out.push("    #[serde(rename = ${literal(member.name)})]\n    ${variant(member.name)}($adapter${value_type(service, id, member, boxed, "")}),\n")
+    }
+    out.push("}\n")
+    out.push(debug_union(service, name, shape, .None))
+    out
+}
+
+/// One public struct field with its serde attributes. Every member is serialized; the protocol
+/// moves bound members out of the body. `prefix` names model types from where the struct is
+/// (`super::model::` in errors).
+priv fn member_field(
+    service: crucible.ir.Service,
+    owner: crucible.ir.ShapeId,
+    member: crucible.ir.Member,
+    boxed: bool,
+    prefix: str,
+    mut defaults: str,
+    client: bool,
+    mut diagnostics: crucible.ir.Diagnostics,
+) -> str {
+    let out = documented(service, child_links(client), "    ", crucible.codegen.common.member_documentation(member), member.notes)
+    let serde: Vec<str> = ["rename = ${literal(member.name)}"]
+    let optional = member.optional_on_server()
+    let three_state = client || member.clearable
+    if optional {
+        serde.push("default")
+        serde.push(if three_state { "skip_serializing_if = \"$RT::Field::is_absent\"" } else { "skip_serializing_if = \"::std::option::Option::is_none\"" })
+    }
+    if member.default is .Some(value) {
+        let inner = "super::$prefix"
+        match default_expr(service, member, value, inner) {
+            .Some(expr) => {
+                let name = default_function(service.name_of(owner), member.name)
+                defaults.push("    pub(super) fn $name() -> ${field_type(service, member, boxed, inner, client)} {\n        $expr\n    }\n")
+                serde.push("default = \"defaults::$name\"")
+            }
+            .None => diagnostics.push(owner.with_member(member.name), "this default value is not generated yet")
+        }
+    }
+    if client && !optional && simple_kind(service, member.target) == .Some(.Document) {
+        serde.push("deserialize_with = \"$RT::field::required\"")
+    }
+    if codec(service, member) is .Some(found) {
+        let spelled = found.clone()
+        if boxed { spelled = "$RT::codec::Boxed<$spelled>" }
+        if optional { spelled = "$RT::codec::${if three_state { "Field" } else { "Optional" }}<$spelled>" }
+        serde.push("with = \"$RT::codec::Adapter::<$spelled>\"")
+    }
+    out.push("    #[serde(${std.text.join(serde, ", ")})]\n")
+    out.push("    pub ${field(member.name)}: ${field_type(service, member, boxed, prefix, client)},\n")
+    out
+}
+
+/// A JSON number as the model spells it.
+priv fn number_text(number: std.json.Number) -> str {
+    crucible.ir.json_compact(crucible.codegen.common.json_number(number))
+}
+
+/// A default value as Rust, in a `defaults` module that names model types with `prefix`.
+priv fn default_expr(service: crucible.ir.Service, member: crucible.ir.Member, value: std.json.Value, prefix: str) -> Option<str> {
+    let .Some(shape) = service.shape(member.target) else { return .None }
+    match shape {
+        .IntEnum(values) => {
+            let .Number(number) = value else { return .None }
+            let wanted = number_text(number)
+            for v in values.values {
+                if "${v.value}" == wanted { return .Some("$prefix${service.name_of(member.target)}::${variant(v.name)}") }
+            }
+            .None
+        }
+        .Enum(values) => {
+            let .Some(text) = crucible.ir.json_str(value) else { return .None }
+            for v in values.values {
+                if v.value == text { return .Some("$prefix${service.name_of(member.target)}::${variant(v.name)}") }
+            }
+            .None
+        }
+        .Simple(simple) => simple_default(simple.kind, value)
+        .List(_) => if crucible.codegen.common.json_is_empty(value) { .Some("::std::default::Default::default()") } else { .None }
+        .Map(_) => if crucible.codegen.common.json_is_empty(value) { .Some("::std::default::Default::default()") } else { .None }
+        _ => .None
+    }
+}
+
+priv fn simple_default(kind: crucible.ir.SimpleKind, value: std.json.Value) -> Option<str> {
+    if kind == .Document { return .Some("$RT::serde_json::json!(${crucible.ir.json_compact(value)})") }
+    if value is .Bool(flag) {
+        return if kind == .Boolean { .Some("$flag") } else { .None }
+    }
+    if crucible.ir.json_str(value) is .Some(text) {
+        return match kind {
+            .String => .Some("${literal(text)}.to_owned()")
+            .Blob => .Some("$RT::Blob::from_base64(${literal(text)}).expect(\"validated blob default\")")
+            .Timestamp => .Some("$RT::time::parse_date_time(${literal(text)}).expect(\"validated timestamp default\")")
+            _ => .None
+        }
+    }
+    let .Number(number) = value else { return .None }
+    let text = number_text(number)
+    match kind {
+        .Float | .Double => .Some(if text.contains(".") || text.contains("e") || text.contains("E") { text } else { "$text.0" })
+        .Byte | .Short | .Integer | .Long => .Some(text)
+        .BigInteger | .BigDecimal => .Some("${literal(text)}.parse().expect(\"validated numeric default\")")
+        .Timestamp => .Some("$RT::time::epoch_seconds::parse(${literal(text)}).expect(\"validated timestamp default\")")
+        _ => .None
+    }
+}
+
+/// Structures and unions an operation input reaches: what the server validates.
+priv fn input_reachable(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    reachable(service, input_roots(service))
+}
+
+priv fn input_roots(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let roots: Vec<crucible.ir.ShapeId> = []
+    for op in service.operations {
+        if op.input is .Some(id) { roots.push(id.clone()) }
+    }
+    roots
+}
+
+/// What generated code validates: inputs, streamed items, and a channel's messages in both
+/// directions.
+priv fn validated_roots(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let roots = input_roots(service)
+    for op in service.operations {
+        if op.response_mode != .ServerStream { continue }
+        if op.output is .Some(id) { roots.push(id.clone()) }
+    }
+    for channel in service.channels {
+        roots.push(channel.client_message.clone())
+        roots.push(channel.server_message.clone())
+    }
+    roots
+}
+
+/// Every shape an output or error reaches.
+priv fn output_reachable(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    let roots: Vec<crucible.ir.ShapeId> = []
+    for op in service.operations {
+        if op.output is .Some(id) { roots.push(id.clone()) }
+        for id in op.errors { roots.push(id.clone()) }
+    }
+    reachable(service, roots)
+}
+
+/// Every shape `roots` reach, themselves included.
+priv fn reachable(service: crucible.ir.Service, move roots: Vec<crucible.ir.ShapeId>) -> crucible.ir.IdSet {
+    let reached = crucible.ir.IdSet.new()
+    while (try roots.pop()).ok() is .Some(id) {
+        if !reached.insert(id.clone()) { continue }
+        if service.shape(id) is .Some(shape) {
+            for target in shape.member_targets() { roots.push(target.clone()) }
+        }
+    }
+    reached
+}
+
+/// Regexes for `@pattern`, one static each, compiled on first use, keyed by pattern.
+priv struct Patterns {
+    names: crucible.ir.StrMap<str>
+}
+
+/// The static that holds `pattern`.
+priv fn pattern_name(mut patterns: Patterns, pattern: str) -> str {
+    if patterns.names.get(pattern) is .Some(name) { return name.to_owned() }
+    let name = "PATTERN_${patterns.names.len()}"
+    let _ = patterns.names.insert(pattern.clone(), name.clone())
+    name
+}
+
+/// The pattern as the Rust regex crate spells it, or `.None` where it cannot; `check_patterns`
+/// refuses those before any source is returned.
+priv fn translated_pattern(pattern: str) -> Option<str> {
+    let constraints = crucible.ir.Constraints { pattern: .Some(pattern.clone()) }
+    try { constraints.rust_pattern()? } catch { crucible.ir.PatternError { .. } => .None }
+}
+
+priv fn pattern_statics(patterns: Patterns) -> str {
+    let out: str = ""
+    for i in 0..patterns.names.len() {
+        let name = "PATTERN_$i"
+        for entry in patterns.names.entries {
+            if entry.value != name { continue }
+            if translated_pattern(entry.key) is .Some(translated) {
+                out.push("\nstatic $name: ::std::sync::LazyLock<$RT::regex::Regex> =\n    ::std::sync::LazyLock::new(|| $RT::regex::Regex::new(${literal(translated)}).expect(\"checked by crucible\"));\n")
+            }
+        }
+    }
+    out
+}
+
+/// `Validate` for a structure or union.
+priv fn validate_impl(service: crucible.ir.Service, id: crucible.ir.ShapeId, shape: crucible.ir.Shape, client: bool, mut patterns: Patterns) -> str {
+    let body = match shape {
+        .Union(union) => validate_union(service, union, client, mut patterns)
+        .Structure(s) => validate_structure(service, s, client, mut patterns)
+        _ => return ""
+    }
+    if body.is_empty() { body = "        let _ = validator;\n" }
+    "\nimpl $RT::validate::Validate for ${service.name_of(id)} {\n    fn validate(&self, validator: &mut $RT::validate::Validator) {\n$body    }\n}\n"
+}
+
+priv fn validate_union(service: crucible.ir.Service, shape: crucible.ir.StructureShape, client: bool, mut patterns: Patterns) -> str {
+    let out: str = "        match self {\n"
+    for member in shape.members {
+        let checks = value_checks(service, member, "value", mut patterns, 4)
+        let binding = if checks.is_empty() { "_" } else { "value" }
+        out.push("            Self::${variant(member.name)}($binding) => {\n")
+        if !checks.is_empty() {
+            let (open, close) = sensitive_scope(shape.sensitive || service.sensitive(member))
+            out.push("                ${open}validator.at(${literal(member.name)}, |validator| {\n$checks                })$close;\n")
+        }
+        out.push("            }\n")
+    }
+    if client { out.push("            Self::${unknown_variant([m.name.clone() for m in shape.members])}(_) => {}\n") }
+    out.push("        }\n")
+    out
+}
+
+priv fn validate_structure(service: crucible.ir.Service, shape: crucible.ir.StructureShape, client: bool, mut patterns: Patterns) -> str {
+    let out: str = ""
+    for member in shape.members {
+        let checks = value_checks(service, member, "value", mut patterns, 3)
+        if checks.is_empty() { continue }
+        let native = field(member.name)
+        let access = if has_field_type(member, client) {
+            "if let $RT::Field::Value(value) = &self.$native {\n"
+        } else if member.optional_on_server() {
+            "if let Some(value) = &self.$native {\n"
+        } else {
+            "{\n            let value = &self.$native;\n"
+        }
+        let (open, close) = sensitive_scope(shape.sensitive || service.sensitive(member))
+        out.push("        $access            ${open}validator.at(${literal(member.name)}, |validator| {\n$checks            })$close;\n        }\n")
+    }
+    out
+}
+
+/// What wraps a member's checks when its value is sensitive: the member is, or its structure
+/// is. Map keys below it are client data, so violation paths must not name them.
+priv fn sensitive_scope(sensitive: bool) -> (str, str) {
+    if sensitive { ("validator.sensitive(|validator| ", ")") } else { ("", "") }
+}
+
+/// A collection's item checks, in a sensitive scope when its items are sensitive (`list L:
+/// SecretMap`): a map key inside them is client data. The entry's own step (an index, or a
+/// public map key) stays outside the scope. A sparse collection checks only the items it has.
+priv fn item_checks(service: crucible.ir.Service, member: crucible.ir.Member, sparse: bool, mut patterns: Patterns, pad: str, depth: u64) -> str {
+    let item = value_checks(service, member, "item", mut patterns, depth)
+    if item.is_empty() { return item }
+    if service.sensitive(member) { item = "$pad        validator.sensitive(|validator| {\n$item$pad        });\n" }
+    if sparse { item = "$pad        if let Some(item) = item {\n$item$pad        }\n" }
+    item
+}
+
+/// `validator.length` over the count `measure`, when the member bounds it.
+priv fn length_check(constraints: crucible.ir.Constraints, pad: str, measure: str) -> str {
+    let .Some(length) = constraints.length else { return "" }
+    "${pad}validator.length($measure, ${optional_bound(length.min)}, ${optional_bound(length.max)});\n"
+}
+
+/// Checks on `value` (a reference to the member's type, unboxed by auto-deref) for the member's
+/// constraints and its target's members, indented `depth` levels.
+priv fn value_checks(service: crucible.ir.Service, member: crucible.ir.Member, value: str, mut patterns: Patterns, depth: u64) -> str {
+    let out: str = ""
+    if depth > MAX_DEPTH { return out }
+    let pad = std.text.repeat("    ", depth + 1)
+    let c = member.constraints
+    let .Some(shape) = service.shape(member.target) else { return out }
+    match shape {
+        .Simple(simple) => {
+            if simple.kind == .String {
+                out.push(length_check(c, pad, "$value.chars().count()"))
+                if c.pattern is .Some(pattern) {
+                    out.push("${pad}validator.pattern($value, &${pattern_name(mut patterns, pattern)}, ${literal(pattern)});\n")
+                }
+            }
+            // A blob's length is its byte count.
+            if simple.kind == .Blob { out.push(length_check(c, pad, "$value.len()")) }
+            if c.range is .Some(range) { out.push(range_check(simple.kind, value, range, pad)) }
+        }
+        .List(list) => {
+            out.push(length_check(c, pad, "$value.len()"))
+            if c.unique_items { out.push("${pad}validator.unique($value);\n") }
+            let item = item_checks(service, list.member, list.sparse, mut patterns, pad, depth + 2)
+            if !item.is_empty() {
+                out.push("${pad}for (index, item) in $value.iter().enumerate() {\n$pad    validator.at(index, |validator| {\n$item$pad    });\n$pad}\n")
+            }
+        }
+        .Map(map) => {
+            out.push(length_check(c, pad, "$value.len()"))
+            let key = value_checks(service, map.key, "key", mut patterns, depth + 2)
+            let item = item_checks(service, map.value, map.sparse, mut patterns, pad, depth + 2)
+            if !key.is_empty() || !item.is_empty() {
+                let binding = if item.is_empty() { "_item" } else { "item" }
+                // The path names the key; an enum key spells itself as on the wire. It is still
+                // a key (`Step::Key`), not a member name: a sensitive scope hides which value
+                // the client sent.
+                let path = if service.shape(map.key.target) is .Some(.Enum(_)) { "key.as_str().to_owned()" } else { "key" }
+                // A sensitive key is client data: the path says `[key]`.
+                let (open, close) = sensitive_scope(service.sensitive(map.key))
+                out.push("${pad}for (key, $binding) in $value {\n$pad    ${open}validator.at($path, |validator| {\n$key$item$pad    })$close;\n$pad}\n")
+            }
+        }
+        .Structure(_) | .Union(_) => out.push("$pad$value.validate(validator);\n")
+        _ => {}
+    }
+    out
+}
+
+/// A `@range` check, exact for each kind.
+priv fn range_check(kind: crucible.ir.SimpleKind, value: str, range: crucible.ir.RangeBounds, pad: str) -> str {
+    if kind == .BigInteger || kind == .BigDecimal {
+        let statics = "${decimal_static("MIN", range.min, pad)}${decimal_static("MAX", range.max, pad)}"
+        return "$pad{\n$statics$pad    validator.range_decimal(&$value.as_decimal(), ${decimal_bound("MIN", range.min)}, ${decimal_bound("MAX", range.max)});\n$pad}\n"
+    }
+    if kind != .Float && kind != .Double {
+        // A fractional or exponent bound becomes the integer it admits, so the comparison stays
+        // exact; the example check agrees.
+        let (min, max) = range.integer_bounds()
+        return "${pad}validator.range_integer(i128::from(*$value), ${integer_bound(min)}, ${integer_bound(max)});\n"
+    }
+    let (min, max) = range.float_bounds()
+    let (method, read) = if kind == .Float { ("range_float32", "*$value") } else { ("range_float", "*$value as f64") }
+    "${pad}validator.$method($read, ${float_bound(min)}, ${float_bound(max)});\n"
+}
+
+priv fn decimal_static(name: str, number: Option<std.json.Number>, pad: str) -> str {
+    if number.is_none() { return "" }
+    "$pad    static $name: ::std::sync::OnceLock<$RT::number::DecimalValue> = ::std::sync::OnceLock::new();\n"
+}
+
+priv fn decimal_bound(name: str, number: Option<std.json.Number>) -> str {
+    match number {
+        .Some(n) => "Some($name.get_or_init(|| ${literal(number_text(n))}.parse().expect(\"validated range bound\")))"
+        .None => "None"
+    }
+}
+
+priv fn integer_bound(bound: Option<str>) -> str {
+    let .Some(text) = bound else { return "None" }
+    if crucible.ir.is_i128_min_text(text) { return "Some(i128::MIN)" }
+    if crucible.ir.is_i128_max_text(text) { return "Some(i128::MAX)" }
+    "Some(${text}i128)"
+}
+
+priv fn float_bound(bound: Option<f64>) -> str {
+    let .Some(n) = bound else { return "None" }
+    // Past f64's range the bound is infinite, which has no literal.
+    if n.is_infinite() { return if n > 0.0 { "Some(f64::INFINITY)" } else { "Some(f64::NEG_INFINITY)" } }
+    "Some(${f64_display(n)}f64)"
+}
+
+priv fn optional_bound(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "Some($n)"
+        .None => "None"
+    }
+}

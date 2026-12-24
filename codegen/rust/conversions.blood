@@ -1,0 +1,781 @@
+/// How an operation's requests and responses cross from one API version to the next: the
+/// `Conversion` statics the framework applies (Rust `versions.rs`).
+namespace crucible.codegen.rust
+
+/// One step of a place in a value's JSON.
+@derive(Eq)
+priv enum PlaceStep {
+    Field(str)
+    Items
+    Values
+}
+
+/// One conversion of a JSON value at a place.
+priv struct ConversionItem {
+    at: Vec<PlaceStep>
+    text: str
+    /// It calls the service, which owns everything inside its place.
+    hook: bool = false
+    /// A `require .. by hook`: adds one member, reading the older value as it arrived, so it
+    /// runs before the step's other conversions.
+    fill: bool = false
+    /// Its position among the conversions that run at the same time.
+    order: u64 = 0
+}
+
+/// Generated code and whether the typed plan contains no conversion work.
+priv struct ConversionPlan {
+    code: str
+    empty: bool
+}
+
+/// A wire value and what it becomes.
+@derive(Eq)
+priv struct ValuePair {
+    from: str
+    to: str
+}
+
+/// One operation crossing one migration, from version `step` to the next.
+priv struct Edge {
+    step: u64
+    /// The versions' names.
+    version: str
+    next: str
+    id: crucible.ir.ShapeId
+    old_op: crucible.ir.Operation
+    new_op: crucible.ir.Operation
+    stream: bool
+    upgrade: Vec<ConversionItem>
+    downgrade: Vec<ConversionItem>
+    errors: Vec<str>
+    refusal: Option<str>
+    /// Every value the migration's steps change in one enum, by direction and enum: one map
+    /// each, so a value is looked up once and one step never rewrites what another wrote.
+    upgraded: crucible.ir.IdMap<Vec<ValuePair>>
+    downgraded: crucible.ir.IdMap<Vec<ValuePair>>
+    union_tags: crucible.ir.IdMap<Vec<ValuePair>>
+}
+
+/// How `operation` crosses from version `step` to the next.
+priv fn conversion(service: crucible.ir.Service, step: u64, id: crucible.ir.ShapeId, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) -> ConversionPlan {
+    let old = release_model(service, step)
+    let new = release_model(service, step + 1)
+    let .Some(old_op) = old.operation(id) else { return refused("the operation is not in every later version") }
+    let .Some(new_op) = new.operation(id) else { return refused("the operation is not in every later version") }
+    let edge = Edge {
+        step,
+        version: release_name(service, step),
+        next: release_name(service, step + 1),
+        id: id.clone(),
+        old_op: old_op.to_owned(),
+        new_op: new_op.to_owned(),
+        stream: old_op.response_mode == .ServerStream,
+        upgrade: [],
+        downgrade: [],
+        errors: [],
+        refusal: .None,
+        upgraded: crucible.ir.IdMap.new(),
+        downgraded: crucible.ir.IdMap.new(),
+        union_tags: crucible.ir.IdMap.new(),
+    }
+    if old_op.response_mode != new_op.response_mode {
+        let version = edge.version.clone()
+        let next = edge.next.clone()
+        diagnostics.push(id, "response cardinality changed between unary and streaming in API versions $version and $next; give the new operation a distinct name and keep a handler for the older operation")
+        edge.refusal = .Some("response cardinality changed")
+    }
+    let .Some(migration) = service.versions.get_view(step) else { return refused("the operation is not in every later version") }
+    for at in 0..migration.steps.len() {
+        convert_step(service, mut edge, at, migration.steps[at], mut hooks, mut diagnostics)
+    }
+    convert_tags(service, mut edge, mut diagnostics)
+    convert_values(service, mut edge, false, mut diagnostics)
+    convert_values(service, mut edge, true, mut diagnostics)
+    if edge.refusal is .Some(reason) { return refused(reason) }
+    let upgrade = ordered(edge.upgrade)
+    let downgrade = ordered(edge.downgrade)
+    ConversionPlan {
+        empty: edge.upgrade.is_empty() && edge.downgrade.is_empty() && edge.errors.is_empty(),
+        code: "Conversion { upgrade: &[$upgrade], downgrade: &[$downgrade], errors: &[${std.text.join(edge.errors, ", ")}], refused: None }",
+    }
+}
+
+priv fn refused(reason: str) -> ConversionPlan {
+    ConversionPlan { empty: false, code: "Conversion { upgrade: &[], downgrade: &[], errors: &[], refused: Some(${literal(reason)}) }" }
+}
+
+/// Whether a step on `old_shape` and `new_shape` bears on this operation: a value of it reaches
+/// the shape on either side, map keys included.
+priv fn concerns(service: crucible.ir.Service, edge: Edge, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId) -> bool {
+    touches(release_model(service, edge.step), edge.old_op, old_shape) || touches(release_model(service, edge.step + 1), edge.new_op, new_shape)
+}
+
+priv fn touches(service: crucible.ir.Service, op: crucible.ir.Operation, shape: crucible.ir.ShapeId) -> bool {
+    if op.input is .Some(id) { if reaches(service, id, shape) { return true } }
+    if op.output is .Some(id) { if reaches(service, id, shape) { return true } }
+    op.errors.any { id => reaches(service, id, shape) }
+}
+
+/// A step whose subject its release does not have.
+priv struct MissingSubject {
+    old_shape: crucible.ir.ShapeId
+    new_shape: crucible.ir.ShapeId
+    /// The step's position in the migration.
+    at: u64
+    subject: crucible.ir.ShapeId
+    release: str
+    text: str
+}
+
+/// Reports a step whose subject its release does not have. Lowering checks every step against
+/// these two models, so only an edited IR gets here; skipping the step would serve the older
+/// version wrong without a word. `conversion` runs once per operation and migration, so this is
+/// reported once for each operation the step bears on. A step whose shape neither release has
+/// bears on none, and is reported once.
+priv fn unresolved(service: crucible.ir.Service, edge: Edge, missing: MissingSubject, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let text = missing.text.clone()
+    let version = edge.version.clone()
+    let next = edge.next.clone()
+    let release = missing.release.clone()
+    let subject = missing.subject.text()
+    if release_model(service, edge.step).shape(missing.old_shape).is_none() && release_model(service, edge.step + 1).shape(missing.new_shape).is_none() {
+        if hooks.orphans.insert("${edge.step} ${missing.at}") {
+            diagnostics.push(missing.subject, "`$text`, in the migration from API version $version, names $subject, which neither API version $version nor $next has; no operation is converted across it")
+        }
+    } else if concerns(service, edge, missing.old_shape, missing.new_shape) {
+        diagnostics.push(missing.subject, "`$text`, in the migration from API version $version, names $subject, which API version $release does not have; ${edge.id.name} is not converted across it")
+    }
+}
+
+/// Reports `what` where the operation's errors hold a `shape`: errors are not converted.
+priv fn inside_error(service: crucible.ir.Service, edge: Edge, shape: crucible.ir.ShapeId, what: str, mut diagnostics: crucible.ir.Diagnostics) {
+    let new = release_model(service, edge.step + 1)
+    let version = edge.version.clone()
+    for error in edge.new_op.errors {
+        let root: Option<crucible.ir.ShapeId> = .Some(error.clone())
+        // A map key is not a place, so a value keying a map inside the error is looked for
+        // apart, as `reaches` follows keys.
+        if !places(new, root, shape, edge.id, mut diagnostics).is_empty() || keyed(new, root, shape) {
+            diagnostics.push(shape, "$what inside error ${error.text()} is not converted for API version $version yet")
+        }
+    }
+}
+
+/// Adds `pair` to the ones `map` holds for `shape`.
+priv fn add_pair(mut map: crucible.ir.IdMap<Vec<ValuePair>>, shape: crucible.ir.ShapeId, from: str, to: str) {
+    let pair = ValuePair { from: from.clone(), to: to.clone() }
+    match map.index_of(shape) {
+        .Some(at) => map.entries[at].value.push(pair)
+        .None => {
+            let _ = map.insert(shape.clone(), [pair])
+        }
+    }
+}
+
+priv fn convert_step(service: crucible.ir.Service, mut edge: Edge, at: u64, item: crucible.ir.VersionStep, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    match item {
+        .Rename { old, new, from, to, .. } => convert_rename(service, mut edge, at, old, new, from, to, mut hooks, mut diagnostics)
+        .Require { old, new, member, default, .. } => {
+            let .Some(found) = member_of(release_model(service, edge.step + 1), new, member) else {
+                let missing = MissingSubject { old_shape: old.clone(), new_shape: new.clone(), at, subject: new.with_member(member), release: edge.next.clone(), text: "require ${new.name}.$member default .." }
+                unresolved(service, edge, missing, mut hooks, mut diagnostics)
+                return
+            }
+            let value = crucible.ir.json_compact(default)
+            for place in places(release_model(service, edge.step), edge.old_op.input, old, edge.id, mut diagnostics) {
+                let text = "Transform::Default { at: ${segments(place)}, member: ${literal(found.name)}, value: ${literal(value)} }"
+                edge.upgrade.push(ConversionItem { at: place.clone(), text })
+            }
+        }
+        .AddEnumValue { old, new, value, downgrade, .. } => convert_added_value(service, mut edge, at, old, new, value, downgrade, mut hooks, mut diagnostics)
+        .AddError { operation, error, downgrade, members, .. } => {
+            if operation == edge.id { convert_added_error(service, mut edge, error, downgrade, members, mut diagnostics) }
+        }
+        .Hooked { kind, hook, is_async, .. } => convert_hooked(service, mut edge, at, kind, hook, is_async, mut hooks, mut diagnostics)
+        _ => {}
+    }
+}
+
+/// `rename Shape.from -> to`, a member or an enum value.
+priv fn convert_rename(service: crucible.ir.Service, mut edge: Edge, at: u64, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, from: str, to: str, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let text = "rename ${old_shape.name}.$from -> $to"
+    let before = enum_wire(old, old_shape, from)
+    let after = enum_wire(new, new_shape, to)
+    if before is .Some(old_value) {
+        if after is .Some(new_value) {
+            convert_renamed_value(service, mut edge, old_shape, new_shape, to, text, ValuePair { from: old_value.clone(), to: new_value.clone() }, mut diagnostics)
+            return
+        }
+    }
+    let from_member = member_of(old, old_shape, from)
+    let to_member = member_of(new, new_shape, to)
+    let missing = MissingSubject { old_shape: old_shape.clone(), new_shape: new_shape.clone(), at, subject: old_shape.with_member(from), release: edge.version.clone(), text: text.clone() }
+    if from_member.is_none() && before.is_none() {
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    if to_member.is_none() && after.is_none() {
+        missing.subject = new_shape.with_member(to)
+        missing.release = edge.next.clone()
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    let .Some(source) = from_member else { return mixed_rename(service, edge, old_shape, new_shape, to, text, mut diagnostics) }
+    let .Some(target) = to_member else { return mixed_rename(service, edge, old_shape, new_shape, to, text, mut diagnostics) }
+    for place in places(old, edge.old_op.input, old_shape, edge.id, mut diagnostics) {
+        edge.upgrade.push(ConversionItem { at: place.clone(), text: rename_transform(place, source.name, target.name) })
+    }
+    if edge.stream && new.shape(new_shape) is .Some(.Union(_)) {
+        add_pair(mut edge.union_tags, new_shape, target.name, source.name)
+    } else {
+        for place in places(new, edge.new_op.output, new_shape, edge.id, mut diagnostics) {
+            edge.downgrade.push(ConversionItem { at: place.clone(), text: rename_transform(place, target.name, source.name) })
+        }
+    }
+    inside_error(service, edge, new_shape, "a member renamed", mut diagnostics)
+}
+
+priv fn rename_transform(place: Vec<PlaceStep>, from: str, to: str) -> str {
+    "Transform::Rename { at: ${segments(place)}, from: ${literal(from)}, to: ${literal(to)} }"
+}
+
+/// Both sides of a rename are there, but one is a structure's member and the other an enum's
+/// value.
+priv fn mixed_rename(service: crucible.ir.Service, edge: Edge, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, to: str, text: str, mut diagnostics: crucible.ir.Diagnostics) {
+    if !concerns(service, edge, old_shape, new_shape) { return }
+    let version = edge.version.clone()
+    let next = edge.next.clone()
+    let was = shape_kind(release_model(service, edge.step), old_shape)
+    let is = shape_kind(release_model(service, edge.step + 1), new_shape)
+    diagnostics.push(new_shape.with_member(to), "`$text`, in the migration from API version $version, names $was in API version $version and $is in API version $next; ${edge.id.name} is not converted across it")
+}
+
+/// An enum value renamed: the rename gives both wire values, so a value maps to the next
+/// version's on the way in and back on the way out. An unchanged one converts nothing.
+priv fn convert_renamed_value(service: crucible.ir.Service, mut edge: Edge, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, to: str, text: str, values: ValuePair, mut diagnostics: crucible.ir.Diagnostics) {
+    if !concerns(service, edge, old_shape, new_shape) { return }
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let version = edge.version.clone()
+    let was_text = old.shape(old_shape) is .Some(.Enum(_))
+    let is_text = new.shape(new_shape) is .Some(.Enum(_))
+    if was_text != is_text {
+        // The compiler refuses it: `1` and `"1"` read the same as text, but not as JSON.
+        diagnostics.push(new_shape.with_member(to), "`$text`, in the migration from API version $version, renames between a string enum and an integer one, whose values differ in JSON type; ${edge.id.name} is not converted across it")
+        return
+    }
+    if values.from == values.to { return }
+    if !was_text {
+        // The compiler refuses it: an intEnum's number is what older clients send.
+        diagnostics.push(new_shape.with_member(to), "`$text`, in the migration from API version $version, changes an intEnum value's number, which is not converted for ${edge.id.name} yet")
+        return
+    }
+    if keyed(old, edge.old_op.input, old_shape) { diagnostics.push(old_shape, key_refusal(edge, old_shape, "input")) }
+    if keyed(new, edge.new_op.output, new_shape) { diagnostics.push(new_shape, key_refusal(edge, new_shape, "output")) }
+    inside_error(service, edge, new_shape, "a renamed enum value", mut diagnostics)
+    add_pair(mut edge.upgraded, old_shape, values.from, values.to)
+    add_pair(mut edge.downgraded, new_shape, values.to, values.from)
+}
+
+priv fn key_refusal(edge: Edge, shape: crucible.ir.ShapeId, side: str) -> str {
+    let version = edge.version.clone()
+    let operation = edge.id.text()
+    "${shape.name} keys a map in $operation's $side; map keys are not converted for API version $version yet"
+}
+
+/// `add Shape.value downgrade ..`, an enum value or a stream's union variant.
+priv fn convert_added_value(service: crucible.ir.Service, mut edge: Edge, at: u64, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, value: str, replacement: str, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let version = edge.version.clone()
+    if new.shape(new_shape) is .Some(.Union(_)) {
+        if !concerns(service, edge, old_shape, new_shape) { return }
+        if edge.stream && member_of(new, new_shape, value).is_some() && member_of(old, old_shape, replacement).is_some() {
+            inside_error(service, edge, new_shape, "an added union variant", mut diagnostics)
+            add_pair(mut edge.union_tags, new_shape, value, replacement)
+            return
+        }
+    }
+    if !(new.shape(new_shape) is .Some(.Enum(_))) {
+        diagnostics.push(new_shape, "`add ${new_shape.name}.$value downgrade ..` on a union or intEnum is not converted for API version $version yet")
+        return
+    }
+    // The value is the next version's; the downgrade, this one's.
+    let missing = MissingSubject { old_shape: old_shape.clone(), new_shape: new_shape.clone(), at, subject: new_shape.with_member(value), release: edge.next.clone(), text: "add ${new_shape.name}.$value downgrade $replacement" }
+    let .Some(from) = string_enum_value(new, new_shape, value) else {
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    let .Some(to) = string_enum_value(old, old_shape, replacement) else {
+        missing.subject = old_shape.with_member(replacement)
+        missing.release = version
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    if keyed(new, edge.new_op.output, new_shape) { diagnostics.push(new_shape, key_refusal(edge, new_shape, "output")) }
+    inside_error(service, edge, new_shape, "an added enum value", mut diagnostics)
+    add_pair(mut edge.downgraded, new_shape, from, to)
+}
+
+/// `add Operation.errors Error downgrade Older { .. }`.
+priv fn convert_added_error(service: crucible.ir.Service, mut edge: Edge, error: crucible.ir.ShapeId, replacement: crucible.ir.ShapeId, members: Vec<crucible.ir.MemberPair>, mut diagnostics: crucible.ir.Diagnostics) {
+    let version = edge.version.clone()
+    let current = service.versions.len()
+    let op = edge.id.name.clone()
+    let kept = true
+    for index in edge.step + 1..current + 1 {
+        if release_model(service, index).operation(edge.id).is_none() { kept = false }
+    }
+    if !edge.stream && !kept {
+        // A legacy handler answers with its release's errors, which the current model may not
+        // declare.
+        diagnostics.push(error, "an error downgrade on $op, which a later version removes, is not converted yet")
+        return
+    }
+    // Unary errors keep their current-model representation. Streams may map again at the next
+    // edge, using that release's own error types and the field names the mapping declares.
+    let source_model = release_model(service, if edge.stream { edge.step + 1 } else { current })
+    let target_model = release_model(service, if edge.stream { edge.step } else { current })
+    let target_release = if edge.stream { version.clone() } else { "the current model" }
+    if source_model.shape(error).is_none() {
+        let source_release = if edge.stream { edge.next.clone() } else { "the current model" }
+        diagnostics.push(error, "`add $op.errors ${error.name} downgrade ${replacement.name}`, in the migration from API version $version, names ${error.text()}, which $source_release does not have; $op is not converted across it")
+        return
+    }
+    let .Some(older) = structure(target_model, .Some(replacement.clone())) else {
+        diagnostics.push(replacement, "error ${replacement.text()}, which older clients get in place of ${error.text()}, is not in $target_release")
+        return
+    }
+    let pairs: Vec<str> = []
+    for pair in members {
+        let to = pair.downgrade.clone()
+        let from = pair.new.clone()
+        let target = member_of(target_model, replacement, to)
+        let source = member_of(source_model, error, from)
+        let filled = false
+        if target is .Some(t) {
+            if source is .Some(s) {
+                if t.required && t.default.is_none() && !(s.required || s.default.is_some()) {
+                    diagnostics.push(replacement, "${replacement.name} requires `$to`, but `$from` is optional on ${error.name}; an error without it could not reach older clients")
+                }
+                pairs.push("(${literal(t.name)}, ${literal(s.name)})")
+                filled = true
+            }
+        }
+        if !filled {
+            let models = if edge.stream { "the API models have" } else { "the current model has" }
+            diagnostics.push(replacement, "$models no `$to` on ${replacement.name} or no `$from` on ${error.name}, which the step from API version $version maps")
+        }
+    }
+    let unfilled: Vec<str> = []
+    for member in older.members {
+        if member.required && member.default.is_none() && !members.any({ pair => pair.downgrade == member.name }) { unfilled.push(member.name.clone()) }
+    }
+    if !unfilled.is_empty() {
+        diagnostics.push(replacement, "${replacement.name} now requires `${std.text.join(unfilled, "`, `")}`, which the step from API version $version does not fill; older clients could not be sent it")
+    }
+    let constructor = if edge.stream {
+        "$RT::versioning::stream_downgrade_to::<super::super::${version_module(version)}::${target_model.name_of(replacement)}>"
+    } else {
+        "downgrade_to::<super::super::super::${service.name_of(replacement)}>"
+    }
+    edge.errors.push("ErrorDowngrade { from: ${literal(error.text())}, to: $constructor, members: &[${std.text.join(pairs, ", ")}] }")
+}
+
+/// Which side of the crossing a hook converts.
+@derive(Copy)
+priv enum Crossing {
+    Upgrade
+    Downgrade
+}
+
+/// Records the hook `call` at each of `at`'s places, and the member `field` inside them; nothing
+/// when no value of the operation reaches it.
+priv fn hook_places(service: crucible.ir.Service, mut edge: Edge, call: HookCall, crossing: Crossing, at: Vec<Vec<PlaceStep>>, member: Option<str>, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    if at.is_empty() { return }
+    let key = hook_method(service, edge.step, call, edge.id.name, mut hooks, mut diagnostics)
+    for place in at {
+        let whole = place.clone()
+        if member is .Some(name) { whole.push(.Field(name.clone())) }
+        let item = ConversionItem { text: "Transform::Hook { at: ${segments(whole)}, hook: ${literal(key)} }", at: whole, hook: true }
+        match crossing {
+            .Upgrade => edge.upgrade.push(item)
+            .Downgrade => edge.downgrade.push(item)
+        }
+    }
+}
+
+priv fn convert_hooked(service: crucible.ir.Service, mut edge: Edge, at: u64, kind: str, hook: crucible.ir.Hook, is_async: bool, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    match hook {
+        .Reshape { old, new, .. } => convert_reshape(service, mut edge, at, old, new, is_async, mut hooks, mut diagnostics)
+        .Retype { old, new, member, from, by } => match by {
+            .Conversion => {
+                diagnostics.push(edge.id, "a `$kind` step without `by hook` needs a declared `conversion`, which is not generated yet; add `by hook` to the step")
+                edge.refusal = .Some("a conversion is not generated yet")
+            }
+            .Hook => convert_retype(service, mut edge, at, old, new, member, if from.is_empty() { member } else { from }, is_async, mut hooks, mut diagnostics)
+        }
+        // The compiler refuses a hooked requirement that a `rename` or `retype` of the same
+        // migration also names: the fill runs first and writes the next version's value, which
+        // another step on the member would read as the older one.
+        .Require { old, new, member, .. } => convert_required(service, mut edge, at, old, new, member, is_async, mut hooks, mut diagnostics)
+        .RemoveOperation { .. } => {}
+    }
+}
+
+/// `reshape Shape by hook`.
+priv fn convert_reshape(service: crucible.ir.Service, mut edge: Edge, at: u64, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, is_async: bool, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let shape = old_shape.name.clone()
+    let missing = MissingSubject { old_shape: old_shape.clone(), new_shape: new_shape.clone(), at, subject: old_shape.clone(), release: edge.version.clone(), text: "reshape $shape" }
+    if !(old.shape(old_shape) is .Some(.Structure(_))) {
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    if !(new.shape(new_shape) is .Some(.Structure(_))) {
+        missing.subject = new_shape.clone()
+        missing.release = edge.next.clone()
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    let name = function(shape)
+    let up = HookCall {
+        method: "upgrade_$name",
+        doc: "`reshape $shape`: an older request's value, as the next version reads it.",
+        from: edge.step,
+        input: old_shape.clone(),
+        to: edge.step + 1,
+        output: new_shape.clone(),
+        is_async,
+    }
+    let ups = places(old, edge.old_op.input, old_shape, edge.id, mut diagnostics)
+    hook_places(service, mut edge, up, .Upgrade, ups, .None, mut hooks, mut diagnostics)
+    let down = HookCall {
+        method: "downgrade_$name",
+        doc: "`reshape $shape`: a response's value, as this version's clients read it.",
+        from: edge.step + 1,
+        input: new_shape.clone(),
+        to: edge.step,
+        output: old_shape.clone(),
+        is_async,
+    }
+    let downs = places(new, edge.new_op.output, new_shape, edge.id, mut diagnostics)
+    hook_places(service, mut edge, down, .Downgrade, downs, .None, mut hooks, mut diagnostics)
+    inside_error(service, edge, new_shape, "a reshaped structure", mut diagnostics)
+}
+
+/// `retype Shape.member by hook`; `was`: the member's name in the older version, which the same
+/// migration may have renamed.
+priv fn convert_retype(service: crucible.ir.Service, mut edge: Edge, at: u64, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, member: str, was: str, is_async: bool, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let missing = MissingSubject { old_shape: old_shape.clone(), new_shape: new_shape.clone(), at, subject: old_shape.with_member(was), release: edge.version.clone(), text: "retype ${new_shape.name}.$member by hook" }
+    let .Some(old_member) = member_of(old, old_shape, was) else {
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    let .Some(new_member) = member_of(new, new_shape, member) else {
+        missing.subject = new_shape.with_member(member)
+        missing.release = edge.next.clone()
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    if codec(old, old_member).is_some() || codec(new, new_member).is_some() {
+        diagnostics.push(new_shape.with_member(member), "a retyped member with a wire encoding of its own (a timestamp, blob or sparse collection) is not converted by a hook yet")
+        return
+    }
+    let name = "${function(old_shape.name)}_${function(member)}"
+    let doc = "`retype ${old_shape.name}.$member`"
+    let up = HookCall {
+        method: "upgrade_$name",
+        doc: "$doc: an older request's value, as the next version reads it.",
+        from: edge.step,
+        input: old_member.target.clone(),
+        to: edge.step + 1,
+        output: new_member.target.clone(),
+        is_async,
+    }
+    let ups = places(old, edge.old_op.input, old_shape, edge.id, mut diagnostics)
+    hook_places(service, mut edge, up, .Upgrade, ups, .Some(old_member.name.clone()), mut hooks, mut diagnostics)
+    let down = HookCall {
+        method: "downgrade_$name",
+        doc: "$doc: a response's value, as this version's clients read it.",
+        from: edge.step + 1,
+        input: new_member.target.clone(),
+        to: edge.step,
+        output: old_member.target.clone(),
+        is_async,
+    }
+    let downs = places(new, edge.new_op.output, new_shape, edge.id, mut diagnostics)
+    hook_places(service, mut edge, down, .Downgrade, downs, .Some(new_member.name.clone()), mut hooks, mut diagnostics)
+    inside_error(service, edge, new_shape, "a retyped member", mut diagnostics)
+}
+
+/// `require Shape.member by hook`.
+priv fn convert_required(service: crucible.ir.Service, mut edge: Edge, at: u64, old_shape: crucible.ir.ShapeId, new_shape: crucible.ir.ShapeId, member: str, is_async: bool, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let old = release_model(service, edge.step)
+    let new = release_model(service, edge.step + 1)
+    let .Some(new_member) = member_of(new, new_shape, member) else {
+        let missing = MissingSubject { old_shape: old_shape.clone(), new_shape: new_shape.clone(), at, subject: new_shape.with_member(member), release: edge.next.clone(), text: "require ${new_shape.name}.$member by hook" }
+        unresolved(service, edge, missing, mut hooks, mut diagnostics)
+        return
+    }
+    if codec(new, new_member).is_some() {
+        diagnostics.push(new_shape.with_member(member), "a member with a wire encoding of its own (a timestamp, blob or sparse collection) is not filled by a hook yet")
+        return
+    }
+    let ups = places(old, edge.old_op.input, old_shape, edge.id, mut diagnostics)
+    if ups.is_empty() { return }
+    let call = HookCall {
+        method: "require_${function(old_shape.name)}_${function(member)}",
+        doc: "`require ${old_shape.name}.$member by hook`: the value an older request could not send, from the rest of it.",
+        from: edge.step,
+        input: old_shape.clone(),
+        to: edge.step + 1,
+        output: new_member.target.clone(),
+        is_async,
+    }
+    let key = hook_method(service, edge.step, call, edge.id.name, mut hooks, mut diagnostics)
+    for place in ups {
+        let text = "Transform::Fill { at: ${segments(place)}, member: ${literal(new_member.name)}, hook: ${literal(key)} }"
+        edge.upgrade.push(ConversionItem { at: place.clone(), text, fill: true })
+    }
+}
+
+/// Sorted, without duplicates.
+priv fn settled_pairs(pairs: Vec<ValuePair>) -> Vec<ValuePair> {
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    let out: Vec<ValuePair> = []
+    for pair in sorted {
+        let repeated = out.get_view(out.len().saturating_sub(1)) is .Some(last) && last == pair
+        if !repeated { out.push(pair.clone()) }
+    }
+    out
+}
+
+/// The position of the first of two pairs that map one value two ways.
+priv fn conflicting(pairs: Vec<ValuePair>) -> Option<u64> {
+    for i in 1..pairs.len() {
+        if pairs[i - 1].from == pairs[i].from { return .Some(i - 1) }
+    }
+    .None
+}
+
+priv fn pair_table(pairs: Vec<ValuePair>) -> str {
+    std.text.join([ "(${literal(p.from)}, ${literal(p.to)})" for p in pairs ], ", ")
+}
+
+/// The stream union tags the migration's steps change.
+priv fn convert_tags(service: crucible.ir.Service, mut edge: Edge, mut diagnostics: crucible.ir.Diagnostics) {
+    let tags = edge.union_tags.clone()
+    for entry in tags.entries {
+        let pairs = settled_pairs(entry.value)
+        if conflicting(pairs).is_some() {
+            let version = edge.version.clone()
+            diagnostics.push(entry.key, "the migration from API version $version maps one stream union tag to multiple older tags")
+            continue
+        }
+        for place in places(release_model(service, edge.step + 1), edge.new_op.output, entry.key, edge.id, mut diagnostics) {
+            edge.downgrade.push(ConversionItem { at: place.clone(), text: "Transform::MapVariant { at: ${segments(place)}, tags: &[${pair_table(pairs)}] }" })
+        }
+    }
+}
+
+/// The enum values the migration's steps change in one direction.
+priv fn convert_values(service: crucible.ir.Service, mut edge: Edge, up: bool, mut diagnostics: crucible.ir.Diagnostics) {
+    let maps = if up { edge.upgraded.clone() } else { edge.downgraded.clone() }
+    for entry in maps.entries {
+        let pairs = settled_pairs(entry.value)
+        // The compiler refuses steps that send one value two ways; only an edited IR gets here.
+        if conflicting(pairs) is .Some(i) {
+            let version = edge.version.clone()
+            let side = if up { "the older" } else { "the newer" }
+            diagnostics.push(entry.key, "the migration from API version $version maps $side value `${pairs[i].from}` of ${entry.key.name} both to `${pairs[i].to}` and to `${pairs[i + 1].to}`; ${edge.id.name} is not converted across it")
+            continue
+        }
+        let model = release_model(service, if up { edge.step } else { edge.step + 1 })
+        let root = if up { edge.old_op.input.clone() } else { edge.new_op.output.clone() }
+        for place in places(model, root, entry.key, edge.id, mut diagnostics) {
+            let item = ConversionItem { at: place.clone(), text: "Transform::Map { at: ${segments(place)}, values: &[${pair_table(pairs)}] }" }
+            if up { edge.upgrade.push(item) } else { edge.downgrade.push(item) }
+        }
+    }
+}
+
+/// The transforms in the order they run. A `reshape` or `retype` hook owns everything inside
+/// its place, so what it covers is dropped. Fills run first, outermost first, on the value as it
+/// arrived; then the rest, deepest places first, so renaming a member never moves a place still
+/// to be converted.
+priv fn ordered(items: Vec<ConversionItem>) -> str {
+    let kept: Vec<ConversionItem> = []
+    for item in items {
+        let covered = items.any { hook => hook.hook && (item.at.len() > hook.at.len() || !item.hook) && place_starts_with(item.at, hook.at) }
+        if !covered {
+            let next = item.clone()
+            next.order = kept.len()
+            kept.push(next)
+        }
+    }
+    kept.sort_by { a, b =>
+        if a.fill != b.fill {
+            if a.fill { .Less } else { .Greater }
+        } else if a.at.len() != b.at.len() {
+            if a.fill { a.at.len().cmp(b.at.len()) } else { b.at.len().cmp(a.at.len()) }
+        } else {
+            a.order.cmp(b.order)
+        }
+    }
+    std.text.join([ item.text.clone() for item in kept ], ", ")
+}
+
+priv fn place_starts_with(at: Vec<PlaceStep>, prefix: Vec<PlaceStep>) -> bool {
+    if prefix.len() > at.len() { return false }
+    for i in 0..prefix.len() {
+        if at[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn segments(place: Vec<PlaceStep>) -> str {
+    let items: Vec<str> = []
+    for step in place {
+        match step {
+            .Field(name) => items.push("Seg::Field(${literal(name)})")
+            .Items => items.push("Seg::Items")
+            .Values => items.push("Seg::Values")
+        }
+    }
+    "&[${std.text.join(items, ", ")}]"
+}
+
+/// Member `name` of structure or union `shape`.
+priv fn member_of(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<crucible.ir.Member> {
+    match service.shape(shape) {
+        .Some(.Structure(s)) => owned_member(s, name)
+        .Some(.Union(s)) => owned_member(s, name)
+        _ => .None
+    }
+}
+
+/// The wire value of enum or intEnum `shape`'s value `name`, as text.
+priv fn enum_wire(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<str> {
+    if service.shape(shape) is .Some(.IntEnum(values)) {
+        for value in values.values {
+            if value.name == name { return .Some("${value.value}") }
+        }
+        return .None
+    }
+    string_enum_value(service, shape, name)
+}
+
+/// The wire value of enum `shape`'s member `name`.
+priv fn string_enum_value(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<str> {
+    if service.shape(shape) is .Some(.Enum(values)) {
+        for value in values.values {
+            if value.name == name { return .Some(value.value.clone()) }
+        }
+    }
+    .None
+}
+
+/// What `shape` is, for a message.
+priv fn shape_kind(service: crucible.ir.Service, shape: crucible.ir.ShapeId) -> str {
+    match service.shape(shape) {
+        .Some(.Structure(_)) => "a structure member"
+        .Some(.Union(_)) => "a union member"
+        .Some(.Enum(_)) => "an enum value"
+        .Some(.IntEnum(_)) => "an intEnum value"
+        _ => "a member"
+    }
+}
+
+/// The walk of `places`.
+priv struct PlaceWalk {
+    target: crucible.ir.ShapeId
+    /// The shapes the walk is inside, outermost first.
+    stack: Vec<crucible.ir.ShapeId>
+    path: Vec<PlaceStep>
+    out: Vec<Vec<PlaceStep>>
+    recursive: bool
+}
+
+/// Every place `target` sits in a value of `root`. A place inside a recursive shape has no
+/// finite path; it is reported.
+priv fn places(service: crucible.ir.Service, root: Option<crucible.ir.ShapeId>, target: crucible.ir.ShapeId, operation: crucible.ir.ShapeId, mut diagnostics: crucible.ir.Diagnostics) -> Vec<Vec<PlaceStep>> {
+    let .Some(from) = root else { return [] }
+    if !reaches(service, from, target) { return [] }
+    let walk = PlaceWalk { target: target.clone(), stack: [], path: [], out: [], recursive: false }
+    walk_places(service, from, mut walk)
+    if walk.recursive {
+        let id = target.text()
+        diagnostics.push(target, "$id sits inside a recursive shape of ${operation.text()}; converting it between API versions is not supported yet")
+    }
+    walk.out
+}
+
+priv fn walk_places(service: crucible.ir.Service, shape: crucible.ir.ShapeId, mut walk: PlaceWalk) {
+    if shape == walk.target { walk.out.push(walk.path.clone()) }
+    if walk.stack.any({ id => id == shape }) || walk.stack.len() >= MAX_DEPTH {
+        if reaches(service, shape, walk.target) { walk.recursive = true }
+        return
+    }
+    walk.stack.push(shape.clone())
+    match service.shape(shape) {
+        .Some(.Structure(s)) => for member in s.members { walk_place(service, .Field(member.name.clone()), member.target, mut walk) }
+        .Some(.Union(s)) => for member in s.members { walk_place(service, .Field(member.name.clone()), member.target, mut walk) }
+        .Some(.List(list)) => walk_place(service, .Items, list.member.target, mut walk)
+        .Some(.Map(map)) => walk_place(service, .Values, map.value.target, mut walk)
+        _ => {}
+    }
+    walk.stack.truncate(walk.stack.len() - 1)
+}
+
+priv fn walk_place(service: crucible.ir.Service, move step: PlaceStep, target: crucible.ir.ShapeId, mut walk: PlaceWalk) {
+    walk.path.push(step)
+    walk_places(service, target, mut walk)
+    walk.path.truncate(walk.path.len() - 1)
+}
+
+/// The shapes a value of `shape` holds directly, and those that key it.
+priv fn held_shapes(service: crucible.ir.Service, shape: crucible.ir.ShapeId, keys: bool) -> Vec<crucible.ir.ShapeId> {
+    match service.shape(shape) {
+        .Some(.Structure(s)) => [m.target.clone() for m in s.members]
+        .Some(.Union(s)) => [m.target.clone() for m in s.members]
+        .Some(.List(list)) => [list.member.target.clone()]
+        .Some(.Map(map)) => if keys { [map.key.target.clone(), map.value.target.clone()] } else { [map.value.target.clone()] }
+        _ => []
+    }
+}
+
+/// Whether a value of `root` can hold a `target`. A key holds a value too: an enum value that
+/// keys a map.
+priv fn reaches(service: crucible.ir.Service, root: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> bool {
+    let seen = crucible.ir.IdSet.new()
+    let stack: Vec<crucible.ir.ShapeId> = [root.clone()]
+    while (try stack.pop()).ok() is .Some(id) {
+        if id == target { return true }
+        if !seen.insert(id.clone()) { continue }
+        for held in held_shapes(service, id, true) { stack.push(held.clone()) }
+    }
+    false
+}
+
+/// Whether a map reachable from `root` is keyed by `target`.
+priv fn keyed(service: crucible.ir.Service, root: Option<crucible.ir.ShapeId>, target: crucible.ir.ShapeId) -> bool {
+    let .Some(from) = root else { return false }
+    let seen = crucible.ir.IdSet.new()
+    let stack: Vec<crucible.ir.ShapeId> = [from.clone()]
+    while (try stack.pop()).ok() is .Some(id) {
+        if !seen.insert(id.clone()) { continue }
+        if service.shape(id) is .Some(.Map(map)) {
+            if map.key.target == target { return true }
+        }
+        for held in held_shapes(service, id, false) { stack.push(held.clone()) }
+    }
+    false
+}

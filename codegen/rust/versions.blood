@@ -1,0 +1,394 @@
+/// The older API versions a service still serves (docs/api-versions.md): each one's release as
+/// its own module of types and operations, the version constants handlers branch on, the
+/// `'static` conversions the framework applies between one version and the next, and the
+/// `Migration` trait of each migration whose steps need the service's hooks (Rust
+/// `versions.rs`).
+namespace crucible.codegen.rust
+
+/// The model version `index` is served from, oldest first; `service` itself after the last older
+/// one.
+priv fn release_model(service: crucible.ir.Service, index: u64) -> view crucible.ir.Service from { service } {
+    match service.versions.get_view(index) {
+        .Some(version) => version.service.view()
+        .None => service
+    }
+}
+
+/// The name of version `index`.
+priv fn release_name(service: crucible.ir.Service, index: u64) -> str {
+    match service.versions.get_view(index) {
+        .Some(version) => version.name.clone()
+        .None => service.version.clone()
+    }
+}
+
+/// What the generated `versions` module accumulates across the older releases.
+priv struct VersionTables {
+    /// Statics of `__conversions::steps`, `__conversions::chains` and the builder's calls.
+    steps: str
+    chains: str
+    registrations: str
+    /// The conversions written, by name, and whether each is empty.
+    built: crucible.ir.StrMap<bool>
+    /// Operations gone without a handler, by the migration that dropped them: every older
+    /// version's chain reaches the same gap.
+    gone: crucible.ir.StrSet
+    /// Per model, the shapes that refuse unknown members.
+    strict: Vec<crucible.ir.IdSet>
+}
+
+/// Whether the gap at `at` is new for operation `id`.
+priv fn first_gone(mut tables: VersionTables, id: crucible.ir.ShapeId, at: u64) -> bool {
+    tables.gone.insert("$at ${id.text()}")
+}
+
+/// The `versions` module, or nothing for a service with one version.
+priv fn versions_module(service: crucible.ir.Service, options: crucible.codegen.ServerOptions, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let current = service.versions.len()
+    if current == 0 { return "" }
+    let out = version_constants(service, mut diagnostics)
+    // One conversion per operation and version step, shared by every older version's chain that
+    // crosses it.
+    let lenient: Vec<crucible.ir.IdSet> = [output_reachable(v.release.view()) for v in service.versions]
+    lenient.push(crucible.ir.IdSet.new())
+    let tables = VersionTables {
+        steps: "",
+        chains: "",
+        registrations: "",
+        built: crucible.ir.StrMap.new(),
+        gone: crucible.ir.StrSet.new(),
+        strict: [effective_strict(release_model(service, i), options.strict_inputs, lenient[i]) for i in 0..lenient.len()],
+    }
+    let hooks = no_hooks(current)
+    for index in 0..current {
+        check_dropped(service, index, mut tables, mut diagnostics)
+        for old_op in release_model(service, index).operations {
+            serve_operation(service, index, old_op, mut tables, mut hooks, mut diagnostics)
+        }
+    }
+    // Each older release, generated as the current version is but without the extras only the
+    // current version serves, with the hooks its migration to the next version needs.
+    for index in 0..current {
+        let body = release_body(service, index, options, lenient[index], hooks, mut diagnostics)
+        let name = release_name(service, index)
+        out.push("\n    /// Release `$name`, as it declared its operations and shapes.\n    pub mod ${version_module(name)} {\n${indented(body, 2)}    }\n")
+    }
+    out.push(current_module(service))
+    let steps = tables.steps.clone()
+    let chains = tables.chains.clone()
+    let registrations = tables.registrations.clone()
+    out.push("\n    #[allow(unused_imports)]\n    mod __conversions {\n        use $RT::versioning::Conversion;\n        pub(super) mod steps {\n            use $RT::versioning::{Conversion, ErrorDowngrade, Seg, Transform, downgrade_to};\n$steps        }\n        pub(super) mod chains {\n            use $RT::versioning::Conversion;\n$chains        }\n    }\n")
+    let older: Vec<str> = []
+    for version in service.versions {
+        let sunset = match version.sunset {
+            .Some(date) => "Some(${literal(date)})"
+            .None => "None"
+        }
+        older.push("(${version_constant(version.name)}, $sunset, &${version_module(version.name)}::SERVICE)")
+    }
+    out.push("\n    /// The older versions, oldest first: sunset and release.\n    static OLDER: &[($RT::versioning::ApiVersion, ::std::option::Option<&str>, &$RT::ServiceInfo)] = &[${std.text.join(older, ", ")}];\n\n    pub(super) fn register(builder: $RT::OperationsBuilder) -> $RT::OperationsBuilder {\n        builder\n            .versions(CURRENT, OLDER)$registrations\n    }\n")
+    out.push(migrations(service, hooks, mut diagnostics))
+    out.push("}\n")
+    out
+}
+
+/// The module's documentation and a constant per version.
+priv fn version_constants(service: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let out: str = "/// The API versions this service serves, oldest first. A request names\n/// one in the `Crucible-Version` header; a handler that changed behaviour\n/// branches on `self.context().api_version()`.\npub mod versions {\n"
+    if service.version_header.is_some() { out = out.replace("`Crucible-Version`", "configured release") }
+    let constants = crucible.ir.StrSet.from_vec(["CURRENT"])
+    for order in 0..service.versions.len() + 1 {
+        let name = release_name(service, order)
+        if !visible_ascii(name) {
+            diagnostics.push(service.id, "API version \"$name\" travels in a header: use visible ASCII without spaces")
+        }
+        let constant = version_constant(name)
+        if !constants.insert(constant.clone()) {
+            diagnostics.push(service.id, "API version \"$name\" has the same Rust name, $constant, as another")
+        }
+        out.push("    pub const $constant: $RT::versioning::ApiVersion = $RT::versioning::ApiVersion::new($order, ${literal(name)});\n")
+    }
+    out.push("    /// The version this build implements.\n    pub const CURRENT: $RT::versioning::ApiVersion = ${version_constant(service.version)};\n")
+    out
+}
+
+/// Whether `name` is visible ASCII without spaces, and not empty.
+priv fn visible_ascii(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || c >= 127 { return false }
+    }
+    !name.is_empty()
+}
+
+/// An operation a release had that its projection leaves out was dropped since under an
+/// exception, which the migration that dropped it records as retired. Any other drop the
+/// compiler refuses: only an edited IR gets here, and nothing would serve the operation.
+priv fn check_dropped(service: crucible.ir.Service, index: u64, mut tables: VersionTables, mut diagnostics: crucible.ir.Diagnostics) {
+    let current = service.versions.len()
+    let model = release_model(service, index)
+    let .Some(version) = service.versions.get_view(index) else { return }
+    for released in version.release.view().operations {
+        if model.operation(released.id).is_some() { continue }
+        let last = index
+        while last < current && frozen_has(service, last + 1, released.id) { last += 1 }
+        if last == current {
+            // The current model has it, so every projection should: only a projection that lost
+            // it gets here.
+            if first_gone(mut tables, released.id, index) {
+                diagnostics.push(released.id, "${released.name()} is in the current model but not in API version ${release_name(service, index)} as it sees it; nothing serves it at ${release_name(service, index)}")
+            }
+            continue
+        }
+        if retired(service, last, released.id) || !first_gone(mut tables, released.id, last) { continue }
+        diagnostics.push(released.id, unserved(service, last, released.name()))
+    }
+}
+
+/// Whether version `at` had operation `id` as it was released.
+priv fn frozen_has(service: crucible.ir.Service, at: u64, id: crucible.ir.ShapeId) -> bool {
+    match service.versions.get_view(at) {
+        .Some(version) => version.release.view().operation(id).is_some()
+        .None => service.operation(id).is_some()
+    }
+}
+
+/// Whether the migration from version `at` dropped operation `id` under an exception.
+priv fn retired(service: crucible.ir.Service, at: u64, id: crucible.ir.ShapeId) -> bool {
+    match service.versions.get_view(at) {
+        .Some(version) => version.retired.any { dropped => dropped == id }
+        .None => false
+    }
+}
+
+/// Whether the migration from version `at` removes operation `id` with a handler.
+priv fn removes(service: crucible.ir.Service, at: u64, id: crucible.ir.ShapeId) -> bool {
+    match service.versions.get_view(at) {
+        .Some(version) => version.steps.any { step => removed_operation(step) == .Some(id.clone()) }
+        .None => false
+    }
+}
+
+priv fn removed_operation(step: crucible.ir.VersionStep) -> Option<crucible.ir.ShapeId> {
+    match step {
+        .Hooked { hook, .. } => match hook {
+            .RemoveOperation { operation } => .Some(operation.clone())
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn unserved(service: crucible.ir.Service, last: u64, op: str) -> str {
+    let next = release_name(service, last + 1)
+    let from = release_name(service, last)
+    "$op is not in API version $next, and the migration from $from neither removes it with `remove operation $op` nor retires it; nothing serves it at $from or before"
+}
+
+/// Registers the handler that serves version `index`'s operation, with the conversions its
+/// requests and responses cross.
+priv fn serve_operation(service: crucible.ir.Service, index: u64, old_op: crucible.ir.Operation, mut tables: VersionTables, mut hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) {
+    let current = service.versions.len()
+    let old = old_op.name()
+    // The last version that has the operation serves it.
+    let last = index
+    while last < current && release_model(service, last + 1).operation(old_op.id).is_some() { last += 1 }
+    let serving = "super::$old"
+    let served_by = "None"
+    if last < current {
+        if removes(service, last, old_op.id) {
+            // The handler takes the last version's types.
+            let .Some(at_last) = release_model(service, last).operation(old_op.id) else { return }
+            let key = legacy_handler(service, last, at_last, mut hooks, mut diagnostics)
+            let name = release_name(service, last)
+            serving = "${version_module(name)}::$old"
+            served_by = "Some((${version_constant(name)}, ${literal(key)}))"
+        } else {
+            // Dropped under an exception, the compiler warned that `last` and the versions
+            // before it no longer serve it. Otherwise the operation is gone without a handler or
+            // an exception, which the compiler refuses: only an edited IR gets here, and nothing
+            // would serve the operation.
+            if !retired(service, last, old_op.id) && first_gone(mut tables, old_op.id, last) {
+                diagnostics.push(old_op.id, unserved(service, last, old))
+            }
+            return
+        }
+    }
+    let prefix = constant(old)
+    let chain: Vec<str> = []
+    let identity_chain = true
+    for step in index..last {
+        let name = "${prefix}_$step"
+        let known: Option<bool> = match tables.built.get(name) {
+            .Some(empty) => .Some(empty.to_owned())
+            .None => .None
+        }
+        let empty = match known {
+            .Some(found) => found
+            .None => {
+                let plan = conversion(service, step, old_op.id, mut hooks, mut diagnostics)
+                let _ = tables.built.insert(name.clone(), plan.empty)
+                tables.steps.push("            pub(in super::super) static $name: Conversion = ${plan.code};\n")
+                plan.empty
+            }
+        }
+        identity_chain = identity_chain && empty
+        chain.push("&super::steps::$name")
+    }
+    // A static, so the chain is `'static` without promotion.
+    let chain_name = "${prefix}_$index"
+    tables.chains.push("            pub(in super::super) static $chain_name: &[&Conversion] = &[${std.text.join(chain, ", ")}];\n")
+    let name = release_name(service, index)
+    let stream = if old_op.response_mode == .ServerStream { "_stream" } else { "" }
+    let types = "${version_module(name)}::$old, $serving"
+    let arguments = "${version_constant(name)}, __conversions::chains::$chain_name"
+    if last == current && identity_chain && same_representation(service, index, old_op, tables.strict) {
+        tables.registrations.push("\n            .add_versioned${stream}_identity::<$types>($arguments)")
+    } else {
+        tables.registrations.push("\n            .add_versioned$stream::<$types>($arguments, $served_by)")
+    }
+}
+
+/// Whether version `index`'s values of the operation are the current version's in Rust too, so a
+/// request needs no conversion at all.
+priv fn same_representation(service: crucible.ir.Service, index: u64, old_op: crucible.ir.Operation, strict: Vec<crucible.ir.IdSet>) -> bool {
+    let .Some(new_op) = service.operation(old_op.id) else { return false }
+    let .Some(closure) = crucible.ir.identical_operation_closure(release_model(service, index), old_op, service, new_op) else { return false }
+    for id in closure.items {
+        if strict[index].contains(id) != strict[service.versions.len()].contains(id) { return false }
+        let .Some(shape) = service.shape(id) else { return false }
+        if !identity_representation(shape) { return false }
+    }
+    true
+}
+
+/// Model equality is necessary, but a native value must also survive the removed JSON round trip
+/// unchanged. Unproven scalar codecs stay on the old path (non-finite f64 serializes as null;
+/// optional document Some(Null) decodes as None). A positive list also makes a future scalar
+/// representation conservatively keep conversion.
+priv fn identity_representation(shape: crucible.ir.Shape) -> bool {
+    match shape {
+        .Simple(simple) => match simple.kind {
+            .Boolean | .String | .Byte | .Short | .Integer | .Long | .Blob => true
+            _ => false
+        }
+        _ => true
+    }
+}
+
+/// Older release `index`'s module: its server bindings, and the `Migration` trait its hooks need.
+priv fn release_body(service: crucible.ir.Service, index: u64, options: crucible.codegen.ServerOptions, lenient: crucible.ir.IdSet, hooks: Hooks, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let old = release_model(service, index)
+    let old_options = crucible.codegen.ServerOptions {
+        validation_error: present(old, options.validation_error),
+        internal_error: present(old, options.internal_error),
+        unknown_operation_error: present(old, options.unknown_operation_error),
+        strict_inputs: options.strict_inputs,
+    }
+    // A module inside the current server: the release it serves is the `versions` table's, not
+    // one of its own.
+    let module = old.to_owned()
+    module.api_version = .None
+    let parent = older_requirements(service, index, mut module, mut diagnostics)
+    // Output reachability is the frozen release's, by the ids every release shares (decision
+    // 71): an operation added since does not make a strict structure only the release's inputs
+    // reached lenient.
+    let body = server_body(module, old_options, lenient, parent, mut diagnostics)
+    let methods = hooks_of(hooks, index)
+    if methods.is_empty() { return body }
+    let name = release_name(service, index)
+    if old.shapes.entries.any({ e => e.key.name == "Migration" }) || old.operations.any({ op => op.name() == "Migration" }) {
+        diagnostics.push(service.id, "release `$name` declares `Migration`, the name of the trait its migration's hooks generate; rename it in the current model and the migration")
+    }
+    let decls = std.text.join([ hook_declaration(m) for m in methods ], "\n")
+    body.push("\n/// The hooks the migration from `$name` to `${release_name(service, index + 1)}` declares: the\n/// conversions the framework cannot write itself. `operations(..)`\n/// requires them; a split builder registers them with `${version_module(name)}_migration`.\npub trait Migration: Send + Sync + 'static {\n$decls}\n")
+    body
+}
+
+priv fn present(service: crucible.ir.Service, id: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.ShapeId> {
+    let .Some(found) = id else { return .None }
+    if service.shape(found).is_some() { .Some(found.clone()) } else { .None }
+}
+
+/// The current release's module: the service's own types, under the name they keep when a later
+/// release freezes this one.
+priv fn current_module(service: crucible.ir.Service) -> str {
+    let names = type_names(service)
+    let exports = if names.is_empty() {
+        ""
+    } else {
+        "        #[doc(no_inline)]\n        #[allow(unused_imports, deprecated)]\n        pub use super::super::{${std.text.join(names.items, ", ")}};\n"
+    }
+    let name = service.version.clone()
+    let module = version_module(service.version)
+    "\n    /// Release `$name`, the current one: the service's own types, by the\n    /// name they keep once a later release freezes this one. Hooks name\n    /// them so, and compile unchanged then.\n    pub mod $module {\n$exports    }\n"
+}
+
+/// What an older release's module states about authorization (docs/permissions.md §7.3). A
+/// converted operation states nothing: its requests are authorized by the current requirements,
+/// which bind the current input they are converted to. An operation the next release removes is
+/// served by a legacy handler on this release's input, so it keeps its own requirements and
+/// `CHECKS`, naming the current `permissions` statics. Returns whether the module then reads
+/// them, as `super::super::permissions`: the service module's, two levels up.
+///
+/// The projection has mapped a restored operation's requirements to the current permissions
+/// already, and the compiler refuses one it cannot map; the frozen release's are mapped again
+/// here, so an edited IR is reported rather than served with a requirement nothing checks.
+priv fn older_requirements(service: crucible.ir.Service, index: u64, mut module: crucible.ir.Service, mut diagnostics: crucible.ir.Diagnostics) -> bool {
+    module.permissions = crucible.ir.IdMap.new()
+    module.permission_types = .None
+    let .Some(version) = service.versions.get_view(index) else { return false }
+    let kept = false
+    for i in 0..module.operations.len() {
+        let id = module.operations[i].id.clone()
+        if !removes(service, index, id) {
+            module.operations[i].requirements = .Undeclared
+            continue
+        }
+        let requirements = module.operations[i].requirements.clone()
+        if version.release.view().operation(id) is .Some(released) { requirements = released.requirements.clone() }
+        let mapped = mapped_requirements(service, version, id, requirements, mut diagnostics)
+        if !mapped.is_undeclared() { kept = true }
+        module.operations[i].requirements = mapped
+    }
+    if kept { module.permissions = service.permissions.clone() }
+    kept
+}
+
+/// An older operation's requirements, naming the current permissions.
+priv fn mapped_requirements(service: crucible.ir.Service, version: crucible.ir.ApiVersion, id: crucible.ir.ShapeId, requirements: crucible.ir.Requirements, mut diagnostics: crucible.ir.Diagnostics) -> crucible.ir.Requirements {
+    let clauses = requirements.clauses()
+    for i in 0..clauses.len() {
+        try {
+            let (resource, symbol) = crucible.ir.current_permission(service.permissions, version.release.view().permissions, clauses[i])?
+            clauses[i].resource = resource
+            clauses[i].permission = symbol
+        } catch {
+            crucible.ir.CurrentPermissionError { message } => diagnostics.push(id, "release `${version.name}` serves `${id.name}` with a legacy handler, which requires $message")
+        }
+    }
+    match requirements {
+        .List { filtered, .. } => .List { clauses, filtered }
+        .Partial { filtered, .. } => .Partial { clauses, filtered }
+        _ => requirements.clone()
+    }
+}
+
+/// `2026-09-04` as `V2026_09_04`.
+priv fn version_constant(name: str) -> str {
+    let out: str = ""
+    for c in crucible.codegen.common.scalars(name) {
+        if crucible.codegen.common.is_ascii_alnum_scalar(c) {
+            out.push(crucible.codegen.common.scalars_text([c], 0, 1))
+        } else {
+            out.push("_")
+        }
+    }
+    let upper = std.text.ascii_upper_str(out)
+    if upper.is_empty() || !std.text.is_ascii_alpha(upper.byte(0)) { "V$upper" } else { upper }
+}
+
+/// `2026-09-04` as `v2026_09_04`.
+priv fn version_module(name: str) -> str {
+    escape_identifier(std.text.ascii_lower_str(version_constant(name)))
+}

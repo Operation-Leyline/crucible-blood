@@ -1,0 +1,216 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a Tokio `main` a caller
+/// can paste, building the input with the models' builders, matching one modelled error, and
+/// paging with the generated paginator (Rust `snippet.rs`).
+namespace crucible.codegen.rust
+
+priv const INDENT: str = "    "
+
+/// The value as a Rust expression of exactly its model type, or with `setter` as a builder
+/// setter's `impl Into<T>` argument takes it (`"text"` for a `String`). Nested lines are indented
+/// past `indent`. A `ValueNode` is built with bounded nesting, so this recursion is bounded too.
+priv fn value_expr(service: crucible.ir.Service, boxed: crucible.ir.IdSet, node: crucible.codegen.common.ValueNode, indent: str, setter: bool) -> str {
+    let inner = "$indent$INDENT"
+    match node.kind {
+        // Only a sparse collection holds a null; its caller wraps the rest in `Some`.
+        .Null => "None"
+        .Unit => "Default::default()"
+        .Boolean(value) => "$value"
+        .String(text) => if setter { literal(text) } else { "${literal(text)}.to_owned()" }
+        .Number { kind, text } => number_expr(kind, text)
+        .Timestamp(instant) => if instant.calendar() {
+            "runtime::time::parse_date_time(${literal(instant.rfc3339)}).ok_or(\"an RFC 3339 instant\")?"
+        } else {
+            // RFC 3339 has no five-digit year: build it from its seconds.
+            "runtime::time::Timestamp::from_timestamp(${instant.seconds}, ${instant.nanos}).ok_or(\"an instant\")?"
+        }
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => document_expr(value)
+        .Enum(value) => "${service.name_of(node.target)}::${variant(value.name)}"
+        .IntEnum(value) => "${service.name_of(node.target)}::${variant(value.name)}"
+        .List(items) => {
+            if items.is_empty() { return "vec![]" }
+            let sparse = match service.shape(node.target) {
+                .Some(.List(list)) => list.sparse
+                _ => false
+            }
+            let lines = std.text.Builder.new()
+            for item in items { lines.push_str("$inner${element_expr(service, boxed, item, inner, sparse)},\n") }
+            "vec![\n${lines.finish()}$indent]"
+        }
+        .Map(entries) => {
+            if entries.is_empty() { return "std::collections::BTreeMap::new()" }
+            let sparse = match service.shape(node.target) {
+                .Some(.Map(map)) => map.sparse
+                _ => false
+            }
+            let lines = std.text.Builder.new()
+            for entry in entries {
+                let key = value_expr(service, boxed, entry.key, "$inner$INDENT", false)
+                lines.push_str("$inner($key, ${element_expr(service, boxed, entry.value, inner, sparse)}),\n")
+            }
+            "std::collections::BTreeMap::from([\n${lines.finish()}$indent])"
+        }
+        .Structure(fields) => structure_expr(service, boxed, node.target, fields, inner)
+        .Union(held) => {
+            let arm = held.view()
+            let value = value_expr(service, boxed, arm.value, indent, false)
+            if boxed.contains(node.target.with_member(arm.member.name)) { value = "Box::new($value)" }
+            "${service.name_of(node.target)}::${variant(arm.member.name)}($value)"
+        }
+    }
+}
+
+/// A collection element: `Some(value)` or `None` in a sparse one.
+priv fn element_expr(service: crucible.ir.Service, boxed: crucible.ir.IdSet, node: crucible.codegen.common.ValueNode, indent: str, sparse: bool) -> str {
+    let value = value_expr(service, boxed, node, indent, false)
+    if sparse && !(node.kind is .Null) { "Some($value)" } else { value }
+}
+
+priv fn number_expr(kind: crucible.ir.SimpleKind, text: str) -> str {
+    match kind {
+        .Byte => "${text}_i8"
+        .Short => "${text}_i16"
+        .Long => "${text}_i64"
+        .Float => "${float_text(text)}_f32"
+        .Double => float_text(text)
+        .BigInteger => "${literal(text)}.parse::<runtime::BigInteger>()?"
+        .BigDecimal => "${literal(text)}.parse::<runtime::BigDecimal>()?"
+        _ => text.clone()
+    }
+}
+
+/// `text` with a point where it would otherwise be an integer literal.
+priv fn float_text(text: str) -> str {
+    if text.contains(".") || text.contains("e") || text.contains("E") { text.clone() } else { "$text.0" }
+}
+
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if (try std.bytes.to_str(bytes)).ok() is .Some(text) {
+        if !has_control(text) { return "runtime::Blob::from(${literal(text)})" }
+    }
+    let digits = "0123456789abcdef"
+    let items: Vec<str> = []
+    for b in bytes {
+        let hi = (b / 16).to_u64()
+        let lo = (b % 16).to_u64()
+        items.push("0x${digits[hi..hi + 1]}${digits[lo..lo + 1]}")
+    }
+    "runtime::Blob::from(vec![${std.text.join(items, ", ")}])"
+}
+
+priv fn document_expr(value: std.json.Value) -> str {
+    match value {
+        .Null => "runtime::Document::Null"
+        .Bool { value: flag } => "runtime::Document::Bool($flag)"
+        .Object { keys, .. } => if keys.len() == 0 { "runtime::Document::Object(Default::default())" } else { parsed_document(value) }
+        _ => parsed_document(value)
+    }
+}
+
+priv fn parsed_document(value: std.json.Value) -> str {
+    "${literal(crucible.ir.json_compact(value))}.parse::<runtime::Document>()?"
+}
+
+/// A structure built with its builder. `inner` indents the setters.
+priv fn structure_expr(service: crucible.ir.Service, boxed: crucible.ir.IdSet, target: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>, inner: str) -> str {
+    let .Some(.Structure(shape)) = service.shape(target) else { return "Default::default()" }
+    let name = service.name_of(target)
+    let setters = setter_names(shape)
+    let clearers = clearer_names(shape)
+    let build = if fallible(shape) { ".build()?" } else { ".build()" }
+    let out = std.text.Builder.new()
+    for entry in fields {
+        // A clearable null uses the builder's clear method; an ordinary optional null is left out.
+        if entry.value.kind is .Null {
+            if entry.member.clearable { out.push_str("$inner.${clearers.get(entry.member.name) ?? ""}()\n") }
+            continue
+        }
+        out.push_str("$inner.${setters.get(entry.member.name) ?? ""}(${value_expr(service, boxed, entry.value, inner, true)})\n")
+    }
+    let calls = out.finish()
+    if calls.is_empty() { "$name::builder()$build" } else { "$name::builder()\n$calls$inner$build" }
+}
+
+/// The statement constructing the client with its endpoint and token.
+priv fn construct(service: crucible.ir.Service, indent: str) -> str {
+    let client = client_name(service)
+    let endpoint = "std::env::var(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))})?"
+    if !crucible.codegen.common.has_bearer(service, service.auth) {
+        return "let client = $client::new(runtime::Config::new($endpoint));"
+    }
+    let token = literal(crucible.codegen.common.env_var(service, "TOKEN"))
+    "let client = $client::new(\n$indent${INDENT}runtime::Config::new($endpoint)\n$indent$INDENT$INDENT.token(runtime::Token::fixed(std::env::var($token)?)),\n$indent);"
+}
+
+/// Where the input's values come from, as a comment line.
+priv fn input_provenance(call: crucible.codegen.common.SnippetCall) -> str {
+    if call.input is .Some(node) {
+        if node.kind is .Structure(fields) { if fields.is_empty() { return "" } }
+    }
+    match call.example {
+        .Some(title) => "$INDENT// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "$INDENT// Sample values generated from the model's types and constraints.\n"
+    }
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(service: crucible.ir.Service, crate_name: str, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, boxed: crucible.ir.IdSet, call: crucible.codegen.common.SnippetCall, method: str, paginator: Option<str>) -> (str, Option<str>) {
+    let head = "use $crate_name::*;\n\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n"
+    if crucible.codegen.common.added_headers_sentence(service, middleware) is .Some(sentence) {
+        head = "$head$INDENT// ${crucible.codegen.common.comment_line(sentence)}\n"
+    }
+    head = "$head$INDENT${construct(service, INDENT)}\n\n"
+    if call.input is .Some(node) {
+        head = "$head${input_provenance(call)}${INDENT}let input = ${value_expr(service, boxed, node, INDENT, false)};\n\n"
+    }
+    let argument = if call.operation.input.is_some() { "input" } else { "" }
+    let invoke = "client.$method($argument).await"
+    if call.operation.response_mode == .ServerStream {
+        return ("$head$INDENT// Opening and late modeled errors propagate with `?`.\n${INDENT}let mut events = $invoke?;\n${INDENT}while let Some(event) = events.next().await {\n$INDENT${INDENT}println!(\"{:?}\", event?);\n$INDENT}\n${INDENT}Ok(())\n}\n", .None)
+    }
+    let reads = output_reads(call)
+    let body = match call.error {
+        .Some(case) => match_error(service, call, case, invoke, reads)
+        .None => {
+            let lines = if reads.is_empty() { "$INDENT$invoke?;\n" } else { "${INDENT}let output = $invoke?;\n" }
+            for line in reads { lines = "$lines$INDENT$line\n" }
+            lines
+        }
+    }
+    ("$head$body${INDENT}Ok(())\n}\n", paginated_snippet(head, call, argument, paginator))
+}
+
+/// One `println!` per member of the output.
+priv fn output_reads(call: crucible.codegen.common.SnippetCall) -> Vec<str> {
+    let .Some(shape) = call.output else { return [] }
+    let getters = getter_names(shape)
+    ["println!(\"{:?}\", output.${getters.get(m.name) ?? ""}());" for m in shape.members]
+}
+
+/// The call matched for its output and one modelled error.
+priv fn match_error(service: crucible.ir.Service, call: crucible.codegen.common.SnippetCall, case: crucible.codegen.common.ErrorCase, invoke: str, reads: Vec<str>) -> str {
+    let error = service.name_of(case.id)
+    let read = match case.read {
+        .Some(member) => "error.${getter_names(case.shape).get(member.name) ?? ""}()"
+        .None => "error"
+    }
+    let arm = "$INDENT$INDENT"
+    let deeper = "$arm$INDENT"
+    let ok = "${arm}Ok(_) => {}\n"
+    if !reads.is_empty() {
+        ok = "${arm}Ok(output) => {\n"
+        for line in reads { ok = "$ok$deeper$line\n" }
+        ok = "$ok$arm}\n"
+    }
+    "${INDENT}match $invoke {\n$ok${arm}Err(runtime::Error::Service(runtime::ServiceError {\n${deeper}error: ${error_type(call.operation)}::$error(error),\n${deeper}metadata,\n$arm})) => {\n${deeper}eprintln!(\"$error (HTTP {}): {:?}\", metadata.status, $read);\n$arm}\n${arm}Err(error) => return Err(error.into()),\n$INDENT}\n"
+}
+
+priv fn paginated_snippet(head: str, call: crucible.codegen.common.SnippetCall, argument: str, paginator: Option<str>) -> Option<str> {
+    let .Some(name) = paginator else { return .None }
+    let .Some(pages) = call.pages else { return .None }
+    let read = "page"
+    if pages.items is .Some(items) {
+        if call.output is .Some(shape) { read = "page.${getter_names(shape).get(items.name) ?? ""}()" }
+    }
+    .Some("$head$INDENT// Each page is one response; the paginator sends `${pages.paginated.input_token}` for the next.\n${INDENT}let mut pages = client.$name($argument);\n${INDENT}while let Some(page) = pages.next_page().await {\n$INDENT${INDENT}let page = page?;\n$INDENT${INDENT}println!(\"{:?}\", $read);\n$INDENT}\n${INDENT}Ok(())\n}\n")
+}
