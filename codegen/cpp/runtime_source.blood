@@ -1,0 +1,2198 @@
+/// The C++ client runtime every package carries: wire conversion, transport, retries, streaming
+/// and pagination. Each constant is one file of Rust Crucible 0.10.1's
+/// `crucible-codegen-cpp/runtime/`, unchanged; `runtime.blood` specializes it per service.
+namespace crucible.codegen.cpp
+
+/// `json.hpp`.
+priv const JSON_HPP: str = r#"#pragma once
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <utility>
+#include <vector>
+
+namespace crucible_generated::runtime {
+class Number {
+    std::string text_;
+public:
+    explicit Number(std::string text);
+    [[nodiscard]] const std::string& text() const noexcept { return text_; }
+    [[nodiscard]] std::string scaled(unsigned places) const;
+    [[nodiscard]] std::int64_t integer(std::int64_t minimum = INT64_MIN, std::int64_t maximum = INT64_MAX) const;
+    [[nodiscard]] double floating() const;
+    [[nodiscard]] std::pair<std::string, std::string> canonical() const;
+};
+
+class BigInteger {
+    Number number_;
+public:
+    explicit BigInteger(std::string text) : number_(std::move(text)) { if (number_.canonical().second.starts_with('-')) throw std::invalid_argument("Expected integral number"); }
+    [[nodiscard]] const Number& number() const noexcept { return number_; }
+    [[nodiscard]] const std::string& text() const noexcept { return number_.text(); }
+    bool operator==(const BigInteger& other) const { return number_.canonical() == other.number_.canonical(); }
+};
+class BigDecimal {
+    Number number_;
+public:
+    explicit BigDecimal(std::string text) : number_(std::move(text)) {}
+    [[nodiscard]] const Number& number() const noexcept { return number_; }
+    [[nodiscard]] const std::string& text() const noexcept { return number_.text(); }
+    bool operator==(const BigDecimal& other) const { return number_.canonical() == other.number_.canonical(); }
+};
+
+class Json {
+public:
+    using Array = std::vector<Json>;
+    using Object = std::map<std::string, Json, std::less<>>;
+    using Value = std::variant<std::nullptr_t, bool, Number, std::string, Array, Object>;
+private:
+    Value value_;
+    friend class ClientRuntime;
+    [[nodiscard]] Object& mutable_object();
+public:
+    Json() : value_(nullptr) {}
+    explicit Json(std::nullptr_t) : value_(nullptr) {}
+    explicit Json(bool value) : value_(value) {}
+    explicit Json(std::int64_t value) : value_(Number(std::to_string(value))) {}
+    explicit Json(double value);
+    explicit Json(Number value) : value_(std::move(value)) {}
+    explicit Json(std::string value) : value_(std::move(value)) {}
+    explicit Json(const char* value) : value_(std::string(value)) {}
+    explicit Json(Array value) : value_(std::move(value)) {}
+    explicit Json(Object value) : value_(std::move(value)) {}
+    [[nodiscard]] const Value& value() const noexcept { return value_; }
+    [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(value_); }
+    [[nodiscard]] const std::string& string() const;
+    [[nodiscard]] const Number& number() const;
+    [[nodiscard]] bool boolean() const;
+    [[nodiscard]] const Array& array() const;
+    [[nodiscard]] const Object& object() const;
+    [[nodiscard]] const Json& at(std::string_view key) const;
+    [[nodiscard]] const Json* find(std::string_view key) const;
+    [[nodiscard]] static Json parse(std::string_view text);
+    [[nodiscard]] std::string dump(unsigned depth = 0) const;
+};
+
+void validate_utf8(std::string_view text);
+[[nodiscard]] bool equivalent(const Json& left, const Json& right);
+}
+"#
+
+/// `json.cpp`.
+priv const JSON_CPP: str = r#"#include "json.hpp"
+#include <charconv>
+#include <cmath>
+#include <limits>
+
+namespace crucible_generated::runtime {
+namespace {
+bool digit(char c) { return c >= '0' && c <= '9'; }
+std::size_t number_end(std::string_view text, std::size_t pos) {
+    auto fail = [] { throw std::invalid_argument("Invalid JSON number"); };
+    if (pos < text.size() && text[pos] == '-') ++pos;
+    if (pos == text.size()) fail();
+    if (text[pos] == '0') ++pos;
+    else {
+        if (!digit(text[pos])) fail();
+        while (pos < text.size() && digit(text[pos])) ++pos;
+    }
+    if (pos < text.size() && text[pos] == '.') {
+        ++pos;
+        if (pos == text.size() || !digit(text[pos])) fail();
+        while (pos < text.size() && digit(text[pos])) ++pos;
+    }
+    if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+        ++pos;
+        if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) ++pos;
+        if (pos == text.size() || !digit(text[pos])) fail();
+        while (pos < text.size() && digit(text[pos])) ++pos;
+    }
+    return pos;
+}
+void append_utf8(std::string& result, std::uint32_t point) {
+    if (point < 0x80) result += static_cast<char>(point);
+    else if (point < 0x800) {
+        result += static_cast<char>(0xc0 | (point >> 6));
+        result += static_cast<char>(0x80 | (point & 0x3f));
+    } else if (point < 0x10000) {
+        result += static_cast<char>(0xe0 | (point >> 12));
+        result += static_cast<char>(0x80 | ((point >> 6) & 0x3f));
+        result += static_cast<char>(0x80 | (point & 0x3f));
+    } else {
+        result += static_cast<char>(0xf0 | (point >> 18));
+        result += static_cast<char>(0x80 | ((point >> 12) & 0x3f));
+        result += static_cast<char>(0x80 | ((point >> 6) & 0x3f));
+        result += static_cast<char>(0x80 | (point & 0x3f));
+    }
+}
+class Parser {
+    std::string_view text_;
+    std::size_t pos_ = 0;
+    void whitespace() { while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\t' || text_[pos_] == '\n' || text_[pos_] == '\r')) ++pos_; }
+    bool take(char c) { if (pos_ < text_.size() && text_[pos_] == c) { ++pos_; return true; } return false; }
+    void require(char c) { if (!take(c)) throw std::invalid_argument("Invalid JSON punctuation"); }
+    std::uint32_t hex() {
+        if (text_.size() - pos_ < 4) throw std::invalid_argument("Truncated Unicode escape");
+        std::uint32_t result = 0;
+        for (int index = 0; index < 4; ++index) {
+            const char c = text_[pos_++];
+            const int value = digit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (value < 0) throw std::invalid_argument("Invalid Unicode escape");
+            result = result * 16 + static_cast<unsigned>(value);
+        }
+        return result;
+    }
+    std::string string() {
+        require('"');
+        std::string result;
+        while (pos_ < text_.size()) {
+            char c = text_[pos_++];
+            if (c == '"') { validate_utf8(result); return result; }
+            if (static_cast<unsigned char>(c) < 32) throw std::invalid_argument("Unescaped JSON control character");
+            if (c != '\\') { result += c; continue; }
+            if (pos_ == text_.size()) throw std::invalid_argument("Truncated JSON escape");
+            c = text_[pos_++];
+            switch (c) {
+            case '"': case '\\': case '/': result += c; break;
+            case 'b': result += '\b'; break;
+            case 'f': result += '\f'; break;
+            case 'n': result += '\n'; break;
+            case 'r': result += '\r'; break;
+            case 't': result += '\t'; break;
+            case 'u': {
+                auto point = hex();
+                if (point >= 0xd800 && point <= 0xdbff) {
+                    require('\\'); require('u');
+                    const auto low = hex();
+                    if (low < 0xdc00 || low > 0xdfff) throw std::invalid_argument("Invalid Unicode surrogate pair");
+                    point = 0x10000 + ((point - 0xd800) << 10) + low - 0xdc00;
+                } else if (point >= 0xdc00 && point <= 0xdfff) throw std::invalid_argument("Lone Unicode surrogate");
+                append_utf8(result, point); break;
+            }
+            default: throw std::invalid_argument("Invalid JSON escape");
+            }
+        }
+        throw std::invalid_argument("Unterminated JSON string");
+    }
+    Json value(unsigned depth) {
+        if (depth > 255) throw std::invalid_argument("JSON nesting limit");
+        whitespace();
+        if (pos_ == text_.size()) throw std::invalid_argument("Missing JSON value");
+        const char c = text_[pos_];
+        if (c == '"') return Json(string());
+        if (take('[')) {
+            Json::Array items;
+            whitespace();
+            if (take(']')) return Json(std::move(items));
+            do { items.push_back(value(depth + 1)); whitespace(); if (take(']')) return Json(std::move(items)); require(','); } while (true);
+        }
+        if (take('{')) {
+            Json::Object items;
+            whitespace();
+            if (take('}')) return Json(std::move(items));
+            do { whitespace(); auto key = string(); whitespace(); require(':'); items.insert_or_assign(std::move(key), value(depth + 1)); whitespace(); if (take('}')) return Json(std::move(items)); require(','); } while (true);
+        }
+        for (const auto word : {std::string_view("null"), std::string_view("true"), std::string_view("false")}) {
+            if (text_.substr(pos_, word.size()) == word) { pos_ += word.size(); return word == "null" ? Json() : Json(word == "true"); }
+        }
+        const auto end = number_end(text_, pos_);
+        auto number = Number(std::string(text_.substr(pos_, end - pos_)));
+        pos_ = end;
+        return Json(std::move(number));
+    }
+public:
+    explicit Parser(std::string_view text) : text_(text) {}
+    Json parse() { auto result = value(0); whitespace(); if (pos_ != text_.size()) throw std::invalid_argument("Trailing JSON input"); return result; }
+};
+std::string quote(std::string_view text) {
+    validate_utf8(text);
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result = "\"";
+    for (const auto raw : text) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (c == '"' || c == '\\') { result += '\\'; result += raw; }
+        else if (c < 32) { result += "\\u00"; result += hex[c >> 4]; result += hex[c & 15]; }
+        else result += raw;
+    }
+    return result + '"';
+}
+}
+
+void validate_utf8(std::string_view text) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        auto c = static_cast<unsigned char>(text[index++]);
+        if (c < 0x80) continue;
+        const unsigned length = c >= 0xc2 && c <= 0xdf ? 1 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xf0 && c <= 0xf4 ? 3 : 0;
+        if (length == 0 || text.size() - index < length) throw std::invalid_argument("Invalid UTF-8");
+        std::uint32_t point = c & (0x7fU >> (length + 1));
+        for (unsigned count = 0; count < length; ++count) {
+            c = static_cast<unsigned char>(text[index++]);
+            if ((c & 0xc0) != 0x80) throw std::invalid_argument("Invalid UTF-8 continuation");
+            point = (point << 6) | (c & 0x3f);
+        }
+        if ((length == 1 && point < 0x80) || (length == 2 && point < 0x800) || (length == 3 && point < 0x10000) || (point >= 0xd800 && point <= 0xdfff) || point > 0x10ffff) throw std::invalid_argument("Invalid UTF-8 scalar");
+    }
+}
+
+Number::Number(std::string text) : text_(std::move(text)) {
+    if (number_end(text_, 0) != text_.size()) throw std::invalid_argument("Invalid JSON number");
+}
+std::pair<std::string, std::string> Number::canonical() const {
+    const bool negative = text_[0] == '-';
+    const auto exponent_at = text_.find_first_of("eE");
+    auto coefficient = text_.substr(negative ? 1 : 0, exponent_at == std::string::npos ? exponent_at : exponent_at - (negative ? 1 : 0));
+    const auto point = coefficient.find('.');
+    std::size_t fraction = point == std::string::npos ? 0 : coefficient.size() - point - 1;
+    if (point != std::string::npos) coefficient.erase(point, 1);
+    const auto first = coefficient.find_first_not_of('0');
+    if (first == std::string::npos) return {"0", "0"};
+    coefficient.erase(0, first);
+    std::size_t zeros = 0;
+    while (coefficient.back() == '0') { coefficient.pop_back(); ++zeros; }
+    auto exponent = exponent_at == std::string::npos ? "0" : text_.substr(exponent_at + 1);
+    bool exponent_negative = exponent.front() == '-';
+    if (exponent.front() == '-' || exponent.front() == '+') exponent.erase(0, 1);
+    const auto significant = exponent.find_first_not_of('0');
+    if (significant == std::string::npos) { exponent = "0"; exponent_negative = false; }
+    else exponent.erase(0, significant);
+    while (zeros != fraction) {
+        const bool decrease = zeros < fraction;
+        if (decrease != exponent_negative) {
+            if (exponent == "0") { exponent_negative = !exponent_negative; exponent = "1"; }
+            else {
+                auto index = exponent.size() - 1;
+                while (exponent[index] == '0') { exponent[index] = '9'; --index; }
+                --exponent[index];
+                const auto nonzero = exponent.find_first_not_of('0');
+                if (nonzero == std::string::npos) { exponent = "0"; exponent_negative = false; }
+                else exponent.erase(0, nonzero);
+            }
+        } else {
+            auto index = exponent.size();
+            while (index > 0 && exponent[index - 1] == '9') { exponent[index - 1] = '0'; --index; }
+            if (index == 0) exponent.insert(0, "1"); else ++exponent[index - 1];
+        }
+        if (decrease) --fraction; else --zeros;
+    }
+    return {(negative ? "-" : "") + coefficient, (exponent_negative ? "-" : "") + exponent};
+}
+bool equivalent(const Json& left, const Json& right) {
+    if (left.value().index() != right.value().index()) return false;
+    if (left.is_null()) return true;
+    if (std::holds_alternative<Number>(left.value())) return left.number().canonical() == right.number().canonical();
+    if (std::holds_alternative<std::string>(left.value())) return left.string() == right.string();
+    if (std::holds_alternative<bool>(left.value())) return left.boolean() == right.boolean();
+    if (std::holds_alternative<Json::Array>(left.value())) {
+        if (left.array().size() != right.array().size()) return false;
+        for (std::size_t i = 0; i < left.array().size(); ++i) if (!equivalent(left.array()[i], right.array()[i])) return false;
+        return true;
+    }
+    if (left.object().size() != right.object().size()) return false;
+    for (const auto& [name, item] : left.object()) { const auto* other = right.find(name); if (!other || !equivalent(item, *other)) return false; }
+    return true;
+}
+std::string Number::scaled(unsigned places) const {
+    if (places > 10000) throw std::invalid_argument("Numeric scale limit");
+    const bool negative = text_[0] == '-';
+    const auto exponent_at = text_.find_first_of("eE");
+    const auto mantissa = text_.substr(negative ? 1 : 0, exponent_at == std::string::npos ? std::string::npos : exponent_at - (negative ? 1 : 0));
+    int exponent = 0;
+    if (exponent_at != std::string::npos) {
+        auto raw = std::string_view(text_).substr(exponent_at + 1);
+        if (raw.front() == '+') raw.remove_prefix(1);
+        const auto [end, error] = std::from_chars(raw.data(), raw.data() + raw.size(), exponent);
+        if (error != std::errc() || end != raw.data() + raw.size() || exponent < -10000 || exponent > 10000) throw std::invalid_argument("Numeric exponent limit");
+    }
+    std::string digits;
+    std::size_t fraction = 0;
+    bool decimal = false;
+    for (const auto c : mantissa) { if (c == '.') decimal = true; else { digits += c; if (decimal) ++fraction; } }
+    if (fraction > 1000000) throw std::invalid_argument("Numeric precision limit");
+    const auto shift = static_cast<long long>(places) + exponent - static_cast<long long>(fraction);
+    if (shift >= 0) digits.append(static_cast<std::size_t>(shift), '0');
+    else {
+        auto count = static_cast<std::size_t>(-shift);
+        while (count > 0 && !digits.empty() && digits.back() == '0') { digits.pop_back(); --count; }
+        if (count > 0 && digits.find_first_not_of('0') != std::string::npos) throw std::invalid_argument("Numeric precision exceeds target");
+        if (count > 0) digits = "0";
+    }
+    const auto first = digits.find_first_not_of('0');
+    if (first == std::string::npos) return "0";
+    digits.erase(0, first);
+    return (negative ? "-" : "") + digits;
+}
+std::int64_t Number::integer(std::int64_t minimum, std::int64_t maximum) const {
+    const auto text = scaled(0);
+    std::int64_t result = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), result);
+    if (error != std::errc() || end != text.data() + text.size() || result < minimum || result > maximum) throw std::invalid_argument("Integer out of range");
+    return result;
+}
+double Number::floating() const {
+    double result = 0;
+    const auto [end, error] = std::from_chars(text_.data(), text_.data() + text_.size(), result);
+    if (error != std::errc() || end != text_.data() + text_.size() || !std::isfinite(result)) throw std::invalid_argument("Float out of range");
+    return result;
+}
+Json::Json(double value) {
+    if (!std::isfinite(value)) throw std::invalid_argument("Non-finite JSON number");
+    char buffer[64];
+    const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, std::numeric_limits<double>::max_digits10);
+    if (error != std::errc()) throw std::invalid_argument("Cannot encode JSON number");
+    value_ = Number(std::string(buffer, end));
+}
+const std::string& Json::string() const { if (const auto* value = std::get_if<std::string>(&value_)) return *value; throw std::invalid_argument("Expected string"); }
+const Number& Json::number() const { if (const auto* value = std::get_if<Number>(&value_)) return *value; throw std::invalid_argument("Expected number"); }
+bool Json::boolean() const { if (const auto* value = std::get_if<bool>(&value_)) return *value; throw std::invalid_argument("Expected boolean"); }
+const Json::Array& Json::array() const { if (const auto* value = std::get_if<Array>(&value_)) return *value; throw std::invalid_argument("Expected list"); }
+const Json::Object& Json::object() const { if (const auto* value = std::get_if<Object>(&value_)) return *value; throw std::invalid_argument("Expected object"); }
+Json::Object& Json::mutable_object() { if (auto* value = std::get_if<Object>(&value_)) return *value; throw std::invalid_argument("Expected object"); }
+const Json& Json::at(std::string_view key) const { const auto* value = find(key); if (!value) throw std::invalid_argument("Missing JSON member: " + std::string(key)); return *value; }
+const Json* Json::find(std::string_view key) const { const auto& map = object(); const auto found = map.find(key); return found == map.end() ? nullptr : &found->second; }
+Json Json::parse(std::string_view text) { return Parser(text).parse(); }
+std::string Json::dump(unsigned depth) const {
+    if (depth > 255) throw std::invalid_argument("JSON nesting limit");
+    if (is_null()) return "null";
+    if (const auto* value = std::get_if<bool>(&value_)) return *value ? "true" : "false";
+    if (const auto* value = std::get_if<Number>(&value_)) return value->text();
+    if (const auto* value = std::get_if<std::string>(&value_)) return quote(*value);
+    std::string result;
+    if (const auto* values = std::get_if<Array>(&value_)) {
+        result = "[";
+        for (const auto& value : *values) { if (result.size() > 1) result += ','; result += value.dump(depth + 1); }
+        return result + ']';
+    }
+    result = "{";
+    for (const auto& [key, value] : object()) { if (result.size() > 1) result += ','; result += quote(key) + ':' + value.dump(depth + 1); }
+    return result + '}';
+}
+}
+"#
+
+/// `timestamp.hpp`.
+priv const TIMESTAMP_HPP: str = r#"#pragma once
+#include "json.hpp"
+#include <chrono>
+
+namespace crucible_generated::runtime {
+class Timestamp {
+    std::int64_t seconds_;
+    std::uint32_t nanoseconds_;
+public:
+    explicit Timestamp(std::int64_t seconds = 0, std::uint32_t nanoseconds = 0);
+    [[nodiscard]] std::int64_t seconds() const noexcept { return seconds_; }
+    [[nodiscard]] std::uint32_t nanoseconds() const noexcept { return nanoseconds_; }
+    [[nodiscard]] static Timestamp from_epoch(const Number& number);
+    [[nodiscard]] static Timestamp parse(std::string_view text);
+    [[nodiscard]] static Timestamp from_http_date(std::string_view text);
+    [[nodiscard]] std::string date_time() const;
+    [[nodiscard]] std::string http_date() const;
+    [[nodiscard]] Number epoch() const;
+    bool operator==(const Timestamp&) const = default;
+};
+}
+"#
+
+/// `timestamp.cpp`.
+priv const TIMESTAMP_CPP: str = r#"#include "timestamp.hpp"
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <iomanip>
+#include <regex>
+#include <sstream>
+
+namespace crucible_generated::runtime {
+namespace {
+constexpr std::array<std::string_view, 7> weekdays = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+constexpr std::array<std::string_view, 12> months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+unsigned natural(std::string_view text) {
+    unsigned value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc() || end != text.data() + text.size()) throw std::invalid_argument("Invalid timestamp component");
+    return value;
+}
+std::int64_t utc(int year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second) {
+    const auto date = std::chrono::year(year) / month / day;
+    if (year < 1 || year > 9999 || !date.ok() || hour > 23 || minute > 59 || second > 59) throw std::invalid_argument("Invalid timestamp components");
+    const auto days = std::chrono::sys_days(date).time_since_epoch().count();
+    return static_cast<std::int64_t>(days) * 86400 + hour * 3600 + minute * 60 + second;
+}
+struct Parts {
+    int year;
+    unsigned month, day, hour, minute, second, weekday;
+};
+Parts split(std::int64_t seconds) {
+    if (seconds < utc(1, 1, 1, 0, 0, 0) || seconds > utc(9999, 12, 31, 23, 59, 59)) throw std::invalid_argument("Text timestamp year out of range");
+    auto days = seconds / 86400;
+    auto remaining = seconds % 86400;
+    if (remaining < 0) { --days; remaining += 86400; }
+    const auto date = std::chrono::sys_days(std::chrono::days(days));
+    const auto calendar = std::chrono::year_month_day(date);
+    return {int(calendar.year()), unsigned(calendar.month()), unsigned(calendar.day()), static_cast<unsigned>(remaining / 3600), static_cast<unsigned>((remaining % 3600) / 60), static_cast<unsigned>(remaining % 60), std::chrono::weekday(date).c_encoding()};
+}
+std::string fraction(std::uint32_t nanos) {
+    auto text = std::to_string(nanos);
+    text.insert(0, 9 - text.size(), '0');
+    while (text.back() == '0') text.pop_back();
+    return text;
+}
+}
+Timestamp::Timestamp(std::int64_t seconds, std::uint32_t nanoseconds) : seconds_(seconds), nanoseconds_(nanoseconds) {
+    if (nanoseconds >= 1000000000) throw std::invalid_argument("Nanoseconds out of range");
+}
+Timestamp Timestamp::from_epoch(const Number& number) {
+    auto scaled = number.scaled(9);
+    const bool negative = scaled.front() == '-';
+    if (negative) scaled.erase(0, 1);
+    if (scaled.size() <= 9) scaled.insert(0, 10 - scaled.size(), '0');
+    const auto digits = scaled.size() - 9;
+    const auto whole = scaled.substr(0, digits);
+    const auto remainder = natural(std::string_view(scaled).substr(digits));
+    auto seconds = Number((negative ? "-" : "") + whole).integer();
+    if (negative && remainder > 0) {
+        if (seconds == INT64_MIN) throw std::invalid_argument("Timestamp out of range");
+        --seconds;
+    }
+    return Timestamp(seconds, negative && remainder > 0 ? 1000000000 - remainder : remainder);
+}
+Number Timestamp::epoch() const {
+    if (nanoseconds_ == 0) return Number(std::to_string(seconds_));
+    if (seconds_ >= 0) return Number(std::to_string(seconds_) + '.' + fraction(nanoseconds_));
+    return Number('-' + std::to_string(-(seconds_ + 1)) + '.' + fraction(1000000000 - nanoseconds_));
+}
+Timestamp Timestamp::parse(std::string_view text) {
+    static const std::regex pattern(R"(^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})$)");
+    const std::string input(text);
+    std::smatch match;
+    if (!std::regex_match(input, match, pattern)) throw std::invalid_argument("Invalid date-time");
+    auto seconds = utc(static_cast<int>(natural(match[1].str())), natural(match[2].str()), natural(match[3].str()), natural(match[4].str()), natural(match[5].str()), natural(match[6].str()));
+    const auto zone = match[8].str();
+    if (zone != "Z") {
+        const auto hours = natural(std::string_view(zone).substr(1, 2));
+        const auto minutes = natural(std::string_view(zone).substr(4, 2));
+        if (hours > 23 || minutes > 59) throw std::invalid_argument("Invalid date-time offset");
+        const auto offset = static_cast<std::int64_t>(hours * 3600 + minutes * 60);
+        seconds += zone[0] == '-' ? offset : -offset;
+    }
+    auto nanos = match[7].str();
+    nanos.append(9 - nanos.size(), '0');
+    (void)split(seconds);
+    return Timestamp(seconds, natural(nanos));
+}
+std::string Timestamp::date_time() const {
+    const auto p = split(seconds_);
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setfill('0') << std::setw(4) << p.year << '-' << std::setw(2) << p.month << '-' << std::setw(2) << p.day << 'T' << std::setw(2) << p.hour << ':' << std::setw(2) << p.minute << ':' << std::setw(2) << p.second;
+    if (nanoseconds_ != 0) out << '.' << fraction(nanoseconds_);
+    out << 'Z';
+    return out.str();
+}
+std::string Timestamp::http_date() const {
+    const auto p = split(seconds_);
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << weekdays[p.weekday] << ", " << std::setfill('0') << std::setw(2) << p.day << ' ' << months[p.month - 1] << ' ' << std::setw(4) << p.year << ' ' << std::setw(2) << p.hour << ':' << std::setw(2) << p.minute << ':' << std::setw(2) << p.second << " GMT";
+    return out.str();
+}
+Timestamp Timestamp::from_http_date(std::string_view text) {
+    if (text.size() != 29 || text.substr(3, 2) != ", " || text[7] != ' ' || text[11] != ' ' || text[16] != ' ' || text[19] != ':' || text[22] != ':' || text.substr(25) != " GMT") throw std::invalid_argument("Invalid HTTP date");
+    const auto month = std::find(months.begin(), months.end(), text.substr(8, 3));
+    if (month == months.end()) throw std::invalid_argument("Invalid HTTP month");
+    const auto seconds = utc(static_cast<int>(natural(text.substr(12, 4))), static_cast<unsigned>(month - months.begin() + 1), natural(text.substr(5, 2)), natural(text.substr(17, 2)), natural(text.substr(20, 2)), natural(text.substr(23, 2)));
+    Timestamp result(seconds);
+    if (result.http_date() != text) throw std::invalid_argument("Invalid HTTP date weekday");
+    return result;
+}
+}
+"#
+
+/// `types.hpp`.
+priv const TYPES_HPP: str = r#"#pragma once
+#include "json.hpp"
+#include "timestamp.hpp"
+#include <cstddef>
+#include <concepts>
+#include <type_traits>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace crucible_generated::runtime {
+/** An owning sequence of bytes. */
+using Blob = std::vector<std::byte>;
+/** An operation with no modeled input or output. */
+struct Unit {};
+/** Orders header names case-insensitively using ASCII HTTP semantics. */
+struct HeaderNameLess {
+    bool operator()(std::string_view left, std::string_view right) const noexcept {
+        const auto fold = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c; };
+        for (std::size_t i = 0; i < left.size() && i < right.size(); ++i) {
+            const auto a = fold(static_cast<unsigned char>(left[i]));
+            const auto b = fold(static_cast<unsigned char>(right[i]));
+            if (a != b) return a < b;
+        }
+        return left.size() < right.size();
+    }
+};
+using Headers = std::map<std::string, std::string, HeaderNameLess>;
+
+template<class T> class Field;
+namespace detail {
+template<class T> inline constexpr bool is_field = false;
+template<class T> inline constexpr bool is_field<Field<T>> = true;
+}
+
+/** An optional member distinguishing absent, null, and value. Inspect is_set and is_null; dereferencing requires a value. */
+template<class T> class Field {
+    bool set_ = false;
+    std::optional<T> value_;
+public:
+    Field() = default;
+    /// A Field's explicit bool conversion describes presence, not its contained value.
+    template<class U> requires (!detail::is_field<std::remove_cvref_t<U>> && std::constructible_from<T, U&&>)
+    Field(U&& value) : set_(true), value_(std::in_place, std::forward<U>(value)) {}
+    template<class U> requires (!detail::is_field<std::remove_cvref_t<U>> && std::constructible_from<T, U&&>)
+    Field& operator=(U&& value) { value_ = T(std::forward<U>(value)); set_ = true; return *this; }
+    [[nodiscard]] explicit operator bool() const noexcept { return value_.has_value(); }
+    [[nodiscard]] const T& operator*() const { return value(); }
+    [[nodiscard]] T& operator*() { return value(); }
+    [[nodiscard]] const T* operator->() const { return &value(); }
+    [[nodiscard]] T* operator->() { return &value(); }
+    void reset() noexcept { value_.reset(); set_ = false; }
+    template<class U> [[nodiscard]] T value_or(U&& fallback) const { return value_.value_or(std::forward<U>(fallback)); }
+    [[nodiscard]] static Field null() { Field result; result.set_ = true; return result; }
+    [[nodiscard]] static Field of(T value) { Field result; result.set_ = true; result.value_ = std::move(value); return result; }
+    [[nodiscard]] bool is_set() const noexcept { return set_; }
+    [[nodiscard]] bool is_null() const noexcept { return set_ && !value_; }
+    [[nodiscard]] const T& value() const { return value_.value(); }
+    [[nodiscard]] T& value() { return value_.value(); }
+};
+
+/// Recursive model edges own their value; copies never alias a caller's graph.
+/** An owning recursive model edge. Copies deep-copy the target; dereferencing an empty box throws. */
+template<class T> class Box {
+    std::unique_ptr<T> value_;
+public:
+    Box() = default;
+    [[nodiscard]] const T& operator*() const { return value(); }
+    [[nodiscard]] T& operator*() { return value(); }
+    [[nodiscard]] const T* operator->() const { return &value(); }
+    [[nodiscard]] T* operator->() { return &value(); }
+    Box(T value) : value_(std::make_unique<T>(std::move(value))) {}
+    Box(const Box& other) : value_(other.value_ ? std::make_unique<T>(*other.value_) : nullptr) {}
+    Box(Box&&) noexcept = default;
+    Box& operator=(const Box& other) { if (this != &other) value_ = other.value_ ? std::make_unique<T>(*other.value_) : nullptr; return *this; }
+    Box& operator=(Box&&) noexcept = default;
+    [[nodiscard]] const T& value() const { if (!value_) throw std::invalid_argument("Empty recursive model box"); return *value_; }
+    [[nodiscard]] T& value() { if (!value_) throw std::invalid_argument("Empty recursive model box"); return *value_; }
+};
+
+/** HTTP service failure metadata, retained independently of the modeled error. */
+struct ErrorMetadata {
+    /// Service error discriminator, including unrecognized newer names.
+    std::string name = "UnknownError";
+    /// Service-provided error message.
+    std::string message;
+    /// Actual HTTP response status.
+    int status = 0;
+    /// Optional server request identifier.
+    std::optional<std::string> request_id;
+    /// HTTP response headers.
+    Headers headers;
+    /// Modeled transient retry classification.
+    bool retryable = false;
+    /// Modeled throttling classification.
+    bool throttling = false;
+};
+/** Base for HTTP service failures; metadata retains status, request ID, and retry classification. */
+class ServiceError : public std::runtime_error {
+    ErrorMetadata metadata_;
+public:
+    explicit ServiceError(ErrorMetadata metadata = {}) : std::runtime_error(metadata.message), metadata_(std::move(metadata)) {}
+    /** Returns response metadata; no network work is performed. */
+    [[nodiscard]] const ErrorMetadata& metadata() const noexcept { return metadata_; }
+};
+
+/** Service-wide base for modeled and unknown HTTP response failures. */
+class ServiceException : public ServiceError {
+public:
+    using ServiceError::ServiceError;
+};
+
+[[nodiscard]] std::string base64(const Blob& bytes);
+[[nodiscard]] Blob unbase64(std::string_view text);
+}
+"#
+
+/// `debug.hpp`.
+priv const DEBUG_HPP: str = r#"#pragma once
+#include "codec.hpp"
+#include <sstream>
+
+namespace crucible_generated::runtime {
+/** The marker used in diagnostic representations of sensitive data. */
+inline constexpr const char* redacted = "*** Sensitive Data Redacted ***";
+
+/** Formats a native value without serializing it. */
+template<class T> std::string debug_value(const T& value);
+/** Joins named diagnostic fields; omission and explicit null remain distinct. */
+class Debug {
+    std::string text_;
+    bool first_ = true;
+public:
+    explicit Debug(std::string name) : text_(std::move(name) + "(") {}
+    template<class T> Debug& field(const char* name, const T& value, bool sensitive = false) {
+        if constexpr (detail::is_field<T>) { if (!value.is_set()) return *this; }
+        if (!first_) text_ += ", ";
+        first_ = false;
+        text_ += name; text_ += "=";
+        text_ += sensitive ? redacted : debug_value(value);
+        return *this;
+    }
+    [[nodiscard]] std::string finish() const { return text_ + ")"; }
+};
+
+template<class T> std::string debug_value(const T& value) {
+    if constexpr (requires { debug_string(value); }) return debug_string(value);
+    else if constexpr (std::is_convertible_v<T, std::string_view>) return Json(std::string(value)).dump();
+    else if constexpr (std::is_same_v<T, bool>) return value ? "true" : "false";
+    else if constexpr (std::is_arithmetic_v<T>) { std::ostringstream out; out << +value; return out.str(); }
+    else if constexpr (std::is_same_v<T, Unit>) return "Unit()";
+    else if constexpr (std::is_same_v<T, Json>) return value.dump();
+    else if constexpr (std::is_same_v<T, Timestamp>) return "Timestamp(" + value.epoch().text() + ")";
+    else if constexpr (requires { value.text(); }) return value.text();
+    else if constexpr (std::is_same_v<T, Blob>) { std::string out = "["; for (auto byte : value) { if (out.size() > 1) out += ", "; out += std::to_string(std::to_integer<unsigned>(byte)); } return out + "]"; }
+    else if constexpr (detail::is_field<T>) return value.is_set() ? (value.is_null() ? "null" : debug_value(*value)) : "absent";
+    else if constexpr (requires { value.has_value(); }) return value ? debug_value(*value) : "null";
+    else if constexpr (requires { value.value(); }) { try { return debug_value(value.value()); } catch (const std::invalid_argument&) { return "null"; } }
+    else if constexpr (requires { typename T::mapped_type; }) {
+        std::string out = "{"; for (const auto& [key, item] : value) { if (out.size() > 1) out += ", "; out += debug_value(key) + ": " + debug_value(item); } return out + "}";
+    } else {
+        std::string out = "["; for (const auto& item : value) { if (out.size() > 1) out += ", "; out += debug_value(item); } return out + "]";
+    }
+}
+}
+"#
+
+/// `codec.hpp`.
+priv const CODEC_HPP: str = r#"#pragma once
+#include "types.hpp"
+#include <cmath>
+#include <concepts>
+#include <limits>
+
+namespace crucible_generated::runtime {
+class Schema;
+class CallScope;
+class Context {
+    const Schema* schema_;
+    const Json* shape_;
+    std::string_view format_;
+    unsigned depth_;
+    const CallScope* scope_ = nullptr;
+public:
+    Context(const Schema& schema, const Json& shape, std::string_view format = {}, unsigned depth = 0);
+    [[nodiscard]] const Json& shape() const noexcept { return *shape_; }
+    [[nodiscard]] const Schema& schema() const noexcept { return *schema_; }
+    [[nodiscard]] std::string_view format() const;
+    [[nodiscard]] Context child(const Json& member) const;
+    [[nodiscard]] Context member(std::string_view name) const;
+    [[nodiscard]] Context with_scope(const CallScope& scope) const;
+    [[nodiscard]] const CallScope* scope() const noexcept { return scope_; }
+};
+class Schema {
+    Json description_;
+public:
+    explicit Schema(Json description) : description_(std::move(description)) {}
+    [[nodiscard]] const Json& description() const noexcept { return description_; }
+    [[nodiscard]] const Json& shape(std::string_view target) const { return description_.at("shapes").at(target); }
+    [[nodiscard]] Context context(std::string_view target) const { return Context(*this, shape(target)); }
+};
+
+[[nodiscard]] Json document(const Schema& schema, std::string_view target, const Json& value, bool encode);
+inline bool sparse(const Context& context) { const auto* value = context.shape().find("sparse"); return value && value->boolean(); }
+void collection(const Json::Array& values, const Context& context);
+
+template<class T> struct Codec;
+template<> struct Codec<BigInteger> {
+    static BigInteger decode(const Json& value, const Context&) { return BigInteger(value.number().text()); }
+    static Json encode(const BigInteger& value, const Context&) { return Json(value.number()); }
+};
+template<> struct Codec<BigDecimal> {
+    static BigDecimal decode(const Json& value, const Context&) { return BigDecimal(value.number().text()); }
+    static Json encode(const BigDecimal& value, const Context&) { return Json(value.number()); }
+};
+template<class T> struct Codec<std::optional<T>> {
+    static std::optional<T> decode(const Json& value, const Context& context) { return value.is_null() ? std::nullopt : std::optional<T>(Codec<T>::decode(value, context)); }
+    static Json encode(const std::optional<T>& value, const Context& context) { return value ? Codec<T>::encode(*value, context) : Json(); }
+};
+template<std::signed_integral T> struct Codec<T> {
+    static T decode(const Json& value, const Context&) { return static_cast<T>(value.number().integer((std::numeric_limits<T>::min)(), (std::numeric_limits<T>::max)())); }
+    static Json encode(T value, const Context&) { return Json(static_cast<std::int64_t>(value)); }
+};
+template<std::floating_point T> struct Codec<T> {
+    static T decode(const Json& value, const Context&) {
+        const auto result = static_cast<T>(value.number().floating());
+        if (!std::isfinite(result)) throw std::invalid_argument("Float out of range");
+        return result;
+    }
+    static Json encode(T value, const Context&) {
+        return Json(static_cast<double>(value));
+    }
+};
+template<> struct Codec<bool> {
+    static bool decode(const Json& value, const Context&) { return value.boolean(); }
+    static Json encode(bool value, const Context&) { return Json(value); }
+};
+template<> struct Codec<std::string> {
+    static std::string decode(const Json& value, const Context&) { validate_utf8(value.string()); return value.string(); }
+    static Json encode(const std::string& value, const Context&) { validate_utf8(value); return Json(value); }
+};
+template<> struct Codec<Json> {
+    static Json decode(const Json& value, const Context&) { return value; }
+    static Json encode(const Json& value, const Context&) { return value; }
+};
+template<> struct Codec<Unit> {
+    static Unit decode(const Json& value, const Context&) { if (!value.object().empty()) throw std::invalid_argument("Expected unit"); return {}; }
+    static Json encode(Unit, const Context&) { return Json(Json::Object{}); }
+};
+template<> struct Codec<Blob> {
+    static Blob decode(const Json& value, const Context&) { return unbase64(value.string()); }
+    static Json encode(const Blob& value, const Context&) { return Json(base64(value)); }
+};
+template<> struct Codec<Timestamp> {
+    static Timestamp decode(const Json& value, const Context& context) { const auto format = context.format(); return format == "epoch-seconds" ? Timestamp::from_epoch(value.number()) : format == "http-date" ? Timestamp::from_http_date(value.string()) : Timestamp::parse(value.string()); }
+    static Json encode(const Timestamp& value, const Context& context) { const auto format = context.format(); return format == "epoch-seconds" ? Json(value.epoch()) : format == "http-date" ? Json(value.http_date()) : Json(value.date_time()); }
+};
+template<class T> struct Codec<Box<T>> {
+    static Box<T> decode(const Json& value, const Context& context) { return Box<T>(Codec<T>::decode(value, context)); }
+    static Json encode(const Box<T>& value, const Context& context) { return Codec<T>::encode(value.value(), context); }
+};
+template<class T> struct Codec<std::vector<T>> {
+    static std::vector<T> decode(const Json& value, const Context& context) {
+        const auto child = context.child(context.shape().at("member"));
+        std::vector<T> result;
+        collection(value.array(), context);
+        result.reserve(value.array().size());
+        for (const auto& item : value.array()) result.push_back(Codec<T>::decode(item, child));
+        return result;
+    }
+    static Json encode(const std::vector<T>& value, const Context& context) {
+        const auto child = context.child(context.shape().at("member"));
+        Json::Array result;
+        result.reserve(value.size());
+        for (const auto& item : value) result.push_back(Codec<T>::encode(item, child));
+        collection(result, context);
+        return Json(std::move(result));
+    }
+};
+template<class K, class V> struct Codec<std::map<K, V>> {
+    static std::map<K, V> decode(const Json& value, const Context& context) {
+        const auto key = context.child(context.shape().at("key"));
+        const auto child = context.child(context.shape().at("value"));
+        std::map<K, V> result;
+        for (const auto& [name, item] : value.object()) {
+            if (item.is_null() && !sparse(context)) throw std::invalid_argument("Null in dense map");
+            result.emplace(Codec<K>::decode(Json(name), key), Codec<V>::decode(item, child));
+        }
+        return result;
+    }
+    static Json encode(const std::map<K, V>& value, const Context& context) {
+        const auto key = context.child(context.shape().at("key"));
+        const auto child = context.child(context.shape().at("value"));
+        Json::Object result;
+        for (const auto& [name, item] : value) {
+            auto encoded = Codec<V>::encode(item, child);
+            if (encoded.is_null() && !sparse(context)) throw std::invalid_argument("Null in dense map");
+            result.emplace(Codec<K>::encode(name, key).string(), std::move(encoded));
+        }
+        return Json(std::move(result));
+    }
+};
+
+template<class T> T read(const Json& object, const Context& context, std::string_view name) {
+    const auto& descriptor = context.shape().at("members").at(name);
+    const auto* value = object.find(name);
+    if (!value) { value = &descriptor.at("default"); if (value->is_null()) throw std::invalid_argument("Missing required member: " + std::string(name)); }
+    return Codec<T>::decode(*value, context.child(descriptor));
+}
+template<class T> Field<T> optional(const Json& object, const Context& context, std::string_view name) {
+    const auto& descriptor = context.shape().at("members").at(name);
+    const auto* value = object.find(name);
+    if (!value) { value = &descriptor.at("default"); if (value->is_null()) return {}; }
+    if (value->is_null()) return Field<T>::null();
+    return Field<T>::of(Codec<T>::decode(*value, context.child(descriptor)));
+}
+template<class T> void put(Json::Object& object, const Context& context, const std::string& name, const T& value) { object.emplace(name, Codec<T>::encode(value, context.member(name))); }
+template<class T> void put(Json::Object& object, const Context& context, const std::string& name, const Field<T>& value) {
+    if (value.is_set()) object.emplace(name, value.is_null() ? Json() : Codec<T>::encode(value.value(), context.member(name)));
+}
+/// Parses a bound header; format overrides a timestamp member's binding format.
+[[nodiscard]] Json header(const Schema& schema, const Json& member, std::string_view text, std::string_view format = {});
+[[nodiscard]] std::string bound(const Json& value);
+}
+"#
+
+/// `codec.cpp`.
+priv const CODEC_CPP: str = r#"#include "codec.hpp"
+#include "transport.hpp"
+#include <algorithm>
+
+namespace crucible_generated::runtime {
+namespace {
+std::string_view trim(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    return text;
+}
+void key_text(std::string& key, std::string_view text) {
+    key += std::to_string(text.size());
+    key += ':';
+    key += text;
+}
+// JSON numbers compare by value and object fields by name. Length delimiters
+// keep arbitrary strings distinct while allowing exact keys to be sorted.
+void unique_key(std::string& key, const Json& json, const CallScope* scope) {
+    if (scope) scope->check();
+    std::visit([&](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::same_as<T, std::nullptr_t>) key += '0';
+        else if constexpr (std::same_as<T, bool>) key += value ? 't' : 'f';
+        else if constexpr (std::same_as<T, Number>) {
+            const auto [coefficient, exponent] = value.canonical();
+            key += 'n';
+            key_text(key, coefficient);
+            key_text(key, exponent);
+        } else if constexpr (std::same_as<T, std::string>) {
+            key += 's';
+            key_text(key, value);
+        } else if constexpr (std::same_as<T, Json::Array>) {
+            key += '[';
+            for (const auto& item : value) unique_key(key, item, scope);
+            key += ']';
+        } else {
+            key += '{';
+            for (const auto& [name, item] : value) {
+                key += ':';
+                key_text(key, name);
+                unique_key(key, item, scope);
+            }
+            key += '}';
+        }
+    }, json.value());
+}
+}
+Context::Context(const Schema& schema, const Json& shape, std::string_view format, unsigned depth) : schema_(&schema), shape_(&shape), format_(format), depth_(depth) {
+    if (depth > 255) throw std::invalid_argument("Model nesting limit");
+}
+std::string_view Context::format() const {
+    if (!format_.empty()) return format_;
+    const auto* format = shape_->find("format");
+    return format ? format->string() : std::string_view{};
+}
+Context Context::child(const Json& member) const {
+    const auto* format = member.find("format");
+    auto result = Context(*schema_, schema_->shape(member.at("target").string()), format && !format->is_null() ? format->string() : std::string_view{}, depth_ + 1);
+    result.scope_ = scope_;
+    return result;
+}
+Context Context::member(std::string_view name) const { return child(shape_->at("members").at(name)); }
+Context Context::with_scope(const CallScope& scope) const {
+    auto result = *this;
+    result.scope_ = &scope;
+    return result;
+}
+void collection(const Json::Array& values, const Context& context) {
+    if (!sparse(context) && std::any_of(values.begin(), values.end(), [](const Json& value) { return value.is_null(); }))
+        throw std::invalid_argument("Null in dense list");
+    const auto* unique = context.shape().find("set");
+    if (values.size() < 2 || !unique || !unique->boolean()) return;
+    std::vector<std::string> keys;
+    keys.reserve(values.size());
+    for (const auto& value : values) unique_key(keys.emplace_back(), value, context.scope());
+    std::sort(keys.begin(), keys.end());
+    if (context.scope()) context.scope()->check();
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) throw std::invalid_argument("Duplicate set member");
+}
+Json document(const Schema& schema, std::string_view target, const Json& value, bool encode) {
+    if (value.is_null()) return value;
+    const auto& shape = schema.shape(target);
+    const auto& kind = shape.at("kind").string();
+    if (kind == "structure" || kind == "union") {
+        Json::Object result;
+        std::vector<std::string> known;
+        for (const auto& [name, member] : shape.at("members").object()) {
+            known.push_back(name);
+            const auto* item = value.find(name);
+            if (item) result.emplace(name, document(schema, member.at("target").string(), *item, encode));
+        }
+        if (kind == "union") for (const auto& [name, item] : value.object()) {
+            if (std::find(known.begin(), known.end(), name) != known.end()) continue;
+            result.emplace(name, item);
+        }
+        return Json(std::move(result));
+    }
+    if (kind == "list") {
+        Json::Array result;
+        for (const auto& item : value.array()) result.push_back(document(schema, shape.at("member").at("target").string(), item, encode));
+        return Json(std::move(result));
+    }
+    if (kind == "map") {
+        Json::Object result;
+        for (const auto& [name, item] : value.object()) result.emplace(name, document(schema, shape.at("value").at("target").string(), item, encode));
+        return Json(std::move(result));
+    }
+    return value;
+}
+std::string base64(const Blob& bytes) {
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    for (std::size_t index = 0; index < bytes.size(); index += 3) {
+        const auto a = std::to_integer<unsigned>(bytes[index]);
+        const auto b = index + 1 < bytes.size() ? std::to_integer<unsigned>(bytes[index + 1]) : 0;
+        const auto c = index + 2 < bytes.size() ? std::to_integer<unsigned>(bytes[index + 2]) : 0;
+        result += alphabet[a >> 2];
+        result += alphabet[((a & 3) << 4) | (b >> 4)];
+        result += index + 1 < bytes.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        result += index + 2 < bytes.size() ? alphabet[c & 63] : '=';
+    }
+    return result;
+}
+Blob unbase64(std::string_view text) {
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (text.size() % 4 != 0) throw std::invalid_argument("Expected padded base64");
+    Blob result;
+    for (std::size_t index = 0; index < text.size(); index += 4) {
+        unsigned word = 0;
+        unsigned padding = 0;
+        for (unsigned part = 0; part < 4; ++part) {
+            const char c = text[index + part];
+            word <<= 6;
+            if (c == '=') { if (part < 2 || index + 4 != text.size()) throw std::invalid_argument("Invalid base64 padding"); ++padding; }
+            else { const auto value = alphabet.find(c); if (value == std::string_view::npos || padding != 0) throw std::invalid_argument("Invalid base64"); word |= static_cast<unsigned>(value); }
+        }
+        result.push_back(static_cast<std::byte>(word >> 16));
+        if (padding < 2) result.push_back(static_cast<std::byte>((word >> 8) & 255));
+        if (padding == 0) result.push_back(static_cast<std::byte>(word & 255));
+    }
+    if (base64(result) != text) throw std::invalid_argument("Noncanonical base64");
+    return result;
+}
+Json header(const Schema& schema, const Json& member, std::string_view text, std::string_view format) {
+    const auto& shape = schema.shape(member.at("target").string());
+    const auto& kind = shape.at("kind").string();
+    if (kind == "list") {
+        Json::Array result;
+        if (trim(text).empty()) return Json(std::move(result));
+        // Unquoted HTTP dates contain one comma each, so each list item spans two comma-separated parts.
+        if (format == "http-date" && schema.shape(shape.at("member").at("target").string()).at("kind").string() == "timestamp" && text.find('"') == std::string_view::npos) {
+            std::size_t comma = 0, begin = 0;
+            for (std::size_t index = 0; index <= text.size(); ++index) {
+                if (index < text.size() && text[index] != ',') continue;
+                if (++comma % 2 == 0 || index == text.size()) { result.push_back(header(schema, shape.at("member"), trim(text.substr(begin, index - begin)), format)); begin = index + 1; }
+            }
+            return Json(std::move(result));
+        }
+        std::size_t start = 0;
+        bool quoted = false, escaped = false;
+        auto append = [&](std::size_t end) {
+            const auto part = trim(text.substr(start, end - start));
+            const auto value = !part.empty() && part.front() == '"' ? Json::parse(part).string() : std::string(part);
+            result.push_back(header(schema, shape.at("member"), value, format));
+        };
+        for (std::size_t index = 0; index < text.size(); ++index) {
+            const char c = text[index];
+            if (c == ',' && !quoted) { append(index); start = index + 1; }
+            else if (escaped) escaped = false;
+            else if (c == '\\' && quoted) escaped = true;
+            else if (c == '"') quoted = !quoted;
+        }
+        if (quoted) throw std::invalid_argument("Unterminated quoted header");
+        append(text.size());
+        return Json(std::move(result));
+    }
+    if (kind == "timestamp" && !format.empty()) {
+        const auto time = format == "http-date" ? Timestamp::from_http_date(text) : format == "date-time" ? Timestamp::parse(text) : Timestamp::from_epoch(Number(std::string(text)));
+        const auto* declared = member.find("format");
+        const auto native = declared && !declared->is_null() ? std::string_view(declared->string()) : std::string_view(shape.at("format").string());
+        return native == "epoch-seconds" ? Json(time.epoch()) : native == "http-date" ? Json(time.http_date()) : Json(time.date_time());
+    }
+    if (kind == "byte" || kind == "short" || kind == "integer" || kind == "long" || kind == "intEnum" || kind == "bigInteger" || kind == "bigDecimal" || kind == "float" || kind == "double" || kind == "boolean" || (kind == "timestamp" && member.at("format").string() == "epoch-seconds")) return Json::parse(text);
+    return Json(std::string(text));
+}
+std::string bound(const Json& value) {
+    if (const auto* text = std::get_if<std::string>(&value.value())) return *text;
+    if (const auto* number = std::get_if<Number>(&value.value())) return number->text();
+    if (const auto* boolean = std::get_if<bool>(&value.value())) return *boolean ? "true" : "false";
+    if (const auto* values = std::get_if<Json::Array>(&value.value())) {
+        std::string result;
+        bool first = true;
+        for (const auto& item : *values) {
+            if (!first) result += ", ";
+            first = false;
+            const auto text = bound(item);
+            result += text.empty() || text.find_first_of(",\"\\") != std::string::npos || trim(text) != text ? Json(text).dump() : text;
+        }
+        return result;
+    }
+    throw std::invalid_argument("Expected bound scalar");
+}
+}
+"#
+
+/// `call_scope.hpp`.
+priv const CALL_SCOPE_HPP: str = r#"#pragma once
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
+#include <stop_token>
+
+namespace crucible_generated::runtime {
+/// The total call deadline expired.
+class DeadlineError : public std::runtime_error { public: DeadlineError() : std::runtime_error("Call deadline exceeded") {} };
+/// The caller requested cancellation.
+class CancelledError : public std::runtime_error { public: CancelledError() : std::runtime_error("Call cancelled") {} };
+/// Transport or response-body network failure.
+class NetworkError : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+/// A monotonic total call deadline and stop token shared across retries, backoff, and response reads.
+class CallScope {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point deadline_;
+    std::stop_token cancellation_;
+public:
+    /// Starts a scope with a finite positive timeout in seconds.
+    explicit CallScope(double timeout, std::stop_token cancellation = {}) : cancellation_(cancellation) {
+        if (!std::isfinite(timeout) || timeout <= 0) throw std::invalid_argument("Timeout must be finite and positive");
+        const auto now = Clock::now();
+        const auto maximum = std::chrono::duration<double>((Clock::time_point::max)() - now).count();
+        deadline_ = timeout >= maximum ? (Clock::time_point::max)() : now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout));
+    }
+    /// Throws CancelledError or DeadlineError when the call cannot continue.
+    void check() const { if (cancellation_.stop_requested()) throw CancelledError(); if (Clock::now() >= deadline_) throw DeadlineError(); }
+    /// Returns remaining seconds; throws if cancelled or expired.
+    [[nodiscard]] double remaining() const { check(); return std::chrono::duration<double>(deadline_ - Clock::now()).count(); }
+    /// Waits for a delay while respecting cancellation and the total deadline.
+    void wait(double seconds) const {
+        if (!std::isfinite(seconds) || seconds < 0) throw std::invalid_argument("Invalid wait duration");
+        check();
+        const auto now = Clock::now();
+        const auto available = std::chrono::duration<double>(deadline_ - now).count();
+        const auto until = seconds >= available ? deadline_ : now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+        std::mutex mutex;
+        std::condition_variable_any changed;
+        std::unique_lock lock(mutex);
+        changed.wait_until(lock, cancellation_, until, [] { return false; });
+        check();
+    }
+    /// Returns the caller stop token.
+    [[nodiscard]] std::stop_token cancellation() const noexcept { return cancellation_; }
+};
+}
+"#
+
+/// `transport.hpp`.
+priv const TRANSPORT_HPP: str = r#"#pragma once
+#include "call_scope.hpp"
+#include "types.hpp"
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace crucible_generated::runtime {
+/// One HTTP attempt.
+struct HttpRequest {
+    HttpRequest() = default;
+    HttpRequest(std::string url, std::string method, Headers headers = {}, std::optional<std::string> body = std::nullopt)
+        : url(std::move(url)), method(std::move(method)), headers(std::move(headers)), body(std::move(body)) {}
+    /// Absolute request URL.
+    std::string url;
+    /// HTTP method.
+    std::string method;
+    /// Case-insensitive HTTP headers.
+    Headers headers;
+    /// Optional buffered request body.
+    std::optional<std::string> body;
+};
+/// HTTP status, headers, and a buffered response body.
+struct HttpResponse {
+    HttpResponse() = default;
+    HttpResponse(int status, Headers headers = {}, std::string body = {})
+        : status(status), headers(std::move(headers)), body(std::move(body)) {}
+    /// HTTP response status code.
+    int status = 0;
+    /// Case-insensitive HTTP headers.
+    Headers headers;
+    /// Buffered response body.
+    std::string body;
+};
+/// One live HTTP body. A returned view is valid until the next read; an empty view means EOF.
+class HttpBody {
+public:
+    virtual ~HttpBody() = default;
+    [[nodiscard]] virtual std::string_view read() = 0;
+};
+struct OpenHttpResponse {
+    HttpResponse response;
+    std::unique_ptr<HttpBody> body;
+};
+/// A malformed or incomplete response stream.
+class StreamProtocolError : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+/// HTTP transport interface; implementations must honor CallScope and support concurrent calls if shared.
+class Transport {
+public:
+    virtual ~Transport() = default;
+    /// Sends one attempt; read_body chooses whether to buffer the response body.
+    virtual HttpResponse send(const HttpRequest& request, bool read_body, const CallScope& scope) = 0;
+    /// Releases transport resources; stop using the transport after closing.
+    virtual void close() {}
+};
+/// HTTP transport that also supports incremental response bodies.
+class StreamingTransport : public Transport {
+public:
+    /// Opens one attempt and transfers ownership of the live body to the caller.
+    virtual OpenHttpResponse open_stream(const HttpRequest& request, const CallScope& scope) = 0;
+};
+/// libcurl transport with pooled buffered requests.
+class CurlTransport final : public StreamingTransport {
+    struct State;
+    std::unique_ptr<State> state_;
+public:
+    CurlTransport();
+    ~CurlTransport() override;
+    CurlTransport(const CurlTransport&) = delete;
+    CurlTransport& operator=(const CurlTransport&) = delete;
+    HttpResponse send(const HttpRequest& request, bool read_body, const CallScope& scope) override;
+    OpenHttpResponse open_stream(const HttpRequest& request, const CallScope& scope) override;
+    void close() override;
+};
+/// Folds ASCII letters to lowercase.
+[[nodiscard]] std::string lower(std::string text);
+/// Validates endpoints and the final middleware URL, including bearer-token transport.
+void validate_url(const std::string& url, bool endpoint, bool credentials = false);
+/// Rejects invalid method, URL, or headers.
+void validate_request(const HttpRequest& request);
+/// RFC 3986 percent-encoding of every byte except unreserved characters.
+[[nodiscard]] std::string uri_encode(std::string_view text);
+}
+"#
+
+/// `transport.cpp`.
+priv const TRANSPORT_CPP: str = r#"#include "transport.hpp"
+#include <curl/curl.h>
+#include <array>
+#include <charconv>
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <string_view>
+#ifdef __linux__
+#include <cerrno>
+#include <pthread.h>
+#include <signal.h>
+#endif
+
+namespace crucible_generated::runtime {
+namespace {
+// OpenSSL can write to a closed socket even with libcurl's NOSIGNAL option.
+// Block only this thread during owned network work; preserve the caller's mask.
+class SigpipeBlock {
+#ifdef __linux__
+    sigset_t old_{};
+    sigset_t pipe_{};
+    bool consume_ = false;
+public:
+    SigpipeBlock() {
+        sigemptyset(&pipe_);
+        sigaddset(&pipe_, SIGPIPE);
+        if (pthread_sigmask(SIG_BLOCK, &pipe_, &old_) != 0) throw std::runtime_error("Cannot block network SIGPIPE");
+        sigset_t pending{};
+        sigpending(&pending);
+        consume_ = sigismember(&old_, SIGPIPE) == 0 && sigismember(&pending, SIGPIPE) == 0;
+    }
+    ~SigpipeBlock() {
+        if (consume_) {
+            const timespec immediate{};
+            while (sigtimedwait(&pipe_, nullptr, &immediate) < 0 && errno == EINTR) {}
+        }
+        pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+    }
+#endif
+};
+void initialize() {
+    // Process lifetime initialization avoids racing another client's active handles.
+    static const auto result = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (result != CURLE_OK) throw NetworkError(curl_easy_strerror(result));
+}
+struct UrlDeleter { void operator()(CURLU* value) const { curl_url_cleanup(value); } };
+struct CurlStringDeleter { void operator()(char* value) const { curl_free(value); } };
+std::optional<std::string> part(CURLU* url, CURLUPart name) {
+    char* raw = nullptr;
+    const auto code = curl_url_get(url, name, &raw, 0);
+    std::unique_ptr<char, CurlStringDeleter> owned(raw);
+    if (code == CURLUE_OK) return std::string(raw);
+    return std::nullopt;
+}
+bool token(std::string_view text) {
+    if (text.empty()) return false;
+    for (const unsigned char byte : text) if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(byte)) != std::string_view::npos)) return false;
+    return true;
+}
+struct EasyDeleter { void operator()(CURL* value) const { curl_easy_cleanup(value); } };
+struct ListDeleter { void operator()(curl_slist* value) const { curl_slist_free_all(value); } };
+template<class T> void option(CURL* easy, CURLoption name, T value) {
+    const auto code = curl_easy_setopt(easy, name, value);
+    if (code != CURLE_OK) throw NetworkError(curl_easy_strerror(code));
+}
+void multi_check(CURLMcode code) { if (code != CURLM_OK) throw NetworkError(curl_multi_strerror(code)); }
+struct StreamBlock {
+    std::array<char, CURL_MAX_WRITE_SIZE> bytes;
+    std::size_t length = 0;
+    std::size_t header_bytes = 0, header_lines = 0;
+    bool headers_ready = false, paused = false;
+};
+struct Transfer {
+    HttpResponse response;
+    bool read_body = true;
+    bool discarded = false;
+    std::exception_ptr failure;
+    StreamBlock* stream = nullptr;
+    static size_t body(char* bytes, size_t size, size_t count, void* opaque) noexcept {
+        auto& self = *static_cast<Transfer*>(opaque);
+        try {
+            if (size && count > (std::numeric_limits<size_t>::max)() / size) throw NetworkError("Response size overflow");
+            if (auto* block = self.stream) {
+                const auto length = size * count;
+                if (length > block->bytes.size()) throw NetworkError("Invalid HTTP body chunk size");
+                if (block->length) { block->paused = true; return CURL_WRITEFUNC_PAUSE; }
+                std::memcpy(block->bytes.data(), bytes, length);
+                block->length = length;
+                return length;
+            }
+            self.response.body.append(bytes, size * count);
+            return size * count;
+        } catch (...) { self.failure = std::current_exception(); return 0; }
+    }
+    static size_t header(char* bytes, size_t size, size_t count, void* opaque) noexcept {
+        auto& self = *static_cast<Transfer*>(opaque);
+        try {
+            if (size && count > (std::numeric_limits<size_t>::max)() / size) throw NetworkError("Header size overflow");
+            const std::string_view line(bytes, size * count);
+            // HTTP trailers also arrive here, after the opening metadata is final.
+            if (self.stream && self.stream->headers_ready) return line.size();
+            if (self.stream) {
+                if (line.size() > 64 * 1024 - self.stream->header_bytes || ++self.stream->header_lines > 256) {
+                    throw StreamProtocolError("Stream opening headers exceed limits");
+                }
+                self.stream->header_bytes += line.size();
+            }
+            if (line.starts_with("HTTP/")) {
+                self.response = {};
+                const auto space = line.find(' ');
+                if (space == std::string_view::npos || space + 4 > line.size()) throw NetworkError("Invalid HTTP status");
+                const auto status = line.substr(space + 1, 3);
+                const auto parsed = std::from_chars(status.data(), status.data() + status.size(), self.response.status);
+                if (parsed.ec != std::errc() || parsed.ptr != status.data() + status.size()) throw NetworkError("Invalid HTTP status");
+            } else if (line == "\r\n" || line == "\n") {
+                if (self.stream && self.response.status >= 200) self.stream->headers_ready = true;
+                if (!self.read_body && self.response.status >= 200 && self.response.status < 300) { self.discarded = true; return 0; }
+            } else {
+                const auto colon = line.find(':');
+                if (colon != std::string_view::npos) {
+                    auto value = line.substr(colon + 1);
+                    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+                    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r' || value.back() == '\n')) value.remove_suffix(1);
+                    const auto name = lower(std::string(line.substr(0, colon)));
+                    const auto [item, inserted] = self.response.headers.emplace(name, value);
+                    if (!inserted) item->second += ", " + std::string(value);
+                }
+            }
+            return size * count;
+        } catch (...) { self.failure = std::current_exception(); return 0; }
+    }
+};
+using HeaderList = std::unique_ptr<curl_slist, ListDeleter>;
+// Applies a request to an easy handle; the request, transfer, and header list must outlive the transfer.
+HeaderList configure(CURL* easy, const HttpRequest& request, Transfer& transfer, const CallScope& scope) {
+    option(easy, CURLOPT_URL, request.url.c_str());
+    option(easy, CURLOPT_CUSTOMREQUEST, request.method.c_str());
+    option(easy, CURLOPT_NOSIGNAL, 1L);
+    option(easy, CURLOPT_FOLLOWLOCATION, 0L);
+    option(easy, CURLOPT_MAXREDIRS, 0L);
+    option(easy, CURLOPT_PATH_AS_IS, 1L);
+    option(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+    option(easy, CURLOPT_HTTP_CONTENT_DECODING, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    option(easy, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    option(easy, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+    const double milliseconds = std::ceil(scope.remaining() * 1000.0);
+    option(easy, CURLOPT_TIMEOUT_MS, milliseconds >= static_cast<double>(LONG_MAX) ? LONG_MAX : (std::max)(1L, static_cast<long>(milliseconds)));
+    option(easy, CURLOPT_WRITEFUNCTION, &Transfer::body);
+    option(easy, CURLOPT_WRITEDATA, &transfer);
+    option(easy, CURLOPT_HEADERFUNCTION, &Transfer::header);
+    option(easy, CURLOPT_HEADERDATA, &transfer);
+    if (request.body) {
+        if (request.body->size() > static_cast<std::size_t>((std::numeric_limits<curl_off_t>::max)())) throw std::invalid_argument("Request body too large");
+        option(easy, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(request.body->size()));
+        if (transfer.stream) option(easy, CURLOPT_COPYPOSTFIELDS, request.body->data());
+        else option(easy, CURLOPT_POSTFIELDS, request.body->data());
+    }
+    if (request.method == "HEAD") option(easy, CURLOPT_NOBODY, 1L);
+    HeaderList headers;
+    auto append = [&](const std::string& text) { auto* next = curl_slist_append(headers.get(), text.c_str()); if (!next) throw std::bad_alloc(); (void)headers.release(); headers.reset(next); };
+    for (const auto& [name, value] : request.headers) {
+        const auto key = lower(name);
+        // libcurl owns framing: Content-Length and Transfer-Encoding follow the body.
+        if (key != "accept-encoding" && key != "expect" && key != "content-length" && key != "transfer-encoding") append(name + (value.empty() ? ";" : ": " + value));
+    }
+    append("Accept-Encoding: identity");
+    append("Expect:");
+    option(easy, CURLOPT_HTTPHEADER, headers.get());
+    return headers;
+}
+CURLcode finished(CURLM* multi, CURL* easy) {
+    CURLcode result = CURLE_FAILED_INIT;
+    int pending = 0;
+    while (const auto* message = curl_multi_info_read(multi, &pending)) if (message->msg == CURLMSG_DONE && message->easy_handle == easy) result = message->data.result;
+    return result;
+}
+void raise(const Transfer& transfer, CURLcode result) {
+    // A callback error wins over the transport error it caused.
+    if (transfer.failure) std::rethrow_exception(transfer.failure);
+    if (result == CURLE_OPERATION_TIMEDOUT) throw DeadlineError();
+    if (result != CURLE_OK) throw NetworkError(curl_easy_strerror(result));
+}
+class CurlBody final : public HttpBody {
+    CallScope scope_;
+    StreamBlock block_;
+    Transfer transfer_;
+    CURLM* multi_ = nullptr;
+    CURL* easy_ = nullptr;
+    HeaderList headers_;
+    bool attached_ = false, done_ = false, read_once_ = false;
+    CURLcode result_ = CURLE_FAILED_INIT;
+
+    void drive(bool opening) {
+        for (;;) {
+            scope_.check();
+            // Deliver received headers and bytes before any later transport failure.
+            if (opening ? block_.headers_ready : block_.length != 0) return;
+            if (done_) {
+                raise(transfer_, result_);
+                if (opening) throw NetworkError("Missing final HTTP response headers");
+                return;
+            }
+            int running = 0;
+            multi_check(curl_multi_perform(multi_, &running));
+            if (!running) {
+                result_ = finished(multi_, easy_);
+                done_ = true;
+            } else if (opening ? !block_.headers_ready : !block_.length) {
+                const auto milliseconds = std::ceil(scope_.remaining() * 1000.0);
+                const auto wait = static_cast<int>(std::clamp(milliseconds, 1.0, 25.0));
+                int ready = 0;
+                multi_check(curl_multi_poll(multi_, nullptr, 0, wait, &ready));
+            }
+        }
+    }
+public:
+    explicit CurlBody(const CallScope& scope) : scope_(scope) { transfer_.stream = &block_; }
+    ~CurlBody() override {
+        try {
+            [[maybe_unused]] const SigpipeBlock signals;
+            if (attached_) curl_multi_remove_handle(multi_, easy_);
+            curl_easy_cleanup(easy_);
+            if (multi_) curl_multi_cleanup(multi_);
+        } catch (...) {}
+    }
+    HttpResponse open(const HttpRequest& request) {
+        [[maybe_unused]] const SigpipeBlock signals;
+        multi_ = curl_multi_init();
+        easy_ = curl_easy_init();
+        if (!multi_ || !easy_) throw std::bad_alloc();
+        headers_ = configure(easy_, request, transfer_, scope_);
+        multi_check(curl_multi_add_handle(multi_, easy_));
+        attached_ = true;
+        drive(true);
+        return std::move(transfer_.response);
+    }
+    std::string_view read() override {
+        scope_.check();
+        [[maybe_unused]] const SigpipeBlock signals;
+        if (read_once_) block_.length = 0;
+        read_once_ = true;
+        if (block_.paused && !block_.length) {
+            block_.paused = false;
+            const auto code = curl_easy_pause(easy_, CURLPAUSE_CONT);
+            if (code != CURLE_OK) raise(transfer_, code);
+        }
+        drive(false);
+        return {block_.bytes.data(), block_.length};
+    }
+};
+}
+std::string lower(std::string text) { for (char& byte : text) if (byte >= 'A' && byte <= 'Z') byte = static_cast<char>(byte + ('a' - 'A')); return text; }
+std::string uri_encode(std::string_view text) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string output;
+    for (const unsigned char byte : text) {
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_' || byte == '~') output += static_cast<char>(byte);
+        else { output += '%'; output += hex[byte >> 4]; output += hex[byte & 15]; }
+    }
+    return output;
+}
+void validate_url(const std::string& text, bool endpoint, bool credentials) {
+    initialize();
+    for (const unsigned char byte : text) if (byte <= 32 || byte == 127) throw std::invalid_argument("Invalid URL character");
+    std::unique_ptr<CURLU, UrlDeleter> url(curl_url());
+    if (!url) throw std::bad_alloc();
+    if (curl_url_set(url.get(), CURLUPART_URL, text.c_str(), 0) != CURLUE_OK) throw std::invalid_argument("Invalid absolute HTTP(S) URL");
+    const auto scheme = part(url.get(), CURLUPART_SCHEME);
+    const auto host = part(url.get(), CURLUPART_HOST);
+    if (!scheme || (*scheme != "http" && *scheme != "https") || !host || host->empty() || part(url.get(), CURLUPART_USER) || part(url.get(), CURLUPART_PASSWORD)) throw std::invalid_argument("Absolute HTTP(S) URL without credentials required");
+    if (part(url.get(), CURLUPART_FRAGMENT) || (endpoint && part(url.get(), CURLUPART_QUERY))) throw std::invalid_argument("Endpoint cannot contain query or fragment");
+    const auto hostname = lower(*host);
+    if (credentials && *scheme != "https" && hostname != "localhost" && hostname != "127.0.0.1" && hostname != "[::1]") throw std::invalid_argument("Credentials require HTTPS or loopback HTTP");
+}
+void validate_request(const HttpRequest& request) {
+    if (!token(request.method)) throw std::invalid_argument("Invalid HTTP method");
+    if (request.method == "HEAD" && request.body && !request.body->empty()) throw std::invalid_argument("libcurl HEAD requests cannot carry a body");
+    bool credentials = false;
+    for (const auto& [name, value] : request.headers) {
+        if (!token(name) || value.find_first_of(std::string("\r\n\0", 3)) != std::string::npos) throw std::invalid_argument("Invalid HTTP header");
+        if (lower(name) == "authorization") credentials = true;
+    }
+    validate_url(request.url, false, credentials);
+}
+struct CurlTransport::State {
+    std::mutex mutex;
+    CURLM* multi = nullptr;
+    bool closed = false;
+    State() { initialize(); if (!(curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_ASYNCHDNS)) throw std::runtime_error("libcurl asynchronous DNS support is required"); multi = curl_multi_init(); if (!multi) throw std::bad_alloc(); }
+    ~State() {
+        if (multi) {
+            // A failed signal-mask setup cannot safely perform TLS teardown.
+            try { [[maybe_unused]] const SigpipeBlock signals; curl_multi_cleanup(multi); } catch (...) {}
+        }
+    }
+};
+CurlTransport::CurlTransport() : state_(std::make_unique<State>()) {}
+CurlTransport::~CurlTransport() = default;
+void CurlTransport::close() { std::lock_guard lock(state_->mutex); [[maybe_unused]] const SigpipeBlock signals; state_->closed = true; if (state_->multi) { curl_multi_cleanup(state_->multi); state_->multi = nullptr; } }
+HttpResponse CurlTransport::send(const HttpRequest& request, bool read_body, const CallScope& scope) {
+    scope.check();
+    validate_request(request);
+    std::unique_lock lock(state_->mutex, std::defer_lock);
+    while (!lock.try_lock()) scope.wait(0.01);
+    scope.check();
+    if (state_->closed) throw std::logic_error("Transport is closed");
+    [[maybe_unused]] const SigpipeBlock signals;
+    std::unique_ptr<CURL, EasyDeleter> easy(curl_easy_init());
+    if (!easy) throw std::bad_alloc();
+    Transfer transfer;
+    transfer.read_body = read_body;
+    const auto headers = configure(easy.get(), request, transfer, scope);
+    multi_check(curl_multi_add_handle(state_->multi, easy.get()));
+    struct Remove { CURLM* multi; CURL* easy; ~Remove() { curl_multi_remove_handle(multi, easy); } } remove{state_->multi, easy.get()};
+    int running = 0;
+    do {
+        scope.check();
+        multi_check(curl_multi_perform(state_->multi, &running));
+        if (!running) break;
+        int ready = 0;
+        multi_check(curl_multi_poll(state_->multi, nullptr, 0, 25, &ready));
+    } while (running);
+    scope.check();
+    const auto result = finished(state_->multi, easy.get());
+    if (transfer.discarded && result == CURLE_WRITE_ERROR && !transfer.failure) return std::move(transfer.response);
+    raise(transfer, result);
+    if (transfer.response.status < 100) throw NetworkError("Missing HTTP response status");
+    return std::move(transfer.response);
+}
+OpenHttpResponse CurlTransport::open_stream(const HttpRequest& request, const CallScope& scope) {
+    scope.check();
+    validate_request(request);
+    {
+        std::unique_lock lock(state_->mutex, std::defer_lock);
+        while (!lock.try_lock()) scope.wait(0.01);
+        if (state_->closed) throw std::logic_error("Transport is closed");
+    }
+    auto body = std::make_unique<CurlBody>(scope);
+    auto response = body->open(request);
+    return {std::move(response), std::move(body)};
+}
+}
+"#
+
+/// `client_runtime.hpp`.
+priv const CLIENT_RUNTIME_HPP: str = r#"#pragma once
+#include "codec.hpp"
+#include "transport.hpp"
+#include <atomic>
+#include <exception>
+#include <functional>
+#include <set>
+
+namespace crucible_generated::runtime {
+/** Client settings. Defaults are a 30-second call deadline and three attempts. Providers and transport must be thread safe for concurrent calls. */
+struct ClientConfig {
+    /** HTTP endpoint override; absent uses the generated endpoint. */
+    std::optional<std::string> endpoint;
+    /** Bearer token provider invoked for each authenticated attempt. */
+    std::function<std::optional<std::string>()> token;
+    /** Custom HTTP transport; callbacks must respect the supplied deadline and cancellation scope. */
+    std::shared_ptr<Transport> transport;
+    /** Total call budget in seconds, including credentials, retries, backoff, and response reads. */
+    double timeout = 30.0;
+    /** Maximum attempts including the first request (default 3). */
+    unsigned max_attempts = 3;
+    /** Initial full-jitter exponential backoff bound in seconds. */
+    double base_delay = 0.1;
+    /** Maximum backoff bound in seconds; Retry-After can override it. */
+    double max_delay = 10.0;
+    /** Default request headers applied to every attempt. */
+    Headers headers;
+    /** Request transformations applied on every attempt after authentication. */
+    std::vector<std::function<HttpRequest(HttpRequest)>> middleware;
+};
+struct StreamOptions {
+    /** Maximum SSE frame and opening error body in bytes. Zero selects 1 MiB. Other values must be at least 256. */
+    std::size_t max_event_bytes = 0;
+};
+
+using ErrorFactory = std::function<std::exception_ptr(const std::string&, const Json&, ErrorMetadata)>;
+
+class RawResponseStream {
+    struct State;
+    std::unique_ptr<State> state_;
+    friend class ClientRuntime;
+    explicit RawResponseStream(std::unique_ptr<State> state);
+public:
+    ~RawResponseStream();
+    RawResponseStream(RawResponseStream&&) noexcept;
+    RawResponseStream& operator=(RawResponseStream&&) noexcept;
+    [[nodiscard]] const HttpResponse& metadata() const;
+    [[nodiscard]] const CallScope& scope() const;
+    [[nodiscard]] std::optional<Json> next();
+    void check() const;
+    void cancel() noexcept;
+};
+
+/** Owns a live response; move or destroy it to transfer ownership or close.
+ * Consume from one thread at a time. Use the call's stop token to interrupt a blocked read. */
+template<class T> class ResponseStream {
+    RawResponseStream stream_;
+    Context context_;
+public:
+    ResponseStream(RawResponseStream stream, Context context) : stream_(std::move(stream)), context_(context) {}
+    [[nodiscard]] const HttpResponse& metadata() const { return stream_.metadata(); }
+    /// Returns nullopt after a complete terminal and HTTP EOF.
+    [[nodiscard]] std::optional<T> next() {
+        auto data = stream_.next();
+        if (!data) return std::nullopt;
+        try {
+            auto item = Codec<T>::decode(*data, context_.with_scope(stream_.scope()));
+            stream_.check();
+            return item;
+        } catch (const std::invalid_argument&) {
+            stream_.cancel();
+            stream_.check();
+            throw StreamProtocolError("Invalid modeled stream item");
+        } catch (...) {
+            stream_.cancel();
+            throw;
+        }
+    }
+    /// Closes the response, including before the first next().
+    void cancel() noexcept { stream_.cancel(); }
+};
+/** Shared HTTP connections, authentication, retries, and modeled error decoding. */
+class ClientRuntime {
+    friend class RawResponseStream;
+    ClientConfig config_;
+    const Schema* schema_;
+    ErrorFactory errors_;
+    std::string endpoint_;
+    std::string api_version_header_ = "crucible-version";
+    std::shared_ptr<Transport> transport_;
+    std::atomic<bool> closed_ = false;
+    [[nodiscard]] HttpRequest prepare(const Json& operation, const Json& input, bool streaming = false) const;
+    /// Sets the bearer token when the operation takes one; returns whether the request carries an identity.
+    [[nodiscard]] bool authenticate(const Json& operation, HttpRequest& request, const CallScope& scope) const;
+    [[nodiscard]] HttpRequest attempt_request(const Json& operation, HttpRequest request, const CallScope& scope, bool streaming = false) const;
+    [[nodiscard]] Json success(const Json& operation, const HttpResponse& response) const;
+    [[nodiscard]] static Json apply_headers(const Schema&, const std::string&, const Json&, const HttpResponse&, Json);
+    [[nodiscard]] static std::pair<ErrorMetadata, std::exception_ptr> decode_failure(const Schema&, const ErrorFactory&,
+        const Json&, const HttpResponse&, const Json* fields = nullptr, std::string_view late_name = {});
+    [[nodiscard]] double retry_delay(unsigned attempt, const std::optional<std::string>& header) const;
+public:
+    /** Constructs a runtime; borrows the immutable schema and retains the transport. */
+    ClientRuntime(ClientConfig config, const Schema& schema, ErrorFactory errors, std::string endpoint);
+    /** Closes the runtime and its owned transport; borrowed transports stay open. */
+    void close();
+    [[nodiscard]] CallScope scope(std::stop_token stop = {}) const { return CallScope(config_.timeout, stop); }
+    [[nodiscard]] const Schema& schema() const noexcept { return *schema_; }
+    [[nodiscard]] const Json& operation(const std::string& name) const { return schema_->description().at("operations").at(name); }
+    /// Sends a buffered operation. Use open_stream for streaming operations.
+    [[nodiscard]] Json call(const std::string& name, const Json& input, const CallScope& scope) const;
+    /// Opens a response stream within the scope's deadline.
+    [[nodiscard]] RawResponseStream open_stream(const std::string& name, const Json& input, const CallScope& scope, StreamOptions options) const;
+};
+/** Lazy page iterator. Consume from one thread; next returns nullopt on exhaustion. */
+template<class T> class Pages {
+    std::shared_ptr<ClientRuntime> runtime_;
+    std::string operation_;
+    Json input_;
+    std::stop_token stop_;
+    std::set<std::string> seen_;
+    bool finished_ = false;
+    std::optional<std::string> next_;
+public:
+    Pages(std::shared_ptr<ClientRuntime> runtime, std::string operation, Json input, std::stop_token stop)
+        : runtime_(std::move(runtime)), operation_(std::move(operation)), input_(std::move(input)), stop_(stop) {
+        const auto& pagination = runtime_->operation(operation_).at("pagination");
+        const auto* token = input_.find(pagination.at("input").string());
+        if (token && !token->is_null() && !token->string().empty()) seen_.insert(token->string());
+    }
+    /** Fetches the next page; detects repeated continuation tokens. */
+    [[nodiscard]] std::optional<T> next() {
+        if (finished_) return std::nullopt;
+        const auto& operation = runtime_->operation(operation_);
+        const auto& pagination = operation.at("pagination");
+        if (next_) {
+            if (!seen_.insert(*next_).second) throw std::invalid_argument("Pagination token cycle");
+            auto object = input_.object();
+            object.insert_or_assign(pagination.at("input").string(), Json(*next_));
+            input_ = Json(std::move(object));
+            next_.reset();
+        }
+        const auto scope = runtime_->scope(stop_);
+        scope.check();
+        const auto result = runtime_->call(operation_, input_, scope);
+        auto output = Codec<T>::decode(result, runtime_->schema().context(operation.at("output").string()));
+        const Json* token = &result;
+        for (const auto& path : pagination.at("output").array()) {
+            if (!token || !std::holds_alternative<Json::Object>(token->value())) { token = nullptr; break; }
+            token = token->find(path.string());
+        }
+        if (!token || token->is_null() || token->string().empty()) finished_ = true;
+        else next_ = token->string();
+        scope.check();
+        return output;
+    }
+};
+}
+"#
+
+/// `client_runtime.cpp`.
+priv const CLIENT_RUNTIME_CPP: str = r#"#include "client_runtime.hpp"
+#include <openssl/rand.h>
+#include <array>
+#include <charconv>
+#include <random>
+
+static bool sse_utf8(const char* bytes, std::size_t length) {
+    try {
+        crucible_generated::runtime::validate_utf8(std::string_view(bytes, length));
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+#include "response_sse.h"
+
+namespace crucible_generated::runtime {
+namespace {
+bool string(const Json& value) { return std::holds_alternative<std::string>(value.value()); }
+std::string escape(const std::string& text) { validate_utf8(text); return uri_encode(text); }
+std::string hex(std::string_view bytes) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (const unsigned char byte : bytes) { result += digits[byte >> 4]; result += digits[byte & 15]; }
+    return result;
+}
+std::string uuid() {
+    std::array<unsigned char, 16> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) throw std::runtime_error("Secure random generation failed");
+    bytes[6] = static_cast<unsigned char>((bytes[6] & 15) | 64);
+    bytes[8] = static_cast<unsigned char>((bytes[8] & 63) | 128);
+    const auto text = hex(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    return text.substr(0, 8) + "-" + text.substr(8, 4) + "-" + text.substr(12, 4) + "-" + text.substr(16, 4) + "-" + text.substr(20);
+}
+Blob blob(std::string_view text) { Blob result; result.reserve(text.size()); for (const unsigned char byte : text) result.push_back(static_cast<std::byte>(byte)); return result; }
+std::string bytes(const Blob& data) { return data.empty() ? std::string{} : std::string(reinterpret_cast<const char*>(data.data()), data.size()); }
+Json media(const Json& value, const Json& bindings, std::string_view member, bool encode) {
+    const auto* encodings = bindings.find("headerEncodings");
+    const auto* encoding = encodings ? encodings->find(member) : nullptr;
+    if (!encoding || encoding->string() != "base64") return value;
+    if (const auto* list = std::get_if<Json::Array>(&value.value())) { Json::Array result; for (const auto& item : *list) result.push_back(media(item, bindings, member, encode)); return Json(std::move(result)); }
+    const auto& text = value.string();
+    if (encode) return Json(base64(blob(text)));
+    const auto decoded = unbase64(text); const auto result = bytes(decoded); validate_utf8(result); return Json(result);
+}
+// HTTP bindings may use a different timestamp format than the member's document encoding.
+std::string_view binding_format(const Json& bindings, std::string_view member) {
+    const auto* formats = bindings.find("timestampFormats");
+    const auto* format = formats ? formats->find(member) : nullptr;
+    return format ? std::string_view(format->string()) : std::string_view{};
+}
+Json retime(const Json& value, std::string_view format) {
+    if (format.empty() || value.is_null()) return value;
+    if (const auto* list = std::get_if<Json::Array>(&value.value())) { Json::Array result; for (const auto& item : *list) result.push_back(retime(item, format)); return Json(std::move(result)); }
+    Timestamp time;
+    if (std::holds_alternative<Number>(value.value())) time = Timestamp::from_epoch(value.number());
+    else { try { time = Timestamp::parse(value.string()); } catch (const std::invalid_argument&) { time = Timestamp::from_http_date(value.string()); } }
+    return format == "epoch-seconds" ? Json(time.epoch()) : format == "http-date" ? Json(time.http_date()) : Json(time.date_time());
+}
+std::string payload_target(const Schema& schema, std::string_view target, const Json& bindings) { return schema.shape(target).at("members").at(bindings.at("payload").array()[0].string()).at("target").string(); }
+Json payload_value(const Schema& schema, std::string_view target, const Json& bindings, const std::string& body) {
+    const auto* kind = bindings.find("payloadKind");
+    if (kind && kind->string() == "string") { validate_utf8(body); return Json(body); }
+    if (kind && kind->string() == "document") return body.empty() ? Json() : document(schema, payload_target(schema, target, bindings), Json::parse(body), false);
+    return Json(base64(blob(body)));
+}
+std::optional<std::string> get(const Headers& headers, const std::string& name) { const auto found = headers.find(name); return found == headers.end() ? std::nullopt : std::optional<std::string>(found->second); }
+bool iequals(std::string_view left, std::string_view right) { return left.size() == right.size() && lower(std::string(left)) == lower(std::string(right)); }
+// A caller-supplied bearer Authorization is honored without invoking the token provider.
+bool has_bearer(const HttpRequest& request) {
+    const auto value = get(request.headers, "authorization").value_or("");
+    return value.size() > 7 && iequals(std::string_view(value).substr(0, 7), "Bearer ");
+}
+}
+ClientRuntime::ClientRuntime(ClientConfig config, const Schema& schema, ErrorFactory errors, std::string endpoint)
+    : config_(std::move(config)), schema_(&schema), errors_(std::move(errors)), endpoint_(config_.endpoint.value_or(std::move(endpoint))), transport_(config_.transport ? config_.transport : std::make_shared<CurlTransport>()) {
+    if (const auto* carrier = schema.description().find("apiVersionHeader")) api_version_header_ = lower(carrier->string());
+    (void)scope();
+    if (config_.max_attempts == 0 || !std::isfinite(config_.base_delay) || config_.base_delay < 0 || !std::isfinite(config_.max_delay) || config_.max_delay < 0) throw std::invalid_argument("Invalid retry limits");
+    validate_url(endpoint_, true);
+    while (endpoint_.ends_with('/')) endpoint_.pop_back();
+}
+void ClientRuntime::close() { if (!closed_.exchange(true) && !config_.transport) transport_->close(); }
+HttpRequest ClientRuntime::prepare(const Json& operation, const Json& input, bool streaming) const {
+    auto values = input.object();
+    const auto& token = operation.at("token");
+    if (!token.is_null()) { const auto found = values.find(token.string()); if (found == values.end() || found->second.is_null()) values.insert_or_assign(token.string(), Json(uuid())); }
+    const auto& bindings = operation.at("request");
+    auto path = operation.at("uri").string();
+    for (const auto& member : bindings.at("labels").array()) {
+        const auto found = values.find(member.string());
+        if (found == values.end() || found->second.is_null()) throw std::invalid_argument("Missing label: " + member.string());
+        const auto text = bound(retime(found->second, binding_format(bindings, member.string())));
+        if (text.empty()) throw std::invalid_argument("Empty label: " + member.string());
+        bool greedy = false;
+        if (const auto* labels = operation.find("greedyLabels")) for (const auto& label : labels->array()) if (label.string() == member.string()) greedy = true;
+        const auto placeholder = "{" + member.string() + (greedy ? "+}" : "}");
+        std::string encoded;
+        std::size_t segment = 0;
+        do {
+            const auto end = greedy ? text.find('/', segment) : std::string::npos;
+            const auto part = text.substr(segment, end == std::string::npos ? end : end - segment);
+            if (part == "." || part == "..") throw std::invalid_argument("Dot-segment HTTP label: " + member.string());
+            encoded += escape(part);
+            if (end == std::string::npos) break;
+            encoded += '/'; segment = end + 1;
+        } while (true);
+        std::size_t start = 0;
+        std::size_t pos = path.find(placeholder, start);
+        if (pos != std::string::npos) {
+            std::string new_path;
+            new_path.reserve(path.size());
+            do {
+                new_path.append(path, start, pos - start);
+                new_path.append(encoded);
+                start = pos + placeholder.size();
+                pos = path.find(placeholder, start);
+            } while (pos != std::string::npos);
+            new_path.append(path, start, std::string::npos);
+            path = std::move(new_path);
+        }
+    }
+    for (const auto& binding : bindings.at("query").array()) {
+        const auto& pair = binding.array();
+        const auto found = values.find(pair[0].string());
+        if (found == values.end() || found->second.is_null()) continue;
+        const auto value = retime(found->second, binding_format(bindings, pair[0].string()));
+        auto append = [&](const Json& item) { path += path.find('?') == std::string::npos ? '?' : '&'; path += escape(pair[1].string()) + "=" + escape(bound(item)); };
+        if (std::holds_alternative<Json::Array>(value.value())) for (const auto& item : value.array()) append(item);
+        else append(value);
+    }
+    HttpRequest request{endpoint_ + path, operation.at("method").string(), {}, std::nullopt};
+    for (const auto& [key, value] : config_.headers) request.headers.insert_or_assign(lower(key), value);
+    // A present modeled header takes precedence over this streaming default.
+    if (streaming) request.headers.insert_or_assign("accept", "text/event-stream");
+    // A Content-Type bound to an input member outranks the payload's media
+    // type, which outranks client header defaults.
+    bool modelled_content_type = false;
+    for (const auto& binding : bindings.at("headers").array()) {
+        const auto& pair = binding.array();
+        const auto found = values.find(pair[0].string());
+        if (found == values.end() || found->second.is_null()) continue;
+        const auto header_name = lower(pair[1].string());
+        request.headers.insert_or_assign(header_name, bound(media(retime(found->second, binding_format(bindings, pair[0].string())), bindings, pair[0].string(), true)));
+        if (header_name == "content-type") modelled_content_type = true;
+    }
+    if (!bindings.at("body").array().empty()) {
+        Json::Object object;
+        for (const auto& member : bindings.at("body").array()) { const auto found = values.find(member.string()); if (found != values.end()) object.emplace(found->first, found->second); }
+        request.body = document(*schema_, operation.at("input").string(), Json(std::move(object)), true).dump();
+        request.headers.insert_or_assign("content-type", "application/json");
+    }
+    const auto& payload = bindings.at("payload");
+    if (!payload.is_null()) {
+        const auto found = values.find(payload.array()[0].string());
+        const auto* clearable = bindings.find("clearablePayload");
+        if (found != values.end() && (!found->second.is_null() || (clearable && clearable->boolean()))) {
+            const auto* kind = bindings.find("payloadKind");
+            if (kind && kind->string() == "string") request.body = found->second.string();
+            else if (kind && kind->string() == "document") request.body = document(*schema_, payload_target(*schema_, operation.at("input").string(), bindings), found->second, true).dump();
+            else request.body = bytes(unbase64(found->second.string()));
+            if (!modelled_content_type) request.headers.insert_or_assign("content-type", payload.array()[1].string());
+        }
+    }
+    // The release this client was generated for (docs/api-versions-clients.md).
+    if (const auto* api_version = schema_->description().find("apiVersion"))
+        request.headers.insert_or_assign(api_version_header_, api_version->string());
+    validate_request(request);
+    return request;
+}
+bool ClientRuntime::authenticate(const Json& operation, HttpRequest& request, const CallScope& scope) const {
+    if (!operation.at("bearer").boolean()) return false;
+    if (has_bearer(request)) return true;
+    if (!config_.token) return false;
+    const auto token = config_.token();
+    scope.check();
+    if (!token || token->empty()) return false;
+    request.headers.insert_or_assign("authorization", "Bearer " + *token);
+    return true;
+}
+HttpRequest ClientRuntime::attempt_request(const Json& op, HttpRequest request, const CallScope& scope, bool streaming) const {
+    auto stream_accept = streaming ? get(request.headers, "accept") : std::nullopt;
+    const bool credentials = authenticate(op, request, scope);
+    for (const auto& middleware : config_.middleware) { scope.check(); request = middleware(std::move(request)); }
+    scope.check();
+    Headers normalized;
+    for (const auto& [key, value] : request.headers) normalized.insert_or_assign(lower(key), value);
+    if (stream_accept) normalized.insert_or_assign("accept", std::move(*stream_accept));
+    request.headers = std::move(normalized);
+    validate_request(request);
+    if (credentials) validate_url(request.url, false, true);
+    return request;
+}
+
+Json ClientRuntime::apply_headers(const Schema& schema, const std::string& target, const Json& bindings, const HttpResponse& response, Json body) {
+    auto& object = body.mutable_object();
+    const auto& members = schema.shape(target).at("members");
+    for (const auto& binding : bindings.at("headers").array()) {
+        const auto& pair = binding.array();
+        const auto& member = pair[0].string();
+        const auto found = response.headers.find(lower(pair[1].string()));
+        if (found == response.headers.end()) object.erase(member);
+        else object.insert_or_assign(member, media(header(schema, members.at(member), found->second, binding_format(bindings, member)), bindings, member, false));
+    }
+    const auto* payload = bindings.find("payload");
+    if (payload && !payload->is_null()) return body;
+    return document(schema, target, body, false);
+}
+Json ClientRuntime::success(const Json& operation, const HttpResponse& response) const {
+    const auto& bindings = operation.at("response");
+    const auto& payload = bindings.at("payload");
+    Json body(Json::Object{});
+    if (!payload.is_null()) {
+        body = Json(Json::Object{{payload.array()[0].string(), payload_value(*schema_, operation.at("output").string(), bindings, response.body)}});
+    } else if (!bindings.at("body").array().empty() && !response.body.empty()) body = Json::parse(response.body);
+    (void)body.object();
+    const auto& output = operation.at("output");
+    if (output.is_null()) return body;
+    return apply_headers(*schema_, output.string(), bindings, response, std::move(body));
+}
+std::pair<ErrorMetadata, std::exception_ptr> ClientRuntime::decode_failure(const Schema& schema, const ErrorFactory& errors,
+    const Json& operation, const HttpResponse& response, const Json* fields, std::string_view late_name) {
+    const bool late = fields != nullptr;
+    Json body(Json::Object{});
+    if (late) body = *fields;
+    else try { auto decoded = Json::parse(response.body); (void)decoded.object(); body = std::move(decoded); } catch (const std::invalid_argument&) {}
+    std::optional<std::string> name;
+    if (late) name = late_name;
+    else {
+        if (const auto* type = body.find("__type"); type && string(*type)) name = type->string();
+        if (const auto header_name = get(response.headers, "x-crucible-error"); header_name && !header_name->empty()) name = header_name;
+    }
+    std::vector<std::string> matches;
+    for (const auto& error : operation.at("errors").array()) { const auto& shape = schema.shape(error.string()); if (name ? (shape.at("error").find("wireCode") ? shape.at("error").at("wireCode").string() : shape.at("name").string()) == *name : shape.at("error").at("status").number().integer() == response.status) matches.push_back(error.string()); }
+    const Json* shape = matches.size() == 1 ? &schema.shape(matches[0]) : nullptr;
+    const Json* traits = shape ? &shape->at("error") : nullptr;
+    const auto* message = body.find("message");
+    ErrorMetadata metadata;
+    metadata.name = name ? *name : shape ? shape->at("name").string() : "UnknownError";
+    metadata.message = message && string(*message) ? message->string() : "HTTP " + std::to_string(response.status);
+    metadata.status = response.status;
+    metadata.headers = response.headers;
+    metadata.request_id = get(response.headers, "x-request-id");
+    if (!metadata.request_id) { const auto* id = body.find("requestId"); if (id && string(*id)) metadata.request_id = id->string(); }
+    metadata.retryable = traits && traits->at("retryable").boolean();
+    metadata.throttling = traits && traits->at("throttling").boolean();
+    if (shape) {
+        try {
+            const auto* payload = traits->find("payload");
+            Json modeled;
+            if (late) {
+                modeled = document(schema, matches[0], body, false);
+            } else if (payload) {
+                Json::Object payload_fields;
+                payload_fields.emplace(payload->array()[0].string(), payload_value(schema, matches[0], *traits, response.body));
+                modeled = apply_headers(schema, matches[0], *traits, response, Json(std::move(payload_fields)));
+            } else {
+                modeled = apply_headers(schema, matches[0], *traits, response, std::move(body));
+            }
+            if (const auto error = errors(matches[0], modeled, metadata)) return {metadata, error};
+        }
+        catch (const std::invalid_argument&) {
+            if (late) throw StreamProtocolError("Invalid modeled stream error");
+            // Preserve metadata if an opening error's modeled members are malformed.
+        }
+    }
+    return {metadata, std::make_exception_ptr(ServiceException(metadata))};
+}
+static bool retryable_response(const ErrorMetadata& metadata, bool safe) {
+    const auto status = metadata.status;
+    const bool transient = status == 500 || status == 502 || status == 503 || status == 504;
+    return metadata.throttling || (safe && (metadata.retryable || transient));
+}
+
+double ClientRuntime::retry_delay(unsigned attempt, const std::optional<std::string>& value) const {
+    if (value) {
+        double seconds = 0;
+        const auto parsed = std::from_chars(value->data(), value->data() + value->size(), seconds);
+        if (parsed.ec == std::errc() && parsed.ptr == value->data() + value->size() && std::isfinite(seconds) && seconds >= 0) return seconds;
+        try { const auto date = Timestamp::from_http_date(*value); const auto now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); return (std::max)(0.0, static_cast<double>(date.seconds()) - now); } catch (const std::invalid_argument&) {}
+    }
+    thread_local std::mt19937 engine(std::random_device{}());
+    return (std::min)(config_.max_delay, std::ldexp(config_.base_delay, static_cast<int>((std::min)(attempt - 1, 30U)))) * std::uniform_real_distribution<double>(0.0, 1.0)(engine);
+}
+Json ClientRuntime::call(const std::string& name, const Json& input, const CallScope& scope) const {
+    scope.check();
+    if (closed_) throw std::logic_error("Client is closed");
+    const auto& op = operation(name);
+    if (const auto* mode = op.find("responseMode"); mode && mode->string() == "server-stream") {
+        throw std::invalid_argument("Use open_stream for response streams");
+    }
+    const auto& response_bindings = op.at("response");
+    const auto prepared = prepare(op, input);
+    const bool safe = op.at("safe").boolean();
+    const bool read_body = !response_bindings.at("body").array().empty() || !response_bindings.at("payload").is_null();
+    for (unsigned attempt = 1;; ++attempt) {
+        scope.check();
+        const auto request = attempt_request(op, prepared, scope);
+        HttpResponse response;
+        try { response = transport_->send(request, read_body, scope); }
+        catch (const NetworkError&) { scope.check(); if (!safe || attempt >= config_.max_attempts) throw; scope.wait(retry_delay(attempt, std::nullopt)); continue; }
+        scope.check();
+        Headers headers;
+        for (const auto& [key, value] : response.headers) headers.insert_or_assign(lower(key), value);
+        response.headers = std::move(headers);
+        if (response.status >= 200 && response.status < 300) return success(op, response);
+        const auto [metadata, error] = decode_failure(*schema_, errors_, op, response);
+        if (!retryable_response(metadata, safe) || attempt >= config_.max_attempts) std::rethrow_exception(error);
+        scope.wait(retry_delay(attempt, get(response.headers, "retry-after")));
+    }
+}
+
+struct RawResponseStream::State {
+    std::shared_ptr<Transport> transport;
+    OpenHttpResponse http;
+    CallScope scope;
+    const Schema& schema;
+    const Json& operation;
+    ErrorFactory errors;
+    sse_parser parser{};
+    std::string_view chunk;
+    std::exception_ptr late;
+    bool eof = false;
+
+    State(std::shared_ptr<Transport> owner, OpenHttpResponse response, CallScope call_scope, const Schema& model,
+        const Json& op, ErrorFactory factory, std::size_t limit)
+        : transport(std::move(owner)), http(std::move(response)), scope(call_scope), schema(model), operation(op), errors(std::move(factory)) {
+        parser.limit = limit;
+        parser.first_line = true;
+    }
+    ~State() { close(); }
+    void close() noexcept {
+        http.body.reset();
+        sse_dispose(&parser);
+        parser = {};
+        chunk = {};
+        late = {};
+    }
+    void read_error(const Json& envelope) {
+        try {
+            const auto& name = envelope.at("type").string();
+            const auto code = envelope.at("status").number().integer(400, 599);
+            const auto& fields = envelope.at("error");
+            (void)fields.object();
+            if (name.empty()) throw std::invalid_argument("Expected error type");
+            HttpResponse response(static_cast<int>(code), http.response.headers);
+            late = ClientRuntime::decode_failure(schema, errors, operation, response, &fields, name).second;
+        } catch (const std::invalid_argument&) {
+            throw StreamProtocolError("Invalid stream error envelope");
+        }
+    }
+    std::optional<Json> next() {
+        scope.check();
+        for (;;) {
+            if (chunk.empty() && !eof) {
+                chunk = http.body->read();
+                scope.check();
+                eof = chunk.empty();
+            }
+            sse_step step;
+            if (!eof) {
+                bool consumed = false;
+                step = sse_feed(&parser, chunk.front(), &consumed);
+                if (consumed) chunk.remove_prefix(1);
+            } else if (parser.pending != SSE_MORE) {
+                step = sse_finish_cr(&parser, false);
+            } else {
+                if (!parser.terminal) throw StreamProtocolError("Stream ended without a terminal event");
+                const auto failure = std::move(late);
+                close();
+                if (failure) std::rethrow_exception(failure);
+                return std::nullopt;
+            }
+            switch (step) {
+                case SSE_MORE: continue;
+                case SSE_MEMORY: throw std::bad_alloc();
+                case SSE_LIMIT: throw StreamProtocolError("Stream frame exceeds byte limit");
+                case SSE_INVALID: throw StreamProtocolError("Invalid SSE framing or UTF-8");
+                default: break;
+            }
+            Json value;
+            try {
+                value = Json::parse(std::string_view(parser.data.bytes, parser.data.length));
+                (void)value.object();
+            } catch (const std::invalid_argument&) {
+                throw StreamProtocolError("Expected a JSON object in stream frame");
+            }
+            scope.check();
+            if (step == SSE_ITEM) return value;
+            if (step == SSE_ERROR) read_error(value);
+            else if (!value.object().empty()) throw StreamProtocolError("Invalid stream completion");
+        }
+    }
+};
+
+RawResponseStream::RawResponseStream(std::unique_ptr<State> state) : state_(std::move(state)) {}
+RawResponseStream::~RawResponseStream() = default;
+RawResponseStream::RawResponseStream(RawResponseStream&&) noexcept = default;
+RawResponseStream& RawResponseStream::operator=(RawResponseStream&&) noexcept = default;
+const HttpResponse& RawResponseStream::metadata() const {
+    if (!state_) throw std::logic_error("Stream has been moved");
+    return state_->http.response;
+}
+const CallScope& RawResponseStream::scope() const {
+    if (!state_) throw std::logic_error("Stream has been moved");
+    return state_->scope;
+}
+void RawResponseStream::check() const { scope().check(); }
+void RawResponseStream::cancel() noexcept { if (state_) state_->close(); }
+std::optional<Json> RawResponseStream::next() {
+    if (!state_ || !state_->http.body) return std::nullopt;
+    try {
+        return state_->next();
+    } catch (...) {
+        state_->close();
+        state_->scope.check();
+        throw;
+    }
+}
+
+RawResponseStream ClientRuntime::open_stream(const std::string& name, const Json& input, const CallScope& scope, StreamOptions options) const {
+    scope.check();
+    if (closed_) throw std::logic_error("Client is closed");
+    const auto& op = operation(name);
+    const auto* mode = op.find("responseMode");
+    if (!mode || mode->string() != "server-stream") throw std::invalid_argument("Operation is not a response stream");
+    auto* stream_transport = dynamic_cast<StreamingTransport*>(transport_.get());
+    if (!stream_transport) throw std::logic_error("Transport does not support response streams");
+    const auto limit = options.max_event_bytes ? options.max_event_bytes : 1024 * 1024;
+    if (limit < 256) throw std::invalid_argument("Stream byte limit must be at least 256");
+    const auto prepared = prepare(op, input, true);
+    const bool safe = op.at("safe").boolean();
+    for (unsigned attempt = 1;; ++attempt) {
+        scope.check();
+        const auto request = attempt_request(op, prepared, scope, true);
+        OpenHttpResponse http;
+        try {
+            http = stream_transport->open_stream(request, scope);
+            scope.check();
+            if (!http.body || http.response.status < 200 || http.response.status > 599 || !http.response.body.empty()) {
+                throw StreamProtocolError("Invalid stream transport response");
+            }
+            if (http.response.status >= 300) {
+                for (auto chunk = http.body->read(); !chunk.empty(); chunk = http.body->read()) {
+                    scope.check();
+                    if (chunk.size() > limit - http.response.body.size()) {
+                        throw StreamProtocolError("Stream opening error body exceeds byte limit");
+                    }
+                    http.response.body.append(chunk);
+                }
+                http.body.reset();
+            }
+        } catch (const NetworkError&) {
+            scope.check();
+            if (!safe || attempt >= config_.max_attempts || (http.response.status >= 200 && http.response.status < 300)) throw;
+            http.body.reset();
+            scope.wait(retry_delay(attempt, get(http.response.headers, "retry-after")));
+            continue;
+        }
+        scope.check();
+        Headers normalized;
+        for (const auto& [key, value] : http.response.headers) normalized.insert_or_assign(lower(key), value);
+        http.response.headers = std::move(normalized);
+        if (http.response.status < 300) {
+            const auto media = get(http.response.headers, "content-type");
+            const auto encoding = get(http.response.headers, "content-encoding");
+            if (!media || !sse_profile(media->data(), media->size()) || (encoding && !iequals(*encoding, "identity"))) {
+                throw StreamProtocolError("Unsupported stream media type, profile, or content encoding");
+            }
+            scope.check();
+            return RawResponseStream(std::make_unique<RawResponseStream::State>(transport_, std::move(http), scope, *schema_, op, errors_, limit));
+        }
+        const auto [metadata, failure] = decode_failure(*schema_, errors_, op, http.response);
+        scope.check();
+        if (!retryable_response(metadata, safe) || attempt >= config_.max_attempts) std::rethrow_exception(failure);
+        scope.wait(retry_delay(attempt, get(http.response.headers, "retry-after")));
+    }
+}
+}
+"#
+
+/// `error_docs.inc`.
+priv const ERROR_DOCS_INC: str = r#"            if (documentation) {
+                const auto* member = documentation->find("reasonMember");
+                if (member && string(*member)) {
+                    const auto* reason = modeled.find(member->string());
+                    if (!reason) reason = documentation->find("reasonDefault");
+                    if (reason && string(*reason)) {
+                        const auto* url = documentation->at("reasonUrls").find(reason->string());
+                        if (url) metadata.doc_url = url->string();
+                    }
+                }
+            }
+            if (const auto error = errors(matches[0], modeled, metadata)) return {metadata, error};
+"#

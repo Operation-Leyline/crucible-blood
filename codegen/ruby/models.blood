@@ -1,0 +1,176 @@
+/// `lib/<package>/models/`: a class per structure, error, union and enum, and the registry the
+/// codec finds them in (Rust `crucible-codegen-ruby` `models.rs`).
+namespace crucible.codegen.ruby
+
+/// How a value object compares: by class and value.
+priv const VALUE_EQUALITY: str = "      def ==(other) = other.is_a?(self.class) && @value == other.value\n      alias eql? ==\n      def hash = @value.hash\n"
+
+/// The files of `models/`, the registry's last.
+priv fn model_files(service: crucible.ir.Service, names: Names) -> Vec<crucible.codegen.GeneratedFile> {
+    let out: Vec<crucible.codegen.GeneratedFile> = []
+    let types = ""
+    for entry in service.shapes.entries {
+        if !is_model(entry.value) { continue }
+        let name = service.name_of(entry.key)
+        let class = match entry.value {
+            .Structure(structure) => structure_class(service, names, name, structure)
+            .Union(union) => union_class(service, names, name, union)
+            .Enum(e) => enum_class(service, names, name, e)
+            .IntEnum(e) => int_enum_class(service, name, e)
+            _ => ""
+        }
+        types.push("        ${literal(entry.key.text())} => $name,\n")
+        out.push(library_file(names, "models/${field(name)}", "$FROZEN_LITERALS${in_module(names, class)}"))
+    }
+    let registry = in_module(names, "    module Registry\n      TYPES = {\n$types      }.freeze\n    end\n")
+    out.push(library_file(names, "models/registry", "$FROZEN_LITERALS$registry"))
+    out
+}
+
+/// `inspect` and, outside errors, `to_s`: thin, with formatting and the redaction marker living in
+/// `runtime/describe.rb`. Exceptions keep their message as `to_s`.
+priv fn inspect_method(service: crucible.ir.Service, name: str, structure: crucible.ir.StructureShape) -> str {
+    let entries: Vec<str> = []
+    for m in structure.members {
+        let key = field(m.name)
+        entries.push(if crucible.codegen.common.is_redacted(service, structure.sensitive, m) {
+            "$key: Runtime::Describe.redact(@$key)"
+        } else if is_blob(service, m.target) {
+            "$key: Runtime::Describe.bytes(@$key)"
+        } else {
+            "$key: @$key"
+        })
+    }
+    if structure.error.is_some() { entries.push("metadata: @metadata") }
+    let out = "      # @return [String] `$name(member=value, ...)` with sensitive members redacted and unset ones omitted\n"
+    out.push("      def inspect = Runtime::Describe.format(${literal(name)}, {${std.text.join(entries, ", ")}})\n")
+    if structure.error.is_none() { out.push("      alias to_s inspect\n") }
+    out
+}
+
+priv fn is_blob(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    match shape {
+        .Simple(simple) => simple.kind == .Blob
+        _ => false
+    }
+}
+
+/// The comment on a member's reader: its documentation, how it is cleared, and its type.
+priv fn reader_comment(service: crucible.ir.Service, m: crucible.ir.Member) -> str {
+    let text = annotated_text(service, m.docs, m.notes)
+    if !text.is_empty() { text.push("\n\n") }
+    if deprecated_tag(m.notes) is .Some(tag) { text.push("$tag\n") }
+    if m.clearable { text.push("Omit this keyword to leave the value unchanged, or pass nil to clear it.\n\n") }
+    let kind = yard_type(service, m.target, "")
+    text.push(if m.optional_on_client() {
+        "@return [$kind, nil] nil when sent as null; {Runtime::UNSET} when omitted"
+    } else {
+        "@return [$kind]"
+    })
+    comment("      ", text)
+}
+
+/// A structure's class; an error's is a subclass of the service exception.
+priv fn structure_class(service: crucible.ir.Service, names: Names, name: str, structure: crucible.ir.StructureShape) -> str {
+    let runtime = runtime_module(names)
+    let is_error = structure.error.is_some()
+    let parent = if is_error { " < $runtime::${crucible.codegen.common.service_exception_name(service)}" } else { "" }
+    let out = "${yard(service, structure.docs, structure.notes, "    ")}    class $name$parent\n"
+    let args: Vec<str> = []
+    let assigned = ""
+    let read = ""
+    let written = ""
+    for m in structure.members {
+        let key = field(m.name)
+        let wire = literal(m.name)
+        let optional = m.optional_on_client()
+        out.push("${reader_comment(service, m)}      attr_reader :$key\n")
+        args.push(if optional { "$key: $runtime::UNSET" } else { "$key:" })
+        assigned.push("        @$key = $key\n")
+        read.push("          $key: context.read($wire, object, optional: $optional),\n")
+        written.push("        context.put(object, $wire, @$key, optional: $optional)\n")
+    }
+    if is_error {
+        args.push("metadata: $runtime::ErrorMetadata.new")
+        read.push("          metadata: metadata,\n")
+    }
+    out.push("      # Optional members default to {Runtime::UNSET}, which leaves them out of the request.\n")
+    out.push("      def initialize(${std.text.join(args, ", ")})\n")
+    if is_error { out.push("        super(metadata)\n") }
+    out.push(assigned)
+    // Exceptions need mutable backtraces when raised.
+    if !is_error { out.push("        freeze\n") }
+    let metadata = if is_error { ", metadata = $runtime::ErrorMetadata.new" } else { "" }
+    out.push("      end\n      def self.from_wire(value, context$metadata)\n")
+    out.push("        object = $runtime::WireCodec.object(value)\n        new(\n$read        )\n      end\n")
+    out.push("      def to_wire(context)\n        object = {}\n$written        object\n      end\n")
+    out.push("${inspect_method(service, name, structure)}    end\n")
+    out
+}
+
+/// An open integer enum's class: any 32-bit value, with a constant per value the model lists.
+priv fn int_enum_class(service: crucible.ir.Service, name: str, e: crucible.ir.IntEnumShape) -> str {
+    let out = "${yard(service, e.docs, e.notes, "    ")}    class $name\n"
+    out.push("      # @return [Integer] the integer sent on the wire\n      attr_reader :value\n")
+    out.push("      def initialize(value)\n")
+    out.push("        raise ::ArgumentError, 'Expected signed 32-bit integer' unless value.is_a?(::Integer) && (-(2**31)...2**31).cover?(value)\n")
+    out.push("        @value = value\n        freeze\n      end\n")
+    out.push("      def self.from_wire(value, context) = new(context.codec.number(value).integer(-(2**31), 2**31 - 1))\n")
+    out.push("      def to_wire(_context) = @value\n$VALUE_EQUALITY")
+    for v in e.values {
+        out.push("${yard(service, v.docs, v.notes, "      ")}      ${enum_constant(v.name)} = new(${v.value})\n")
+    }
+    out.push("      def inspect = '$name(' + @value.to_s + ')'\n      alias to_s inspect\n    end\n")
+    out
+}
+
+/// An open string enum's class.
+priv fn enum_class(service: crucible.ir.Service, names: Names, name: str, e: crucible.ir.EnumShape) -> str {
+    let out = "${yard(service, e.docs, e.notes, "    ")}    class $name\n"
+    out.push("      # @return [String] the string sent on the wire; a value this client does not list is kept as is\n")
+    out.push(open_string(names))
+    out.push("      def self.from_wire(value, _context) = new(value)\n      def to_wire(_context) = @value\n$VALUE_EQUALITY")
+    for v in e.values {
+        out.push("${yard(service, v.docs, v.notes, "      ")}      ${enum_constant(v.name)} = new(${literal(v.value)})\n")
+    }
+    out.push("      def inspect = '$name(' + @value + ')'\n      alias to_s inspect\n    end\n")
+    out
+}
+
+/// The reader and constructor of a class holding any string.
+priv fn open_string(names: Names) -> str {
+    "      attr_reader :value\n      def initialize(value)\n        @value = ${runtime_module(names)}::WireCodec.string(value).freeze\n        freeze\n      end\n"
+}
+
+/// A union's class, with a subclass per arm and `Unknown` for an arm a newer server sends.
+priv fn union_class(service: crucible.ir.Service, names: Names, name: str, union: crucible.ir.StructureShape) -> str {
+    let runtime = runtime_module(names)
+    let out = "${yard(service, union.docs, union.notes, "    ")}    class $name\n"
+    out.push("      def self.from_wire(value, context)\n        object = $runtime::WireCodec.object(value)\n")
+    out.push("        raise ::ArgumentError, 'Union requires one member' unless object.size == 1\n")
+    out.push("        key, value = object.first\n        case key\n")
+    for m in union.members {
+        out.push("        when ${literal(m.name)} then ${variant(m.name)}.new(value.nil? ? nil : context.codec.decode(value, context.member(key)))\n")
+    }
+    out.push("        else Unknown.new(key, $runtime::JsonValue.new(value))\n        end\n      end\n")
+    for m in union.members {
+        let wire = literal(m.name)
+        let shown = if crucible.codegen.common.is_redacted(service, union.sensitive, m) { "Runtime::Describe.redact(@value)" } else { "@value" }
+        out.push("${yard(service, m.docs, m.notes, "      ")}      class ${variant(m.name)} < $name\n")
+        out.push("        # @return [${yard_type(service, m.target, "")}, nil] the member's value; nil when the union carries an explicit null\n")
+        out.push("        attr_reader :value\n        def initialize(value)\n          @value = value\n          freeze\n        end\n")
+        out.push("        def to_wire(context)\n          {$wire => @value.nil? ? nil : context.codec.encode(@value, context.member($wire))}\n        end\n")
+        out.push("        def inspect = Runtime::Describe.format(${literal(name)}, {${field(m.name)}: $shown})\n        alias to_s inspect\n      end\n")
+    }
+    out.push("      # A member this client does not know, kept so it can be sent back unchanged.\n      class Unknown < $name\n")
+    out.push("        # @return [String] the member name received\n        attr_reader :name\n")
+    out.push("        # @return [Runtime::JsonValue] the raw value received\n        attr_reader :value\n")
+    out.push("        # Omits the value: nothing says whether it is sensitive.\n")
+    out.push("        def inspect = Runtime::Describe.format(${literal(name)}, {unknown_variant: @name})\n        alias to_s inspect\n")
+    out.push("        def initialize(name, value)\n          @name = $runtime::WireCodec.string(name).freeze\n")
+    out.push("          raise ::ArgumentError, 'Expected JsonValue' unless value.is_a?($runtime::JsonValue)\n          @value = value\n          freeze\n        end\n")
+    out.push("        def to_wire(context)\n          raise ::ArgumentError, 'Unknown variant name is declared' if context.shape.fetch('members').key?(@name)\n")
+    out.push("          {@name => @value.value}\n        end\n      end\n    end\n")
+    out
+}
