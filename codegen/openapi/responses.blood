@@ -1,0 +1,273 @@
+/// An operation's responses: the successful one, a server stream's framing, and every modeled
+/// error, grouped by status.
+namespace crucible.codegen.openapi
+
+priv const STREAM_DESCRIPTION: str = "Crucible JSON server stream: application messages followed by one completion or terminal error. EOF without a terminal event is interruption."
+
+/// The responses that share one status.
+priv struct StatusGroup {
+    priv status: u16
+    priv variants: Vec<std.json.Value>
+}
+
+priv fn responses(service: crucible.ir.Service, op: crucible.ir.Operation) -> std.json.Value {
+    let groups: Vec<StatusGroup> = [StatusGroup { status: op.status, variants: [success_response(service, op)] }]
+    for id in op.errors {
+        // `binding_problems` refused an operation whose error is not an error structure.
+        let .Some(error) = modeled_error(service, id) else { continue }
+        let response = error_response(service, op, error)
+        let known: Option<u64> = groups.find_index { g => g.status == error.info.status }
+        match known {
+            .Some(at) => groups[at].variants.push(response)
+            .None => groups.push(StatusGroup { status: error.info.status, variants: [response] })
+        }
+    }
+    groups.sort_by { a, b => a.status.cmp(b.status) }
+    let out = crucible.codegen.common.JsonObject.new()
+    for group in groups { out.push("${group.status}", merge_variants(group.variants)) }
+    out.build()
+}
+
+priv fn success_response(service: crucible.ir.Service, op: crucible.ir.Operation) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.new()
+    if op.response_mode == .ServerStream {
+        out.text("description", STREAM_DESCRIPTION)
+        // `binding_problems` refused a stream without an item shape.
+        if op.output is .Some(item) { out.set("content", stream_content(service, op, item)) }
+        return out.build()
+    }
+    out.text("description", "Successful response")
+    if crucible.codegen.common.structure_of(service, op.output) is .Some(output) {
+        let outputs = output_samples(op)
+        let examples = examples_map(outputs, { sample => body_example(service, output, op.response, sample) })
+        out.set("content", content_map(body_media_type(op.response), body_schema(service, output, op.response), examples))
+        let headers = response_headers(service, output, op.response, outputs)
+        if !headers.is_empty() { out.set("headers", headers.build()) }
+    }
+    out.build()
+}
+
+/// An event stream's framing, which OpenAPI cannot describe itself, as `x-crucible-stream`.
+priv fn stream_content(service: crucible.ir.Service, op: crucible.ir.Operation, item: crucible.ir.ShapeId) -> std.json.Value {
+    let stream = crucible.codegen.common.JsonObject.new()
+    stream.uint("profile", 1)
+    stream.set("itemSchema", schema_reference(item))
+    stream.text("itemEvent", "message")
+    stream.text("completeEvent", "crucible.complete")
+    stream.text("errorEvent", "crucible.error")
+    let complete = crucible.codegen.common.JsonObject.new()
+    complete.text("type", "object")
+    complete.uint("maxProperties", 0)
+    stream.set("completeSchema", complete.build())
+    stream.set("errorSchema", stream_error_schema())
+    let modeled: Vec<std.json.Value> = []
+    for id in op.errors {
+        let .Some(error) = modeled_error(service, id) else { continue }
+        let entry = crucible.codegen.common.JsonObject.new()
+        entry.text("type", id.name)
+        entry.uint("status", error.info.status.to_u64())
+        entry.set("schema", schema_reference(id))
+        modeled.push(entry.build())
+    }
+    stream.set("modeledErrors", crucible.codegen.common.json_array(modeled))
+    if examples_map(output_samples(op), { sample => .Some(service.wire_shape_example(item, sample)) }) is .Some(examples) {
+        stream.set("itemExamples", examples.clone())
+    }
+    let schema = crucible.codegen.common.JsonObject.new()
+    schema.text("type", "string")
+    let media = crucible.codegen.common.JsonObject.new()
+    media.set("schema", schema.build())
+    media.set("x-crucible-stream", stream.build())
+    let content = crucible.codegen.common.JsonObject.new()
+    content.set("text/event-stream", media.build())
+    content.build()
+}
+
+/// The schema of a stream's terminal error event.
+priv fn stream_error_schema() -> std.json.Value {
+    let kind = crucible.codegen.common.JsonObject.new()
+    kind.text("type", "string")
+    kind.uint("minLength", 1)
+    let status = crucible.codegen.common.JsonObject.new()
+    status.text("type", "integer")
+    status.uint("minimum", 400)
+    status.uint("maximum", 599)
+    let error = crucible.codegen.common.JsonObject.new()
+    error.text("type", "object")
+    let properties = crucible.codegen.common.JsonObject.new()
+    properties.set("type", kind.build())
+    properties.set("status", status.build())
+    properties.set("error", error.build())
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("type", "object")
+    out.set("required", crucible.codegen.common.json_strings(["type", "status", "error"]))
+    out.set("properties", properties.build())
+    out.build()
+}
+
+priv fn response_headers(service: crucible.ir.Service, structure: crucible.ir.StructureShape, bindings: crucible.ir.Bindings, samples: Vec<Sample>) -> crucible.codegen.common.JsonObject {
+    let out = crucible.codegen.common.JsonObject.new()
+    for binding in bindings.headers {
+        // `binding_problems` refused a header that names no member.
+        let .Some(member) = structure.member(binding.member) else { continue }
+        let header = crucible.codegen.common.JsonObject.new()
+        header.set("schema", bound_schema(service, member, bindings))
+        header.text("style", "simple")
+        header.flag("explode", false)
+        set_description(service, mut header, member.docs)
+        crucible.codegen.common.json_schema_annotate(mut header, member.notes, .Parameter)
+        if member_examples(service, member, bindings, samples) is .Some(examples) { header.set("examples", examples.clone()) }
+        out.set(binding.name, header.build())
+    }
+    out
+}
+
+/// An error structure and how it travels.
+priv struct ModeledError {
+    priv id: crucible.ir.ShapeId
+    priv structure: crucible.ir.StructureShape
+    priv info: crucible.ir.ErrorInfo
+    priv bindings: crucible.ir.Bindings
+}
+
+/// The error `id` names, or `.None` when it is not an error structure.
+priv fn modeled_error(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> Option<ModeledError> {
+    let .Some(structure) = crucible.codegen.common.structure_of(service, .Some(id.clone())) else { return .None }
+    let .Some(info) = structure.error.clone() else { return .None }
+    let bindings = crucible.codegen.common.error_bindings(service, id, info)
+    .Some(ModeledError { id: id.clone(), structure, info, bindings })
+}
+
+priv fn error_response(service: crucible.ir.Service, op: crucible.ir.Operation, error: ModeledError) -> std.json.Value {
+    let info = error.info
+    let failures = error_samples(op, error.id)
+    let discriminated = info.payload.is_none()
+    let examples = examples_map(failures) { sample => match body_example(service, error.structure, error.bindings, sample) {
+        .Some(body) => .Some(if discriminated { with_discriminator(body, info.wire_code) } else { body.clone() })
+        .None => .None
+    } }
+    let schema = body_schema(service, error.structure, error.bindings)
+    if discriminated { schema = discriminated_schema(schema, info.wire_code) }
+    let headers = response_headers(service, error.structure, error.bindings, failures)
+    let code = crucible.codegen.common.JsonObject.new()
+    code.set("schema", constant_schema(info.wire_code))
+    headers.set("X-Crucible-Error", code.build())
+
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("description", service.name_of(error.id))
+    out.set("content", content_map(body_media_type(error.bindings), schema, examples))
+    out.set("headers", headers.build())
+    out.set("x-crucible-errors", crucible.codegen.common.json_ids([error.id.clone()]))
+    if info.retryable is .Some(retryable) {
+        let retry = crucible.codegen.common.JsonObject.new()
+        retry.flag("throttling", retryable.throttling)
+        out.set("x-crucible-retryable", retry.build())
+    } else if info.retryable_reasons is .Some(reasons) {
+        let retry = crucible.codegen.common.JsonObject.new()
+        retry.opt_text("member", info.reason_member)
+        retry.set("values", crucible.codegen.common.json_strings(reasons.values.items))
+        retry.flag("throttling", reasons.throttling)
+        out.set("x-crucible-retryable-reasons", retry.build())
+    }
+    out.build()
+}
+
+/// A JSON error body with its wire discriminator: the schema requires it, so a conforming
+/// example carries it.
+priv fn with_discriminator(body: std.json.Value, wire_code: str) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.from_value(body.clone())
+    out.text("__type", wire_code)
+    out.build()
+}
+
+/// An error body's schema with the discriminator among its properties, required.
+priv fn discriminated_schema(schema: std.json.Value, wire_code: str) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.from_value(schema.clone())
+    let properties = crucible.codegen.common.JsonObject.from_value(out.get("properties") ?? .Null)
+    properties.set("__type", constant_schema(wire_code))
+    out.set("properties", properties.build())
+    let required = array_items(out.get("required") ?? .Null)
+    required.push(crucible.codegen.common.json_text("__type"))
+    out.set("required", crucible.codegen.common.json_array(required))
+    out.build()
+}
+
+/// The alternatives of one media type or header among the responses that share a status.
+priv struct Alternatives {
+    priv name: str
+    priv schemas: Vec<std.json.Value>
+    priv examples: crucible.codegen.common.JsonObject
+}
+
+/// One response for a status. OpenAPI groups by status, whereas a model permits several modeled
+/// errors, or a success and an error, on one: every alternative and media type is kept.
+priv fn merge_variants(variants: Vec<std.json.Value>) -> std.json.Value {
+    if variants.len() == 1 { return variants[0].clone() }
+    let descriptions: Vec<str> = []
+    let content: crucible.ir.StrMap<Alternatives> = crucible.ir.StrMap.new()
+    let headers: crucible.ir.StrMap<Alternatives> = crucible.ir.StrMap.new()
+    let errors: Vec<std.json.Value> = []
+    for variant in variants {
+        if variant.get_view("description") is .Some(text) { descriptions.push(crucible.ir.json_str(text) ?? "") }
+        if variant.get_view("content") is .Some(types) { collect_alternatives(mut content, types, false) }
+        // Header names are case-insensitive; the first spelling is shown.
+        if variant.get_view("headers") is .Some(named) { collect_alternatives(mut headers, named, true) }
+        if variant.get_view("x-crucible-errors") is .Some(ids) {
+            for id in array_items(ids) { errors.push(id.clone()) }
+        }
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("description", std.text.join(descriptions, " or "))
+    out.set("x-crucible-response-variants", crucible.codegen.common.json_array(variants.clone()))
+    if !content.is_empty() { out.set("content", alternatives_map(content)) }
+    if !headers.is_empty() { out.set("headers", alternatives_map(headers)) }
+    if !errors.is_empty() { out.set("x-crucible-errors", crucible.codegen.common.json_array(errors)) }
+    out.build()
+}
+
+/// Adds each entry of `found`, a response's `content` or `headers`, to the alternatives of its
+/// key: the name itself, or its lowercase spelling when names are case-insensitive.
+priv fn collect_alternatives(mut groups: crucible.ir.StrMap<Alternatives>, found: std.json.Value, ignore_case: bool) {
+    let .Object { keys, values } = found else { return }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let key = if ignore_case { crucible.ir.ascii_lower(keys[i]) } else { keys[i].clone() }
+        let group = Alternatives { name: keys[i].clone(), schemas: [], examples: crucible.codegen.common.JsonObject.new() }
+        if groups.get(key) is .Some(known) { group = known.to_owned() }
+        if values[i].get_view("schema") is .Some(schema) { group.schemas.push(schema.to_owned()) }
+        if !ignore_case && values[i].get_view("examples") is .Some(shown) {
+            // Example keys are unique across an operation, so variants never collide.
+            if shown is .Object { keys: titles, values: entries } {
+                for j in 0..std.num.min(titles.len(), entries.len()) { group.examples.set(titles[j], entries[j].clone()) }
+            }
+        }
+        let _ = groups.insert(key, group)
+    }
+}
+
+/// The merged `content` or `headers`, in key order.
+priv fn alternatives_map(groups: crucible.ir.StrMap<Alternatives>) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.new()
+    for e in groups.entries {
+        let entry = crucible.codegen.common.JsonObject.new()
+        entry.set("schema", any_of(e.value.schemas))
+        if !e.value.examples.is_empty() { entry.set("examples", e.value.examples.clone().build()) }
+        out.set(e.value.name, entry.build())
+    }
+    out.build()
+}
+
+priv fn any_of(schemas: Vec<std.json.Value>) -> std.json.Value {
+    if schemas.len() == 1 { return schemas[0].clone() }
+    let out = crucible.codegen.common.JsonObject.new()
+    out.set("anyOf", crucible.codegen.common.json_array(schemas.clone()))
+    out.build()
+}
+
+/// The items of a JSON array; none for any other value.
+priv fn array_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}

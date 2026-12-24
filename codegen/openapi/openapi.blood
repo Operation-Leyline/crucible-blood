@@ -1,0 +1,179 @@
+/// OpenAPI 3.1 export of the lowered Crucible JSON wire contract (Rust
+/// `crucible-codegen-openapi`). The `.cru` model remains authoritative; the document is a
+/// downstream projection of it.
+namespace crucible.codegen.openapi
+
+/// The specification version every document declares.
+pub const OPENAPI_VERSION: str = "3.1.1"
+
+/// The `openapi` target: one `openapi.json`, naming the server `GenerateOptions.endpoint` gives.
+pub layer crucible.codegen.openapi.OpenApi: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .OpenApi }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { openapi_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        let text = openapi_document(model, opts.endpoint)?
+        try { crucible.codegen.GeneratedTree.single("openapi.json", text)? } catch {
+            crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+        }
+    }
+}
+
+/// The constructs whose wire representations the document can describe: all but greedy labels,
+/// since an OpenAPI path parameter holds no slash.
+pub fn openapi_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new([
+        .Sparse, .Clearable, .IntEnum, .BigInteger, .BigDecimal, .NonBlobPayload, .ErrorPayload, .MediaTypeHeaders,
+        .ServerStreaming, .ErrorDocumentation, .RetryableReasons, .VersionHeader, .UnversionedRequired, .Channels,
+    ])
+}
+
+/// The document as deterministic pretty-printed JSON with a final newline. `endpoint` is a
+/// deployment URL with any base path; without one the document's URLs are relative. Unsupported
+/// semantics and unrepresentable routes are refused together, each at its shape.
+pub fn openapi_document(service: crucible.ir.Service, endpoint: Option<str>) -> str fails { crucible.codegen.CodegenError } {
+    let diagnostics = document_problems(service)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+    "${crucible.ir.json_pretty(document_value(service, endpoint))}\n"
+}
+
+priv fn document_value(service: crucible.ir.Service, endpoint: Option<str>) -> std.json.Value {
+    let info = crucible.codegen.common.JsonObject.new()
+    info.text("title", service.title ?? service.id.name)
+    info.text("version", service.version)
+    set_description(service, mut info, service.docs)
+
+    let document = crucible.codegen.common.JsonObject.new()
+    document.text("openapi", OPENAPI_VERSION)
+    document.set("info", info.build())
+    document.set("paths", paths(service))
+    document.set("components", components(service))
+    document.text("x-crucible-service", service.id.text())
+    document.text("x-crucible-protocol", service.protocol.trait_id().text())
+    document.set("x-crucible-traits", trait_values(service.traits))
+    crucible.codegen.common.json_schema_annotate(mut document, service.notes, .Root)
+    if !service.channels.is_empty() { document.set("x-crucible-channels", channels(service)) }
+    // The permission registry with tiers and aliases; internal entries only in a server-audience
+    // document, whose IR keeps them.
+    let permissions = crucible.codegen.common.permissions_registry(service, true)
+    if !crucible.codegen.common.json_is_empty(permissions) { document.set("x-crucible-permissions", permissions) }
+    // The role and scope registries, in catalogue order; internal entries again only in a
+    // server-audience document.
+    let roles = crucible.codegen.common.roles_registry(service, true)
+    if !crucible.codegen.common.json_is_empty(roles) {
+        let registry = crucible.codegen.common.JsonObject.new()
+        registry.set("roles", roles)
+        registry.set("scopes", crucible.codegen.common.scopes_registry(service, true))
+        registry.flag("custom", crucible.codegen.common.has_custom_roles(service))
+        document.set("x-crucible-roles", registry.build())
+    }
+    if endpoint is .Some(url) {
+        let server = crucible.codegen.common.JsonObject.new()
+        server.text("url", url)
+        document.set("servers", crucible.codegen.common.json_array([server.build()]))
+    }
+    document.build()
+}
+
+/// The path items: paths in the order the operations' ids first reach them, and each path's
+/// operations in id order, whatever order the model holds them in.
+priv fn paths(service: crucible.ir.Service) -> std.json.Value {
+    let order: Vec<u64> = [i for i in 0..service.operations.len()]
+    order.sort_by { a, b => service.operations[a].id.cmp(service.operations[b].id) }
+    let templates: Vec<str> = []
+    let items: Vec<crucible.codegen.common.JsonObject> = []
+    // Each template's index in `items`.
+    let positions: crucible.ir.StrMap<u64> = crucible.ir.StrMap.new()
+    for i in order {
+        let op = service.operations[i]
+        let template = path_template(op.uri.segments)
+        let at = items.len()
+        if positions.get(template) is .Some(found) {
+            at = found.to_owned()
+        } else {
+            let _ = positions.insert(template.clone(), at)
+            templates.push(template)
+            items.push(crucible.codegen.common.JsonObject.new())
+        }
+        items[at].set(crucible.ir.ascii_lower(op.method), operation(service, op))
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    let next: u64 = 0
+    for item in move items {
+        out.push(templates[next], item.build())
+        next += 1
+    }
+    out.build()
+}
+
+priv fn components(service: crucible.ir.Service) -> std.json.Value {
+    let schemas = crucible.codegen.common.JsonObject.new()
+    for e in service.shapes.entries {
+        let schema = crucible.codegen.common.json_schema_shape(service, e.value)
+        if crucible.codegen.common.error_documentation(service, e.key) is .Some(documentation) {
+            let documented = crucible.codegen.common.JsonObject.from_value(schema)
+            documented.set("x-crucible-error-documentation", documentation.clone())
+            schema = documented.build()
+        }
+        schemas.push(crucible.codegen.common.json_schema_key(e.key), schema)
+    }
+    let security = crucible.codegen.common.JsonObject.new()
+    for e in service.auth_schemes.entries {
+        let scheme = crucible.codegen.common.JsonObject.new()
+        match e.value {
+            .Bearer => {
+                scheme.text("type", "http")
+                scheme.text("scheme", "bearer")
+            }
+        }
+        security.push(crucible.codegen.common.json_schema_key(e.key), scheme.build())
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    out.set("schemas", schemas.build())
+    out.set("securitySchemes", security.build())
+    out.build()
+}
+
+/// The channels as the reference describes them, with their message schemas. OpenAPI has no
+/// WebSocket operation, so they are an extension and no path.
+priv fn channels(service: crucible.ir.Service) -> std.json.Value {
+    let described = crucible.codegen.common.describe_channels(service)
+    for channel in service.channels {
+        let id = channel.id.text()
+        let .Some(found) = described.get(id) else { continue }
+        let value = crucible.codegen.common.JsonObject.from_value(found.to_owned())
+        value.set("clientMessageSchema", schema_reference(channel.client_message))
+        value.set("serverMessageSchema", schema_reference(channel.server_message))
+        let _ = described.insert(id, value.build())
+    }
+    crucible.codegen.common.json_str_map(described)
+}
+
+/// A reference to a component schema. Its key is fully qualified, which avoids shape, rename and
+/// prelude collisions without making output depend on which other operations reach the shape.
+priv fn schema_reference(id: crucible.ir.ShapeId) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("$$ref", "#/components/schemas/${crucible.codegen.common.json_schema_key(id)}")
+    out.build()
+}
+
+priv fn trait_values(traits: crucible.ir.IdMap<std.json.Value>) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.new()
+    for e in traits.entries { out.push(e.key.text(), e.value.clone()) }
+    out.build()
+}
+
+/// An object's description: the author's Markdown, its doc links as their text, since OpenAPI
+/// has no symbol to link them to.
+priv fn set_description(service: crucible.ir.Service, mut value: crucible.codegen.common.JsonObject, docs: Option<str>) {
+    if docs is .Some(text) { value.text("description", crucible.codegen.common.unlinked(service, text)) }
+}
+
+/// The OpenAPI path of a URI pattern: `/cities/{cityId}`.
+priv fn path_template(segments: Vec<crucible.ir.Segment>) -> str {
+    if segments.is_empty() { return "/" }
+    let parts: Vec<str> = [match segment {
+        .Literal(text) => "/$text"
+        .Label(name) => "/{$name}"
+    } for segment in segments]
+    std.text.join(parts, "")
+}

@@ -1,0 +1,177 @@
+/// The documents Rust Crucible writes, and which shapes have one (Rust
+/// `crucible-codegen-jsonschema/tests/schemas.rs`).
+namespace crucible.codegen.jsonschema
+
+/// Why a test model did not compile.
+@derive(Eq, Show)
+priv struct BadModel {
+    priv report: str
+}
+
+/// `model` compiled.
+priv fn load(model: str) -> crucible.ir.Service fails { BadModel } {
+    let .Some((manifest_text, source)) = crucible.codegen.common.split_once(model, "---\n") else { fail BadModel { report: "no separator" } }
+    let .Some(manifest) = crucible.lang.read_manifest(manifest_text) else { fail BadModel { report: "no manifest" } }
+    let package = crucible.lang.Package.new(manifest.r#namespace, [crucible.lang.SourceFile { path: "model.cru", text: source.clone() }])
+    package.naming = manifest.naming.clone()
+    package.imports = manifest.imports.clone()
+    package.exports = manifest.exports.clone()
+    let built = crucible.lang.compile(package, .None)
+    built.service.clone() ?? fail BadModel { report: built.render() }
+}
+
+priv fn external(service: crucible.ir.Service) -> crucible.ir.Service fails { crucible.ir.AudienceRefused } {
+    crucible.ir.project(service, .External)?
+}
+
+priv fn document(service: crucible.ir.Service, shape: str) -> std.json.Value fails { crucible.codegen.CodegenError, std.json.Bad } {
+    std.json.Value.parse(schema_document(service, shape)?)?
+}
+
+/// Why `shape` has no document; empty when it has one.
+priv fn refusal(service: crucible.ir.Service, shape: str) -> str {
+    try {
+        let _ = schema_document(service, shape)?
+        ""
+    } catch {
+        e => e.text()
+    }
+}
+
+/// The member `key` of the object at `path`, as compact JSON; `-` where there is none.
+priv fn at(v: std.json.Value, path: Vec<str>) -> str {
+    let here = v.clone()
+    for key in path {
+        let .Some(found) = here.get_view(key) else { return "-" }
+        here = found.to_owned()
+    }
+    crucible.ir.json_compact(here)
+}
+
+test "the golden is written byte for byte, by name or by id" {
+    let service = load(MODEL_JSON_SCHEMA)?
+    assert schema_document(service, "RenderPlan")? == GOLDEN_RENDER_PLAN
+    assert schema_document(service, "example.schema#RenderPlan")? == GOLDEN_RENDER_PLAN
+    provide { crucible.codegen.jsonschema.JsonSchema } {
+        let tree = crucible.codegen.emit(service, crucible.codegen.GenerateOptions { shape: .Some("RenderPlan") })?
+        assert tree.paths() == ["schema.json"]
+        assert tree.get("schema.json") == .Some(GOLDEN_RENDER_PLAN)
+        assert crucible.codegen.Generator.kind() == .JsonSchema
+    }
+}
+
+test "every shape of every test model exports as Rust writes it" {
+    let models: Vec<(str, str)> = [
+        ("weather", MODEL_WEATHER), ("server-stream", MODEL_SERVER_STREAM), ("json-schema", MODEL_JSON_SCHEMA),
+        ("json-schema-unattached", MODEL_JSON_SCHEMA_UNATTACHED), ("recursion", MODEL_RECURSION), ("error-docs", MODEL_ERROR_DOCS),
+        ("clearable", MODEL_CLEARABLE),
+    ]
+    let written = ""
+    for (name, model) in models {
+        let service = load(model)?
+        let audiences: Vec<(str, crucible.ir.Audience)> = [("external", .External), ("internal", .Internal)]
+        for (audience, view_of) in audiences {
+            let projected = crucible.ir.project(service, view_of)?
+            let documents = ""
+            for e in projected.shapes.entries { documents.push(schema_document(projected, e.key.text())?) }
+            let digest = crucible.compat_pure.sha256_hex(std.bytes.of_str(documents).view_of())
+            written.push("$name $audience ${projected.shapes.len()} $digest\n")
+        }
+    }
+    assert written == SCHEMA_DIGESTS
+}
+
+test "a document holds only what its shape reaches" {
+    let schema = document(load(MODEL_JSON_SCHEMA)?, "RenderPlan")?
+    assert at(schema, ["$$schema"]) == "\"$DIALECT\""
+    assert at(schema, ["$$id"]) == "-"
+    assert at(schema, ["$$defs", "crucible.api.Boolean"]) == "-"
+    assert at(schema, ["$$defs", "example.schema.Secret"]) == "-"
+    assert at(schema, ["properties", "retries", "default"]) == "2"
+    let item = document(load(MODEL_SERVER_STREAM)?, "Progress")?
+    assert at(item, ["$$defs", "example.streams.WorkFailed"]) == "-"
+}
+
+test "references resolve inside the document" {
+    let schema = document(load(MODEL_RECURSION)?, "Node")?
+    let text = crucible.ir.json_compact(schema)
+    assert !text.contains("#/components/schemas/")
+    assert at(schema, ["$$defs", "example.recursion.Node"]) != "-"
+    assert at(schema, ["$$defs", "example.recursion.Nodes"]) != "-"
+    assert at(schema, ["properties", "children"]).contains("#/$$defs/example.recursion.Nodes")
+}
+
+test "a name that is no shape id is refused" {
+    let service = load(MODEL_JSON_SCHEMA)?
+    for name in ["", "bad name", "example.schema#RenderPlan$$seed", "#Bad"] {
+        assert refusal(service, name) == "example.schema#Renderer: invalid JSON Schema shape ${crucible.codegen.common.rust_debug(name)}; expected namespace#Name or Name"
+    }
+    // The pipeline asks for the option before it generates.
+    provide { crucible.codegen.jsonschema.JsonSchema } {
+        let missing = try {
+            let _ = crucible.codegen.emit(service, crucible.codegen.GenerateOptions {})?
+            ""
+        } catch {
+            e => e.text()
+        }
+        assert missing == "json-schema: the JSON Schema generator needs `shape`"
+    }
+}
+
+test "the audience decides which shapes and members exist" {
+    let service = load(MODEL_JSON_SCHEMA)?
+    let public = external(service)?
+    let input = match service.operations[0].input {
+        .Some(id) => id.text()
+        .None => ""
+    }
+    let seen = document(public, input)?
+    assert at(seen, ["properties", "secret"]) == "-"
+    assert at(seen, ["$$defs", "example.schema.Secret"]) == "-"
+    let full = document(service, input)?
+    assert at(full, ["properties", "secret"]) != "-"
+    assert at(full, ["$$defs", "example.schema.Secret"]) != "-"
+    assert refusal(service, "Secret") == ""
+    for name in ["Secret", "Unknown", "example.schema#Unknown"] {
+        assert refusal(public, name).contains("JSON Schema shape \"$name\" is unavailable in the selected service/audience; it may be unknown, unreachable, or removed by audience projection")
+    }
+}
+
+test "an ambiguous name asks for an id" {
+    let service = load(MODEL_JSON_SCHEMA)?
+    let id = crucible.ir.ShapeId.new("example.schema", "RenderPlan")
+    if service.shape(id) is .Some(shape) {
+        let copy = shape.to_owned()
+        let _ = service.shapes.insert(crucible.ir.ShapeId.new("another.namespace", "RenderPlan"), copy)
+    }
+    assert refusal(service, "RenderPlan").ends_with("ambiguous JSON Schema shape \"RenderPlan\"; use a fully qualified id: another.namespace#RenderPlan, example.schema#RenderPlan")
+    assert refusal(service, id.text()) == ""
+}
+
+test "exported shapes need no operation or resource" {
+    let service = load(MODEL_JSON_SCHEMA_UNATTACHED)?
+    assert service.operations.is_empty() && service.resources.is_empty()
+    assert schema_document(external(service)?, "RenderPlan")? == GOLDEN_RENDER_PLAN
+}
+
+test "error documentation does not change the value's schema" {
+    let service = external(load(MODEL_ERROR_DOCS)?)?
+    let configured = schema_document(service, "DefaultReason")?
+    service.error_docs_base = .None
+    assert schema_document(service, "DefaultReason")? == configured
+    assert !configured.contains("reasonUrls")
+}
+
+test "only a clearable member is marked" {
+    let schema = document(load(MODEL_CLEARABLE)?, "UpdateInput")?
+    assert at(schema, ["properties", "description", "x-crucible-clearable"]) == "true"
+    assert at(schema, ["properties", "other", "x-crucible-clearable"]) == "-"
+    assert at(schema, ["properties", "other"]).contains(r##"{"type":"null"}"##)
+}
+
+test "channels are the one construct left out" {
+    let missing: Vec<crucible.ir.Feature> = [f for f in crucible.ir.Feature.all() if !schema_capabilities().supports(f)]
+    assert missing == [.Channels]
+    let refused = refusal(external(load(MODEL_CHANNELS)?)?, "Hello")
+    assert refused == "example.channels#RunnerChannel: crucible.api#channel requires unsupported target capability channels"
+}
