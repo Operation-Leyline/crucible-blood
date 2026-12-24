@@ -1,0 +1,302 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a script a caller can
+/// paste, with its imports, the client built with its token, the input as the dataclass
+/// constructor `models.py` declares, the call, the output, and one modelled error caught by its
+/// class (Rust `crucible-codegen-python` `snippet.rs`).
+namespace crucible.codegen.python
+
+priv const INDENT: str = "    "
+
+/// How deep a JSON document is written out. A model's own JSON does not nest further.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// What the values of one snippet are written against.
+priv struct SnippetScope {
+    priv service: crucible.ir.Service
+    priv module: str
+}
+
+/// The class a model shape has in a snippet: `weather_client.City`.
+priv fn SnippetScope.qualified(scope: SnippetScope, id: crucible.ir.ShapeId) -> str {
+    "${scope.module}.${scope.service.name_of(id)}"
+}
+
+/// The value as a Python expression, nested values indented one level past `indent`. Adds the
+/// standard library's names it needs to `imports`.
+priv fn value_expr(scope: SnippetScope, node: crucible.codegen.common.ValueNode, indent: str, depth: u64, mut imports: crucible.ir.StrSet) -> str {
+    if depth > MAX_VALUE_DEPTH { return "None" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        // A unit arm is `None` in its dataclass field; the codec writes `{}`.
+        .Null => "None"
+        .Unit => "None"
+        .Boolean(value) => python_bool(value)
+        // A value the enumeration does not list stays a member of its open enumeration.
+        .String(text) => if is_enum(scope.service, node.target) { "${scope.qualified(node.target)}(${literal(text)})" } else { literal(text) }
+        .Number { kind, text } => if is_int_enum(scope.service, node.target) {
+            "${scope.qualified(node.target)}($text)"
+        } else {
+            number_expr(kind, text, mut imports)
+        }
+        .Timestamp(instant) => timestamp_expr(scope, instant, mut imports)
+        .Blob(bytes) => bytes_literal(bytes)
+        .Document(value) => document_expr(value, 0)
+        .Enum(value) => "${scope.qualified(node.target)}.${enum_member(value.name)}"
+        .IntEnum(value) => "${scope.qualified(node.target)}.${enum_member(value.name)}"
+        .List(items) => {
+            if items.is_empty() { return "[]" }
+            let out = "[\n"
+            for item in items { out.push("$inner${value_expr(scope, item, inner, depth + 1, mut imports)},\n") }
+            out.push("$indent]")
+            out
+        }
+        .Map(entries) => {
+            if entries.is_empty() { return "{}" }
+            let out = "{\n"
+            for entry in entries {
+                out.push("$inner${value_expr(scope, entry.key, inner, depth + 1, mut imports)}: ")
+                out.push("${value_expr(scope, entry.value, inner, depth + 1, mut imports)},\n")
+            }
+            out.push("$indent}")
+            out
+        }
+        .Structure(fields) => {
+            let arguments = ""
+            for f in fields { arguments.push("$inner${field_name(f.member.name)}=${value_expr(scope, f.value, inner, depth + 1, mut imports)},\n") }
+            constructor_expr(scope.qualified(node.target), arguments, indent)
+        }
+        .Union(set) => {
+            let arm = set.view()
+            constructor_expr(scope.qualified(node.target), "$inner${field_name(arm.member.name)}=${value_expr(scope, arm.value, inner, depth + 1, mut imports)},\n", indent)
+        }
+    }
+}
+
+/// `Type(name=value, ...)`, given its arguments a line each.
+priv fn constructor_expr(class: str, arguments: str, indent: str) -> str {
+    if arguments.is_empty() { "$class()" } else { "$class(\n$arguments$indent)" }
+}
+
+priv fn is_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .Enum(_)
+}
+
+priv fn is_int_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .IntEnum(_)
+}
+
+priv fn number_expr(kind: crucible.ir.SimpleKind, text: str, mut imports: crucible.ir.StrSet) -> str {
+    match kind {
+        .BigDecimal => {
+            let _ = imports.insert("from decimal import Decimal")
+            // From a string: a float literal would already have lost digits, and the runtime
+            // refuses floats for `bigDecimal`.
+            "Decimal(${literal(text)})"
+        }
+        .Float | .Double => match text {
+            "NaN" => "float(\"nan\")"
+            "Infinity" => "float(\"inf\")"
+            "-Infinity" => "float(\"-inf\")"
+            _ => text.clone()
+        }
+        _ => text.clone()
+    }
+}
+
+/// An instant as an aware `datetime`, or as the package's own `Timestamp` where it is finer than
+/// the microsecond a `datetime` can hold.
+priv fn timestamp_expr(scope: SnippetScope, instant: crucible.codegen.common.TimestampValue, mut imports: crucible.ir.StrSet) -> str {
+    if instant.nanos % 1000 != 0 {
+        return if instant.calendar() {
+            "${scope.module}.Timestamp.parse(${literal(instant.rfc3339)})"
+        } else {
+            "${scope.module}.Timestamp.from_seconds(${instant.seconds}, ${instant.nanos})"
+        }
+    }
+    let _ = imports.insert("from datetime import datetime, timezone")
+    let .Some(parts) = calendar_parts(instant.rfc3339) else {
+        // Outside what RFC 3339 writes: from the epoch instead.
+        return "datetime.fromtimestamp(${instant.epoch_text()}, tz=timezone.utc)"
+    }
+    let numbers: Vec<str> = [part.clone() for part in parts]
+    if instant.nanos > 0 { numbers.push("${instant.nanos / 1000}") }
+    "datetime(${std.text.join(numbers, ", ")}, tzinfo=timezone.utc)"
+}
+
+/// The year, month, day, hour, minute and second of `2026-01-02T03:04:05Z`, or `.None` for text
+/// that is not all six.
+priv fn calendar_parts(rfc3339: str) -> Option<Vec<str>> {
+    let .Some(text) = crucible.codegen.common.strip_suffix(rfc3339, "Z") else { return .None }
+    let .Some((date, time)) = crucible.codegen.common.split_once(text, "T") else { return .None }
+    let clock = match crucible.codegen.common.split_once(time, ".") {
+        .Some(parts) => parts.0.clone()
+        .None => time.clone()
+    }
+    let spelled = date.split("-")
+    if spelled.len() != 3 { return .None }
+    for part in clock.split(":") { spelled.push(part.clone()) }
+    if spelled.len() != 6 { return .None }
+    let numbers: Vec<str> = []
+    for part in spelled {
+        // `08` is not a Python integer, so each number is written anew.
+        let number = std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        numbers.push("$number")
+    }
+    .Some(numbers)
+}
+
+/// A `bytes` literal: printable ASCII as written, every other byte as `\x..`.
+priv fn bytes_literal(bytes: Vec<u8>) -> str {
+    let out = std.text.Builder.with_capacity(bytes.len() + 3)
+    out.push_str("b\"")
+    for byte in bytes {
+        if byte == '"' { out.push_str("\\\"") }
+        else if byte == '\\' { out.push_str("\\\\") }
+        else if byte >= ' ' && byte <= '~' { let _ = out.push_scalar(byte.to_u32()) }
+        else {
+            out.push_str("\\x")
+            out.push_hex(byte.to_u64(), 2, .Lower)
+        }
+    }
+    out.push_str("\"")
+    out.finish()
+}
+
+/// A JSON document as the Python value the codec writes back: `dict`, `list`, `str`, numbers,
+/// `True`, `False` and `None`.
+priv fn document_expr(value: std.json.Value, depth: u64) -> str {
+    if depth > MAX_VALUE_DEPTH { return "None" }
+    match value {
+        .Null => "None"
+        .Bool { value: flag } => python_bool(flag)
+        .Number { .. } => crucible.ir.json_compact(value)
+        .Str { value: text } => literal(text)
+        .List { items } => {
+            let out: Vec<str> = [document_expr(items[i], depth + 1) for i in 0..items.len()]
+            "[${std.text.join(out, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let out: Vec<str> = ["${literal(keys[i])}: ${document_expr(values[i], depth + 1)}" for i in 0..keys.len()]
+            "{${std.text.join(out, ", ")}}"
+        }
+    }
+}
+
+/// How a caller builds the client.
+priv struct Construction {
+    /// The assignment to `client`.
+    priv statement: str
+    /// Whether it reads the environment, so it needs `import os`.
+    priv reads_environment: bool
+}
+
+/// The statement constructing the client with its token, and its endpoint where none is built in.
+priv fn construction(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> Construction {
+    let arguments: Vec<str> = []
+    if opts.endpoint.is_none() { arguments.push("endpoint=os.environ[${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))}]") }
+    if crucible.codegen.common.has_bearer(service, service.auth) {
+        arguments.push("token=os.environ[${literal(crucible.codegen.common.env_var(service, "TOKEN"))}]")
+    }
+    Construction {
+        statement: "client = ${module_name(opts)}.${client_name(service)}(${std.text.join(arguments, ", ")})",
+        reads_environment: !arguments.is_empty(),
+    }
+}
+
+/// `construction` with the import it needs, for the README.
+priv fn construct_block(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> str {
+    let built = construction(service, opts)
+    if built.reads_environment { "import os\n\n${built.statement}" } else { built.statement.clone() }
+}
+
+/// A comment introducing the input: which example its values come from. Nothing for an input
+/// without any.
+priv fn provenance_comment(call: crucible.codegen.common.SnippetCall) -> str {
+    if call.input is .Some(node) {
+        if node.kind is .Structure(fields) {
+            if fields.is_empty() { return "" }
+        }
+    }
+    match call.example {
+        .Some(title) => "# Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "# Sample values generated from the model's types and constraints.\n"
+    }
+}
+
+/// The program's head, in PEP 8's order: the standard library's imports, the package's, the client
+/// and the request.
+priv fn snippet_head(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, call: crucible.codegen.common.SnippetCall) -> str {
+    let scope = SnippetScope { service: service.clone(), module: module_name(opts) }
+    let imports = crucible.ir.StrSet.new()
+    let request = match call.input {
+        .Some(node) => "${provenance_comment(call)}request = ${value_expr(scope, node, "", 0, mut imports)}\n\n"
+        .None => ""
+    }
+    let built = construction(service, opts)
+    let out = if built.reads_environment { "import os\n" } else { "" }
+    for line in imports.items { out.push("$line\n") }
+    if !out.is_empty() { out.push("\n") }
+    out.push("import ${scope.module}\n\n")
+    if crucible.codegen.common.added_headers_sentence(service, middleware) is .Some(sentence) {
+        out.push("# ${crucible.codegen.common.comment_line(sentence)}\n")
+    }
+    out.push("${built.statement}\n\n$request")
+    out
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(service, op)
+    let head = snippet_head(service, opts, middleware, call)
+    let argument = if call.input.is_some() { "request" } else { "" }
+    let paginated: Option<str> = .None
+    if call.pages is .Some(pages) {
+        let read = match pages.items {
+            .Some(items) => "page.${field_name(items.name)}"
+            .None => "page"
+        }
+        let out = "$head# Each page is one response; the paginator sends `${field_name(pages.paginated.input_token)}` for the next.\n"
+        out.push("for page in client.${pages_name(op.name())}($argument):\n${INDENT}print($read)\n")
+        paginated = .Some(out)
+    }
+    let statements = call_statements(call, "client.${method_name(op.name())}($argument)")
+    let body = ""
+    match call.error {
+        .Some(error) => {
+            let name = service.name_of(error.id)
+            // The exception's own attribute, for an error without members too.
+            let message = match error.read {
+                .Some(m) => field_name(m.name)
+                .None => "message"
+            }
+            body.push("try:\n")
+            for line in statements { body.push("$INDENT$line\n") }
+            body.push("except ${module_name(opts)}.$name as error:\n")
+            body.push("${INDENT}print(f\"$name (HTTP {error.metadata.status}): {error.$message}\")\n")
+        }
+        .None => for line in statements { body.push("$line\n") }
+    }
+    Snippets { call: "$head$body", paginated }
+}
+
+/// The call and what reads its result, a line each.
+priv fn call_statements(call: crucible.codegen.common.SnippetCall, invoke: str) -> Vec<str> {
+    if call.operation.response_mode == .ServerStream {
+        return ["with $invoke as events:", "${INDENT}for event in events:", "$INDENT${INDENT}print(event)"]
+    }
+    if call.output is .Some(output) {
+        if !output.members.is_empty() {
+            let out: Vec<str> = ["output = $invoke"]
+            for m in output.members { out.push("print(output.${field_name(m.name)})") }
+            return out
+        }
+    }
+    [invoke.clone()]
+}

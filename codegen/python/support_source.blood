@@ -1,0 +1,761 @@
+/// The runtime's smaller modules. Byte for byte Rust `crates/crucible-codegen-python/runtime`, so a
+/// change belongs there first.
+namespace crucible.codegen.python
+
+/// `auth.py`: bearer authentication.
+priv const AUTH_SOURCE: str = r#""""Bearer authentication for generated clients."""
+from __future__ import annotations
+
+import httpx
+
+
+def preset_auth(request: httpx.Request) -> bool:
+    """Whether the request already carries a bearer credential, which then wins over the configured token."""
+    value = request.headers.get("authorization", "")
+    present = value.lower().startswith("bearer ") and len(value) > len("bearer ")
+    if present:
+        request.extensions["crucible.credentials"] = True
+    return present
+
+
+def apply_auth(request: httpx.Request, token: object) -> None:
+    """Send the token as a bearer credential."""
+    request.headers["authorization"] = f"Bearer {token}"
+    request.extensions["crucible.credentials"] = True
+"#
+
+/// `policy.py`: retry policy and quotas.
+priv const POLICY_SOURCE: str = r#""""Retry modes: the shared retry quota and adaptive client-side rate limiting.
+
+The constants and formulas follow the AWS SDKs' standard and adaptive retry
+modes; docs/sdk-runtime-policy.md is the cross-language contract.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import threading
+import time
+from typing import Callable
+
+RETRY_MODES = ("legacy", "standard", "adaptive")
+
+# Retry quota (standard and adaptive modes).
+INITIAL_RETRY_TOKENS = 500
+RETRY_COST = 5
+RETRY_TIMEOUT_COST = 10
+NO_RETRY_INCREMENT = 1
+
+# Adaptive rate limiting.
+MIN_FILL_RATE = 0.5
+MIN_CAPACITY = 1.0
+SMOOTHING = 0.8
+TIME_BUCKET_RANGE = 0.5
+BETA = 0.7
+SCALE_CONSTANT = 0.4
+MAX_RATE_ADJUST_SCALE = 2.0
+
+
+class SystemClock:
+    """Monotonic seconds and sleeps. Tests inject a clock with the same methods."""
+
+    def now(self) -> float:
+        """Return monotonic seconds."""
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep synchronously for the supplied seconds."""
+        time.sleep(seconds)
+
+    async def asleep(self, seconds: float) -> None:
+        """Sleep asynchronously for the supplied seconds."""
+        await asyncio.sleep(seconds)
+
+
+class RetryQuota:
+    """A token bucket bounding how much of a client's traffic may be retries."""
+
+    def __init__(self, capacity: int = INITIAL_RETRY_TOKENS) -> None:
+        self.max_capacity = capacity
+        self.available = capacity
+        self._lock = threading.Lock()
+
+    def acquire(self, timeout: bool) -> int | None:
+        """The cost of one retry, or None when the quota cannot pay for it."""
+        cost = RETRY_TIMEOUT_COST if timeout else RETRY_COST
+        with self._lock:
+            if cost > self.available:
+                return None
+            self.available -= cost
+            return cost
+
+    def release(self, last_retry_cost: int | None) -> None:
+        """A successful response refunds the call's last retry, or adds a small increment."""
+        with self._lock:
+            amount = NO_RETRY_INCREMENT if last_retry_cost is None else last_retry_cost
+            self.available = min(self.max_capacity, self.available + amount)
+
+
+class CubicCalculator:
+    """CUBIC congestion control applied to the client's send rate."""
+
+    def __init__(self, starting_max_rate: float, start_time: float) -> None:
+        self.w_max = starting_max_rate
+        self.k = self._zero_point()
+        self.last_fail = start_time
+
+    def _zero_point(self) -> float:
+        return (self.w_max * (1 - BETA) / SCALE_CONSTANT) ** (1 / 3)
+
+    def success(self, timestamp: float) -> float:
+        """Compute the CUBIC send rate after a successful response."""
+        return SCALE_CONSTANT * (timestamp - self.last_fail - self.k) ** 3 + self.w_max
+
+    def throttle(self, rate: float, timestamp: float) -> float:
+        self.w_max = rate
+        self.k = self._zero_point()
+        self.last_fail = timestamp
+        return rate * BETA
+
+
+class RateClocker:
+    """A smoothed measurement of the rate responses are received, in half-second buckets."""
+
+    def __init__(self, now: float) -> None:
+        self.measured = 0.0
+        self._count = 0
+        self._last_bucket: float = math.floor(now)
+
+    def record(self, now: float) -> float:
+        scale = 1 / TIME_BUCKET_RANGE
+        bucket = math.floor(now * scale) / scale
+        self._count += 1
+        if bucket > self._last_bucket:
+            rate = self._count / (bucket - self._last_bucket)
+            self.measured = rate * SMOOTHING + self.measured * (1 - SMOOTHING)
+            self._count = 0
+            self._last_bucket = bucket
+        return self.measured
+
+
+class SendTokenBucket:
+    """Client-side send tokens. Disabled until the first throttling response."""
+
+    def __init__(self) -> None:
+        self.fill_rate = MIN_FILL_RATE
+        self.max_capacity = MIN_CAPACITY
+        self.capacity = 0.0
+        self.last: float | None = None
+        self.enabled = False
+
+    def _refill(self, now: float) -> None:
+        if self.last is not None:
+            self.capacity = min(self.max_capacity, self.capacity + (now - self.last) * self.fill_rate)
+        self.last = now
+
+    def set_rate(self, rate: float, now: float) -> None:
+        # Tokens earned at the old rate are credited before the rate changes.
+        self._refill(now)
+        self.fill_rate = max(rate, MIN_FILL_RATE)
+        self.max_capacity = max(rate, MIN_CAPACITY)
+        self.capacity = min(self.capacity, self.max_capacity)
+
+    def reserve(self, now: float) -> float:
+        """Take one token, possibly on credit; the result is how long to wait for it."""
+        if not self.enabled:
+            return 0.0
+        self._refill(now)
+        self.capacity -= 1
+        return 0.0 if self.capacity >= 0 else -self.capacity / self.fill_rate
+
+    def give_back(self) -> None:
+        """Return reserved send capacity when a send is canceled."""
+        if self.enabled:
+            self.capacity = min(self.max_capacity, self.capacity + 1)
+
+
+class AdaptiveRateLimiter:
+    """Measures the response rate and, after throttling, limits the send rate with CUBIC."""
+
+    def __init__(self, now: float) -> None:
+        self.clocker = RateClocker(now)
+        self.cubic = CubicCalculator(0.0, now)
+        self.bucket = SendTokenBucket()
+
+    def before_send(self, now: float) -> float:
+        """Reserve adaptive send capacity and return the required delay in seconds."""
+        return self.bucket.reserve(now)
+
+    def after_attempt(self, throttled: bool, now: float) -> None:
+        measured = self.clocker.record(now)
+        if throttled:
+            rate = min(measured, self.bucket.fill_rate) if self.bucket.enabled else measured
+            new_rate = self.cubic.throttle(rate, now)
+            self.bucket.enabled = True
+        else:
+            new_rate = self.cubic.success(now)
+        self.bucket.set_rate(min(new_rate, MAX_RATE_ADJUST_SCALE * measured), now)
+
+
+class RetryStrategy:
+    """One client's retry state: the mode, its quota and its rate limiter, shared by all calls."""
+
+    def __init__(self, mode: str, clock: object, *, base_delay: float, max_delay: float,
+                 jitter: Callable[[], float] = random.random) -> None:
+        if mode not in RETRY_MODES:
+            raise ValueError("retry_mode must be 'legacy', 'standard' or 'adaptive'")
+        self.mode = mode
+        self.clock = clock
+        self._base_delay = base_delay
+        self._max_delay = max_delay
+        self._jitter = jitter
+        self._lock = threading.Lock()
+        self.quota = RetryQuota() if mode != "legacy" else None
+        self.limiter = AdaptiveRateLimiter(clock.now()) if mode == "adaptive" else None  # type: ignore[attr-defined]
+
+    def send_delay(self) -> float:
+        """Reserve send capacity and return any required delay in seconds."""
+        if self.limiter is None:
+            return 0.0
+        with self._lock:
+            return self.limiter.before_send(self.clock.now())  # type: ignore[attr-defined]
+
+    def cancel_send(self) -> None:
+        """Return a reserved adaptive send token when an attempt is canceled."""
+        if self.limiter is not None:
+            with self._lock:
+                self.limiter.bucket.give_back()
+
+    def after_attempt(self, throttled: bool) -> None:
+        if self.limiter is not None:
+            with self._lock:
+                self.limiter.after_attempt(throttled, self.clock.now())  # type: ignore[attr-defined]
+
+    def acquire_retry(self, timeout: bool) -> tuple[bool, int | None]:
+        """Whether a retry may proceed, and the quota it consumed."""
+        if self.quota is None:
+            return True, None
+        cost = self.quota.acquire(timeout)
+        return cost is not None, cost
+
+    def succeeded(self, last_retry_cost: int | None) -> None:
+        """Refund retry quota after a successful call."""
+        if self.quota is not None:
+            self.quota.release(last_retry_cost)
+
+    def backoff(self, attempt: int) -> float:
+        """Full-jitter exponential backoff after the given (1-based) failed attempt."""
+        return self._jitter() * min(self._max_delay, self._base_delay * 2 ** min(attempt - 1, 30))
+"#
+
+/// `telemetry.py`: telemetry events and the OpenTelemetry hook.
+priv const TELEMETRY_SOURCE: str = r#""""Client telemetry: a dependency-free hook interface with redacted events.
+
+Events never carry bodies, credentials, or the values of sensitive members.
+docs/sdk-runtime-policy.md is the cross-language contract.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+REDACTED = "***"
+
+# Always redacted, whatever the model says.
+CREDENTIAL_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+})
+
+_log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class OperationStarted:
+    """Call-start event with invocation identifier, service, operation and monotonic time."""
+    invocation_id: str
+    service: str
+    operation: str
+    time: float
+
+
+@dataclass(frozen=True)
+class AttemptStarted:
+    """Request-attempt event with credential/sensitive headers and target values redacted."""
+    invocation_id: str
+    service: str
+    operation: str
+    attempt: int
+    method: str
+    endpoint: str
+    """Scheme, host and port only."""
+    target: str
+    """Path and query, with sensitive and credential values redacted."""
+    headers: Mapping[str, str]
+    """Request headers as sent, with sensitive and credential values redacted."""
+    request_bytes: int | None
+    time: float
+
+
+@dataclass(frozen=True)
+class AttemptFinished:
+    """Attempt-result event with safe error classification, latency and retry decision."""
+    invocation_id: str
+    service: str
+    operation: str
+    attempt: int
+    status: int | None
+    error: str | None
+    """A modeled error's name or the exception class name; never a message."""
+    request_id: str | None
+    response_bytes: int | None
+    latency: float
+    retry_reason: str | None
+    """Set when another attempt follows: throttling, transient, timeout or network."""
+    retry_delay: float | None
+    time: float
+
+
+@dataclass(frozen=True)
+class OperationFinished:
+    """Final call event with total attempts, status, safe error classification and latency."""
+    invocation_id: str
+    service: str
+    operation: str
+    attempts: int
+    status: int | None
+    error: str | None
+    latency: float
+    time: float
+
+
+class TelemetryHook:
+    """Override any of these. A hook that raises is logged and never changes the call's outcome."""
+
+    def operation_started(self, event: OperationStarted) -> None:
+        """Observe a logical call starting. Hook failures are isolated from the call."""
+        pass
+
+    def attempt_started(self, event: AttemptStarted) -> None:
+        """Observe a redacted outgoing attempt. Hook failures are isolated from the call."""
+        pass
+
+    def attempt_finished(self, event: AttemptFinished) -> None:
+        """Observe an attempt result and retry decision. Hook failures are isolated from the call."""
+        pass
+
+    def operation_finished(self, event: OperationFinished) -> None:
+        """Observe logical call completion. Hook failures are isolated from the call."""
+        pass
+
+
+def emit(hook: TelemetryHook | None, method: str, event: Any) -> None:
+    """Invoke a telemetry hook; log hook failures without changing call results."""
+    if hook is None:
+        return
+    try:
+        getattr(hook, method)(event)
+    except Exception:
+        _log.exception("telemetry hook %s failed", method)
+
+
+def redact_headers(headers: Any, sensitive: frozenset[str]) -> dict[str, str]:
+    """Copy headers and replace sensitive or credential values with the redaction marker."""
+    return {name: REDACTED if name in CREDENTIAL_HEADERS or name in sensitive else value
+            for name, value in ((key.lower(), value) for key, value in headers.items())}
+
+
+def redact_query(pairs: list[tuple[str, str]], sensitive: frozenset[str]) -> list[tuple[str, str]]:
+    """Names compare case-insensitively: redacting too much is the safe failure."""
+    return [(name, REDACTED if name.lower() in sensitive else value)
+            for name, value in pairs]
+
+
+class OpenTelemetryHook(TelemetryHook):
+    """One span per operation on any OpenTelemetry-compatible tracer, attempts as span events.
+
+    The tracer is duck-typed (``start_span(name, attributes=...)`` returning a span
+    with ``set_attribute``, ``add_event`` and ``end``), so the OpenTelemetry API is
+    not a dependency of the generated package.
+    """
+
+    def __init__(self, tracer: Any) -> None:
+        self._tracer = tracer
+        self._spans: dict[str, Any] = {}
+
+    def operation_started(self, event: OperationStarted) -> None:
+        """Observe a logical call starting. Hook failures are isolated from the call."""
+        span = self._tracer.start_span(f"{event.service.rsplit('#', 1)[-1]}.{event.operation}", attributes={
+            "rpc.system": "crucible", "rpc.service": event.service, "rpc.method": event.operation,
+        })
+        self._spans[event.invocation_id] = span
+
+    def attempt_started(self, event: AttemptStarted) -> None:
+        """Observe a redacted outgoing attempt. Hook failures are isolated from the call."""
+        span = self._spans.get(event.invocation_id)
+        if span is None:
+            return
+        span.set_attribute("server.address", event.endpoint)
+        span.set_attribute("http.request.method", event.method)
+        if event.attempt > 1:
+            span.set_attribute("http.request.resend_count", event.attempt - 1)
+
+    def attempt_finished(self, event: AttemptFinished) -> None:
+        """Observe an attempt result and retry decision. Hook failures are isolated from the call."""
+        span = self._spans.get(event.invocation_id)
+        if span is None:
+            return
+        attributes: dict[str, Any] = {"crucible.attempt": event.attempt, "crucible.latency": event.latency}
+        for key, value in (("http.response.status_code", event.status), ("error.type", event.error),
+                           ("crucible.retry_reason", event.retry_reason), ("crucible.request_id", event.request_id)):
+            if value is not None:
+                attributes[key] = value
+        span.add_event("crucible.attempt", attributes=attributes)
+
+    def operation_finished(self, event: OperationFinished) -> None:
+        """Observe logical call completion. Hook failures are isolated from the call."""
+        span = self._spans.pop(event.invocation_id, None)
+        if span is None:
+            return
+        span.set_attribute("crucible.attempts", event.attempts)
+        if event.status is not None:
+            span.set_attribute("http.response.status_code", event.status)
+        if event.error is not None:
+            span.set_attribute("error.type", event.error)
+            try:
+                from opentelemetry.trace import Status, StatusCode  # type: ignore[import-not-found, unused-ignore]
+            except ImportError:
+                pass
+            else:
+                span.set_status(Status(StatusCode.ERROR))
+        span.end()
+"#
+
+/// `timestamp.py`: `Timestamp`, which keeps nanoseconds.
+priv const TIMESTAMP_SOURCE: str = r#""""Timestamps that keep the nanosecond the Crucible wire format carries."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone, tzinfo as _tzinfo
+from decimal import Decimal
+from typing import Any
+
+_UTC = timezone.utc
+_EPOCH = datetime(1970, 1, 1, tzinfo=_UTC)
+_BILLION = 1_000_000_000
+_ASCII = re.ASCII
+_DATE_TIME = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))?", _ASCII)
+# JSON number syntax: what an epoch-seconds query parameter or header holds.
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", _ASCII)
+
+
+class Timestamp(datetime):
+    """A timezone-aware ``datetime`` that also carries the nanosecond.
+
+    ``datetime`` stops at the microsecond; ``Timestamp`` adds ``nanosecond``
+    (0 to 999, the part below the microsecond, as pandas does), so a wire
+    timestamp with nine fractional digits survives decoding and encoding. It
+    is a ``datetime``: code that reads one as a ``datetime`` keeps working,
+    and a plain aware ``datetime`` is accepted wherever a timestamp is sent.
+
+    Equality, ordering, hashing, ``isoformat``, ``repr``, ``replace``,
+    ``astimezone`` and ``+``/``-`` with a ``timedelta`` include the nanosecond.
+    Other inherited operations see the microsecond only. ``to_datetime()``
+    drops the nanosecond and is the one lossy conversion.
+
+    Years 1 through 9999 only, as ``datetime`` has.
+    """
+    __slots__ = ("_nanosecond",)
+    _nanosecond: int
+
+    def __new__(cls, year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0,
+                microsecond: int = 0, tzinfo: _tzinfo | None = _UTC, *, nanosecond: int = 0,
+                fold: int = 0) -> Timestamp:
+        if isinstance(nanosecond, bool) or not isinstance(nanosecond, int) or not 0 <= nanosecond <= 999:
+            raise ValueError("nanosecond must be an integer from 0 to 999")
+        self = super().__new__(cls, year, month, day, hour, minute, second, microsecond, tzinfo, fold=fold)
+        self._nanosecond = nanosecond
+        return self
+
+    @classmethod
+    def from_datetime(cls, value: datetime) -> Timestamp:
+        """The same instant as ``value`` and, for a ``Timestamp``, the same nanosecond."""
+        if not isinstance(value, datetime):
+            raise TypeError("from_datetime requires a datetime")
+        return cls(value.year, value.month, value.day, value.hour, value.minute, value.second,
+                   value.microsecond, value.tzinfo, nanosecond=getattr(value, "_nanosecond", 0), fold=value.fold)
+
+    @classmethod
+    def from_seconds(cls, seconds: int, nanoseconds: int = 0) -> Timestamp:
+        """UTC ``seconds`` since the Unix epoch plus ``nanoseconds`` (0 to 999999999), both exact."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or isinstance(nanoseconds, bool) \
+                or not isinstance(nanoseconds, int) or not 0 <= nanoseconds < _BILLION:
+            raise ValueError("Timestamp requires integer seconds and 0 to 999999999 nanoseconds")
+        try:
+            base = _EPOCH + timedelta(seconds=seconds, microseconds=nanoseconds // 1000)
+        except OverflowError:
+            raise ValueError("timestamp outside years 1 through 9999") from None
+        return cls(base.year, base.month, base.day, base.hour, base.minute, base.second, base.microsecond,
+                   _UTC, nanosecond=nanoseconds % 1000)
+
+    @classmethod
+    def from_epoch(cls, value: int | float | Decimal | str) -> Timestamp:
+        """Epoch seconds as an exact number. A float is read as its shortest decimal text.
+
+        A value finer than a nanosecond, or non-finite, raises ``ValueError``.
+        """
+        if isinstance(value, bool):
+            raise ValueError("epoch seconds require a number")
+        if isinstance(value, str):
+            if not _JSON_NUMBER.fullmatch(value):
+                raise ValueError("invalid epoch seconds")
+            value = Decimal(value)
+        elif isinstance(value, float):
+            value = Decimal(repr(value))
+        elif isinstance(value, int):
+            value = Decimal(value)
+        elif not isinstance(value, Decimal):
+            raise ValueError("epoch seconds require a number")
+        if not value.is_finite():
+            raise ValueError("epoch seconds must be finite")
+        sign, digits, exponent = value.as_tuple()
+        assert isinstance(exponent, int)
+        count = int("".join(map(str, digits)))
+        if count == 0:
+            return cls.from_seconds(0)
+        shift = exponent + 9
+        if shift < 0:
+            # Tiny or nonzero digits below a nanosecond cannot be kept; reject without building 10**shift.
+            if -shift > len(digits) or count % 10 ** -shift:
+                raise ValueError("timestamp finer than a nanosecond")
+            count //= 10 ** -shift
+        elif shift > 40:
+            raise ValueError("timestamp outside years 1 through 9999")
+        else:
+            count *= 10 ** shift
+        seconds, nanoseconds = divmod(-count if sign else count, _BILLION)
+        return cls.from_seconds(seconds, nanoseconds)
+
+    @classmethod
+    def parse(cls, text: str) -> Timestamp:
+        """An RFC 3339 ``date-time``, with up to nine fractional digits; no offset means UTC.
+
+        Digits past the ninth must be zero. The offset is kept as the zone.
+        """
+        match = _DATE_TIME.fullmatch(text) if isinstance(text, str) else None
+        if match is None:
+            raise ValueError("invalid date-time")
+        year, month, day, hour, minute, second = (int(part) for part in match.groups()[:6])
+        fraction = match.group(7) or ""
+        if len(fraction) > 9 and fraction[9:].strip("0"):
+            raise ValueError("timestamp finer than a nanosecond")
+        digits = (fraction + "000000000")[:9]
+        zone = _UTC
+        if match.group(9):
+            offset_hours, offset_minutes = int(match.group(10)), int(match.group(11))
+            if offset_hours > 23 or offset_minutes > 59:
+                raise ValueError("invalid date-time offset")
+            offset = timedelta(hours=offset_hours, minutes=offset_minutes)
+            zone = timezone(-offset if match.group(9) == "-" else offset)
+        parsed = cls(year, month, day, hour, minute, second, int(digits[:6]), zone, nanosecond=int(digits[6:]))
+        # The offset can carry the UTC instant out of years 1 through 9999, which cannot be written back.
+        try:
+            _EPOCH + timedelta(seconds=parsed._parts()[0])
+        except OverflowError:
+            raise ValueError("timestamp outside years 1 through 9999 in UTC") from None
+        return parsed
+
+    @property
+    def nanosecond(self) -> int:
+        """The part of the second below the microsecond, 0 to 999."""
+        return self._nanosecond
+
+    @property
+    def seconds(self) -> int:
+        """Whole seconds since the Unix epoch, rounded toward the past."""
+        return self._parts()[0]
+
+    @property
+    def nanoseconds(self) -> int:
+        """The fraction of a second in nanoseconds, 0 to 999999999."""
+        return self.microsecond * 1000 + self._nanosecond
+
+    def to_datetime(self) -> datetime:
+        """A plain ``datetime`` with the nanosecond dropped: the lossy conversion."""
+        return datetime(self.year, self.month, self.day, self.hour, self.minute, self.second,
+                        self.microsecond, self.tzinfo, fold=self.fold)
+
+    def to_epoch(self) -> Decimal:
+        """Epoch seconds as an exact ``Decimal``."""
+        seconds, nanoseconds = self._parts()
+        return Decimal(_epoch_text(seconds, nanoseconds))
+
+    def _parts(self) -> tuple[int, int]:
+        if self.tzinfo is None or self.utcoffset() is None:
+            raise TypeError("timestamps must be timezone-aware datetime values")
+        delta = datetime.__sub__(self, _EPOCH)
+        return delta.days * 86400 + delta.seconds, delta.microseconds * 1000 + self._nanosecond
+
+    def _carry(self, plain: datetime) -> Timestamp:
+        return Timestamp(plain.year, plain.month, plain.day, plain.hour, plain.minute, plain.second,
+                         plain.microsecond, plain.tzinfo, nanosecond=self._nanosecond, fold=plain.fold)
+
+    def replace(self, *args: Any, nanosecond: int | None = None, **kwargs: Any) -> Timestamp:  # type: ignore[override]
+        plain = datetime.replace(self.to_datetime(), *args, **kwargs)
+        result = self._carry(plain)
+        if nanosecond is not None:
+            result = Timestamp(plain.year, plain.month, plain.day, plain.hour, plain.minute, plain.second,
+                               plain.microsecond, plain.tzinfo, nanosecond=nanosecond, fold=plain.fold)
+        return result
+
+    __replace__ = replace
+
+    def astimezone(self, tz: _tzinfo | None = None) -> Timestamp:
+        return self._carry(datetime.astimezone(self.to_datetime(), tz))
+
+    def __add__(self, other: Any) -> Any:
+        result = datetime.__add__(self.to_datetime(), other)
+        return result if result is NotImplemented else self._carry(result)
+
+    __radd__ = __add__
+
+    def __sub__(self, other: Any) -> Any:
+        """``timedelta`` stops at the microsecond, so a difference of two timestamps drops the nanosecond
+        (``a - b`` can be ``timedelta(0)`` while ``a != b``). Use ``nanoseconds_since`` for the exact difference."""
+        result = datetime.__sub__(self.to_datetime(), other.to_datetime() if isinstance(other, Timestamp) else other)
+        return self._carry(result) if isinstance(result, datetime) else result
+
+    def nanoseconds_since(self, other: datetime) -> int:
+        """The exact difference ``self - other`` in whole nanoseconds, negative when ``other`` is later."""
+        mine, theirs = self._instant(), _instant(other)
+        if mine is None or theirs is None:
+            raise TypeError("can't subtract offset-naive and offset-aware datetimes")
+        return (mine[0] - theirs[0]) * _BILLION + mine[1] - theirs[1]
+
+    def _instant(self) -> tuple[int, int] | None:
+        """(seconds, nanoseconds) since the epoch from the UTC offset, so an ambiguous local time
+        (the repeated hour when clocks go back) is still one instant. None when naive."""
+        return _instant(self)
+
+    def _order(self, other: Any) -> int | None:
+        if not isinstance(other, datetime):
+            return None
+        mine, theirs = self._instant(), _instant(other)
+        if mine is None and theirs is None:
+            # Both naive: wall-clock order, as datetime has it.
+            left, right = _naive_key(self), _naive_key(other)
+            return (left > right) - (left < right)
+        if mine is None or theirs is None:
+            raise TypeError("can't compare offset-naive and offset-aware datetimes")
+        return (mine > theirs) - (mine < theirs)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, datetime):
+            return NotImplemented
+        mine, theirs = self._instant(), _instant(other)
+        if mine is None or theirs is None:
+            return mine is None and theirs is None and _naive_key(self) == _naive_key(other)
+        # A plain datetime in the second pass of a repeated hour hashes by its first-pass offset, so it
+        # cannot be equal to anything that hashes by instant; datetime itself refuses such comparisons.
+        if not isinstance(other, Timestamp) and other.fold and _repeated(other):
+            return False
+        return mine == theirs
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    def __lt__(self, other: Any) -> bool:
+        order = self._order(other)
+        return NotImplemented if order is None else order < 0
+
+    def __le__(self, other: Any) -> bool:
+        order = self._order(other)
+        return NotImplemented if order is None else order <= 0
+
+    def __gt__(self, other: Any) -> bool:
+        order = self._order(other)
+        return NotImplemented if order is None else order > 0
+
+    def __ge__(self, other: Any) -> bool:
+        order = self._order(other)
+        return NotImplemented if order is None else order >= 0
+
+    def __hash__(self) -> int:
+        instant = self._instant()
+        if instant is None:
+            base = datetime.__hash__(self.to_datetime())
+        else:
+            # Equal instants hash alike in any zone, repeated hour included; a plain datetime's hash agrees.
+            try:
+                utc = _EPOCH + timedelta(seconds=instant[0], microseconds=instant[1] // 1000)
+            except OverflowError:
+                # The UTC instant is outside years 1 through 9999: hash as a plain datetime does.
+                return hash((datetime.__hash__(self.to_datetime()), self._nanosecond)) if self._nanosecond                     else datetime.__hash__(self.to_datetime())
+            base = datetime.__hash__(utc)
+        return hash((base, self._nanosecond)) if self._nanosecond else base
+
+    def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
+        """As ``datetime.isoformat``; a nonzero nanosecond adds three digits, and ``"nanoseconds"`` always does."""
+        if timespec == "nanoseconds" or (timespec == "auto" and self._nanosecond):
+            text = datetime.isoformat(self.to_datetime(), sep, "microseconds")
+            return re.sub(r"(\.\d{6})", lambda found: f"{found.group(1)}{self._nanosecond:03d}", text, count=1)
+        return datetime.isoformat(self.to_datetime(), sep, "auto" if timespec == "nanoseconds" else timespec)
+
+    def __repr__(self) -> str:
+        text = datetime.__repr__(self)
+        return f"{text[:-1]}, nanosecond={self._nanosecond})" if self._nanosecond else text
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        return (_unpickle, (self.year, self.month, self.day, self.hour, self.minute, self.second,
+                            self.microsecond, self.tzinfo, self._nanosecond, self.fold))
+
+    def __reduce__(self) -> Any:
+        return self.__reduce_ex__(4)
+
+
+def _instant(value: datetime) -> tuple[int, int] | None:
+    """(seconds, nanoseconds) since the epoch of an aware datetime, taken from its UTC offset; None if naive."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return None
+    delta = datetime.__sub__(value, _EPOCH)
+    return (delta.days * 86400 + delta.seconds,
+            delta.microseconds * 1000 + getattr(value, "_nanosecond", 0))
+
+
+def _repeated(value: datetime) -> bool:
+    """Whether the wall-clock time happens twice in its zone, so its offset depends on ``fold``."""
+    plain = datetime(value.year, value.month, value.day, value.hour, value.minute, value.second,
+                     value.microsecond, value.tzinfo)
+    return plain.replace(fold=0).utcoffset() != plain.replace(fold=1).utcoffset()
+
+
+def _naive_key(value: datetime) -> tuple[int, ...]:
+    return (value.year, value.month, value.day, value.hour, value.minute, value.second,
+            value.microsecond, getattr(value, "_nanosecond", 0))
+
+
+def _unpickle(year: int, month: int, day: int, hour: int, minute: int, second: int, microsecond: int,
+              tzinfo: _tzinfo | None, nanosecond: int, fold: int) -> Timestamp:
+    return Timestamp(year, month, day, hour, minute, second, microsecond, tzinfo, nanosecond=nanosecond, fold=fold)
+
+
+def _epoch_text(seconds: int, nanoseconds: int) -> str:
+    """Exact decimal epoch seconds: the fraction trimmed, and ``.0`` for whole seconds, as a float printed."""
+    total = seconds * _BILLION + nanoseconds
+    whole, fraction = divmod(abs(total), _BILLION)
+    return f"{'-' if total < 0 else ''}{whole}.{f'{fraction:09d}'.rstrip('0') or '0'}"
+
+
+def _date_time_text(seconds: int, nanoseconds: int) -> str:
+    """RFC 3339 in UTC, the fraction trimmed of trailing zeros, as the wire crate writes it."""
+    try:
+        utc = _EPOCH + timedelta(seconds=seconds)
+    except OverflowError:
+        raise ValueError("timestamp outside years 1 through 9999") from None
+    fraction = f".{nanoseconds:09d}".rstrip("0") if nanoseconds else ""
+    return (f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}"
+            f"{fraction}Z")
+"#
