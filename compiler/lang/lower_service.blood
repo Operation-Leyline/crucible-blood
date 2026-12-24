@@ -1,0 +1,598 @@
+/// Lowering of the service: what it reaches, the shared IR checks, and the checks of what it
+/// does not reach (Rust `lower.rs`: `lower`, `service`, `check_unreached`).
+namespace crucible.lang
+
+/// What lowering makes of a package.
+priv struct LoweredPackage {
+    /// The selected service, when there is one: complete only if no diagnostic is an error.
+    service: Option<crucible.ir.Service> = .None
+    source_map: crucible.ir.IdMap<Location>
+    diagnostics: Vec<FileDiagnostic>
+    /// Types named outside any shape's members.
+    named_types: crucible.ir.IdSet
+    /// The members role templates added.
+    template_members: crucible.ir.IdSet
+}
+
+/// Resolves the names of `parsed`, checks the model, and lowers `selected` (or the only
+/// service).
+priv fn lower_package(package: Package, parsed: Vec<Parsed>, namespaces: Vec<str>, selected: Option<str>) -> LoweredPackage {
+    // Role templates complete the templated operations; the template members themselves are
+    // lowered where they are written.
+    let applied = apply_templates(package.r#namespace, parsed, namespaces)
+    let lw = new_lowerer()
+    lw.diagnostics = applied.diagnostics.clone()
+    let m = Model {
+        ns: package.r#namespace.clone(),
+        naming: package.naming.clone(),
+        extras: template_extras(package.r#namespace, applied.parsed, namespaces),
+        parsed: applied.parsed,
+        namespaces: namespaces.clone(),
+        decls: crucible.ir.StrMap.new(),
+        own_files: package.files.len(),
+        releases: package.releases.clone(),
+        nothing: Item { doc: .None, annotations: [], modifiers: [], decl: .Service(Block { name: Ident.missing(Span.zero()), clauses: [] }), span: Span.zero() },
+    }
+    m.decls = collect_decls(mut lw, m)
+    check_resources(mut lw, m)
+    check_lifecycle(mut lw, m)
+    check_restated_resources(mut lw, m)
+    check_metadata(mut lw, m)
+    let service = lower_service(mut lw, m, selected, package.exports)
+    LoweredPackage {
+        service,
+        diagnostics: said_once(lw.diagnostics),
+        source_map: lw.source_map,
+        named_types: lw.named_types,
+        template_members: lw.template_members,
+    }
+}
+
+/// `diagnostics` without repeats, the first of each kept: a template member lowered for each
+/// operation of its role reports a problem once, where it is written.
+priv fn said_once(diagnostics: Vec<FileDiagnostic>) -> Vec<FileDiagnostic> {
+    let said: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let out: Vec<FileDiagnostic> = []
+    for d in diagnostics {
+        let file = match d.file {
+            .Some(f) => "$f",
+            .None => "-",
+        }
+        let severity = match d.diagnostic.severity {
+            .Error => "e",
+            .Warning => "w",
+            .Advice => "a",
+        }
+        if said.insert("${file} ${d.diagnostic.span.start} ${d.diagnostic.span.end} ${severity} ${d.diagnostic.message}") {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_export_roots(mut lw: Lowerer, names: Vec<str>) -> Vec<crucible.ir.ShapeId> {
+    let roots: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    for name in names {
+        let qualified = name.contains("#")
+        let absolute = if qualified { name.clone() } else { "exports#${name}" }
+        let .Some(parsed) = crucible.ir.ShapeId.try_parse(absolute) else {
+            lw_package_error(mut lw, "[model].exports: invalid shape root ${rust_debug(name)}")
+            continue
+        }
+        if parsed.is_member() {
+            lw_package_error(mut lw, "[model].exports: a root names a shape, not a member: ${rust_debug(name)}")
+            continue
+        }
+        let candidates: Vec<crucible.ir.ShapeId> = []
+        if lw.export_candidates.get(parsed.name) is .Some(found) {
+            for i in 0..found.items.len() {
+                if !qualified || found.items[i] == parsed {
+                    candidates.push(found.items[i].clone())
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            roots.insert(candidates[0].clone())
+        } else if candidates.is_empty() {
+            lw_package_error(mut lw, "[model].exports: unknown shape root ${rust_debug(name)}; export a declared named type")
+        } else {
+            let listed: Vec<str> = [c.text() for c in candidates]
+            lw_package_error(mut lw, "[model].exports: ambiguous shape root ${rust_debug(name)}; candidates: ${std.text.join(listed, ", ")}")
+        }
+    }
+    roots.items
+}
+
+/// The service `selected` names, or the package's only one.
+priv fn choose_service(mut lw: Lowerer, m: Model, selected: Option<str>, services: Vec<DeclRef>) -> Option<DeclRef> {
+    let names: Vec<str> = []
+    for d in services {
+        if decl_name(item_at(m, d).decl) is .Some(name) {
+            names.push(name.name.clone())
+        }
+    }
+    if selected is .Some(wanted) {
+        for i in 0..names.len() {
+            if names[i] == wanted {
+                return services.get_cloned(i)
+            }
+        }
+        lw_package_error(mut lw, "the package has no service `${wanted}`")
+        return .None
+    }
+    if services.len() == 1 {
+        return services.get_cloned(0)
+    }
+    if services.is_empty() {
+        lw_package_error(mut lw, "the package declares no service")
+    } else {
+        lw_package_error(mut lw, "the package declares several services; choose one of ${std.text.join(names, ", ")}")
+    }
+    .None
+}
+
+/// What a service block's clauses say.
+priv struct ServiceClauses {
+    version: Option<str> = .None
+    title: Option<str> = .None
+    error_docs_base: Option<str> = .None
+    version_header: Option<str> = .None
+    unversioned: crucible.ir.UnversionedPolicy = .Oldest
+    protocol: Option<Ident> = .None
+    auth: Option<Ident> = .None
+    not_found: Option<Ident> = .None
+    pagination: JsonObject = JsonObject {}
+    operations: Vec<Ident> = []
+    channels: Option<Vec<Ident>> = .None
+    resources: Vec<Ident> = []
+    errors: Vec<Ident> = []
+    roles: RoleClauses
+}
+
+priv const SINGLE_CLAUSES: [str; 13] = ["version", "title", "protocol", "auth", "paginated", "notFound", "errorDocs", "versionHeader", "unversioned", "roles", "scopes", "principals", "channels"]
+
+/// The names a list clause adds to `names`, each once.
+priv fn add_clause_names(mut lw: Lowerer, file: u64, values: Vec<Value>, mut names: Vec<Ident>) {
+    for value in values {
+        match value {
+            .Ident(name) => {
+                if has_ident(names, name.name) {
+                    lw_error(mut lw, file, name.span, "`${name.name}` is listed twice")
+                } else {
+                    names.push(name.clone())
+                }
+            }
+            _ => lw_error(mut lw, file, value.span(), "expected a name"),
+        }
+    }
+}
+
+/// Reads a clause whose value is one name; false when `name` is no such clause.
+priv fn name_clause(mut lw: Lowerer, file: u64, name: str, given: Ident, mut out: ServiceClauses) -> bool {
+    if name == "unversioned" {
+        if given.name == "required" {
+            out.unversioned = .Required
+        } else {
+            out.unversioned = .Oldest
+            if given.name != "oldest" {
+                lw_error(mut lw, file, given.span, "service.unversioned: expected oldest or required")
+            }
+        }
+    } else if name == "protocol" {
+        out.protocol = .Some(given.clone())
+    } else if name == "auth" {
+        out.auth = .Some(given.clone())
+    } else if name == "notFound" {
+        out.not_found = .Some(given.clone())
+    } else if name == "principals" {
+        out.roles.principals = .Some(given.clone())
+    } else {
+        return false
+    }
+    true
+}
+
+/// Reads a clause whose value is one string; false when `name` is no such clause.
+priv fn text_clause(mut lw: Lowerer, file: u64, name: str, given: StrLit, mut out: ServiceClauses) -> bool {
+    if name == "version" {
+        out.version = .Some(given.value.clone())
+    } else if name == "title" {
+        out.title = .Some(given.value.clone())
+    } else if name == "versionHeader" {
+        out.version_header = .Some(given.value.clone())
+    } else if name == "errorDocs" {
+        let base: Result<str, str> = try { .Ok(crucible.ir.error_docs_base(given.value)?) } catch { crucible.ir.ErrorDocsBaseError { message } => .Err(message) }
+        match base {
+            .Ok(url) => {
+                out.error_docs_base = .Some(url)
+            }
+            .Err(message) => lw_error(mut lw, file, given.span, message),
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Reads a clause whose value is a list; false when `clause` is no such clause.
+priv fn list_clause(mut lw: Lowerer, file: u64, clause: Clause, values: Vec<Value>, mut out: ServiceClauses) -> bool {
+    let name = clause.name.name.clone()
+    if name == "channels" {
+        let names: Vec<Ident> = []
+        for value in values {
+            match value {
+                .Ident(channel) => names.push(channel.clone()),
+                _ => lw_error(mut lw, file, value.span(), "expected a channel name"),
+            }
+        }
+        out.channels = .Some(names)
+    } else if name == "roles" {
+        for flag in clause.flags {
+            out.roles.flags.push(flag.clone())
+        }
+        add_clause_names(mut lw, file, values, mut out.roles.roles)
+    } else if name == "scopes" {
+        add_clause_names(mut lw, file, values, mut out.roles.scopes)
+    } else if name == "operations" {
+        add_clause_names(mut lw, file, values, mut out.operations)
+    } else if name == "resources" {
+        add_clause_names(mut lw, file, values, mut out.resources)
+    } else if name == "errors" {
+        add_clause_names(mut lw, file, values, mut out.errors)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn service_clauses(mut lw: Lowerer, file: u64, block: Block) -> ServiceClauses {
+    let out = ServiceClauses { roles: RoleClauses { file } }
+    let given: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for clause in block.clauses {
+        let name = clause.name.name.clone()
+        if word_in(SINGLE_CLAUSES, name) && !given.insert(name.clone()) {
+            lw_error(mut lw, file, clause.span, "service.duplicate: a service has one `${name}` clause")
+            continue
+        }
+        let read = match clause.value {
+            .Value(.Str(text)) => text_clause(mut lw, file, name, text, mut out),
+            .Value(.Ident(word)) => name_clause(mut lw, file, name, word, mut out),
+            .Value(.List(values, _)) => list_clause(mut lw, file, clause, values, mut out),
+            .Args(args) => {
+                if name == "paginated" {
+                    out.pagination = pagination_args(mut lw, file, args)
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+        if !read {
+            lw_error(mut lw, file, clause.span, "unknown or malformed service clause `${name}`")
+        }
+    }
+    out
+}
+
+priv fn is_visible_ascii(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len {
+        if b[i] < 0x21 || b[i] > 0x7e {
+            return false
+        }
+    }
+    b.len > 0
+}
+
+/// Whether the `in` chain of the resource named `resource` leads to one of `roots`. A root that
+/// is no resource is still a name the chain may lead to.
+priv fn leads_to_root(m: Model, resource: str, roots: Vec<Ident>) -> bool {
+    if has_ident(roots, resource) {
+        return true
+    }
+    for d in resource_chain(m, resource) {
+        if item_at(m, d).decl is .Resource(r) {
+            if r.parent is .Some(parent) {
+                if has_ident(roots, parent.name) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The resources whose `in` chain leads to one of `roots`.
+priv fn reached_resources(mut lw: Lowerer, m: Model, file: u64, roots: Vec<Ident>) -> crucible.ir.StrSet {
+    for root in roots {
+        let message: Option<str> = .None
+        if named_resource(m, root.name) is .Some(r) {
+            if r.parent is .Some(parent) {
+                message = .Some("`${root.name}` is a child of `${parent.name}`; the service lists root resources only")
+            }
+        } else {
+            message = .Some("`${root.name}` is not a resource")
+        }
+        if message is .Some(text) {
+            lw_error(mut lw, file, root.span, text)
+        }
+    }
+    let out: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for d in all_decls(m) {
+        if item_at(m, d).decl is .Resource(r) {
+            if leads_to_root(m, r.name.name, roots) {
+                out.insert(r.name.name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The operations the service lists, then those attached to a resource it reaches.
+priv fn reached_operations(mut lw: Lowerer, m: Model, file: u64, listed: Vec<Ident>, roots: Vec<Ident>) -> Vec<DeclRef> {
+    let out: Vec<DeclRef> = []
+    for name in listed {
+        let message: Option<str> = .Some("`${name.name}` is not an operation")
+        if decl_ref(m, name.name) is .Some(d) {
+            if operation_at(m, d) is .Some(o) {
+                if o.attachment.is_none() {
+                    message = .None
+                    out.push(d)
+                } else {
+                    message = .Some("`${name.name}` is attached to a resource; the service lists only operations bound to no resource")
+                }
+            }
+        }
+        if message is .Some(text) {
+            lw_error(mut lw, file, name.span, text)
+        }
+    }
+    for d in all_decls(m) {
+        if operation_at(m, d) is .Some(o) {
+            if o.attachment is .Some(attachment) {
+                if leads_to_root(m, attachment.resource.name, roots) {
+                    out.push(d)
+                } else if is_own(m, d) {
+                    lw_warning(mut lw, d.file, attachment.span, "`${o.name.name}` is not part of the service: the service does not reach `${attachment.resource.name}`; list it, or its root, in `resources`")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lowers every operation `included` does not name and every type, only for diagnostics: a
+/// declaration nothing uses yet must still be a valid one. None of it enters the IR.
+priv fn check_unreached(mut lw: Lowerer, m: Model, included: crucible.ir.StrSet, defaults: ServiceDefaults) -> Vec<crucible.ir.Operation> {
+    let decls = all_decls(m)
+    let operations: Vec<DeclRef> = []
+    for d in decls {
+        if operation_at(m, d) is .Some(o) {
+            if !included.contains(o.name.name) {
+                operations.push(d)
+            }
+        }
+    }
+    for d in operations {
+        register_bodies(mut lw, m, d)
+    }
+    let lowered: Vec<crucible.ir.Operation> = []
+    for d in operations {
+        if lower_operation(mut lw, m, d, defaults) is .Some(op) {
+            lowered.push(op)
+        }
+    }
+    for d in decls {
+        let item = item_at(m, d)
+        if is_type(item.decl) {
+            if decl_name(item.decl) is .Some(name) {
+                lw_visit(mut lw, m, ref_id(m, name.name))
+            }
+        }
+    }
+    lowered
+}
+
+priv fn report_issues(mut lw: Lowerer, issues: crucible.ir.Diagnostics) {
+    for issue in issues.items {
+        lw_error_at(mut lw, issue.shape, issue.message)
+    }
+}
+
+/// The checks of a package none of whose services is lowered.
+priv fn check_without_service(mut lw: Lowerer, m: Model) {
+    let lowered = check_unreached(mut lw, m, crucible.ir.StrSet.new(), ServiceDefaults {})
+    let schemes: crucible.ir.IdMap<crucible.ir.AuthScheme> = crucible.ir.IdMap.new()
+    let _ = unreached_channels(mut lw, m, [], [], mut schemes)
+    report_unplaced(mut lw)
+    let shapes = lw.shapes.clone()
+    let _ = resolve_doc_links(mut lw, m, .None, lowered, shapes)
+}
+
+/// The service's protocol and auth: their traits, and the schemes they add.
+priv fn service_protocol(mut lw: Lowerer, file: u64, name: Ident, clauses: ServiceClauses, mut service: crucible.ir.Service) {
+    if clauses.protocol is .Some(p) {
+        if p.name != "json" {
+            lw_error(mut lw, file, p.span, "protocol `${p.name}` is not supported yet; use `protocol json`")
+        }
+    } else {
+        lw_error(mut lw, file, name.span, "a service declares its protocol: `protocol json`")
+    }
+    service.protocol = lw.protocol
+    service.traits.insert(lw.protocol.trait_id(), json_empty())
+    if clauses.auth is .Some(scheme) {
+        if scheme.name == "bearer" {
+            let id = builtin("httpBearerAuth")
+            let _ = service.traits.insert(id.clone(), json_empty())
+            service.auth.push(id.clone())
+            let _ = service.auth_schemes.insert(id, .Bearer)
+        } else {
+            lw_error(mut lw, file, scheme.span, "auth scheme `${scheme.name}` is not supported yet; use `auth bearer`")
+        }
+    }
+}
+
+priv fn lower_service(mut lw: Lowerer, m: Model, selected: Option<str>, exports: Vec<str>) -> Option<crucible.ir.Service> {
+    let export_roots = resolve_export_roots(mut lw, exports)
+    let services: Vec<DeclRef> = []
+    for d in own_decls(m) {
+        if item_at(m, d).decl is .Service(_) {
+            services.push(d)
+        }
+    }
+    let .Some(chosen) = choose_service(mut lw, m, selected, services) else {
+        // Still check every declaration, so one run lists every problem.
+        check_without_service(mut lw, m)
+        return .None
+    }
+    let file = chosen.file
+    let item = item_at(m, chosen)
+    let .Service(block) = item.decl else { return .None }
+    let service = crucible.ir.Service.new(own_id(m, block.name.name))
+    lw_locate(mut lw, service.id, file, item.span)
+    lw.service_name = block.name.name.clone()
+    let _ = lw_modifiers(mut lw, file, item, [])
+    let annotations = lw_annotations(mut lw, m, file, item.annotations, item.modifiers, .Service)
+    service.traits = annotations.traits.clone()
+    service.notes = annotations.notes.clone()
+    let clauses = service_clauses(mut lw, file, block)
+    if clauses.version.is_none() {
+        lw_error(mut lw, file, block.name.span, "a service declares its version: `version \"2026-01-01\"`")
+    }
+    if clauses.not_found is .Some(name) {
+        designate_not_found(mut lw, m, file, name)
+    }
+    service_protocol(mut lw, file, block.name, clauses, mut service)
+    if clauses.title is .Some(title) {
+        service.traits.insert(builtin("title"), json_text(title))
+    }
+    if clauses.pagination.len() > 0 {
+        service.traits.insert(builtin("paginated"), clauses.pagination.clone().into_value())
+    }
+    service.docs = lw_doc(mut lw, file, item.doc)
+    if service.docs is .Some(text) {
+        service.traits.insert(builtin("documentation"), json_text(text))
+    }
+
+    let reached = reached_resources(mut lw, m, file, clauses.resources)
+    service.permission_types = collect_permissions(mut lw, m, reached)
+    let catalogue = lower_roles(mut lw, m, clauses.roles)
+    service.roles = catalogue.roles
+    service.role_scopes = catalogue.scopes
+    service.role_settings = catalogue.settings
+    let operations = reached_operations(mut lw, m, file, clauses.operations, clauses.resources)
+    for name in clauses.errors {
+        if is_error_name(m, name.name) {
+            service.errors.push(ref_id(m, name.name))
+        } else {
+            lw_error(mut lw, file, name.span, "`${name.name}` is not an error")
+        }
+    }
+    let defaults = ServiceDefaults { errors: service.errors.clone(), pagination: clauses.pagination.clone(), auth: service.auth.clone() }
+
+    // Register every operation body, and which structures travel in HTTP requests and
+    // responses, before any shape is lowered: member timestamp formats depend on it.
+    for d in operations {
+        register_bodies(mut lw, m, d)
+    }
+    for error in service.errors {
+        lw.http_outputs.insert(error.clone())
+    }
+    for d in operations {
+        if lower_operation(mut lw, m, d, defaults) is .Some(op) {
+            service.operations.push(op)
+        }
+    }
+    for error in service.errors {
+        lw_visit(mut lw, m, error)
+    }
+    service.operations.sort_by { a, b => a.id.name.cmp(b.id.name) }
+    let resources = lower_resources(mut lw, m, reached, clauses.resources, service.operations)
+    service.resources = resources.resources
+    service.resource_roots = resources.roots
+    let channels = ServiceChannels { auth_schemes: service.auth_schemes.clone() }
+    lower_channels(mut lw, m, file, clauses.channels, services.len() == 1, service.auth, item.span, mut channels)
+    service.channels = channels.channels
+    service.auth_schemes = channels.auth_schemes
+
+    for root in export_roots {
+        lw.named_types.insert(root.clone())
+        lw_visit(mut lw, m, root)
+    }
+    service.export_roots = export_roots
+    service.recursive_groups = crucible.ir.recursive_groups(lw.shapes)
+    service.requirements = std.mem.take(mut lw.requirements)
+    service.version = clauses.version.clone() ?? ""
+    service.title = clauses.title.clone()
+    service.error_docs_base = clauses.error_docs_base.clone()
+    service.version_header = clauses.version_header.clone()
+    service.unversioned = clauses.unversioned
+    // Cloned, not taken: `check_unreached` must not lower a reached shape a second time and
+    // repeat its diagnostics.
+    service.shapes = lw.shapes.clone()
+    service.permissions = lw.permissions.clone()
+    lw.permissions = crucible.ir.IdMap.new()
+    service.not_found = lw.not_found.clone()
+    // A `.cru` service's version is a release its clients name in the `Crucible-Version`
+    // header, when it can travel in one.
+    if is_visible_ascii(service.version) {
+        service.api_version = .Some(service.version.clone())
+    }
+    // Absent is reported elsewhere; declared, it must travel in a header.
+    if clauses.version.is_some() && service.api_version.is_none() {
+        lw_error_at(mut lw, service.id, "the service's version names the release clients send in the `${service.version_header_name()}` header: use visible ASCII without spaces")
+    }
+    finish_service(mut lw, m, operations, defaults, mut service)
+    .Some(service)
+}
+
+/// The shared checks of the built service and of the drafts beside it, and its doc links.
+priv fn finish_service(mut lw: Lowerer, m: Model, operations: Vec<DeclRef>, defaults: ServiceDefaults, mut service: crucible.ir.Service) {
+    // What each role grants, inclusion and `*` expanded: settled once, in the IR, before
+    // anything checks or reads it.
+    crucible.ir.settle_roles(mut service)
+    let issues = crucible.ir.Diagnostics.new()
+    crucible.ir.validate_service(service, mut issues)
+    report_issues(mut lw, issues)
+    check_permissions(mut lw, m, service)
+    check_roles(mut lw, service)
+    // Unreached operations attach the not-found error against the service's permissions too.
+    lw.permissions = service.permissions.clone()
+    let included: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for d in operations {
+        if operation_at(m, d) is .Some(o) {
+            included.insert(o.name.name.clone())
+        }
+    }
+    // Operations the service does not reach are checked in its context: its errors, default
+    // pagination and auth, and the shared rules.
+    let drafts = check_unreached(mut lw, m, included, defaults)
+    let probe = service.clone()
+    probe.channels = unreached_channels(mut lw, m, service.channels, defaults.auth, mut probe.auth_schemes)
+    // Every structure is lowered now, so which are used as types is known.
+    report_unplaced(mut lw)
+    probe.operations = drafts
+    probe.shapes = lw.shapes.clone()
+    lw.shapes = crucible.ir.IdMap.new()
+    check_unreached_permissions(mut lw, m, probe)
+    let more = crucible.ir.Diagnostics.new()
+    for operation in probe.operations {
+        crucible.ir.validate_operation(probe, operation, mut more)
+    }
+    for channel in probe.channels {
+        crucible.ir.validate_channel(probe, channel, mut more)
+    }
+    report_issues(mut lw, more)
+    // Every shape and operation is lowered, so each doc link's member can be checked; links
+    // into what the service does not reach stay in the table and render as plain text, having
+    // no target in it.
+    let all = service.operations.clone()
+    for operation in probe.operations {
+        all.push(operation.clone())
+    }
+    let links = resolve_doc_links(mut lw, m, .Some(service.id.clone()), all, probe.shapes)
+    service.doc_links = links.links
+    service.doc_link_operations = links.owners
+    service.project_metadata_only()
+}

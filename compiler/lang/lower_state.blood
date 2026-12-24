@@ -1,0 +1,694 @@
+/// The state lowering works in: the immutable `Model` (parsed files, declarations by name,
+/// template members) every step reads, and the mutable `Lowerer` that collects shapes,
+/// locations and diagnostics. Mirrors the `Lowerer` of Rust `crucible-lang/src/lower.rs`;
+/// declarations are named by index (`DeclRef`, `BodyRef`, `EntryRef`) instead of borrowed.
+namespace crucible.lang
+
+/// A declaration: item `item` of file `file`.
+@derive(Copy, Eq)
+priv struct DeclRef {
+    file: u64
+    item: u64
+}
+
+/// What lowering reads and never changes.
+priv struct Model {
+    /// The package's namespace.
+    ns: str
+    naming: Naming
+    /// Every file, its templated operations completed.
+    parsed: Vec<Parsed>
+    /// The namespace of each file.
+    namespaces: Vec<str>
+    /// Every named declaration, the first of its name.
+    decls: crucible.ir.StrMap<DeclRef>
+    /// The members role templates add to operations, by operation and side (`side_key`).
+    extras: crucible.ir.StrMap<TemplateExtra>
+    /// How many of the files are the package's own, which come first: an imported package's
+    /// migrations are its own compile's.
+    own_files: u64
+    /// The frozen releases beside the baseline.
+    releases: Option<ReleaseStore>
+    /// Stands in for an item no file has; lowering never reaches it.
+    nothing: Item
+}
+
+/// Where something in the IR was declared.
+@derive(Copy, Eq, std.Show)
+pub struct Location {
+    /// Index into the compiled files.
+    pub file: u64
+    pub span: Span
+}
+
+/// An operation's anonymous input or output body, lowered as a structure.
+@derive(Eq)
+priv struct BodySource {
+    body: BodyRef
+    /// The operation's URI labels: input members of these names bind to them.
+    labels: Vec<str>
+}
+
+/// A shape being lowered, as its referrers see it.
+priv enum Pending {
+    Structure
+    Union
+    List(crucible.ir.Constraints)
+    Map(crucible.ir.Constraints)
+}
+
+/// While a template's members are added to an operation: where the operation is and the
+/// member names it wrote, so a template `include` that repeats one is blamed on the
+/// operation, not the template.
+priv struct Restating {
+    file: u64
+    span: Span
+    own: crucible.ir.StrSet
+}
+
+/// A `[Name]` doc link: its label, and where the label is.
+@derive(Eq)
+priv struct LinkSite {
+    label: str
+    file: u64
+    span: Span
+    /// For a migration's link, the release the migration comes from: such a link may name
+    /// what that release had and the current model no longer does.
+    from: str
+}
+
+/// The sites of one shape's or operation's requirement clauses.
+priv struct RequirementSite {
+    operation: crucible.ir.ShapeId
+    index: u64
+    at: Location
+}
+
+/// The resource entry a `$name` member carries; kept by the shape that owns the member.
+@derive(Eq)
+priv struct CarriedEntry {
+    /// The member's lowered name.
+    member: str
+    resource: str
+    /// The entry's name.
+    entry: str
+    kind: ResourceEntryKind
+}
+
+/// Where one site of the role catalogue was declared.
+priv struct RoleSiteAt {
+    site: crucible.ir.RoleSite
+    at: Location
+}
+
+/// What lowering collects.
+priv struct Lowerer {
+    diagnostics: Vec<FileDiagnostic>
+    source_map: crucible.ir.IdMap<Location>
+    protocol: crucible.ir.Protocol
+    service_name: str
+    /// Every lowered operation body, by its generated id.
+    bodies: crucible.ir.IdMap<BodySource>
+    /// Colliding bodies still need checking, without replacing the first body's shape, HTTP
+    /// role, or source locations during editor recovery.
+    rejected_bodies: Vec<crucible.ir.IdEntry<BodySource>>
+    /// The members role templates added, once lowered.
+    template_members: crucible.ir.IdSet
+    restating: Option<Restating>
+    shapes: crucible.ir.IdMap<crucible.ir.Shape>
+    /// Metadata value types, lowered apart from the service's shapes.
+    meta_shapes: crucible.ir.IdMap<crucible.ir.Shape>
+    export_candidates: crucible.ir.StrMap<crucible.ir.IdSet>
+    visiting: crucible.ir.IdSet
+    /// What a member may need of a shape still being lowered.
+    pending: crucible.ir.IdMap<Pending>
+    /// Sorted and deduplicated (`BTreeSet<FeatureUse>`).
+    requirements: Vec<crucible.ir.FeatureUse>
+    http_inputs: crucible.ir.IdSet
+    http_outputs: crucible.ir.IdSet
+    /// Binding problems found in declared structures, by structure: reported only for a
+    /// structure something uses as a type (`Site.Structure`).
+    unplaced: crucible.ir.IdMap<Vec<FileDiagnostic>>
+    /// Types named outside any shape's members: metadata value types and resource
+    /// identifier and property types.
+    named_types: crucible.ir.IdSet
+    /// Every resource's permission entries, whether or not the service reaches it.
+    declared_permissions: crucible.ir.IdMap<crucible.ir.ResourcePermissions>
+    /// The service's: its reachable resources' `declared_permissions`.
+    permissions: crucible.ir.IdMap<crucible.ir.ResourcePermissions>
+    permission_facts: crucible.ir.PermissionFacts
+    /// What the shared check found in the service, so the check of what it does not reach
+    /// repeats none of it.
+    service_findings: Vec<crucible.ir.PermissionFinding>
+    /// Operations whose every requirement clause failed to lower: they are `Undeclared` in
+    /// the IR, and not reported as declaring nothing.
+    unlowered_requirements: crucible.ir.IdSet
+    /// The service's own not-found error (`notFound X`).
+    not_found: Option<crucible.ir.ShapeId>
+    permission_sites: crucible.ir.IdMap<Location>
+    requirement_sites: Vec<RequirementSite>
+    carried: crucible.ir.IdMap<Vec<CarriedEntry>>
+    /// Each resource's documentation notes, by name.
+    resource_notes: crucible.ir.StrMap<crucible.ir.DocNotes>
+    doc_link_sites: Vec<LinkSite>
+    migration_link_sites: Vec<LinkSite>
+    /// The package's and its imports' policy rules, which a doc link may name without
+    /// linking anywhere.
+    rule_names: crucible.ir.StrSet
+    role_sites: Vec<RoleSiteAt>
+}
+
+priv fn new_lowerer() -> Lowerer {
+    Lowerer {
+        diagnostics: [],
+        source_map: crucible.ir.IdMap.new(),
+        protocol: .CrucibleJson,
+        service_name: "",
+        bodies: crucible.ir.IdMap.new(),
+        rejected_bodies: [],
+        template_members: crucible.ir.IdSet.new(),
+        restating: .None,
+        shapes: crucible.ir.IdMap.new(),
+        meta_shapes: crucible.ir.IdMap.new(),
+        export_candidates: crucible.ir.StrMap.new(),
+        visiting: crucible.ir.IdSet.new(),
+        pending: crucible.ir.IdMap.new(),
+        requirements: [],
+        http_inputs: crucible.ir.IdSet.new(),
+        http_outputs: crucible.ir.IdSet.new(),
+        unplaced: crucible.ir.IdMap.new(),
+        named_types: crucible.ir.IdSet.new(),
+        declared_permissions: crucible.ir.IdMap.new(),
+        permissions: crucible.ir.IdMap.new(),
+        permission_facts: crucible.ir.PermissionFacts {},
+        service_findings: [],
+        unlowered_requirements: crucible.ir.IdSet.new(),
+        not_found: .None,
+        permission_sites: crucible.ir.IdMap.new(),
+        requirement_sites: [],
+        carried: crucible.ir.IdMap.new(),
+        resource_notes: crucible.ir.StrMap.new(),
+        doc_link_sites: [],
+        migration_link_sites: [],
+        rule_names: crucible.ir.StrSet.new(),
+        role_sites: [],
+    }
+}
+
+/// What a structure is on the wire.
+@derive(Copy, Eq)
+priv enum Site {
+    Input
+    Output
+    Error
+    /// A union: nested in a body, so never bound.
+    Nested
+    /// A declared structure. Where a member uses it as its type it is nested and never
+    /// bound; where it is only included, its members land in the includer and their
+    /// bindings are judged there. Which of the two it is is known only once the whole
+    /// package is lowered, so its binding problems wait in `Lowerer.unplaced` until then.
+    Structure
+}
+
+/// What a member is lowered inside of.
+priv struct MemberContext {
+    owner: crucible.ir.ShapeId
+    /// The resource whose identifiers and properties `$name` may elide.
+    resource: Option<str> = .None
+    /// The other resources of a `for A, B` view: what the view shows must be declared
+    /// identically by each of them (`resource` is the first).
+    also: Vec<str> = []
+    is_union: bool = false
+    /// URI labels, for an operation input: a member of that name binds to it.
+    labels: Vec<str> = []
+    /// Where the members travel, which decides the bindings they may carry.
+    site: Site
+    /// The members come from an `include`, so a misplaced binding is the includer's doing
+    /// as much as the member's.
+    included: bool = false
+    /// The input of a collection operation, which cannot bind the resource's own
+    /// identifiers.
+    collection: bool = false
+    /// The role of the operation whose input or output this is, while the members elide
+    /// against that operation's resource.
+    role: Option<str> = .None
+    /// The members are a `for` view's, wherever it is used.
+    is_view: bool = false
+}
+
+/// A resource entry `$name` resolved to, and whether it is the resource's own or an
+/// inherited identifier.
+@derive(Copy, Eq)
+priv struct EntryRef {
+    file: u64
+    item: u64
+    entry: u64
+    own: bool
+}
+
+// ---- reading the model ---------------------------------------------------------------
+
+/// The declaration `d` names.
+priv fn item_at(m: Model, d: DeclRef) -> view Item from { m } {
+    if m.parsed.get_view(d.file) is .Some(p) {
+        if p.file.items.get_view(d.item) is .Some(item) {
+            return item
+        }
+    }
+    m.nothing
+}
+
+/// The namespace of the package that declares `d`.
+priv fn decl_ns(m: Model, d: DeclRef) -> str {
+    match m.namespaces.get_view(d.file) {
+        .Some(ns) => ns.to_owned(),
+        .None => m.ns.clone(),
+    }
+}
+
+/// Whether the package itself declares `d`.
+priv fn is_own(m: Model, d: DeclRef) -> bool {
+    match m.namespaces.get_view(d.file) {
+        .Some(ns) => ns == m.ns,
+        .None => true,
+    }
+}
+
+/// The declaration of `name`.
+priv fn decl_ref(m: Model, name: str) -> Option<DeclRef> {
+    match m.decls.get(name) {
+        .Some(d) => .Some(DeclRef { file: d.file, item: d.item }),
+        .None => .None,
+    }
+}
+
+/// The item that declares `name`.
+priv fn named_item(m: Model, name: str) -> Option<view Item> from { m } {
+    match m.decls.get(name) {
+        .Some(d) => .Some(item_at(m, DeclRef { file: d.file, item: d.item })),
+        .None => .None,
+    }
+}
+
+/// The resource named `name`.
+priv fn named_resource(m: Model, name: str) -> Option<view Resource> from { m } {
+    let .Some(item) = named_item(m, name) else { return .None }
+    let decl: view Decl = item.decl
+    match decl {
+        .Resource(r) => .Some(r),
+        _ => .None,
+    }
+}
+
+/// Whether `name` is a resource.
+priv fn is_resource(m: Model, name: str) -> bool {
+    named_resource(m, name).is_some()
+}
+
+/// The structure named `name`.
+priv fn named_structure(m: Model, name: str) -> Option<view Structure> from { m } {
+    let .Some(item) = named_item(m, name) else { return .None }
+    let decl: view Decl = item.decl
+    match decl {
+        .Structure(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Whether `name` is an error.
+priv fn is_error_name(m: Model, name: str) -> bool {
+    if named_item(m, name) is .Some(item) {
+        return item.decl is .Error(_)
+    }
+    false
+}
+
+/// The operation `d` declares, if it is one.
+priv fn operation_at(m: Model, d: DeclRef) -> Option<view Operation> from { m } {
+    let item = item_at(m, d)
+    let decl: view Decl = item.decl
+    match decl {
+        .Operation(o) => .Some(o),
+        _ => .None,
+    }
+}
+
+/// The role template `d` declares, if it is one.
+priv fn template_at(m: Model, d: DeclRef) -> Option<view Template> from { m } {
+    let item = item_at(m, d)
+    let decl: view Decl = item.decl
+    match decl {
+        .Template(t) => .Some(t),
+        _ => .None,
+    }
+}
+
+/// The body `r` names: an operation's or a template's.
+priv fn body_at(m: Model, r: BodyRef) -> Option<view Body> from { m } {
+    let d = DeclRef { file: r.file, item: r.item }
+    if operation_at(m, d) is .Some(o) {
+        return entry_body(o.entries, r.entry)
+    }
+    let .Some(t) = template_at(m, d) else { return .None }
+    entry_body(t.entries, r.entry)
+}
+
+priv fn entry_body(entries: Vec<OpEntry>, i: u64) -> Option<view Body> from { entries } {
+    let .Some(entry) = entries.get_view(i) else { return .None }
+    match entry {
+        .Body(body) => .Some(body),
+        _ => .None,
+    }
+}
+
+/// The resource entry `r` names.
+priv fn entry_at(m: Model, r: EntryRef) -> Option<view ResourceEntry> from { m } {
+    let item = item_at(m, DeclRef { file: r.file, item: r.item })
+    let decl: view Decl = item.decl
+    match decl {
+        .Resource(resource) => resource.entries.get_view(r.entry),
+        _ => .None,
+    }
+}
+
+/// The id of a name the package declares.
+priv fn own_id(m: Model, name: str) -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.new(m.ns, name)
+}
+
+/// The id of a declared name, in the namespace of the package that declares it (the
+/// package's own, or an import's).
+priv fn ref_id(m: Model, name: str) -> crucible.ir.ShapeId {
+    match decl_ref(m, name) {
+        .Some(d) => crucible.ir.ShapeId.new(decl_ns(m, d), name),
+        .None => own_id(m, name),
+    }
+}
+
+/// The type a name refers to, if it is one; `resolve_type` reports when it is not, this
+/// does not.
+priv fn type_id(m: Model, name: str) -> Option<crucible.ir.ShapeId> {
+    if prelude_type(name) is .Some(p) {
+        return .Some(builtin(p.name))
+    }
+    if named_item(m, name) is .Some(item) {
+        if is_type(item.decl) {
+            return .Some(ref_id(m, name))
+        }
+    }
+    .None
+}
+
+/// Every declaration, by name.
+priv fn all_decls(m: Model) -> Vec<DeclRef> {
+    [DeclRef { file: e.value.file, item: e.value.item } for e in m.decls.entries]
+}
+
+/// The package's own declarations, by name.
+priv fn own_decls(m: Model) -> Vec<DeclRef> {
+    let out: Vec<DeclRef> = []
+    for e in m.decls.entries {
+        let d = DeclRef { file: e.value.file, item: e.value.item }
+        if is_own(m, d) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+/// The generated name of `operation`'s input or output.
+priv fn body_name(m: Model, operation: str, kind: BodyKind) -> str {
+    let pattern = if kind is .Input { m.naming.input.clone() } else { m.naming.output.clone() }
+    pattern.replace("{Operation}", operation)
+}
+
+// ---- words ---------------------------------------------------------------------------
+
+/// A built-in type or a standard trait lowering records while it works: `builtin("String")`
+/// is `crucible.api#String`.
+priv fn builtin(name: str) -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.prelude(name)
+}
+
+/// A built-in scalar type: the prelude shape it is, and its kind.
+priv struct PreludeType {
+    name: str
+    kind: crucible.ir.SimpleKind
+}
+
+/// Built-in scalar type names and the prelude shape each one is.
+priv fn prelude_type(word: str) -> Option<PreludeType> {
+    if word == "string" { .Some(PreludeType { name: "String", kind: .String }) }
+    else if word == "boolean" { .Some(PreludeType { name: "Boolean", kind: .Boolean }) }
+    else if word == "byte" { .Some(PreludeType { name: "Byte", kind: .Byte }) }
+    else if word == "short" { .Some(PreludeType { name: "Short", kind: .Short }) }
+    else if word == "integer" { .Some(PreludeType { name: "Integer", kind: .Integer }) }
+    else if word == "long" { .Some(PreludeType { name: "Long", kind: .Long }) }
+    else if word == "float" { .Some(PreludeType { name: "Float", kind: .Float }) }
+    else if word == "double" { .Some(PreludeType { name: "Double", kind: .Double }) }
+    else if word == "bigInteger" { .Some(PreludeType { name: "BigInteger", kind: .BigInteger }) }
+    else if word == "bigDecimal" { .Some(PreludeType { name: "BigDecimal", kind: .BigDecimal }) }
+    else if word == "timestamp" { .Some(PreludeType { name: "Timestamp", kind: .Timestamp }) }
+    else if word == "blob" { .Some(PreludeType { name: "Blob", kind: .Blob }) }
+    else if word == "document" { .Some(PreludeType { name: "Document", kind: .Document }) }
+    else { .None }
+}
+
+/// The kind of the prelude shape `name`: `String`, `BigDecimal`, ...
+priv fn prelude_kind(name: str) -> Option<crucible.ir.SimpleKind> {
+    let kinds: Vec<crucible.ir.SimpleKind> = [.String, .Boolean, .Byte, .Short, .Integer, .Long, .Float, .Double, .BigInteger, .BigDecimal, .Timestamp, .Blob, .Document]
+    for kind in kinds {
+        if prelude_type(kind.name()) is .Some(p) {
+            if p.name == name {
+                return .Some(kind)
+            }
+        }
+    }
+    .None
+}
+
+priv fn decl_keyword(decl: Decl) -> str {
+    match decl {
+        .Service(_) => "service",
+        .Protocol(_) => "protocol",
+        .Resource(_) => "resource",
+        .Operation(_) => "operation",
+        .Channel(_) => "channel",
+        .Template(_) => "template",
+        .Structure(_) => "structure",
+        .Union(_) => "union",
+        .Error(_) => "error",
+        .Enum(_) => "enum",
+        .Scalar(_) => "scalar",
+        .List(_) => "list",
+        .Map(_) => "map",
+        .Metadata(_) => "metadata",
+        .Rule(_) => "rule",
+        .Except(_) => "except",
+        .Migration(_) => "migration",
+        .Conversion(_) => "conversion",
+        .Scope(_) => "scope",
+        .Role(_) => "role",
+    }
+}
+
+/// The name a declaration declares, when it has one.
+priv fn decl_name(decl: Decl) -> Option<Ident> {
+    match decl {
+        .Service(b) => .Some(b.name.clone()),
+        .Protocol(b) => .Some(b.name.clone()),
+        .Resource(r) => .Some(r.name.clone()),
+        .Operation(o) => .Some(o.name.clone()),
+        .Channel(c) => .Some(c.name.clone()),
+        .Structure(s) => .Some(s.name.clone()),
+        .Union(u) => .Some(u.name.clone()),
+        .Error(e) => .Some(e.name.clone()),
+        .Enum(e) => .Some(e.name.clone()),
+        .Scalar(s) => .Some(s.name.clone()),
+        .List(l) => .Some(l.name.clone()),
+        .Map(x) => .Some(x.name.clone()),
+        .Metadata(x) => .Some(x.name.clone()),
+        .Rule(r) => .Some(r.name.clone()),
+        .Scope(s) => .Some(s.name.clone()),
+        .Role(r) => .Some(r.name.clone()),
+        .Template(_) => .None,
+        .Except(_) => .None,
+        .Migration(_) => .None,
+        .Conversion(_) => .None,
+    }
+}
+
+priv fn is_type(decl: Decl) -> bool {
+    decl is .Structure(_) | .Union(_) | .Error(_) | .Enum(_) | .Scalar(_) | .List(_) | .Map(_)
+}
+
+/// `a` or `an` before a declaration keyword: `an error`, `a structure`.
+priv fn article(word: str) -> str {
+    if word.len() > 0 {
+        let c = word.byte(0)
+        if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+            return "an"
+        }
+    }
+    "a"
+}
+
+/// Whether some name in `names` is `name`.
+priv fn has_ident(names: Vec<Ident>, name: str) -> bool {
+    for n in names {
+        if n.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The span of the first annotation named `name`.
+priv fn annotation_span(annotations: Vec<Annotation>, name: str) -> Option<Span> {
+    for a in annotations {
+        if a.name.name == name {
+            return .Some(a.span)
+        }
+    }
+    .None
+}
+
+/// `text` parsed as Rust's `str::parse::<u64>` does: ASCII digits, with an optional `+`.
+priv fn parse_whole(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let i: u64 = if b.len > 1 && b[0] == '+' { 1 } else { 0 }
+    if i >= b.len {
+        return .None
+    }
+    let out: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let next: Option<u64> = try { .Some(out.checked_mul(10)?.checked_add((c - '0').to_u64())?) } catch { std.Overflow { .. } => .None }
+        let .Some(n) = next else { return .None }
+        out = n
+        i += 1
+    }
+    .Some(out)
+}
+
+/// `text` as a status code in `low..=high`.
+priv fn parse_status(text: str, low: u64, high: u64) -> Option<u16> {
+    let .Some(n) = parse_whole(text) else { return .None }
+    if n < low || n > high { .None } else { .Some(n.to_u16()) }
+}
+
+/// `text` as a 32-bit integer, as Rust's `str::parse::<i32>` reads it.
+priv fn parse_int32(text: str) -> Option<i32> {
+    let negative = text.starts_with("-")
+    let digits = if negative { slice_text(text, 1, text.len()) } else { text.clone() }
+    if negative && digits.starts_with("+") {
+        return .None
+    }
+    let .Some(n) = parse_whole(digits) else { return .None }
+    if negative {
+        if n > 2147483648 { return .None }
+        return .Some((0 - n.to_i64()).to_i32())
+    }
+    if n > 2147483647 { .None } else { .Some(n.to_i32()) }
+}
+
+// ---- diagnostics ---------------------------------------------------------------------
+
+priv fn lw_error(mut lw: Lowerer, file: u64, span: Span, message: str) {
+    lw.diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: Diagnostic.error(span, message) })
+}
+
+priv fn lw_warning(mut lw: Lowerer, file: u64, span: Span, message: str) {
+    lw.diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: Diagnostic.warning(span, message) })
+}
+
+priv fn lw_package_error(mut lw: Lowerer, message: str) {
+    lw.diagnostics.push(FileDiagnostic { file: .None, diagnostic: Diagnostic.error(Span.zero(), message) })
+}
+
+/// Where `id` was declared: the member, else its shape.
+priv fn lw_location(lw: Lowerer, id: crucible.ir.ShapeId) -> Option<Location> {
+    if lw.source_map.get(id) is .Some(at) {
+        return .Some(Location { file: at.file, span: at.span })
+    }
+    match lw.source_map.get(id.root()) {
+        .Some(at) => .Some(Location { file: at.file, span: at.span }),
+        .None => .None,
+    }
+}
+
+/// A diagnostic against an IR id, at the source that declared it: the member, else its
+/// shape, else the package.
+priv fn lw_error_at(mut lw: Lowerer, id: crucible.ir.ShapeId, message: str) {
+    match lw_location(lw, id) {
+        .Some(at) => lw_error(mut lw, at.file, at.span, message),
+        .None => lw_package_error(mut lw, "${id.text()}: ${message}"),
+    }
+}
+
+/// A warning against an IR id, located as `lw_error_at` locates.
+priv fn lw_warning_at(mut lw: Lowerer, id: crucible.ir.ShapeId, message: str) {
+    match lw_location(lw, id) {
+        .Some(at) => lw_warning(mut lw, at.file, at.span, message),
+        .None => lw.diagnostics.push(FileDiagnostic { file: .None, diagnostic: Diagnostic.warning(Span.zero(), "${id.text()}: ${message}") }),
+    }
+}
+
+/// Records where an IR shape, member or operation was declared.
+priv fn lw_locate(mut lw: Lowerer, id: crucible.ir.ShapeId, file: u64, span: Span) {
+    let _ = lw.source_map.insert(id.clone(), Location { file, span })
+}
+
+/// A doc comment's text, its `[Name]` links recorded to be resolved when every shape is
+/// lowered (`resolve_doc_links`).
+priv fn lw_doc(mut lw: Lowerer, file: u64, doc: Option<Doc>) -> Option<str> {
+    let .Some(d) = doc else { return .None }
+    for link in crucible.ir.doc_links_in(d.text) {
+        lw.doc_link_sites.push(LinkSite { label: link.label.clone(), file, span: d.source_span(link.label_span.start, link.label_span.end), from: "" })
+    }
+    .Some(d.text.clone())
+}
+
+/// A migration's or its step's doc comment: its links are checked as any other's, except
+/// that one may name what the release `from` had.
+priv fn lw_migration_doc(mut lw: Lowerer, file: u64, doc: Option<Doc>, from: str) {
+    let .Some(d) = doc else { return }
+    for link in crucible.ir.doc_links_in(d.text) {
+        lw.migration_link_sites.push(LinkSite { label: link.label.clone(), file, span: d.source_span(link.label_span.start, link.label_span.end), from: from.clone() })
+    }
+}
+
+priv fn feature_use_cmp(a: crucible.ir.FeatureUse, b: crucible.ir.FeatureUse) -> Ordering {
+    let feature = a.feature.rank().cmp(b.feature.rank())
+    if !(feature is .Equal) {
+        return feature
+    }
+    let shape = crucible.ir.ShapeId.cmp(a.shape, b.shape)
+    if !(shape is .Equal) {
+        return shape
+    }
+    crucible.ir.ShapeId.cmp(a.source, b.source)
+}
+
+/// Records that `shape` needs `feature`, which `source` introduces.
+priv fn lw_require(mut lw: Lowerer, shape: crucible.ir.ShapeId, feature: crucible.ir.Feature, source: crucible.ir.ShapeId) {
+    let use_of = crucible.ir.FeatureUse { feature, shape: shape.clone(), source: source.clone() }
+    let at: u64 = 0
+    while at < lw.requirements.len() {
+        match feature_use_cmp(lw.requirements[at], use_of) {
+            .Less => {
+                at += 1
+            }
+            .Equal => return
+            .Greater => break
+        }
+    }
+    if at >= lw.requirements.len() {
+        lw.requirements.push(use_of)
+    } else {
+        lw.requirements.insert(at, use_of) catch { NotFound { .. } => return }
+    }
+}

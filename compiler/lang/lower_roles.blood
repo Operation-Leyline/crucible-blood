@@ -1,0 +1,337 @@
+/// Roles and scopes in `.cru`: `scope` and `role` declarations, the service's `roles`,
+/// `scopes` and `principals` clauses, and `@roleTypes` and `@scopeTypes` (Rust
+/// `lower/roles.rs`).
+///
+/// This module resolves names and checks what only the syntax can get wrong (an entry written
+/// twice, a name that is no resource, an annotation that does not apply); everything that
+/// holds of the IR, coverage included, is `crucible.ir.role_findings`, run once the service is
+/// built and its roles settled.
+namespace crucible.lang
+
+/// What the service block says about roles.
+priv struct RoleClauses {
+    /// The file of the service block.
+    file: u64
+    roles: Vec<Ident> = []
+    scopes: Vec<Ident> = []
+    /// `custom` and `direct` after the `roles` list.
+    flags: Vec<Ident> = []
+    principals: Option<Ident> = .None
+}
+
+/// The service's role catalogue.
+priv struct RoleCatalogue {
+    roles: Vec<crucible.ir.Role>
+    scopes: Vec<crucible.ir.Scope>
+    settings: crucible.ir.RoleSettings
+}
+
+/// The service's roles and scopes, in its lists' order, and its role settings. A name that is
+/// not a role (scope) is reported here; one a role names that the service does not list is the
+/// shared check's.
+priv fn lower_roles(mut lw: Lowerer, m: Model, clauses: RoleClauses) -> RoleCatalogue {
+    let file = clauses.file
+    let settings = crucible.ir.RoleSettings {}
+    for flag in clauses.flags {
+        let custom = flag.name == "custom"
+        let set = if custom { settings.custom } else { settings.direct }
+        if set {
+            lw_error(mut lw, file, flag.span, "`${flag.name}` is given twice")
+        }
+        if custom {
+            settings.custom = true
+        } else {
+            settings.direct = true
+        }
+    }
+    if clauses.principals is .Some(name) {
+        let found = match named_item(m, name.name) {
+            .Some(item) => item.decl is .Enum(_),
+            .None => false,
+        }
+        if found {
+            let id = ref_id(m, name.name)
+            lw_visit(mut lw, m, id)
+            role_site(mut lw, .Shape(id.clone()), file, name.span)
+            settings.principals = .Some(id)
+        } else {
+            lw_error(mut lw, file, name.span, "roles.principals: `${name.name}` is not an enum; `principals` names the enum of principal kinds whose values `holders` lists")
+        }
+    }
+    let scopes: Vec<crucible.ir.Scope> = []
+    for name in clauses.scopes {
+        let made: Option<crucible.ir.Scope> = .None
+        if decl_ref(m, name.name) is .Some(d) {
+            let item = item_at(m, d)
+            if item.decl is .Scope(scope) {
+                made = .Some(lower_scope(mut lw, m, d.file, item, scope))
+            }
+        }
+        match made {
+            .Some(scope) => scopes.push(scope),
+            .None => lw_error(mut lw, file, name.span, "`${name.name}` is not a scope"),
+        }
+    }
+    let roles: Vec<crucible.ir.Role> = []
+    for name in clauses.roles {
+        let made: Option<crucible.ir.Role> = .None
+        if decl_ref(m, name.name) is .Some(d) {
+            let item = item_at(m, d)
+            if item.decl is .Role(role) {
+                made = .Some(lower_role(mut lw, m, d.file, item, role))
+            }
+        }
+        match made {
+            .Some(role) => roles.push(role),
+            .None => lw_error(mut lw, file, name.span, "`${name.name}` is not a role"),
+        }
+    }
+    settings.role_types = linked_enum(mut lw, m, "roleTypes")
+    settings.scope_types = linked_enum(mut lw, m, "scopeTypes")
+    report_unlisted_roles(mut lw, m)
+    RoleCatalogue { roles, scopes, settings }
+}
+
+priv fn role_site(mut lw: Lowerer, move site: crucible.ir.RoleSite, file: u64, span: Span) {
+    lw.role_sites.push(RoleSiteAt { site, at: Location { file, span } })
+}
+
+/// `@deprecated` and `@since`, the annotations a role or scope takes.
+priv fn role_notes(mut lw: Lowerer, m: Model, file: u64, item: Item, what: str) -> crucible.ir.DocNotes {
+    let noted: Vec<Annotation> = []
+    for annotation in item.annotations {
+        let name = annotation.name.name.clone()
+        if name == "deprecated" || name == "since" {
+            noted.push(annotation.clone())
+        } else {
+            lw_error(mut lw, file, annotation.span, "`@${name}` does not apply to a ${what}; a ${what} takes `@deprecated` and `@since`")
+        }
+    }
+    lw_annotations(mut lw, m, file, noted, [], .EnumValue).notes
+}
+
+priv fn lower_scope(mut lw: Lowerer, m: Model, file: u64, item: Item, scope: ScopeDecl) -> crucible.ir.Scope {
+    let internal = lw_modifiers(mut lw, file, item, ["internal"]).contains("internal")
+    let notes = role_notes(mut lw, m, file, item, "scope")
+    role_site(mut lw, .Scope(scope.name.name.clone()), file, scope.name.span)
+    let on: crucible.ir.ScopeTarget = match scope.target {
+        .Service(_) => .Service,
+        .Resource { name, every } => {
+            if !is_resource(m, name.name) && !name.is_missing() {
+                lw_error(mut lw, file, name.span, "`${name.name}` is not a resource; a scope is `on` a resource, `Resource(*)` or `service`")
+            }
+            if every { .Every(ref_id(m, name.name)) } else { .Instance(ref_id(m, name.name)) }
+        }
+    }
+    crucible.ir.Scope {
+        symbol: scope.name.name.clone(), value: scope.value.value.clone(), on, internal, docs: lw_doc(mut lw, file, item.doc), notes,
+    }
+}
+
+priv fn list_index(list: crucible.ir.RoleList) -> u64 {
+    match list {
+        .At => 0,
+        .Includes => 1,
+        .Holders => 2,
+        .AssignedBy => 3,
+    }
+}
+
+priv fn lower_role(mut lw: Lowerer, m: Model, file: u64, item: Item, role: RoleDecl) -> crucible.ir.Role {
+    let symbol = role.name.name.clone()
+    let internal = lw_modifiers(mut lw, file, item, ["internal"]).contains("internal")
+    let notes = role_notes(mut lw, m, file, item, "role")
+    role_site(mut lw, .Role(symbol.clone()), file, role.name.span)
+    let given: Vec<bool> = [false, false, false, false]
+    let lists: Vec<Vec<str>> = [[], [], [], []]
+    let grants: Vec<crucible.ir.Grant> = []
+    for entry in role.entries {
+        let list: crucible.ir.RoleList = .At
+        let names: Vec<Ident> = []
+        match entry.kind {
+            .At(listed) => {
+                names = listed.clone()
+            }
+            .Includes(listed) => {
+                list = .Includes
+                names = listed.clone()
+            }
+            .Holders(listed) => {
+                list = .Holders
+                names = listed.clone()
+            }
+            .AssignedBy(listed) => {
+                list = .AssignedBy
+                names = listed.clone()
+            }
+            .Grants(grant) => {
+                if lower_grant(mut lw, m, file, grant) is .Some(made) {
+                    role_site(mut lw, .Grant { role: symbol.clone(), index: grants.len() }, file, entry.span)
+                    grants.push(made)
+                }
+                continue
+            }
+        }
+        let at = list_index(list)
+        if given[at] {
+            let keyword = list.keyword()
+            lw_error(mut lw, file, entry.keyword.span, "`${symbol}` has two `${keyword}` entries; list every name in one `${keyword} [..]`")
+            continue
+        }
+        given[at] = true
+        let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+        for name in names {
+            if !seen.insert(name.name.clone()) {
+                lw_error(mut lw, file, name.span, "`${name.name}` is listed twice")
+            } else {
+                role_site(mut lw, .Name { role: symbol.clone(), list, index: lists[at].len() }, file, name.span)
+                lists[at].push(name.name.clone())
+            }
+        }
+    }
+    crucible.ir.Role {
+        symbol,
+        value: role.value.value.clone(),
+        internal,
+        docs: lw_doc(mut lw, file, item.doc),
+        notes,
+        scopes: lists[0].clone(),
+        includes: lists[1].clone(),
+        grants,
+        holders: lists[2].clone(),
+        assigned_by: lists[3].clone(),
+        effective: [],
+        by_service: [],
+    }
+}
+
+priv fn lower_grant(mut lw: Lowerer, m: Model, file: u64, grant: RoleGrant) -> Option<crucible.ir.Grant> {
+    let resource: view Ident = grant.resource
+    if resource.is_missing() {
+        return .None
+    }
+    if !is_resource(m, resource.name) {
+        lw_error(mut lw, file, resource.span, "roles.grant: `${resource.name}` is not a resource; a role grants a resource's permissions: `grants Resource [permission, ..]`")
+        return .None
+    }
+    let permissions: crucible.ir.GrantedSet = match grant.permissions {
+        .Named(names) => .Named([n.name.clone() for n in names]),
+        .All { except, .. } => .All { except: [n.name.clone() for n in except] },
+    }
+    .Some(crucible.ir.Grant {
+        resource: ref_id(m, resource.name), permissions, by_service: grant.by_service.is_some(), docs: lw_doc(mut lw, file, grant.doc),
+    })
+}
+
+/// The service's `@roleTypes` (`@scopeTypes`) enum: at most one, a string enum of its own
+/// package.
+priv fn linked_enum(mut lw: Lowerer, m: Model, name: str) -> Option<crucible.ir.ShapeId> {
+    let found: Option<crucible.ir.ShapeId> = .None
+    for d in all_decls(m) {
+        let item = item_at(m, d)
+        if item.decl is .Enum(e) {
+            let given: Option<u64> = .None
+            for i in 0..item.annotations.len() {
+                if given.is_none() && item.annotations[i].name.name == name {
+                    given = .Some(i)
+                }
+            }
+            if given is .Some(i) {
+                let span = item.annotations[i].span
+                let problem: Option<str> = .None
+                if !is_own(m, d) {
+                    problem = .Some("roles.types: `${e.name.name}` is declared in `${decl_ns(m, d)}`; `@${name}` marks an enum of the service's own package")
+                } else if found is .Some(first) {
+                    problem = .Some("roles.types: a service has one `@${name}` enum, and `${first.name}` is one")
+                } else if e.base.is_some() {
+                    problem = .Some("roles.types: `@${name}` applies to a string enum")
+                } else if !item.annotations[i].args.is_empty() {
+                    problem = .Some("`@${name}` takes no arguments")
+                }
+                if problem is .Some(message) {
+                    lw_error(mut lw, d.file, span, message)
+                } else {
+                    let id = ref_id(m, e.name.name)
+                    lw_visit(mut lw, m, id)
+                    role_site(mut lw, .Shape(id.clone()), d.file, span)
+                    found = .Some(id)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A role or scope of the package that no service lists: part of no catalogue, so nothing
+/// generated would know it.
+priv fn report_unlisted_roles(mut lw: Lowerer, m: Model) {
+    let listed: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let decls = own_decls(m)
+    for d in decls {
+        if item_at(m, d).decl is .Service(block) {
+            for clause in block.clauses {
+                if clause.name.name == "roles" || clause.name.name == "scopes" {
+                    add_listed_names(clause, mut listed)
+                }
+            }
+        }
+    }
+    for d in decls {
+        match item_at(m, d).decl {
+            .Role(role) => report_unlisted(mut lw, d.file, role.name, "roles", listed),
+            .Scope(scope) => report_unlisted(mut lw, d.file, scope.name, "scopes", listed),
+            _ => {}
+        }
+    }
+}
+
+priv fn report_unlisted(mut lw: Lowerer, file: u64, name: Ident, list: str, listed: crucible.ir.StrSet) {
+    if !listed.contains(name.name) {
+        lw_warning(mut lw, file, name.span, "`${name.name}` is not part of the service: list it in the service's `${list} [..]`")
+    }
+}
+
+priv fn role_site_at(lw: Lowerer, site: crucible.ir.RoleSite) -> Option<Location> {
+    let i = lw.role_sites.len()
+    while i > 0 {
+        i -= 1
+        if lw.role_sites[i].site == site {
+            return .Some(lw.role_sites[i].at)
+        }
+    }
+    .None
+}
+
+priv fn role_location(lw: Lowerer, site: crucible.ir.RoleSite) -> Option<Location> {
+    if role_site_at(lw, site) is .Some(at) {
+        return .Some(at)
+    }
+    match site {
+        .Name { role, .. } => role_site_at(lw, .Role(role.clone())),
+        .Grant { role, .. } => role_site_at(lw, .Role(role.clone())),
+        .Permission(id) => shape_site(lw, id),
+        .Shape(id) => shape_site(lw, id),
+        .Operation(id) => shape_site(lw, id),
+        _ => .None,
+    }
+}
+
+priv fn shape_site(lw: Lowerer, id: crucible.ir.ShapeId) -> Option<Location> {
+    if lw.permission_sites.get(id) is .Some(at) {
+        return .Some(at.to_owned())
+    }
+    match lw.source_map.get(id) {
+        .Some(at) => .Some(at.to_owned()),
+        .None => .None,
+    }
+}
+
+/// The shared role checks, each finding reported where its site was declared.
+priv fn check_roles(mut lw: Lowerer, service: crucible.ir.Service) {
+    for finding in crucible.ir.role_findings(service) {
+        match role_location(lw, finding.site) {
+            .Some(at) => lw.diagnostics.push(FileDiagnostic { file: .Some(at.file), diagnostic: finding_diagnostic(finding.severity, at.span, finding.text()) }),
+            .None => lw.diagnostics.push(FileDiagnostic { file: .None, diagnostic: finding_diagnostic(finding.severity, Span.zero(), finding.display()) }),
+        }
+    }
+}

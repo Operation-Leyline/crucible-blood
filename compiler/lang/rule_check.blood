@@ -1,0 +1,347 @@
+/// Checking a rule against the vocabulary before it runs: a condition that does not apply to
+/// its kind, an unknown metadata key, a value the key does not have, an operator the value
+/// cannot take. A rule that matches nothing silently is the failure this prevents (Rust
+/// `rules/check.rs`).
+namespace crucible.lang
+
+priv const RULE_ROLES: [str; 7] = ["creates", "puts", "reads", "updates", "deletes", "lists", "on"]
+
+/// The metadata keys, the resources a condition can address, and what is found on the way.
+priv struct RuleChecker {
+    meta: crucible.ir.StrMap<MetaInfo>
+    resources: crucible.ir.StrSet
+    problems: Vec<Diagnostic>
+    /// Each `matches` pattern that runs, compiled once.
+    patterns: crucible.ir.StrMap<regex.Matcher>
+}
+
+priv fn rule_problem(mut c: RuleChecker, span: Span, message: str) {
+    c.problems.push(Diagnostic.error(span, message))
+}
+
+/// Checks `expression` as a condition on elements of `kind`. Its depth is bounded by the
+/// parser's own nesting limit.
+priv fn check_expr(mut c: RuleChecker, kind: RuleKind, expression: Expr) {
+    match expression.kind {
+        .Or(parts) | .And(parts) => {
+            for part in parts {
+                check_expr(mut c, kind, part)
+            }
+        }
+        .Not(inner) => check_expr(mut c, kind, inner.view()),
+        .Has(reference) => check_has(mut c, kind, reference),
+        .HasOneOf(references) => {
+            for reference in references {
+                check_has(mut c, kind, reference)
+            }
+        }
+        .HasMember { scope, name } => {
+            if name.name.is_empty() {
+                return
+            }
+            if scope is .Some(s) {
+                if kind != .Operation {
+                    rule_problem(mut c, expression.span, "`${s.name} has member` reads an operation's body, not ${indefinite(kind)}")
+                }
+            } else if !has_member_applies(kind) {
+                rule_problem(mut c, expression.span, "`has member` does not apply to ${indefinite(kind)}: it reads the members of a structure, union, error or resource; an operation takes `input has member` or `output has member`")
+            }
+        }
+        .Addresses(resource) => {
+            if kind != .Operation {
+                rule_problem(mut c, expression.span, "`addresses` reads the resource an operation is bound to, not ${indefinite(kind)}")
+            } else if !resource.name.is_empty() && !c.resources.contains(resource.name) {
+                rule_problem(mut c, resource.span, "`${resource.name}` is not a resource")
+            }
+        }
+        .Flag(path) => check_flag(mut c, kind, path),
+        .Compare { path, op, operand } => check_compare(mut c, kind, path, op, operand),
+    }
+}
+
+/// The type of `@key` on `kind`, or an error naming what is wrong.
+priv fn check_rule_metadata(mut c: RuleChecker, kind: RuleKind, reference: Ref) -> Option<MetaValue> {
+    let name = reference.name.name.clone()
+    let span = reference.name.span
+    if name.is_empty() {
+        return .None
+    }
+    if word_in(RULE_BUILT_IN, name) && !c.meta.contains(name) {
+        if !built_in_applies(name, kind) {
+            // `@deprecated` fits everything but a resource; the others are member annotations.
+            if name == "deprecated" {
+                rule_problem(mut c, span, "`@deprecated` is not on ${indefinite(kind)}: resources take no annotations")
+            } else {
+                rule_problem(mut c, span, "`@${name}` is on a member, not ${indefinite(kind)}")
+            }
+            return .None
+        }
+        return .Some(.Flag)
+    }
+    let found: Option<MetaInfo> = match c.meta.get(name) {
+        .Some(info) => .Some(info.to_owned()),
+        .None => .None,
+    }
+    let .Some(info) = found else {
+        let known = if c.meta.is_empty() { "none" } else { std.text.join(c.meta.keys(), ", ") }
+        rule_problem(mut c, span, "`@${name}` is not declared with `metadata`; the keys are ${known}")
+        return .None
+    }
+    if kind == .Resource {
+        rule_problem(mut c, span, "a rule cannot read metadata on a resource")
+        return .None
+    }
+    if !metadata_applies_to(info.targets, kind) {
+        rule_problem(mut c, span, "`@${name}` is declared on ${std.text.join(info.targets, ", ")}, which ${indefinite(kind)} is not")
+        return .None
+    }
+    .Some(info.ty)
+}
+
+priv fn check_has(mut c: RuleChecker, kind: RuleKind, reference: Ref) {
+    if reference.name.name.is_empty() {
+        return
+    }
+    if reference.metadata {
+        let _ = check_rule_metadata(mut c, kind, reference)
+    } else if !has_applies(reference.name.name, kind) {
+        rule_problem(mut c, reference.name.span, "`has ${reference.name.name}` does not apply to ${indefinite(kind)}: `has` takes `@metadata`, or `length`, `range` or `pattern` of a string, number, list, map, blob or member")
+    }
+}
+
+priv fn path_words(path: Path) -> Vec<str> {
+    [part.name.clone() for part in path.rest]
+}
+
+priv fn check_flag(mut c: RuleChecker, kind: RuleKind, path: Path) {
+    let name = path.head.name.name.clone()
+    if name.is_empty() {
+        return
+    }
+    if path.head.metadata {
+        if path.rest.is_empty() {
+            let _ = check_rule_metadata(mut c, kind, path.head)
+        } else {
+            rule_problem(mut c, path.span, "a metadata key has no parts to read")
+        }
+        return
+    }
+    if path.rest.is_empty() && word_in(RULE_FLAGS, name) {
+        if !flag_applies(name, kind) {
+            rule_problem(mut c, path.span, "`${name}` does not apply to ${indefinite(kind)}; its flags are ${flags_for(kind)}")
+        } else if name == "public" {
+            c.problems.push(deprecated_public(path.head.name.span, "in a rule condition"))
+        }
+        return
+    }
+    match path_type(name, path_words(path), kind) {
+        .Ok(_) => {
+            let text = spelled(path)
+            rule_problem(mut c, path.span, "`${text}` has a value, not a yes or no: compare it, such as `${text} == ..`")
+        }
+        .Err(message) => rule_problem(mut c, path.span, message),
+    }
+}
+
+/// The type a comparison's left side has, or nothing once its problem is reported.
+priv fn compared_type(mut c: RuleChecker, kind: RuleKind, path: Path) -> Option<PathType> {
+    let name = path.head.name.name.clone()
+    if !path.head.metadata {
+        return match path_type(name, path_words(path), kind) {
+            .Ok(ty) => .Some(ty),
+            .Err(message) => {
+                rule_problem(mut c, path.span, message)
+                .None
+            }
+        }
+    }
+    if !path.rest.is_empty() {
+        rule_problem(mut c, path.span, "a metadata key has no parts to read")
+        return .None
+    }
+    let .Some(ty) = check_rule_metadata(mut c, kind, path.head) else { return .None }
+    match ty {
+        .Flag => {
+            rule_problem(mut c, path.span, "`@${name}` has no value to compare; test it with `has @${name}`")
+            .None
+        }
+        .Other => {
+            rule_problem(mut c, path.span, "`@${name}` is a structure; a rule can test that it is there with `has`, but not compare it")
+            .None
+        }
+        .Enum(values) => .Some(.Enum(values)),
+        .Str => .Some(.Str),
+        .Num => .Some(.Num),
+        .Bool => .Some(.Bool),
+    }
+}
+
+priv fn is_string_operator(op: Operator) -> bool {
+    op == .StartsWith || op == .EndsWith || op == .Matches || op == .Contains
+}
+
+/// Whether a value of type `ty` can be compared with `op`.
+priv fn operator_applies(ty: PathType, op: Operator) -> bool {
+    let equality = op == .Eq || op == .Ne || op == .In
+    match ty {
+        .Str | .Type => equality || is_string_operator(op),
+        .Num => equality || op == .Lt || op == .Le || op == .Gt || op == .Ge,
+        .Enum(_) | .Bool => equality,
+        .Body => false,
+    }
+}
+
+priv fn check_compare(mut c: RuleChecker, kind: RuleKind, path: Path, op: Operator, operand: Operand) {
+    if path.head.name.name.is_empty() {
+        return
+    }
+    let .Some(ty) = compared_type(mut c, kind, path) else { return }
+    if op == .Is {
+        check_is(mut c, ty, path, operand)
+        return
+    }
+    // The parser said a value is missing.
+    let .Value(value) = operand else { return }
+    let text = spelled(path)
+    if ty == .Body {
+        let sensitive = match value {
+            .Ident(i) => i.name == "sensitive",
+            _ => false,
+        }
+        if op != .Contains || !sensitive {
+            rule_problem(mut c, path.span, "a body can only be tested with `${text} contains sensitive`")
+        }
+        return
+    }
+    if !operator_applies(ty, op) {
+        rule_problem(mut c, path.span, "`${text}` cannot be compared with ${operator_word(op)}")
+        return
+    }
+    if op == .In {
+        match value {
+            .List(items, _) => {
+                for item in items {
+                    check_operand(mut c, ty, text, item)
+                }
+            }
+            _ => rule_problem(mut c, value.span(), "`in` takes a list, such as `[a, b]`"),
+        }
+        return
+    }
+    if !is_string_operator(op) {
+        check_operand(mut c, ty, text, value)
+        return
+    }
+    let .Str(pattern) = value else {
+        rule_problem(mut c, value.span(), "${operator_word(op)} takes a string in quotes")
+        return
+    }
+    if op == .Matches {
+        check_pattern(mut c, pattern)
+    }
+}
+
+/// Compiles a `matches` pattern, so that the rule runs it once per subject and compiles it
+/// once in all.
+priv fn check_pattern(mut c: RuleChecker, pattern: StrLit) {
+    if c.patterns.contains(pattern.value) {
+        return
+    }
+    let compiled: Result<regex.Matcher, str> = try {
+        let m = regex.Matcher.compile(pattern.value, regex.CompileOptions {})?
+        Result<regex.Matcher, str>.Ok(m)
+    } catch {
+        regex.Refused { why, .. } => .Err(why.clone()),
+    }
+    match compiled {
+        .Ok(m) => {
+            let _ = c.patterns.insert(pattern.value.clone(), m)
+        }
+        .Err(why) => rule_problem(mut c, pattern.span, "the pattern does not run: ${why}"),
+    }
+}
+
+/// A word or a string's text.
+priv fn operand_word(value: Value) -> Option<str> {
+    match value {
+        .Ident(i) => .Some(i.name.clone()),
+        .Str(s) => .Some(s.value.clone()),
+        _ => .None,
+    }
+}
+
+/// One value on the right of `==`, `!=` or in an `in` list.
+priv fn check_operand(mut c: RuleChecker, ty: PathType, text: str, value: Value) {
+    let word = operand_word(value)
+    let span = value.span()
+    match ty {
+        .Num => match value {
+            .Number(n) => {
+                if crucible.ir.Decimal.from_text(n.text).is_none() {
+                    rule_problem(mut c, span, "`${n.text}` is out of range: its exponent is too large")
+                }
+            }
+            _ => rule_problem(mut c, span, "`${text}` is a number"),
+        },
+        .Enum(values) => {
+            let known = match word {
+                .Some(w) => values.contains(w),
+                .None => false,
+            }
+            if !known {
+                rule_problem(mut c, span, "`${text}` is one of ${std.text.join(values, ", ")}")
+            }
+        }
+        .Bool => {
+            if word != .Some("true") && word != .Some("false") {
+                rule_problem(mut c, span, "`${text}` is true or false")
+            }
+        }
+        .Str | .Type => match word {
+            .None => rule_problem(mut c, span, "`${text}` is a word or a string"),
+            .Some(role) => {
+                if text == "role" && !word_in(RULE_ROLES, role) {
+                    let known: Vec<str> = [r.clone() for r in RULE_ROLES]
+                    rule_problem(mut c, span, "`${role}` is not a role; the roles are ${std.text.join(known, ", ")}")
+                }
+            }
+        },
+        .Body => {}
+    }
+}
+
+priv fn check_is(mut c: RuleChecker, ty: PathType, path: Path, operand: Operand) {
+    if ty != .Type {
+        rule_problem(mut c, path.span, "`is` tests a member's `type`, not `${spelled(path)}`")
+        return
+    }
+    let .Words(words) = operand else { return }
+    let text = phrase(words)
+    if !words.is_empty() && type_is(text).is_none() {
+        rule_problem(mut c, path.span, "`type is ${text}` names no kind of type; use `inline primitive`, or one of ${all_kind_words()}")
+    }
+}
+
+/// A path as written.
+priv fn spelled(path: Path) -> str {
+    let parts = path_words(path)
+    let head = if path.head.metadata { "@${path.head.name.name}" } else { path.head.name.name.clone() }
+    if parts.is_empty() { head } else { "${head}.${std.text.join(parts, ".")}" }
+}
+
+priv fn operator_word(op: Operator) -> str {
+    match op {
+        .Eq => "`==`",
+        .Ne => "`!=`",
+        .Lt => "`<`",
+        .Le => "`<=`",
+        .Gt => "`>`",
+        .Ge => "`>=`",
+        .In => "`in`",
+        .Is => "`is`",
+        .StartsWith => "`startsWith`",
+        .EndsWith => "`endsWith`",
+        .Matches => "`matches`",
+        .Contains => "`contains`",
+    }
+}

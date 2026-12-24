@@ -1,0 +1,693 @@
+/// Checking each migration step against the two models it joins, and what of the compatibility
+/// checker's findings it accounts for (Rust `guard.rs`, `Context::step` and `Cover`).
+namespace crucible.lang
+
+/// Where a declared step's changes are.
+priv enum CoverAt {
+    /// This shape or member, exactly.
+    Exact(crucible.ir.ShapeId)
+    /// A retype hook covers the older member, tracking its current name for the diff.
+    HookedRetype { old: crucible.ir.ShapeId, new: crucible.ir.ShapeId }
+    /// Anything in this shape, its members included.
+    Within(crucible.ir.ShapeId)
+}
+
+/// What a declared step accounts for among the checker's findings: the kinds of change it
+/// declares, at the shapes it names. A `move` accounts for the route it moved, never for
+/// another break on the same operation.
+priv struct Cover {
+    at: CoverAt
+    /// The compatibility rules the step declares; none for the general steps (`reshape`,
+    /// `remove operation`), which may change anything there.
+    rules: Vec<str>
+}
+
+/// The general steps declare any change within what they name.
+priv const COVER_ANY: [str; 0] = []
+/// A rename changes a member's name, which only generated code sees: the checker compares the
+/// renamed member with its new self, so any other change to it needs its own step.
+priv const COVER_RENAME: [str; 1] = ["compatibility.sdk"]
+priv const COVER_REQUIRE: [str; 4] = ["compatibility.required", "compatibility.nullability", "compatibility.default", "compatibility.sdk"]
+priv const COVER_ENUM_VALUE: [str; 2] = ["compatibility.enum", "compatibility.sdk"]
+priv const COVER_PAGINATION: [str; 1] = ["compatibility.pagination"]
+priv const COVER_ERROR: [str; 2] = ["compatibility.error", "compatibility.sdk"]
+priv const COVER_ROUTE: [str; 1] = ["compatibility.http"]
+/// A retype's change of where its member travels: an operation's payload or header encoding,
+/// and the member moving between the body and the payload, which the checker sees as one member
+/// gone and one added.
+priv const COVER_REBINDING: [str; 1] = ["compatibility.bindings"]
+priv const COVER_MOVED: [str; 2] = ["compatibility.member", "compatibility.required"]
+/// A move whose member's requiredness or default changed with it: the added member's
+/// `compatibility.required` stays undeclared.
+priv const COVER_MOVED_ONLY: [str; 1] = ["compatibility.member"]
+/// A removed role or scope whose symbol went with it: its stored bindings and its constant.
+priv const COVER_REMOVED: [str; 3] = ["compatibility.role", "compatibility.scope", "compatibility.sdk"]
+/// A removed role or scope whose symbol is kept under another value: its stored bindings only.
+/// The constant now sends the new value, an SDK break of its own.
+priv const COVER_REMOVED_VALUE: [str; 2] = ["compatibility.role", "compatibility.scope"]
+/// A narrowed role: what its holders lose. A widening is a warning the step does not need to
+/// declare, and the role's SDK constant is untouched.
+priv const COVER_NARROW: [str; 1] = ["compatibility.role"]
+priv const COVER_RETYPE: [str; 4] = ["compatibility.type", "compatibility.constraints", "compatibility.timestamp", "compatibility.sdk"]
+
+priv fn cover_rules(rules: [str]) -> Vec<str> {
+    [rule.clone() for rule in rules]
+}
+
+priv fn cover_exact(id: crucible.ir.ShapeId, rules: [str]) -> Cover {
+    Cover { at: .Exact(id.clone()), rules: cover_rules(rules) }
+}
+
+priv fn cover_within(id: crucible.ir.ShapeId, rules: [str]) -> Cover {
+    Cover { at: .Within(id.clone()), rules: cover_rules(rules) }
+}
+
+/// Whether the step accounts for a finding of `rule` at `id`.
+priv fn cover_holds(cover: Cover, id: crucible.ir.ShapeId, rule: str) -> bool {
+    let place = match cover.at {
+        .Exact(covered) => covered == id,
+        .HookedRetype { old, .. } => old == id,
+        .Within(root) => id.root() == root,
+    }
+    place && (cover.rules.is_empty() || cover.rules.contains(rule))
+}
+
+/// Checks a step's literals as well as its structural change, collecting every problem with a
+/// default before it reaches the runtime version pipeline.
+priv fn checked_step(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, step: StepKind) -> Result<Vec<Cover>, Vec<Diagnostic>> needs { CompatibilityPolicy } {
+    let covers = match (try check_step(c, old, new, step)) {
+        .Ok(found) => found,
+        .Err(problem) => return .Err([problem.diagnostic]),
+    }
+    let problems = match step {
+        .Require { path, how } => match how {
+            .Default(value) => default_problems(c, new, path, value),
+            .Hook(_) => [],
+        },
+        _ => [],
+    }
+    if problems.is_empty() { .Ok(covers) } else { .Err(problems) }
+}
+
+/// What is wrong with the default a `require` step fills its member with.
+priv fn default_problems(c: StepContext, new: crucible.ir.Service, path: Dotted, value: Value) -> Vec<Diagnostic> {
+    let span = value.span()
+    let .Some(member) = required_member(c, new, path) else { return [] }
+    let resolved = require_default(new, member, value)
+    if !resolved.problems.is_empty() {
+        return [Diagnostic.error(span, p) for p in resolved.problems]
+    }
+    let label = "the migration default for `${member.name}`"
+    // `require` makes the member required, and a required member is never null: not even a
+    // document, whose null is a value only where the member is optional.
+    if resolved.json is .Null {
+        return [Diagnostic.error(span, "${label} must not be null: `require` makes it required")]
+    }
+    let found = crucible.ir.value_problems(new.shapes, label, member.target, member.constraints, resolved.json)
+    [Diagnostic.error(span, p) for p in found]
+}
+
+/// The structure member a `require` step's path names in the newer model.
+priv fn required_member(c: StepContext, new: crucible.ir.Service, path: Dotted) -> Option<crucible.ir.Member> {
+    let .Some(target) = resolve_path(c.ns, new, path) else { return .None }
+    let .Some(name) = target.member else { return .None }
+    structure_member(new, target.shape, name)
+}
+
+/// The default as the runtime injects it, with the keys given twice. Enum symbols, at any
+/// depth, become their wire values, as in a member's default: validation and the runtime
+/// conversion must see the same value.
+priv fn require_default(new: crucible.ir.Service, member: crucible.ir.Member, value: Value) -> ResolvedLiteral {
+    // The plain conversion keeps a key's last value, so a key given twice would drop one
+    // unseen; a member's default refuses it while converting.
+    let problems = duplicate_literal_keys(value)
+    let resolved = resolve_enum_symbols(new.shapes, member.target, value, literal_json(value))
+    for p in resolved.problems {
+        problems.push(p.clone())
+    }
+    ResolvedLiteral { json: resolved.json, problems }
+}
+
+/// Checks one step against the two models and returns what it covers.
+priv fn check_step(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, step: StepKind) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    match step {
+        .Rename { path, to } => check_rename(c, old, new, path, to)?,
+        .Require { path, how } => check_require(c, old, new, path, how is .Hook(_))?,
+        .Add { path, name, downgrade, mapping } => match name {
+            .Some(error) => check_add_error(c, old, new, path, error, downgrade, mapping)?,
+            .None => check_add_value(c, old, new, path, downgrade)?,
+        },
+        .Move { operation, method, uri } => check_move(c, old, new, operation, method, uri)?,
+        .Reshape { path, members, into, .. } => check_reshape(c, old, new, path, members, into)?,
+        .RemoveOperation(name) => check_remove_operation(c, old, new, name)?,
+        .Retype { path, to, hook } => check_retype(c, old, new, path, to, hook.is_some())?,
+        .RemoveRole(name) => check_remove_role(c, old, new, name)?,
+        .RemoveScope(name) => check_remove_scope(c, old, new, name)?,
+        .NarrowRole(name) => check_narrow_role(c, old, new, name)?,
+        .Behavior(path) => {
+            let name = part_at(path, 0)
+            if operation_index(new, name).is_none() {
+                fail step_problem(path.span, "`${name}` is not an operation")
+            }
+            []
+        }
+        .Sunset(date) => {
+            if !is_date(date.value) {
+                fail step_problem(date.span, "a sunset date is written YYYY-MM-DD")
+            }
+            []
+        }
+    }
+}
+
+/// The number of the integer enum value `name`.
+priv fn enum_number(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<i32> {
+    match service.shapes.get(shape) {
+        .Some(.IntEnum(e)) => {
+            for v in e.values {
+                if v.name == name {
+                    return .Some(v.value)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn check_rename(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, to: Ident) -> Vec<Cover> fails { StepProblem } {
+    let sides = step_sides(c, old, new, path)?
+    let .Some(from) = sides.old.member else { fail step_problem(path.span, "`rename` names a member: `Shape.member -> newName`") }
+    let before = sides.old.shape
+    let after = sides.new.shape
+    if !has_member(old, before, from) {
+        fail step_problem(path.span, "`${from}` is not a member of ${before.name} in ${c.older}")
+    }
+    if has_member(new, after, from) {
+        fail step_problem(path.span, "`${from}` is still a member of ${after.name} in ${c.newer}; nothing was renamed")
+    }
+    if !has_member(new, after, to.name) {
+        fail step_problem(to.span, "${after.name} has no member `${to.name}`")
+    }
+    // A string value and an integer one differ in their JSON type, whatever their text: that is
+    // a retype, which a rename does not convert.
+    let was_kind = enum_word(old, before)
+    let now_kind = enum_word(new, after)
+    if was_kind is .Some(was) {
+        if now_kind is .Some(now) {
+            if was != now {
+                fail step_problem(path.span, "${after.name} is ${was} in ${c.older} and ${now} now, so its values change JSON type; a `rename` cannot convert that")
+            }
+        }
+    }
+    // An enum value renamed: the checker sees the enum lose one value and gain another, which
+    // the rename declares. The server maps a string enum's wire value both ways; an intEnum's
+    // number is its wire value, which is not mapped.
+    if enum_number(old, before, from) is .Some(was) {
+        if enum_number(new, after, to.name) is .Some(now) {
+            if was != now {
+                fail step_problem(path.span, "renaming the intEnum value `${from}` to `${to.name}` changes its number from ${was} to ${now}, which older clients send; keep it ${was}")
+            }
+        }
+    }
+    let covers: Vec<Cover> = [cover_exact(before.with_member(from), COVER_RENAME), cover_exact(after.with_member(to.name), COVER_RENAME)]
+    if was_kind.is_some() && now_kind.is_some() {
+        if enum_problem_at(c, path.span) is .Some(problem) {
+            fail problem
+        }
+        // The enum's own finding is this migration's when its steps explain every value that
+        // changed on the wire.
+        if !c.unexplained.contains(after) {
+            covers.push(cover_exact(before, COVER_ENUM_VALUE))
+            covers.push(cover_exact(after, COVER_ENUM_VALUE))
+        }
+    }
+    covers
+}
+
+/// Whether a structure's member may be left out; nothing when there is no such member.
+priv fn is_optional(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<bool> {
+    match structure_member(service, shape, name) {
+        .Some(m) => .Some(m.optional_on_server()),
+        .None => .None,
+    }
+}
+
+priv fn check_require(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, hooked: bool) -> Vec<Cover> fails { StepProblem } {
+    let sides = step_sides(c, old, new, path)?
+    let .Some(member) = sides.new.member else { fail step_problem(path.span, "`require` names a member: `Operation.input.member`") }
+    let before = sides.old.shape
+    let after = sides.new.shape
+    if newer_name(c, before, member) is .Some(to) {
+        fail step_problem(path.span, "`${member}` is renamed to `${to}` in this migration; `require` names the member as it is now, `${to}`")
+    }
+    // A member renamed in this migration had its old name in the older release:
+    // `rename S.a -> b` with `require S.b default v`.
+    let was = older_name(c, after, member)
+    if was != member && hooked {
+        fail step_problem(path.span, "`${member}` is renamed from `${was}` in this migration, which a hooked requirement cannot follow yet; declare `require .. default`")
+    }
+    // The hook fills the member with the next version's value before the other conversions run,
+    // so a retype would convert a value that is already converted.
+    if hooked && c.retyped.contains(after.with_member(member)) {
+        fail step_problem(path.span, "`${after.name}.${member}` is both required by hook and retyped in this migration; declare one step for it")
+    }
+    let then = is_optional(old, before, was)
+    let now = is_optional(new, after, member)
+    if then.is_none() {
+        fail step_problem(path.span, "${capitalized(c.older)} has no member `${member}` here; a member added since needs no step: give it a default, or except its finding in the manifest")
+    }
+    if now.is_none() {
+        fail step_problem(path.span, "`${member}` is not a member here in ${c.newer}")
+    }
+    if then != .Some(true) || now != .Some(false) {
+        fail step_problem(path.span, "`${member}` did not become required between ${c.older} and ${c.newer}")
+    }
+    [cover_exact(before.with_member(was), COVER_REQUIRE), cover_exact(after.with_member(member), COVER_REQUIRE)]
+}
+
+/// The operation's error called `name`.
+priv fn error_named(op: crucible.ir.Operation, name: str) -> Option<crucible.ir.ShapeId> {
+    for e in op.errors {
+        if e.name == name {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn structure_of(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> Option<crucible.ir.StructureShape> {
+    match service.shapes.get(id) {
+        .Some(.Structure(s)) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// `add Op.errors NewError downgrade OldError { .. }`
+priv fn check_add_error(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, error: Ident, downgrade: Ident, mapping: Vec<FieldMap>) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    let name = part_at(path, 0)
+    let was_at = operation_index(old, name)
+    let now_at = operation_index(new, name)
+    let .Some(was) = was_at else { fail step_problem(path.span, "`${name}` is not an operation in both releases") }
+    let .Some(now) = now_at else { fail step_problem(path.span, "`${name}` is not an operation in both releases") }
+    let before = old.operations[was]
+    let after = new.operations[now]
+    let added = crucible.ir.ShapeId.new(c.ns, error.name)
+    let newer_id = error_named(after, error.name)
+    if error_named(before, error.name).is_some() || newer_id.is_none() {
+        fail step_problem(error.span, "${error.name} was not added to ${name}'s errors between ${c.older} and ${c.newer}")
+    }
+    let .Some(older_id) = error_named(before, downgrade.name) else { fail step_problem(downgrade.span, "${name} had no error ${downgrade.name} in ${c.older}") }
+    let stream = before.response_mode == .ServerStream
+    // Older clients get the downgrade error built from the new one's members: it needs every
+    // member it requires.
+    if structure_of(old, older_id) is .Some(target) {
+        if newer_id is .Some(id) {
+            if structure_of(new, id) is .Some(source) {
+                check_error_mapping(old, new, target, source, stream, error, downgrade, mapping)?
+            }
+        }
+    }
+    if stream {
+        return [
+            cover_exact(before.id.with_member(error.name), ["compatibility.error"]),
+            cover_exact(before.id, ["compatibility.sdk"]),
+            cover_within(added, ["compatibility.sdk"]),
+        ]
+    }
+    [cover_exact(before.id, COVER_ERROR), cover_exact(after.id, COVER_ERROR), cover_within(added, COVER_ERROR)]
+}
+
+/// Whether the `older` error can be built from the `newer` one as `mapping` says.
+priv fn check_error_mapping(old: crucible.ir.Service, new: crucible.ir.Service, older: crucible.ir.StructureShape, newer: crucible.ir.StructureShape, stream: bool, error: Ident, downgrade: Ident, mapping: Vec<FieldMap>) needs { CompatibilityPolicy } fails { StepProblem } {
+    for field in mapping {
+        let target = older.member(field.to.name)
+        let source = newer.member(field.from.name)
+        if target is .Some(t) {
+            if source is .Some(s) {
+                if stream && !CompatibilityPolicy.output_member_compatible(old, t, new, s) {
+                    fail step_problem(field.from.span, "`${field.from.name}` on ${error.name} cannot supply the older stream error member `${field.to.name}` on ${downgrade.name}")
+                }
+                if t.required && t.default.is_none() && !(s.required || s.default.is_some()) {
+                    fail step_problem(field.from.span, "`${field.from.name}` is optional on ${error.name}, but ${downgrade.name} requires `${field.to.name}`")
+                }
+            }
+        }
+        if target.is_none() {
+            fail step_problem(field.to.span, "${downgrade.name} has no member `${field.to.name}`")
+        }
+        if source.is_none() {
+            fail step_problem(field.from.span, "${error.name} has no member `${field.from.name}`")
+        }
+    }
+    let unfilled: Vec<str> = []
+    for m in older.members {
+        let filled = false
+        for field in mapping {
+            if field.to.name == m.name {
+                filled = true
+            }
+        }
+        if m.required_without_default() && !filled {
+            unfilled.push(m.name.clone())
+        }
+    }
+    if !unfilled.is_empty() {
+        fail step_problem(downgrade.span, "${downgrade.name} requires `${std.text.join(unfilled, "`, `")}`, which this step does not fill from ${error.name}")
+    }
+}
+
+/// The variant `name` of the union `shape`.
+priv fn union_member(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<crucible.ir.Member> {
+    match service.shapes.get(shape) {
+        .Some(.Union(_)) => find_member(service, shape, name),
+        _ => .None,
+    }
+}
+
+/// `add Enum.VALUE downgrade OLD`
+priv fn check_add_value(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, downgrade: Ident) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    let sides = step_sides(c, old, new, path)?
+    let before = sides.old.shape
+    let after = sides.new.shape
+    let .Some(value) = sides.new.member else { fail step_problem(path.span, "`add` names an enum value, `Enum.VALUE`, or an error, `Operation.errors Error`") }
+    if has_member(old, before, value) || !has_member(new, after, value) {
+        fail step_problem(path.span, "${after.name} did not gain the value ${value}")
+    }
+    if !has_member(old, before, downgrade.name) {
+        fail step_problem(downgrade.span, "${before.name} had no value ${downgrade.name} in ${c.older}")
+    }
+    if union_member(old, before, downgrade.name) is .Some(target) {
+        if union_member(new, after, value) is .Some(source) {
+            if !CompatibilityPolicy.output_member_compatible(old, target, new, source) {
+                fail step_problem(downgrade.span, "union variant `${value}` cannot supply the older variant `${downgrade.name}`")
+            }
+        }
+    }
+    if enum_problem_at(c, path.span) is .Some(problem) {
+        fail problem
+    }
+    let covers: Vec<Cover> = [cover_exact(after.with_member(value), COVER_ENUM_VALUE)]
+    // As for a rename: the enum's own finding only when the steps explain its whole change.
+    if !c.unexplained.contains(after) {
+        covers.push(cover_exact(before, COVER_ENUM_VALUE))
+    }
+    covers
+}
+
+priv fn check_move(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, name: Ident, method: Ident, uri: StrLit) -> Vec<Cover> fails { StepProblem } {
+    let missing = "`${name.name}` is not an operation in both releases"
+    let .Some(was) = operation_index(old, name.name) else { fail step_problem(name.span, missing) }
+    let .Some(now) = operation_index(new, name.name) else { fail step_problem(name.span, missing) }
+    let before = old.operations[was]
+    let after = new.operations[now]
+    let route = before.uri.text()
+    if before.method != method.name || route != uri.value {
+        fail step_problem(uri.span, "${name.name} was `${before.method} \"${route}\"` in ${c.older}")
+    }
+    if after.method == before.method && after.uri == before.uri {
+        fail step_problem(name.span, "${name.name} did not move")
+    }
+    [cover_exact(before.id, COVER_ROUTE)]
+}
+
+priv fn check_reshape(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, members: Vec<Ident>, into: Ident) -> Vec<Cover> fails { StepProblem } {
+    let sides = step_sides(c, old, new, path)?
+    if sides.old.member.is_some() {
+        fail step_problem(path.span, "`reshape` names a structure: `Shape { a, b } -> c`")
+    }
+    for m in members {
+        if !has_member(old, sides.old.shape, m.name) {
+            fail step_problem(m.span, "`${m.name}` is not a member of ${sides.old.shape.name} in ${c.older}")
+        }
+    }
+    if !has_member(new, sides.new.shape, into.name) {
+        fail step_problem(into.span, "${sides.new.shape.name} has no member `${into.name}`")
+    }
+    [cover_within(sides.old.shape, COVER_ANY), cover_within(sides.new.shape, COVER_ANY)]
+}
+
+/// The input and output structures of an operation.
+priv fn operation_io(op: crucible.ir.Operation) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    if op.input is .Some(id) {
+        out.push(id.clone())
+    }
+    if op.output is .Some(id) {
+        out.push(id.clone())
+    }
+    out
+}
+
+priv fn check_remove_operation(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, name: Ident) -> Vec<Cover> fails { StepProblem } {
+    let .Some(was) = operation_index(old, name.name) else { fail step_problem(name.span, "${capitalized(c.older)} has no operation `${name.name}`") }
+    if operation_index(new, name.name).is_some() {
+        fail step_problem(name.span, "`${name.name}` is still an operation in ${c.newer}")
+    }
+    let before = old.operations[was]
+    let covers: Vec<Cover> = [cover_exact(before.id, COVER_ANY)]
+    for id in operation_io(before) {
+        covers.push(cover_within(id, COVER_ANY))
+    }
+    // Errors only the removed operation used go with it.
+    for id in before.errors {
+        if !new.shapes.contains(id) {
+            covers.push(cover_within(id, COVER_ANY))
+        }
+    }
+    covers
+}
+
+/// Whether `id` is the type a step writes as `word`: a built-in is written `string` and lowered
+/// to `crucible.api#String`.
+priv fn is_type_named(id: crucible.ir.ShapeId, word: str) -> bool {
+    id.name == word || (id.is_prelude() && std.text.ascii_lower_str(id.name) == std.text.ascii_lower_str(word))
+}
+
+priv fn check_retype(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted, to: Ident, hooked: bool) -> Vec<Cover> fails { StepProblem } {
+    let sides = step_sides(c, old, new, path)?
+    let before = sides.old.shape
+    let after = sides.new.shape
+    let .Some(member) = sides.new.member else { fail step_problem(path.span, "`retype` names a member: `Shape.member -> Type`") }
+    if newer_name(c, before, member) is .Some(now) {
+        fail step_problem(path.span, "`${member}` is renamed to `${now}` in this migration; `retype` names the member as it is now, `${now}`")
+    }
+    let was = older_name(c, after, member)
+    let missing = "`${member}` is not a member in both releases"
+    let .Some(left) = find_member(old, before, was) else { fail step_problem(path.span, missing) }
+    let .Some(now) = find_member(new, after, member) else { fail step_problem(path.span, missing) }
+    if !is_type_named(now.target, to.name) {
+        fail step_problem(to.span, "`${member}` is a ${now.target.name} now, not a ${to.name}")
+    }
+    if left.target == now.target {
+        fail step_problem(path.span, "`${member}` already had this type in ${c.older}")
+    }
+    let older = before.with_member(was)
+    let newer = after.with_member(member)
+    let at: CoverAt = if hooked { .HookedRetype { old: older, new: newer.clone() } } else { .Exact(older) }
+    let covers: Vec<Cover> = [
+        Cover { at, rules: cover_rules(COVER_RETYPE) },
+        cover_exact(newer, COVER_RETYPE),
+        // The checker reports the change on the type it left.
+        cover_exact(left.target, COVER_RETYPE),
+    ]
+    rebinding_covers(c, old, new, before, after, member, was, mut covers)
+    covers
+}
+
+priv fn check_remove_role(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, name: Ident) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    let .Some(role) = old.role(name.name) else { fail step_problem(name.span, "${capitalized(c.older)} has no role `${name.name}`") }
+    for r in new.roles {
+        if r.value == role.value {
+            fail step_problem(name.span, "${rust_debug(role.value)} still names the role `${r.symbol}` in ${c.newer}; nothing was removed")
+        }
+    }
+    // The value's bindings go, and the constant with the symbol when it went too. A symbol kept
+    // under another value is a constant that now asks for something else, which the step does
+    // not declare.
+    let id = CompatibilityPolicy.role_id(old, name.name)
+    [if new.role(name.name).is_some() { cover_exact(id, COVER_REMOVED_VALUE) } else { cover_exact(id, COVER_REMOVED) }]
+}
+
+priv fn check_remove_scope(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, name: Ident) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    let .Some(scope) = old.scope(name.name) else { fail step_problem(name.span, "${capitalized(c.older)} has no scope `${name.name}`") }
+    for s in new.role_scopes {
+        if s.value == scope.value {
+            fail step_problem(name.span, "${rust_debug(scope.value)} still names the scope `${s.symbol}` in ${c.newer}; nothing was removed")
+        }
+    }
+    let id = CompatibilityPolicy.role_id(old, name.name)
+    [if new.scope(name.name).is_some() { cover_exact(id, COVER_REMOVED_VALUE) } else { cover_exact(id, COVER_REMOVED) }]
+}
+
+priv fn check_narrow_role(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, name: Ident) -> Vec<Cover> needs { CompatibilityPolicy } fails { StepProblem } {
+    let .Some(role) = old.role(name.name) else { fail step_problem(name.span, "${capitalized(c.older)} has no role `${name.name}`") }
+    let kept = false
+    for r in new.roles {
+        if r.value == role.value {
+            kept = true
+        }
+    }
+    if !kept {
+        fail step_problem(name.span, "${rust_debug(role.value)} names no role in ${c.newer}; declare `remove role ${name.name}`")
+    }
+    if !CompatibilityPolicy.role_narrowed(old, new, name.name) {
+        fail step_problem(name.span, "`${name.name}` grants what it granted, at the same scopes, to the same holders in ${c.newer}; nothing was narrowed")
+    }
+    [cover_exact(CompatibilityPolicy.role_id(old, name.name), COVER_NARROW)]
+}
+
+/// The members of `shape` this migration retypes, by their names in each release.
+priv struct RetypedNames {
+    older: Vec<str>
+    newer: Vec<str>
+}
+
+/// A message's payload and header encodings, without what the `names` members bring to them.
+priv fn other_bindings(bindings: crucible.ir.Bindings, names: Vec<str>) -> (Option<crucible.ir.Payload>, crucible.ir.StrMap<crucible.ir.HeaderEncoding>) {
+    let payload: Option<crucible.ir.Payload> = match bindings.payload {
+        .Some(p) => if names.contains(p.member) { .None } else { .Some(p.clone()) },
+        .None => .None,
+    }
+    let encodings: crucible.ir.StrMap<crucible.ir.HeaderEncoding> = crucible.ir.StrMap.new()
+    for entry in bindings.header_encodings.entries {
+        if !names.contains(entry.key) {
+            let _ = encodings.insert(entry.key.clone(), entry.value)
+        }
+    }
+    (payload, encodings)
+}
+
+priv fn is_payload(bindings: crucible.ir.Bindings, name: str) -> bool {
+    match bindings.payload {
+        .Some(p) => p.member == name,
+        .None => false,
+    }
+}
+
+/// What a retype changes in where its member travels: a payload's kind and media type follow
+/// its target, and a member retyped between a body member and the payload moves. The projection
+/// restores the release's binding for a retyped member, so the step declares an operation's
+/// binding finding when the members this migration retypes explain its whole change, and the
+/// member's move.
+priv fn rebinding_covers(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, before: crucible.ir.ShapeId, after: crucible.ir.ShapeId, member: str, was: str, mut covers: Vec<Cover>) {
+    // Every member of the structure this migration retypes: one operation's change may be
+    // several's.
+    let names = RetypedNames { older: [], newer: [] }
+    for id in c.retyped.items {
+        if id.root() == after {
+            let name = id.member.clone() ?? ""
+            names.older.push(older_name(c, after, name))
+            names.newer.push(name)
+        }
+    }
+    for i in 0..old.operations.len() {
+        let .Some(j) = operation_index_by_id(new, old.operations[i].id) else { continue }
+        let then = old.operations[i]
+        let now = new.operations[j]
+        if then.input == .Some(before.clone()) && now.input == .Some(after.clone()) {
+            rebound(old, new, then.id, then.request, now.request, names, before, after, member, was, mut covers)
+        }
+        if then.output == .Some(before.clone()) && now.output == .Some(after.clone()) {
+            rebound(old, new, then.id, then.response, now.response, names, before, after, member, was, mut covers)
+        }
+    }
+}
+
+/// `rebinding_covers` for one message of one operation.
+priv fn rebound(old: crucible.ir.Service, new: crucible.ir.Service, operation: crucible.ir.ShapeId, then: crucible.ir.Bindings, now: crucible.ir.Bindings, names: RetypedNames, before: crucible.ir.ShapeId, after: crucible.ir.ShapeId, member: str, was: str, mut covers: Vec<Cover>) {
+    let changed = then.payload != now.payload || then.header_encodings != now.header_encodings
+    if changed && other_bindings(then, names.older) == other_bindings(now, names.newer) {
+        covers.push(cover_exact(operation, COVER_REBINDING))
+    }
+    if is_payload(then, was) == is_payload(now, member) {
+        return
+    }
+    // The checker sees one member gone and one added: the move declares that, but not a
+    // requiredness or default that changed with it, which the added one's finding carries.
+    if same_requiredness(old, before, was, new, after, member) {
+        covers.push(cover_exact(before.with_member(was), COVER_MOVED))
+        covers.push(cover_exact(after.with_member(member), COVER_MOVED))
+    } else {
+        covers.push(cover_exact(before.with_member(was), COVER_MOVED_ONLY))
+        covers.push(cover_exact(after.with_member(member), COVER_MOVED_ONLY))
+    }
+}
+
+/// Whether `before.was` and `after.member` are optional alike, with the same default.
+priv fn same_requiredness(old: crucible.ir.Service, before: crucible.ir.ShapeId, was: str, new: crucible.ir.Service, after: crucible.ir.ShapeId, member: str) -> bool {
+    let .Some(then) = find_member(old, before, was) else { return false }
+    let .Some(now) = find_member(new, after, member) else { return false }
+    then.optional_on_server() == now.optional_on_server() && then.default == now.default
+}
+
+/// A pagination path as this migration's renames have it: its first segment is a member of the
+/// operation's input or output, and what follows is below it.
+priv fn renamed_path(c: StepContext, shape: Option<crucible.ir.ShapeId>, path: str) -> str {
+    let .Some(owner) = shape else { return path.clone() }
+    match split_first(path, ".") {
+        .Some((head, rest)) => "${newer_name(c, owner, head) ?? head}.${rest}",
+        .None => newer_name(c, owner, path) ?? path.clone(),
+    }
+}
+
+/// Renames that account for a paginated operation's whole pagination change declare it:
+/// renaming the input token (or the output token, items or page size) changes the contract,
+/// and the rename step is what converts the member for older callers. A change the renames do
+/// not explain stays undeclared.
+priv fn pagination_covers(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, mut covers: Vec<Cover>) {
+    if c.renames.is_empty() {
+        return
+    }
+    for i in 0..old.operations.len() {
+        let op = old.operations[i]
+        let .Some(before) = op.paginated else { continue }
+        let .Some(j) = operation_index_by_id(new, op.id) else { continue }
+        let .Some(now) = new.operations[j].paginated else { continue }
+        let mapped = crucible.ir.Paginated {
+            input_token: renamed_path(c, op.input, before.input_token),
+            output_token: renamed_path(c, op.output, before.output_token),
+            items: match before.items {
+                .Some(p) => .Some(renamed_path(c, op.output, p)),
+                .None => .None,
+            },
+            page_size: match before.page_size {
+                .Some(p) => .Some(renamed_path(c, op.input, p)),
+                .None => .None,
+            },
+        }
+        if before != now && mapped == now {
+            covers.push(cover_exact(op.id, COVER_PAGINATION))
+        }
+    }
+}
+
+/// Whether `text` is a date that exists, `YYYY-MM-DD`: the `Sunset` header carries it.
+priv fn is_date(text: str) -> bool {
+    let b: [u8] = text
+    if b.len != 10 {
+        return false
+    }
+    let n: [u32; 3] = [0, 0, 0]
+    let field: u64 = 0
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            if b[i] != '-' {
+                return false
+            }
+            field += 1
+        } else if b[i] < '0' || b[i] > '9' {
+            return false
+        } else {
+            n[field] = n[field] * 10 + (b[i] - '0').to_u32()
+        }
+    }
+    let leap = n[0] % 4 == 0 && (n[0] % 100 != 0 || n[0] % 400 == 0)
+    let days: u32 = match n[1] {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+    n[2] >= 1 && n[2] <= days
+}

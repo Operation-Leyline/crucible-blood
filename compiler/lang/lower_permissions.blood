@@ -1,0 +1,891 @@
+/// Typed permissions in `.cru`: `permission` entries on resources, `requires` and `filters`
+/// clauses on operations, `@authorizationName` and `@permissionTypes` (Rust
+/// `lower/permissions.rs`).
+///
+/// This module checks what only the syntax can get wrong (tiers written twice, a binding name
+/// that is no identifier, `requires none` beside another clause) and resolves implicit
+/// bindings; everything that holds of the IR is `crucible.ir.permissions`.
+namespace crucible.lang
+
+/// Whether an annotation on a resource is one the compiler supports there.
+priv fn resource_annotation(name: str) -> bool {
+    name == "authorizationName"
+}
+
+/// The only argument of an `@authorizationName`, when it is one unnamed string.
+priv fn authorization_name_of(item: Item) -> Option<str> {
+    for a in item.annotations {
+        if a.name.name == "authorizationName" {
+            return single_text(a)
+        }
+    }
+    .None
+}
+
+/// A resource's name in grants, and whether the source declares it.
+priv struct AuthorizationName {
+    name: str
+    declared: bool
+}
+
+/// `@authorizationName("inbox")`, else the shape name in lowerCamelCase.
+priv fn authorization_name(mut lw: Lowerer, file: u64, item: Item, resource: Resource) -> AuthorizationName {
+    let derived = crucible.ir.derived_authorization_name(resource.name.name)
+    let first: Option<u64> = .None
+    for i in 0..item.annotations.len() {
+        if item.annotations[i].name.name == "authorizationName" {
+            if first.is_none() {
+                first = .Some(i)
+            } else {
+                lw_error(mut lw, file, item.annotations[i].span, "`@authorizationName` is given twice; a resource has one authorization name")
+            }
+        }
+    }
+    let .Some(at) = first else { return AuthorizationName { name: derived, declared: false } }
+    if single_text(item.annotations[at]) is .Some(name) {
+        return AuthorizationName { name, declared: true }
+    }
+    lw_error(mut lw, file, item.annotations[at].span, "`@authorizationName` takes the name as a string: `@authorizationName(\"inbox\")`")
+    AuthorizationName { name: derived, declared: false }
+}
+
+/// One resource's permission entries, checked once whether or not a service reaches it, and
+/// kept for the service that does.
+priv fn declare_permissions(mut lw: Lowerer, m: Model, d: DeclRef, item: Item, resource: Resource) {
+    let file = d.file
+    let rname = resource.name.name.clone()
+    let id = ref_id(m, rname)
+    let named = authorization_name(mut lw, file, item, resource)
+    lw.permission_sites.insert(id.clone(), Location { file, span: resource.name.span })
+    if resource.permissions.is_empty() {
+        if named.declared {
+            if annotation_span(item.annotations, "authorizationName") is .Some(span) {
+                lw_error(mut lw, file, span, "permissions.name: `@authorizationName` names `${rname}` in grants, but it declares no permissions; remove it, or declare its permissions")
+            }
+        }
+        return
+    }
+    let ids = resource_identifiers(m, rname)
+    if ids.own.is_empty() {
+        // A check names one instance by its identifiers, and `*` binds the last one. Without
+        // an identifier of its own, the last is the parent's, so `R(*)` would reach every
+        // parent: a cross-tenant wildcard.
+        let message = "permissions.identifier: `${rname}` declares permissions but no identifier; a permission is held on an instance, named by its identifier: declare one (`id ..`)"
+        if !ids.inherited.is_empty() {
+            if resource.parent is .Some(parent) {
+                message = "permissions.identifier: `${rname}` declares permissions but no identifier of its own, so a check on it could name only its parent `${parent.name}`, and `${rname}(*)` every one of them; declare its identifier (`id ..`), or declare the permissions on `${parent.name}`"
+            }
+        }
+        lw_error(mut lw, file, resource.name.span, message)
+    }
+    let permissions: Vec<crucible.ir.Permission> = []
+    for entry in resource.permissions {
+        permissions.push(permission_entry(mut lw, m, file, id, entry))
+    }
+    let identifiers: Vec<str> = ids.inherited.clone()
+    for own in ids.own {
+        identifiers.push(own.clone())
+    }
+    let _ = lw.declared_permissions.insert(id, crucible.ir.ResourcePermissions {
+        name: named.name, name_declared: named.declared, identifiers, parents: .Some(resource_parents(m, rname)), permissions,
+    })
+}
+
+priv fn permission_entry(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, entry: PermissionEntry) -> crucible.ir.Permission {
+    let name = entry.name.name.clone()
+    if name == "none" || name == "pending" {
+        let says = if name == "none" { "an operation needs no permission" } else { "an operation's requirements are not declared yet" }
+        lw_error(mut lw, file, entry.name.span, "permissions.symbol: `${name}` cannot name a permission: `requires ${name}` is the clause that says ${says}")
+    }
+    lw.permission_sites.insert(id.with_member(name), Location { file, span: entry.span })
+    let tiers: Vec<crucible.ir.Tier> = []
+    let words: Vec<str> = []
+    if has_ident(entry.modifiers, "internal") {
+        tiers.push(.Internal)
+        words.push("`internal`")
+    }
+    let alias_of: Option<str> = .None
+    let noted: Vec<Annotation> = []
+    for annotation in entry.annotations {
+        let word = annotation.name.name.clone()
+        if word == "permissionOnly" || word == "notGrantable" {
+            if !annotation.args.is_empty() {
+                lw_error(mut lw, file, annotation.span, "`@${word}` takes no arguments")
+            }
+            let tier: crucible.ir.Tier = if word == "permissionOnly" { .PermissionOnly } else { .NotGrantable }
+            if tiers.contains(tier) {
+                lw_error(mut lw, file, annotation.span, "`@${word}` is given twice")
+            } else {
+                tiers.push(tier)
+                words.push("`@${word}`")
+            }
+        } else if word == "aliasOf" {
+            if alias_of.is_some() {
+                lw_error(mut lw, file, annotation.span, "`@aliasOf` is given twice; an alias has one primary")
+            } else {
+                if annotation.args.len() == 1 && annotation.args[0].key.is_none() {
+                    if annotation.args[0].value is .Ident(primary) {
+                        alias_of = .Some(primary.name.clone())
+                    }
+                }
+                if alias_of.is_none() {
+                    lw_error(mut lw, file, annotation.span, "`@aliasOf` names the primary permission's symbol: `@aliasOf(mailSend)`")
+                }
+            }
+        } else if word == "deprecated" || word == "since" {
+            noted.push(annotation.clone())
+        } else {
+            lw_error(mut lw, file, annotation.span, "`@${word}` does not apply to a permission; a permission takes `@permissionOnly`, `@notGrantable`, `@aliasOf`, `@deprecated`, `@since`")
+        }
+    }
+    if tiers.len() > 1 {
+        lw_error(mut lw, file, entry.span, "permissions.tier: a permission is in one tier; ${std.text.join(words, " and ")} exclude each other")
+    }
+    let notes = lw_annotations(mut lw, m, file, noted, [], .EnumValue).notes
+    crucible.ir.Permission {
+        symbol: name,
+        value: entry.value.value.clone(),
+        tier: tiers.get_cloned(0) ?? .Public,
+        alias_of,
+        docs: lw_doc(mut lw, file, entry.doc),
+        notes,
+    }
+}
+
+/// The resources `resource` is nested in, root first, each by what stays put when its shape
+/// is renamed: its authorization name when it declares permissions (grants store it, so a
+/// rename keeps it), else its shape name.
+priv fn resource_parents(m: Model, resource: str) -> Vec<str> {
+    let chain = resource_chain(m, resource)
+    let out: Vec<str> = []
+    let i = chain.len()
+    while i > 1 {
+        i -= 1
+        let item = item_at(m, chain[i])
+        if item.decl is .Resource(r) {
+            if r.permissions.is_empty() {
+                out.push(r.name.name.clone())
+            } else {
+                // Diagnosed where the resource's own permissions are lowered.
+                out.push(authorization_name_of(item) ?? crucible.ir.derived_authorization_name(r.name.name))
+            }
+        }
+    }
+    out
+}
+
+/// A resource's identifiers and their types, root to leaf.
+priv fn identifier_types(m: Model, resource: str) -> Vec<crucible.ir.IdentifierType> {
+    let chain = resource_chain(m, resource)
+    let out: Vec<crucible.ir.IdentifierType> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if item_at(m, chain[i]).decl is .Resource(r) {
+            for entry in r.entries {
+                if entry.kind is .Id {
+                    let shape = type_id(m, entry.ty.name.name) ?? ref_id(m, entry.ty.name.name)
+                    out.push(crucible.ir.IdentifierType { name: entry.name.name.clone(), shape })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The service's permissions (its reachable resources'), the facts the shared check needs,
+/// and its `@permissionTypes` enum.
+priv fn collect_permissions(mut lw: Lowerer, m: Model, reachable: crucible.ir.StrSet) -> Option<crucible.ir.PermissionTypes> {
+    let decls = all_decls(m)
+    for d in decls {
+        match item_at(m, d).decl {
+            .Resource(resource) => {
+                if reachable.contains(resource.name.name) {
+                    let id = ref_id(m, resource.name.name)
+                    lw.permission_facts.resources.insert(id.clone(), identifier_types(m, resource.name.name))
+                    if lw.declared_permissions.get(id) is .Some(found) {
+                        let permissions = found.to_owned()
+                        lw.permissions.insert(id, permissions)
+                    }
+                }
+            }
+            .Operation(operation) => {
+                if operation.attachment is .Some(attachment) {
+                    if attachment.role.name == "creates" || attachment.role.name == "lists" || attachment.collection {
+                        lw.permission_facts.collection_operations.insert(ref_id(m, operation.name.name))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let types: Option<crucible.ir.PermissionTypes> = .None
+    for d in decls {
+        let item = item_at(m, d)
+        if item.decl is .Enum(e) {
+            for annotation in item.annotations {
+                if annotation.name.name == "permissionTypes" {
+                    let first: Option<str> = match types {
+                        .Some(t) => .Some(t.shape.name.clone()),
+                        .None => .None,
+                    }
+                    if permission_types(mut lw, m, d, e, annotation, first) is .Some(found) {
+                        types = .Some(found)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    types
+}
+
+priv fn permission_types(mut lw: Lowerer, m: Model, d: DeclRef, e: EnumDecl, annotation: Annotation, first: Option<str>) -> Option<crucible.ir.PermissionTypes> {
+    let file = d.file
+    if !is_own(m, d) {
+        // The enum is a wire contract of the service's own: one from an imported package says
+        // nothing about this one.
+        lw_error(mut lw, file, annotation.span, "permissions.types: `${e.name.name}` is declared in `${decl_ns(m, d)}`; `@permissionTypes` marks an enum of the service's own package")
+        return .None
+    }
+    if first is .Some(name) {
+        lw_error(mut lw, file, annotation.span, "permissions.types: a service has one `@permissionTypes` enum, and `${name}` is one")
+        return .None
+    }
+    if e.base.is_some() {
+        lw_error(mut lw, file, annotation.span, "permissions.types: `@permissionTypes` applies to a string enum")
+        return .None
+    }
+    let excluded: Vec<crucible.ir.ShapeId> = []
+    for arg in annotation.args {
+        let read = false
+        if arg.key is .Some(.Name(key)) {
+            if key.name == "exclude" {
+                if arg.value is .List(items, _) {
+                    read = true
+                    for item in items {
+                        match item {
+                            .Ident(name) => excluded.push(ref_id(m, name.name)),
+                            _ => lw_error(mut lw, file, item.span(), "`exclude` lists resources by name"),
+                        }
+                    }
+                }
+            }
+        }
+        if !read {
+            lw_error(mut lw, file, arg.span, "`@permissionTypes` takes only `exclude: [Resource, ..]`")
+        }
+    }
+    let id = ref_id(m, e.name.name)
+    lw.permission_sites.insert(id.clone(), Location { file, span: annotation.span })
+    lw_visit(mut lw, m, id)
+    .Some(crucible.ir.PermissionTypes { shape: id, excluded })
+}
+
+// ---- requirement clauses -------------------------------------------------------------
+
+/// The identifiers of `resource`, root first, by name.
+priv fn identifier_names(lw: Lowerer, m: Model, resource: crucible.ir.ShapeId) -> Vec<str> {
+    if lw.permission_facts.resources.get(resource) is .Some(found) {
+        return [found[i].name.clone() for i in 0..found.len()]
+    }
+    let ids = resource_identifiers(m, resource.name)
+    let out = ids.inherited.clone()
+    for own in ids.own {
+        out.push(own.clone())
+    }
+    out
+}
+
+/// The identifiers the input binds: those of the operation's own resource, inherited ones
+/// included, each by the member `$name` (or its `as` spelling), else by a member of that name,
+/// as identifier to member. `$x` names one of these; any other member is bound by its path.
+priv fn input_identifiers(lw: Lowerer, m: Model, operation: Operation) -> crucible.ir.StrMap<str> {
+    let bound: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    let .Some(attachment) = operation.attachment else { return bound }
+    let .Some(input) = operation_body(operation, .Input) else { return bound }
+    let chain = identifier_names(lw, m, ref_id(m, attachment.resource.name))
+    for member in input.members {
+        match member.kind {
+            .Elided { name, alias, .. } => {
+                if chain.contains(name.name) {
+                    let spelled = if alias is .Some(a) { a.name.clone() } else { name.name.clone() }
+                    bound.insert(name.name.clone(), spelled)
+                }
+            }
+            .Field { name, .. } => {
+                if chain.contains(name.name) && !bound.contains(name.name) {
+                    bound.insert(name.name.clone(), name.name.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    bound
+}
+
+/// The path of the member that binds `identifier`.
+priv fn bound_member(bound: crucible.ir.StrMap<str>, identifier: str) -> Vec<str> {
+    match bound.get(identifier) {
+        .Some(member) => [member.to_owned()],
+        .None => [identifier.clone()],
+    }
+}
+
+priv fn quoted(names: Vec<str>, prefix: str) -> str {
+    let out: Vec<str> = ["`${prefix}${n}`" for n in names]
+    std.text.join(out, ", ")
+}
+
+/// The bindings a target writes, by identifier: named ones by name, an unnamed one binds the
+/// resource's own (last) identifier. `assigns` says which clause's messages to give.
+priv fn written_bindings(mut lw: Lowerer, file: u64, target: Option<Target>, bound: crucible.ir.StrMap<str>, resource: str, identifiers: Vec<str>, assigns: bool) -> crucible.ir.StrMap<crucible.ir.PermissionBinding> {
+    let written: crucible.ir.StrMap<crucible.ir.PermissionBinding> = crucible.ir.StrMap.new()
+    let args: Vec<BindingArg> = []
+    if target is .Some(t) {
+        if t.bindings is .Some(given) {
+            args = given.clone()
+        }
+    }
+    let code = if assigns { "roles.assigns" } else { "permissions.binding" }
+    let unnamed: u64 = 0
+    for arg in args {
+        let binding: crucible.ir.PermissionBinding = match arg.value {
+            .All(_) => .All,
+            .Label(label) => {
+                if !bound.contains(label.name) {
+                    let binds = if assigns { "it binds no such identifier" }
+                        else if bound.is_empty() { "the input binds no identifier" }
+                        else { "the input binds ${quoted(bound.keys(), "$")}" }
+                    lw_error(mut lw, file, label.span, "${code}: `$$${label.name}` names an identifier the input binds, and ${binds}; bind any other member by its path: `${label.name}`")
+                }
+                .Member(bound_member(bound, label.name))
+            }
+            .Path(path) => .Member(dotted_names(path)),
+        }
+        let identifier: str = ""
+        if arg.name is .Some(name) {
+            if !identifiers.contains(name.name) {
+                lw_error(mut lw, file, name.span, "${code}: `${resource}` has no identifier `${name.name}`; its identifiers are ${quoted(identifiers, "")}")
+                continue
+            }
+            identifier = name.name.clone()
+        } else {
+            unnamed += 1
+            if unnamed > 1 {
+                let example = if assigns { "organizationId" } else { "workspaceId" }
+                lw_error(mut lw, file, arg.span, "${code}: one binding may go unnamed, and it binds the resource's own identifier; name the others: `${example}: $$${example}`")
+                continue
+            }
+            // No identifier at all: the resource is unknown or declares none, which the
+            // declaration's own diagnostic or the shared check reports.
+            if identifiers.is_empty() {
+                continue
+            }
+            identifier = identifiers[identifiers.len() - 1].clone()
+        }
+        if written.contains(identifier) {
+            lw_error(mut lw, file, arg.span, "${code}: `${identifier}` is bound twice; bind each identifier once")
+        }
+        written.insert(identifier, binding)
+    }
+    written
+}
+
+priv fn dotted_names(path: Dotted) -> Vec<str> {
+    [p.name.clone() for p in path.parts]
+}
+
+/// An operation's `requires` and `filters` clauses, lowered.
+priv fn operation_requirements(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, operation: Operation) -> crucible.ir.Requirements {
+    let clauses: Vec<Requirement> = []
+    for entry in operation.entries {
+        if entry is .Requirement(r) {
+            clauses.push(r.clone())
+        }
+    }
+    let bound = input_identifiers(lw, m, operation)
+    if operation.attachment.is_some() && !clauses.is_empty() && !stands_alone(clauses) {
+        lw.permission_facts.identifier_members.insert(id.clone(), bound.clone())
+    }
+    lower_requirements(mut lw, m, file, id, "operation", operation.attachment, bound, clauses)
+}
+
+priv fn is_standalone(r: Requirement) -> bool {
+    r.kind is .None(_) | .Pending(_)
+}
+
+/// Whether some clause is `requires none` or `requires pending`.
+priv fn stands_alone(clauses: Vec<Requirement>) -> bool {
+    for c in clauses {
+        if is_standalone(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lower_requirements(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, what: str, attachment: Option<Attachment>, bound: crucible.ir.StrMap<str>, clauses: Vec<Requirement>) -> crucible.ir.Requirements {
+    if clauses.is_empty() {
+        return .Undeclared
+    }
+    for i in 0..clauses.len() {
+        if is_standalone(clauses[i]) {
+            return standalone_requirement(mut lw, file, what, clauses, i)
+        }
+    }
+    let lowered: Vec<crucible.ir.Requirement> = []
+    for clause in clauses {
+        if lower_clause(mut lw, m, file, id, what, attachment, bound, clause) is .Some(made) {
+            lw.requirement_sites.push(RequirementSite { operation: id.clone(), index: lowered.len(), at: Location { file, span: clause.span } })
+            lowered.push(made)
+        }
+    }
+    if lowered.is_empty() {
+        // Every clause is reported already. `Undeclared` keeps the editor's best-effort IR
+        // from reading as "needs no permission", and the operation is not also told it says
+        // nothing.
+        lw.unlowered_requirements.insert(id.clone())
+        return .Undeclared
+    }
+    .List { clauses: lowered, filtered: false }
+}
+
+/// `requires none` and `requires pending`, which declare no other requirement.
+priv fn standalone_requirement(mut lw: Lowerer, file: u64, what: str, clauses: Vec<Requirement>, first: u64) -> crucible.ir.Requirements {
+    let none = clauses[first].kind is .None(_)
+    let word = if none { "`requires none`" } else { "`requires pending`" }
+    let place = if what == "operation" { "an operation" } else { "a channel" }
+    for i in 0..clauses.len() {
+        if i != first {
+            lw_error(mut lw, file, clauses[i].span, "permissions.exclusive: ${word} stands alone; ${place} with it declares no other requirement")
+        }
+    }
+    let docs = lw_doc(mut lw, file, clauses[first].doc)
+    // The `///` is the reader-facing reason: why no permission is needed, or what the handler
+    // checks per item instead.
+    match clauses[first].kind {
+        .Pending(reason) => .Pending { reason: reason.value.clone(), docs },
+        _ => .None { docs, filtered: false },
+    }
+}
+
+/// The parts of a `requires` or `filters` clause.
+priv struct ClauseParts {
+    mode: crucible.ir.Mode
+    permission: str
+    resource: Option<str>
+    target: Option<Target>
+    when: Option<Condition>
+}
+
+priv fn clause_parts(clause: Requirement) -> Option<ClauseParts> {
+    match clause.kind {
+        .Filters { permission, resource } => .Some(ClauseParts {
+            mode: .Filter, permission: permission.name.clone(), resource: .Some(resource.name.clone()), target: .None, when: .None,
+        }),
+        .Requires { permission, target, when, handler } => {
+            let mode: crucible.ir.Mode = if handler.is_some() { .Handler } else { .Check }
+            let resource: Option<str> = match target {
+                .Some(t) => .Some(t.resource.name.clone()),
+                .None => .None,
+            }
+            .Some(ClauseParts { mode, permission: permission.name.clone(), resource, target: target.clone(), when: when.clone() })
+        }
+        _ => .None,
+    }
+}
+
+/// One clause; none when it is reported and left out.
+priv fn lower_clause(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, what: str, attachment: Option<Attachment>, bound: crucible.ir.StrMap<str>, clause: Requirement) -> Option<crucible.ir.Requirement> {
+    let .Some(parts) = clause_parts(clause) else { return .None }
+    let mode = parts.mode
+    let resource = own_id(m, "")
+    if parts.resource is .Some(name) {
+        // The refusal is what a caller of the operation reads: a 403 names the resource type
+        // and a 404 the resource.
+        let external = match named_item(m, id.name) {
+            .Some(item) => !item.is_internal(),
+            .None => false,
+        }
+        let hidden = match named_item(m, name) {
+            .Some(item) => item.decl is .Resource(_) && item.is_internal(),
+            .None => false,
+        }
+        if external && hidden {
+            lw_error(mut lw, file, clause.span, "permissions.internal-resource: `${name}` is internal, and `${id.name}` is part of the external contract: its requirement would name an internal resource to its callers; make the ${what} `internal`")
+        }
+        resource = ref_id(m, name)
+    } else if attachment is .Some(a) {
+        let collection = a.role.name == "creates" || a.role.name == "lists" || a.collection
+        if collection && mode != .Handler {
+            lw_error(mut lw, file, clause.span, "permissions.target: `${id.name}` is a collection operation, so it has no `${a.resource.name}` instance: write `on ${a.resource.name}(*)` to require it on every one, or name a parent")
+            return .None
+        }
+        resource = ref_id(m, a.resource.name)
+    } else {
+        lw_error(mut lw, file, clause.span, "permissions.target: `${id.name}` is attached to no resource, so name the one the permission is on: `requires ${parts.permission} on Resource`")
+        return .None
+    }
+    let identifiers = identifier_names(lw, m, resource)
+    let written = written_bindings(mut lw, file, parts.target, bound, resource.name, identifiers, false)
+    let bindings: Vec<crucible.ir.PermissionBinding> = []
+    for i in 0..identifiers.len() {
+        if written.get(identifiers[i]) is .Some(binding) {
+            bindings.push(binding.to_owned())
+        } else if mode == .Handler {
+            // The handler binds what the clause does not.
+        } else if mode == .Filter && i + 1 == identifiers.len() {
+            bindings.push(.All)
+        } else {
+            bindings.push(.Member(bound_member(bound, identifiers[i])))
+        }
+    }
+    let when: Option<crucible.ir.Condition> = .None
+    if parts.when is .Some(condition) {
+        // Reported already when it fails. The clause is left out rather than kept without its
+        // condition, which would require the permission on every request.
+        let .Some(made) = lower_condition(mut lw, file, condition) else { return .None }
+        when = .Some(made)
+    }
+    .Some(crucible.ir.Requirement { mode, resource, permission: parts.permission, bindings, when, docs: lw_doc(mut lw, file, clause.doc) })
+}
+
+priv fn lower_condition(mut lw: Lowerer, file: u64, condition: Condition) -> Option<crucible.ir.Condition> {
+    match condition.kind {
+        .Has(p) => .Some(.Has(dotted_names(p))),
+        .Equals(p, value) => match compared_value(mut lw, file, value) {
+            .Some(json) => .Some(.Equals(dotted_names(p), json)),
+            .None => .None,
+        },
+        .In(p, value) => {
+            let .List(items, _) = value else {
+                lw_error(mut lw, file, value.span(), "`in` takes a list: `kind in [\"a\", \"b\"]`")
+                return .None
+            }
+            let values: Vec<std.json.Value> = []
+            for item in items {
+                let .Some(json) = compared_value(mut lw, file, item) else { return .None }
+                values.push(json)
+            }
+            .Some(.In(dotted_names(p), values))
+        }
+        .And(parts) => match condition_parts(mut lw, file, parts) {
+            .Some(made) => .Some(.And(made)),
+            .None => .None,
+        },
+        .Or(parts) => match condition_parts(mut lw, file, parts) {
+            .Some(made) => .Some(.Or(made)),
+            .None => .None,
+        },
+        .Not(inner) => match lower_condition(mut lw, file, inner.view()) {
+            .Some(made) => .Some(.Not(Box.new(made))),
+            .None => .None,
+        },
+    }
+}
+
+priv fn condition_parts(mut lw: Lowerer, file: u64, parts: Vec<Condition>) -> Option<Vec<crucible.ir.Condition>> {
+    let out: Vec<crucible.ir.Condition> = []
+    for part in parts {
+        let .Some(made) = lower_condition(mut lw, file, part) else { return .None }
+        out.push(made)
+    }
+    .Some(out)
+}
+
+/// A value a condition compares with: a string, number, `true` or `false`.
+priv fn compared_value(mut lw: Lowerer, file: u64, value: Value) -> Option<std.json.Value> {
+    match value {
+        .Str(s) => return .Some(json_text(s.value)),
+        .Number(n) => return match lw_number(mut lw, file, n) {
+            .Some(number) => .Some(.Number { value: number }),
+            .None => .None,
+        },
+        .Ident(i) => {
+            if i.name == "true" { return .Some(.Bool { value: true }) }
+            if i.name == "false" { return .Some(.Bool { value: false }) }
+        }
+        _ => {}
+    }
+    lw_error(mut lw, file, value.span(), "permissions.condition: a condition compares with a string, a number, `true` or `false`")
+    .None
+}
+
+/// The operation's `assigns` clause: one at most, its `at` target bound as a `requires` target
+/// is. What holds of the lowered clause is `crucible.ir.role_findings`.
+priv fn operation_assigns(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, operation: Operation) -> Option<crucible.ir.Assigns> {
+    let clauses: Vec<Assignment> = []
+    for entry in operation.entries {
+        if entry is .Assigns(a) {
+            clauses.push(a.clone())
+        }
+    }
+    for i in 1..clauses.len() {
+        lw_error(mut lw, file, clauses[i].span, "roles.assigns: an operation has one `assigns` clause; a replacement that grants and revokes is one clause, whose handler checks both")
+    }
+    let .Some(first) = clauses.get_view(0) else { return .None }
+    lw.role_sites.push(RoleSiteAt { site: .Assigns(id.clone()), at: Location { file, span: first.span } })
+    let docs = lw_doc(mut lw, file, first.doc)
+    match first.kind {
+        .None { reason, .. } => .Some(.None { reason: reason.value.clone(), docs }),
+        .Roles { roles, at } => {
+            let given: crucible.ir.AssignedRoles = match roles {
+                .Loaded(_) => .Loaded,
+                .Member(path) => .Member(dotted_names(path)),
+            }
+            let bound = input_identifiers(lw, m, operation)
+            let resource = ref_id(m, at.resource.name)
+            let identifiers = identifier_names(lw, m, resource)
+            let written = written_bindings(mut lw, file, .Some(at.clone()), bound, resource.name, identifiers, true)
+            let bindings: Vec<crucible.ir.PermissionBinding> = []
+            for identifier in identifiers {
+                if written.get(identifier) is .Some(binding) {
+                    bindings.push(binding.to_owned())
+                } else {
+                    bindings.push(.Member(bound_member(bound, identifier)))
+                }
+            }
+            .Some(.Roles { roles: given, at: crucible.ir.AssignedAt { resource, bindings }, docs })
+        }
+    }
+}
+
+// ---- the service's not-found error ---------------------------------------------------
+
+/// `notFound X` in the service: the service's own 404, attached instead of the framework's.
+/// An error of the service's own package; its status is the shared check's.
+priv fn designate_not_found(mut lw: Lowerer, m: Model, file: u64, name: Ident) {
+    let problem = "permissions.not-found-error: `${name.name}` is not an error; `notFound` names the error the service answers a missing resource with"
+    if is_error_name(m, name.name) {
+        if decl_ref(m, name.name) is .Some(d) {
+            if is_own(m, d) {
+                let id = ref_id(m, name.name)
+                // It travels in responses, so its members take the response timestamp format.
+                lw.http_outputs.insert(id.clone())
+                lw_visit(mut lw, m, id)
+                lw.not_found = .Some(id)
+                return
+            }
+            problem = "permissions.not-found-error: `${name.name}` is declared in `${decl_ns(m, d)}`; the service's not-found error is an error of its own package"
+        }
+    }
+    lw_error(mut lw, file, name.span, problem)
+}
+
+/// The service's not-found error (its own, or the framework's) joins the operation's own
+/// errors, the first `own` of `errors`.
+priv fn attach_not_found(mut lw: Lowerer, m: Model, requirements: crucible.ir.Requirements, mut errors: Vec<crucible.ir.ShapeId>) {
+    if !crucible.ir.attaches_not_found(lw.not_found.is_some(), requirements, lw.permissions) {
+        return
+    }
+    let id = crucible.ir.not_found_id()
+    if lw.not_found is .Some(own) {
+        id = own.clone()
+    } else {
+        // Without the bundled error the shared check reports the missing import.
+        let bundled = false
+        if is_error_name(m, id.name) {
+            if decl_ref(m, id.name) is .Some(d) {
+                bundled = decl_ns(m, d) == id.ns
+            }
+        }
+        if !bundled {
+            return
+        }
+    }
+    if !errors.contains(id) {
+        lw_visit(mut lw, m, id)
+        errors.push(id)
+    }
+}
+
+// ---- the shared checks ---------------------------------------------------------------
+
+/// The shared checks, each finding reported at the clause, permission or resource it is about.
+priv fn check_permissions(mut lw: Lowerer, m: Model, service: crucible.ir.Service) {
+    // A binding's type is compared with the identifier's, which the IR holds only when some
+    // member uses it: lower the missing ones for the check alone, so they do not enter the IR.
+    let missing: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    for e in lw.permission_facts.resources.entries {
+        if service.permissions.contains(e.key) {
+            for i in e.value {
+                if !service.shapes.contains(i.shape) {
+                    missing.insert(i.shape.clone())
+                }
+            }
+        }
+    }
+    let findings: Vec<crucible.ir.PermissionFinding> = []
+    if missing.is_empty() {
+        findings = crucible.ir.permissions(service, lw.permission_facts)
+    } else {
+        let probe = service.clone()
+        for ty in missing.items {
+            lw_visit(mut lw, m, ty)
+            if lw.shapes.get(ty) is .Some(shape) {
+                probe.shapes.insert(ty.clone(), shape.to_owned())
+            }
+        }
+        findings = crucible.ir.permissions(probe, lw.permission_facts)
+    }
+    lw.service_findings = findings.clone()
+    report_permission_findings(mut lw, findings)
+}
+
+/// The shared checks of what the service does not reach: operations and resources checked in
+/// its context (`check_unreached`), as drafts of it. `probe` holds just those operations and
+/// every shape. What another service of the package reaches is not a draft of this one: it is
+/// checked when that service compiles. A resource no service reaches still takes part, both as
+/// what a draft operation names and for its own vocabulary. Findings already reported with the
+/// service are not repeated, and `permissions.unrequired` is not reported: the probe holds
+/// none of the service's requirements.
+priv fn check_unreached_permissions(mut lw: Lowerer, m: Model, probe: crucible.ir.Service) {
+    let others = reached_by_other_services(m, probe.id.name)
+    let drafts = probe.clone()
+    drafts.operations = [op.clone() for op in probe.operations if !others.contains(op.id)]
+    drafts.channels = [c.clone() for c in probe.channels if !others.contains(c.id)]
+    // The enum names the service's resources; a draft is not one yet.
+    drafts.permission_types = .None
+    for e in lw.declared_permissions.entries {
+        if !others.contains(e.key) && !drafts.permissions.contains(e.key) {
+            drafts.permissions.insert(e.key.clone(), e.value.clone())
+        }
+    }
+    let facts = lw.permission_facts.clone()
+    // Imported resources too: an unreached operation may name one.
+    for d in all_decls(m) {
+        if item_at(m, d).decl is .Resource(resource) {
+            let id = ref_id(m, resource.name.name)
+            if !facts.resources.contains(id) {
+                facts.resources.insert(id, identifier_types(m, resource.name.name))
+            }
+        }
+    }
+    // Whether every operation must say something is the service's question: a resource it does
+    // not reach does not make it ask.
+    let declares = !lw.permissions.is_empty()
+    let kept: Vec<crucible.ir.PermissionFinding> = []
+    for finding in crucible.ir.permissions(drafts, facts) {
+        let asks = declares || finding.code != "permissions.undeclared"
+        if asks && finding.code != "permissions.unrequired" && !others.contains(finding.shape.root()) && !lw.service_findings.contains(finding) {
+            kept.push(finding.clone())
+        }
+    }
+    report_permission_findings(mut lw, kept)
+}
+
+/// The names a service's clause lists.
+priv fn add_listed_names(clause: Clause, mut into: crucible.ir.StrSet) {
+    if clause.value is .Value(.List(values, _)) {
+        for value in values {
+            if value is .Ident(name) {
+                into.insert(name.name.clone())
+            }
+        }
+    }
+}
+
+/// The operations, channels and resources other services reach: the declarations they list,
+/// the resources under the roots they list, and the operations attached to those resources.
+priv fn reached_by_other_services(m: Model, chosen: str) -> crucible.ir.IdSet {
+    let operations: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let channels: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let roots: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let decls = own_decls(m)
+    for d in decls {
+        if item_at(m, d).decl is .Service(block) {
+            if block.name.name != chosen {
+                for clause in block.clauses {
+                    if clause.name.name == "operations" {
+                        add_listed_names(clause, mut operations)
+                    } else if clause.name.name == "channels" {
+                        add_listed_names(clause, mut channels)
+                    } else if clause.name.name == "resources" {
+                        add_listed_names(clause, mut roots)
+                    }
+                }
+            }
+        }
+    }
+    let reached: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    if operations.is_empty() && channels.is_empty() && roots.is_empty() {
+        return reached
+    }
+    for d in decls {
+        match item_at(m, d).decl {
+            .Channel(channel) => {
+                if channels.contains(channel.name.name) {
+                    reached.insert(ref_id(m, channel.name.name))
+                }
+            }
+            .Resource(resource) => {
+                if under_root(m, resource.name.name, roots) {
+                    reached.insert(ref_id(m, resource.name.name))
+                }
+            }
+            .Operation(operation) => {
+                let bound = match operation.attachment {
+                    .Some(a) => under_root(m, a.resource.name, roots),
+                    .None => false,
+                }
+                if bound || operations.contains(operation.name.name) {
+                    reached.insert(ref_id(m, operation.name.name))
+                }
+            }
+            _ => {}
+        }
+    }
+    reached
+}
+
+/// Whether `resource`'s `in` chain leads to one of `roots`.
+priv fn under_root(m: Model, resource: str, roots: crucible.ir.StrSet) -> bool {
+    for d in resource_chain(m, resource) {
+        if item_at(m, d).decl is .Resource(r) {
+            if roots.contains(r.name.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A finding's severity as a diagnostic's.
+priv fn finding_diagnostic(severity: crucible.ir.FindingSeverity, span: Span, message: str) -> Diagnostic {
+    match severity {
+        .Error => Diagnostic.error(span, message),
+        .Warning => Diagnostic.warning(span, message),
+        .Advice => Diagnostic.advice(span, message),
+    }
+}
+
+priv fn permission_location(lw: Lowerer, finding: crucible.ir.PermissionFinding) -> Option<Location> {
+    if finding.requirement is .Some(index) {
+        for site in lw.requirement_sites {
+            if site.index == index && site.operation == finding.shape {
+                return .Some(site.at)
+            }
+        }
+    }
+    if lw.permission_sites.get(finding.shape) is .Some(at) {
+        return .Some(at.to_owned())
+    }
+    match lw.source_map.get(finding.shape) {
+        .Some(at) => .Some(at.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn report_permission_findings(mut lw: Lowerer, findings: Vec<crucible.ir.PermissionFinding>) {
+    for finding in findings {
+        if finding.code == "permissions.undeclared" && lw.unlowered_requirements.contains(finding.shape) {
+            continue
+        }
+        let message = finding.text()
+        match permission_location(lw, finding) {
+            .Some(at) => lw.diagnostics.push(FileDiagnostic { file: .Some(at.file), diagnostic: finding_diagnostic(finding.severity, at.span, message) }),
+            .None => lw.diagnostics.push(FileDiagnostic { file: .None, diagnostic: finding_diagnostic(finding.severity, Span.zero(), "${finding.shape.text()}: ${message}") }),
+        }
+    }
+}

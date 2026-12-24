@@ -1,0 +1,409 @@
+/// Policy rules and their exceptions: `rule` declarations that a package's model must satisfy,
+/// checked on every compile, and `except` declarations that excuse a violation with a reason
+/// (Rust `rules/mod.rs`).
+///
+/// Rules run on the lowered model, looking positions up in the source map. They are checked
+/// against a fixed vocabulary first, so a rule that could never match is an error in the rule,
+/// and only then run on the elements the compiled package declares.
+namespace crucible.lang
+
+/// What running the rules found, and the exceptions that excused something.
+priv struct RuleOutcome {
+    diagnostics: Vec<FileDiagnostic>
+    exceptions: Vec<crucible.ir.PolicyException>
+}
+
+/// How a rule is enforced and who may excuse it.
+@derive(Copy, Eq)
+priv enum RuleLevel {
+    /// A violation fails the compile, and no package may except it.
+    Strict
+    /// A violation fails the compile; the package that declares the rule may except it.
+    Standard
+    /// As `Standard`, and a package that imports the rule may except it too.
+    Exceptable
+    /// A violation is reported and never fails the compile.
+    Advice
+}
+
+priv struct RuleDef {
+    name: str
+    package: str
+    file: u64
+    doc: Option<str>
+    span: Span
+    clauses: Vec<RuleClause>
+    level: RuleLevel
+    /// Set when the rule has problems; it does not run.
+    broken: bool
+}
+
+priv struct Violation {
+    rule: u64
+    subject: u64
+    message: str
+}
+
+priv struct ExceptDef {
+    file: u64
+    span: Span
+    except: Except
+}
+
+priv fn run_rules(m: RuleInputs) -> RuleOutcome {
+    let diagnostics: Vec<FileDiagnostic> = []
+    let defs = collect_rules(m, mut diagnostics)
+    let excepts = collect_exceptions(m)
+    if defs.is_empty() && excepts.is_empty() {
+        return RuleOutcome { diagnostics, exceptions: [] }
+    }
+    let world = rule_world(m)
+    let checker = RuleChecker {
+        meta: metadata_index(m),
+        resources: crucible.ir.StrSet.from_vec(world.parents.keys()),
+        problems: [],
+        patterns: crucible.ir.StrMap.new(),
+    }
+    for i in 0..defs.len() {
+        check_rule(mut checker, defs[i])
+        for problem in std.mem.take(mut checker.problems) {
+            if problem.is_error() {
+                defs[i].broken = true
+            }
+            diagnostics.push(FileDiagnostic { file: .Some(defs[i].file), diagnostic: problem.clone() })
+        }
+    }
+    let evaluator = RuleEvaluator { world, meta: checker.meta, patterns: checker.patterns }
+    let violations: Vec<Violation> = []
+    for i in 0..defs.len() {
+        if defs[i].broken {
+            continue
+        }
+        for clause in defs[i].clauses {
+            apply_clause(mut violations, m, evaluator, i, defs[i].file, clause)
+        }
+    }
+    report_rules(m, defs, excepts, evaluator.world.subjects, violations, move diagnostics)
+}
+
+/// A rule's level, reporting flags that are not one.
+priv fn rule_level(rule: Rule, mut problems: Vec<Diagnostic>) -> RuleLevel {
+    let level: RuleLevel = .Standard
+    let set = false
+    for flag in rule.flags {
+        let next: RuleLevel = if flag.name == "strict" {
+            .Strict
+        } else if flag.name == "exceptable" {
+            .Exceptable
+        } else if flag.name == "advice" {
+            .Advice
+        } else {
+            problems.push(Diagnostic.error(flag.span, "`${flag.name}` is not a rule level; use `strict`, `exceptable` or `advice`, or none"))
+            continue
+        }
+        if set {
+            problems.push(Diagnostic.error(flag.span, "a rule has one level: `strict`, `exceptable` or `advice`"))
+        }
+        set = true
+        level = next
+    }
+    level
+}
+
+priv fn file_package(m: RuleInputs, file: u64) -> str {
+    m.namespaces.get_cloned(file) ?? m.package.clone()
+}
+
+priv fn collect_rules(m: RuleInputs, mut diagnostics: Vec<FileDiagnostic>) -> Vec<RuleDef> {
+    let defs: Vec<RuleDef> = []
+    let seen: crucible.ir.StrMap<u64> = crucible.ir.StrMap.new()
+    // Imported rules first, so the importing package is the one that shadows.
+    let order: Vec<u64> = [f for f in 0..m.parsed.len() if !is_own_file(m, f)]
+    for f in 0..m.parsed.len() {
+        if is_own_file(m, f) {
+            order.push(f)
+        }
+    }
+    for file in order {
+        let package = file_package(m, file)
+        for item in m.parsed[file].file.items {
+            let .Rule(rule) = item.decl else { continue }
+            let problems: Vec<Diagnostic> = []
+            let level = rule_level(rule, mut problems)
+            let broken = !problems.is_empty()
+            for p in problems {
+                diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: p.clone() })
+            }
+            let name = rule.name.name.clone()
+            let earlier: Option<u64> = match seen.get(name) {
+                .Some(at) => .Some(at.to_owned()),
+                .None => .None,
+            }
+            if earlier is .Some(at) {
+                let first = defs[at].package.clone()
+                let message = if first == package {
+                    "rule `${name}` is declared twice"
+                } else if package != m.package {
+                    "rule `${name}` is declared by both `${first}` and `${package}`: an exception could not say which, so one of them must be renamed"
+                } else {
+                    "rule `${name}` shadows the rule of that name in `${first}`: an importing package cannot replace a rule"
+                }
+                diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: Diagnostic.error(rule.name.span, message) })
+                broken = true
+            } else {
+                let _ = seen.insert(name.clone(), defs.len())
+            }
+            let doc: Option<str> = match item.doc {
+                .Some(d) => .Some(d.text.clone()),
+                .None => .None,
+            }
+            defs.push(RuleDef { name, package: package.clone(), file, doc, span: rule.name.span, clauses: rule.clauses.clone(), level, broken })
+        }
+    }
+    defs
+}
+
+/// The package's own exceptions. A dependency's excuse its own shapes, which were judged when
+/// it compiled: they are not this package's to check.
+priv fn collect_exceptions(m: RuleInputs) -> Vec<ExceptDef> {
+    let out: Vec<ExceptDef> = []
+    for file in 0..m.parsed.len() {
+        if file_package(m, file) != m.package {
+            continue
+        }
+        for item in m.parsed[file].file.items {
+            if item.decl is .Except(except) {
+                out.push(ExceptDef { file, span: item.span, except: except.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn check_rule(mut c: RuleChecker, def: RuleDef) {
+    if def.clauses.is_empty() {
+        rule_problem(mut c, def.span, "rule `${def.name}` has no clause: write `every <kind> must ..` or `no <kind> ..`")
+    }
+    for clause in def.clauses {
+        let words = phrase(clause.kind)
+        let .Some(kind) = rule_kind(words) else {
+            rule_problem(mut c, clause.span, "`${words}` is not something a rule ranges over; use one of ${all_kind_words()}")
+            continue
+        }
+        if clause.quantifier == .Every && clause.requirements.is_empty() {
+            rule_problem(mut c, clause.span, "an `every` clause says what each must satisfy: add `must ..`")
+        }
+        if clause.condition is .Some(condition) {
+            check_expr(mut c, kind, condition)
+        }
+        for requirement in clause.requirements {
+            check_expr(mut c, kind, requirement)
+        }
+    }
+}
+
+priv fn apply_clause(mut out: Vec<Violation>, m: RuleInputs, evaluator: RuleEvaluator, rule: u64, file: u64, clause: RuleClause) {
+    let .Some(kind) = rule_kind(phrase(clause.kind)) else { return }
+    let source = match m.files.get_cloned(file) {
+        .Some(f) => f.text,
+        .None => "",
+    }
+    for index in 0..evaluator.world.subjects.len() {
+        let subject = evaluator.world.subjects[index]
+        if !subject_is(subject, kind) {
+            continue
+        }
+        let scope = rule_kind_words(kind)
+        if clause.condition is .Some(condition) {
+            // A fact the model lacks for this subject skips it for the clause.
+            if eval_expr(evaluator, m.service, subject, condition) != .Some(true) {
+                continue
+            }
+            scope = "${scope} where ${condition.span.text(source)}"
+        }
+        match clause.quantifier {
+            .No => out.push(Violation { rule, subject: index, message: "`${subject.display}` is a ${scope}, which this rule forbids" }),
+            .Every => {
+                for requirement in clause.requirements {
+                    if eval_expr(evaluator, m.service, subject, requirement) == .Some(false) {
+                        out.push(Violation {
+                            rule,
+                            subject: index,
+                            message: "`${subject.display}` does not satisfy `must ${requirement.span.text(source)}`",
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn subject_is(subject: Subject, kind: RuleKind) -> bool {
+    match subject.entity {
+        .Service => kind == .Service,
+        .Resource { .. } => kind == .Resource,
+        .Operation(_) => kind == .Operation,
+        .Shape { class, .. } => class_is(class, kind),
+        .Member { sides, .. } => {
+            if kind == .InputMember {
+                sides.contains(.Input)
+            } else if kind == .OutputMember {
+                sides.contains(.Output)
+            } else {
+                kind == .Member
+            }
+        }
+    }
+}
+
+/// The key an exception is found by: identifiers never hold a space.
+priv fn except_key(rule: str, target: str) -> str {
+    "${rule} ${target}"
+}
+
+/// Exceptions by rule and target, those that are allowed, and those that excused something.
+priv struct ExceptIndex {
+    by_key: crucible.ir.StrMap<u64>
+    used: Vec<bool>
+}
+
+/// The allowed exceptions of `subject` to `rule`. A shape, operation or resource is excused by
+/// its name and a member through its shape; a member's own name never excuses every member
+/// that shares it. A structure several operations share is excused through them only when
+/// every one of them is excepted, so one operation's exception does not hide a violation the
+/// others also bring.
+priv fn excused_by(index: ExceptIndex, rule: str, subject: Subject) -> Vec<u64> {
+    let member = match subject.entity {
+        .Member { .. } => true,
+        _ => false,
+    }
+    let direct = if member { subject.aliases.get_cloned(0) ?? "" } else { subject.name.clone() }
+    if index.by_key.get(except_key(rule, direct)) is .Some(at) {
+        return [at.to_owned()]
+    }
+    let out: Vec<u64> = []
+    if member {
+        for i in 1..subject.aliases.len() {
+            match index.by_key.get(except_key(rule, subject.aliases[i])) {
+                .Some(at) => out.push(at.to_owned()),
+                .None => return [],
+            }
+        }
+    }
+    out
+}
+
+/// Why `except` cannot excuse anything, if it cannot.
+priv fn except_problem(m: RuleInputs, defs: Vec<RuleDef>, by_name: crucible.ir.StrMap<u64>, except: Except) -> Option<Diagnostic> {
+    let span = except.rule.span
+    let found: Option<u64> = match by_name.get(except.rule.name) {
+        .Some(at) => .Some(at.to_owned()),
+        .None => .None,
+    }
+    let .Some(at) = found else {
+        let names: Vec<str> = [d.name.clone() for d in defs]
+        let known = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+        return .Some(Diagnostic.error(span, "`except` names an unknown rule `${except.rule.name}`; the rules are ${known}"))
+    }
+    let name = defs[at].name.clone()
+    let level = defs[at].level
+    if level == .Strict {
+        return .Some(Diagnostic.error(span, "rule `${name}` is strict: no exception can excuse it"))
+    }
+    if level == .Advice {
+        return .Some(Diagnostic.error(span, "rule `${name}` is advice and never fails the compile: there is nothing to except"))
+    }
+    if level == .Standard && defs[at].package != m.package {
+        return .Some(Diagnostic.error(span, "rule `${name}` belongs to `${defs[at].package}` and is not `exceptable`: only that package can except it"))
+    }
+    if except.reason.value.trim().is_empty() {
+        return .Some(Diagnostic.error(except.reason.span, "an exception needs a reason: say why this violation is accepted"))
+    }
+    .None
+}
+
+priv fn violation_diagnostic(m: RuleInputs, def: RuleDef, subject: Subject, violation: Violation) -> FileDiagnostic {
+    let owner = if def.package == m.package { def.name.clone() } else { "${def.package}#${def.name}" }
+    let message = "rule ${owner}: ${violation.message}"
+    if def.doc is .Some(text) {
+        for line in std.text.lines(text) {
+            message.push("\n  ${line}")
+        }
+    }
+    let located: Option<Location> = match m.source_map.get(subject.id) {
+        .Some(at) => .Some(at.to_owned()),
+        .None => subject.declared,
+    }
+    let file: Option<u64> = .None
+    let span = Span { start: 0, end: 0 }
+    if located is .Some(at) {
+        file = .Some(at.file)
+        span = at.span
+    }
+    FileDiagnostic { file, diagnostic: if def.level == .Advice { Diagnostic.advice(span, message) } else { Diagnostic.error(span, message) } }
+}
+
+priv fn report_rules(m: RuleInputs, defs: Vec<RuleDef>, excepts: Vec<ExceptDef>, subjects: Vec<Subject>, violations: Vec<Violation>, move diagnostics: Vec<FileDiagnostic>) -> RuleOutcome {
+    let by_name: crucible.ir.StrMap<u64> = crucible.ir.StrMap.new()
+    for i in 0..defs.len() {
+        let _ = by_name.insert(defs[i].name.clone(), i)
+    }
+    let index = ExceptIndex { by_key: crucible.ir.StrMap.new(), used: [] }
+    for i in 0..excepts.len() {
+        index.used.push(false)
+        let except = excepts[i].except
+        let problem = except_problem(m, defs, by_name, except)
+        let key = except_key(except.rule.name, except.target.name)
+        if problem.is_none() && index.by_key.contains(key) {
+            problem = .Some(Diagnostic.error(except.rule.span, "`${except.rule.name}` is excepted for `${except.target.name}` twice"))
+        }
+        match problem {
+            .Some(diagnostic) => diagnostics.push(FileDiagnostic { file: .Some(excepts[i].file), diagnostic }),
+            .None => {
+                let _ = index.by_key.insert(key, i)
+            }
+        }
+    }
+    for violation in violations {
+        let def = defs[violation.rule]
+        let subject = subjects[violation.subject]
+        let excused = excused_by(index, def.name, subject)
+        for at in excused {
+            index.used[at] = true
+        }
+        if excused.is_empty() {
+            diagnostics.push(violation_diagnostic(m, def, subject, violation))
+        }
+    }
+    let exceptions: Vec<crucible.ir.PolicyException> = []
+    let allowed: Vec<u64> = [entry.value for entry in index.by_key.entries]
+    allowed.sort()
+    for at in allowed {
+        let except = excepts[at].except
+        if !index.used[at] {
+            diagnostics.push(FileDiagnostic {
+                file: .Some(excepts[at].file),
+                diagnostic: Diagnostic.error(excepts[at].span, "`except ${except.rule.name} for ${except.target.name}` excuses nothing: no element of that name violates the rule; remove it"),
+            })
+            continue
+        }
+        let package = match by_name.get(except.rule.name) {
+            .Some(rule) => defs[rule.to_owned()].package.clone(),
+            .None => m.package.clone(),
+        }
+        exceptions.push(crucible.ir.PolicyException {
+            rule: except.rule.name.clone(),
+            rule_package: package,
+            target: except.target.name.clone(),
+            reason: except.reason.value.clone(),
+            package: m.package.clone(),
+        })
+    }
+    exceptions.sort_by { a, b => compare_exceptions(a, b) }
+    RuleOutcome { diagnostics, exceptions }
+}
+
+priv fn compare_exceptions(a: crucible.ir.PolicyException, b: crucible.ir.PolicyException) -> Ordering {
+    let by_rule = a.rule.cmp(b.rule)
+    if by_rule == .Equal { a.target.cmp(b.target) } else { by_rule }
+}

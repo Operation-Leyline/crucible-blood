@@ -1,0 +1,537 @@
+/// Lowering of declared types to IR shapes (Rust `lower.rs`: `visit`, `item_shape`,
+/// `body_shape`, enum values, collections, `error_info`).
+namespace crucible.lang
+
+/// How many shapes may be lowered inside one another: one a member of the next. A model past
+/// it is refused with a diagnostic instead of exhausting the stack, which lasts for over 400.
+/// Not the 128 of nested syntax: this is how long a path through the model's references gets,
+/// and a large flat API has long ones.
+priv const MAX_SHAPE_NESTING: u64 = 256
+
+/// How deep `include`s nest.
+priv const MAX_INCLUDE_NESTING: u64 = 128
+
+/// Lowers `id` and every shape it reaches.
+priv fn lw_visit(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId) {
+    // A shape reached again while it is lowered: recursion, which the IR records by target
+    // id; `pending` answers what its referrers ask.
+    if lw.shapes.contains(id) || lw.visiting.contains(id) {
+        return
+    }
+    if lw.visiting.len() >= MAX_SHAPE_NESTING {
+        let message = "types nest more than ${MAX_SHAPE_NESTING} deep"
+        match named_item(m, id.name) {
+            .Some(item) => lw_error(mut lw, if decl_ref(m, id.name) is .Some(d) { d.file } else { 0 }, item.span, message),
+            .None => lw_package_error(mut lw, message),
+        }
+        return
+    }
+    lw.visiting.insert(id.clone())
+    if named_item(m, id.name) is .Some(item) {
+        match item.decl {
+            .Structure(_) => {
+                lw.pending.insert(id.clone(), .Structure)
+            }
+            .Union(_) => {
+                lw.pending.insert(id.clone(), .Union)
+            }
+            _ => {}
+        }
+    }
+    let shape = shape_of(mut lw, m, id)
+    lw.visiting.remove(id)
+    let _ = lw.pending.remove(id)
+    if shape is .Some(lowered) {
+        let _ = lw.shapes.insert(id.clone(), lowered)
+    }
+}
+
+priv fn shape_of(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId) -> Option<crucible.ir.Shape> {
+    if id.is_prelude() {
+        return prelude_shape(mut lw, id)
+    }
+    if lw.bodies.get(id) is .Some(found) {
+        let source = found.to_owned()
+        let .Some(body) = body_at(m, source.body) else { return .None }
+        lw_locate(mut lw, id, source.body.file, body.span)
+        return .Some(body_shape(mut lw, m, id, source))
+    }
+    let .Some(d) = decl_ref(m, id.name) else { return .None }
+    let item = item_at(m, d)
+    lw_locate(mut lw, id, d.file, item.span)
+    item_shape(mut lw, m, id, d.file, item)
+}
+
+priv fn prelude_shape(mut lw: Lowerer, id: crucible.ir.ShapeId) -> Option<crucible.ir.Shape> {
+    if id.name == "Unit" {
+        return .Some(.Unit { internal: false })
+    }
+    let .Some(kind) = prelude_kind(id.name) else { return .None }
+    kind_requirements(mut lw, id, kind)
+    .Some(.Simple(crucible.ir.SimpleShape { kind }))
+}
+
+priv fn kind_requirements(mut lw: Lowerer, id: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind) {
+    match kind {
+        .BigInteger => lw_require(mut lw, id, .BigInteger, builtin("BigInteger")),
+        .BigDecimal => lw_require(mut lw, id, .BigDecimal, builtin("BigDecimal")),
+        _ => {}
+    }
+}
+
+/// What every declared shape carries: its traits, notes and documentation.
+priv struct ShapeCommon {
+    internal: bool
+    sensitive: bool
+    traits: crucible.ir.IdMap<std.json.Value>
+    notes: crucible.ir.DocNotes
+    docs: Option<str>
+}
+
+/// Shape-level traits shared by every declaration: annotations, documentation and the
+/// `internal`/`sensitive` modifiers.
+priv fn shape_common(mut lw: Lowerer, m: Model, file: u64, item: Item, keyword: str, modifiers: crucible.ir.StrSet) -> ShapeCommon {
+    let annotations = lw_annotations(mut lw, m, file, item.annotations, item.modifiers, .Shape(keyword.clone()))
+    let traits = annotations.traits.clone()
+    let docs = lw_doc(mut lw, file, item.doc)
+    if docs is .Some(text) {
+        traits.insert(builtin("documentation"), json_text(text))
+    }
+    let internal = modifiers.contains("internal")
+    let sensitive = modifiers.contains("sensitive")
+    if internal {
+        traits.insert(builtin("internal"), json_empty())
+    }
+    if sensitive {
+        traits.insert(builtin("sensitive"), json_empty())
+    }
+    ShapeCommon { internal, sensitive, traits, notes: annotations.notes.clone(), docs }
+}
+
+/// Adds `more` to `traits`, replacing what is there.
+priv fn extend_traits(mut traits: crucible.ir.IdMap<std.json.Value>, more: crucible.ir.IdMap<std.json.Value>) {
+    for e in more.entries {
+        traits.insert(e.key.clone(), e.value.clone())
+    }
+}
+
+priv fn strict_trait() -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.new("crucible.protocols", "strict")
+}
+
+priv fn item_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item) -> Option<crucible.ir.Shape> {
+    match item.decl {
+        .Scalar(scalar) => scalar_shape(mut lw, m, id, file, item, scalar),
+        .Enum(e) => enum_shape(mut lw, m, id, file, item, e),
+        .List(list) => list_shape(mut lw, m, id, file, item, list),
+        .Map(map) => map_shape(mut lw, m, id, file, item, map),
+        .Structure(s) => .Some(structure_shape(mut lw, m, id, file, item, s)),
+        .Union(u) => {
+            let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive"])
+            let common = shape_common(mut lw, m, file, item, "union", modifiers)
+            let context = MemberContext { owner: id.clone(), is_union: true, site: .Nested }
+            let members = lw_members(mut lw, m, file, u.members, context)
+            .Some(.Union(crucible.ir.StructureShape {
+                internal: common.internal, sensitive: common.sensitive, members, docs: common.docs, notes: common.notes, traits: common.traits,
+            }))
+        }
+        .Error(e) => error_shape(mut lw, m, id, file, item, e),
+        _ => .None,
+    }
+}
+
+priv fn scalar_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, scalar: Scalar) -> Option<crucible.ir.Shape> {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive"])
+    let common = shape_common(mut lw, m, file, item, "scalar", modifiers)
+    let .Some(p) = prelude_type(scalar.kind.name) else {
+        lw_error(mut lw, file, scalar.kind.span, "unknown scalar kind")
+        return .None
+    }
+    let kind = p.kind
+    kind_requirements(mut lw, id, kind)
+    let info = constraint_block(mut lw, file, scalar.constraints)
+    check_constraints(mut lw, file, scalar.constraints, on_kind(kind), false)
+    let traits = common.traits.clone()
+    extend_traits(mut traits, info.traits)
+    .Some(.Simple(crucible.ir.SimpleShape {
+        internal: common.internal, sensitive: common.sensitive, kind, constraints: info.constraints, timestamp_format: info.format,
+        docs: common.docs, notes: common.notes, traits,
+    }))
+}
+
+priv fn enum_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, e: EnumDecl) -> Option<crucible.ir.Shape> {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive"])
+    let common = shape_common(mut lw, m, file, item, "enum", modifiers)
+    let integer = false
+    if e.base is .Some(base) {
+        if base.name == "integer" {
+            integer = true
+        } else {
+            lw_error(mut lw, file, base.span, "an enum is a string enum or `: integer`")
+        }
+    }
+    let names: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for value in e.values {
+        if !names.insert(value.name.name.clone()) {
+            lw_error(mut lw, file, value.name.span, "enum value `${value.name.name}` is declared twice")
+        }
+    }
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    if integer {
+        lw_require(mut lw, id, .IntEnum, builtin("IntEnum"))
+        let values: Vec<crucible.ir.IntEnumValue> = []
+        for value in e.values {
+            if int_enum_value(mut lw, m, file, id, value) is .Some(lowered) {
+                if !seen.insert("${lowered.value}") {
+                    lw_error(mut lw, file, value.span, "enum value ${lowered.value} appears twice")
+                }
+                values.push(lowered)
+            }
+        }
+        return .Some(.IntEnum(crucible.ir.IntEnumShape {
+            internal: common.internal, sensitive: common.sensitive, values, docs: common.docs, notes: common.notes, traits: common.traits,
+        }))
+    }
+    let values: Vec<crucible.ir.EnumValue> = []
+    for value in e.values {
+        let lowered = enum_value(mut lw, m, file, id, value)
+        if !seen.insert(lowered.value.clone()) {
+            lw_error(mut lw, file, value.span, "enum value ${rust_debug(lowered.value)} appears twice")
+        }
+        values.push(lowered)
+    }
+    .Some(.Enum(crucible.ir.EnumShape {
+        internal: common.internal, sensitive: common.sensitive, values, docs: common.docs, notes: common.notes, traits: common.traits,
+    }))
+}
+
+/// `internal` is the one modifier an enum value takes: sensitivity belongs to the whole enum,
+/// since a value's name is public.
+priv fn enum_value_internal(mut lw: Lowerer, file: u64, value: EnumValue) -> bool {
+    let internal = false
+    for word in value.modifiers {
+        if word.name == "internal" {
+            internal = true
+        } else {
+            lw_error(mut lw, file, word.span, "`${word.name}` does not apply to an enum value; only `internal` does")
+        }
+    }
+    internal
+}
+
+priv fn enum_value(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, value: EnumValue) -> crucible.ir.EnumValue {
+    let internal = enum_value_internal(mut lw, file, value)
+    let annotations = lw_annotations(mut lw, m, file, value.annotations, value.modifiers, .EnumValue)
+    let wire = value.name.name.clone()
+    if value.value is .Some(given) {
+        match given {
+            .Str(s) => {
+                wire = s.value.clone()
+            }
+            _ => lw_error(mut lw, file, given.span(), "a string enum value is a string"),
+        }
+    }
+    lw_locate(mut lw, id.with_member(value.name.name), file, value.span)
+    crucible.ir.EnumValue {
+        internal, name: value.name.name.clone(), value: wire, docs: lw_doc(mut lw, file, value.doc),
+        notes: annotations.notes, traits: annotations.traits,
+    }
+}
+
+priv fn int_enum_value(mut lw: Lowerer, m: Model, file: u64, id: crucible.ir.ShapeId, value: EnumValue) -> Option<crucible.ir.IntEnumValue> {
+    let internal = enum_value_internal(mut lw, file, value)
+    let annotations = lw_annotations(mut lw, m, file, value.annotations, value.modifiers, .EnumValue)
+    let number: Option<i32> = match value.value {
+        .Some(.Number(n)) => parse_int32(n.text),
+        _ => .None,
+    }
+    let .Some(wire) = number else {
+        lw_error(mut lw, file, value.span, "an integer enum value needs `= <32-bit integer>`")
+        return .None
+    }
+    lw_locate(mut lw, id.with_member(value.name.name), file, value.span)
+    .Some(crucible.ir.IntEnumValue {
+        internal, name: value.name.name.clone(), value: wire, docs: lw_doc(mut lw, file, value.doc),
+        notes: annotations.notes, traits: annotations.traits,
+    })
+}
+
+priv fn list_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, list: ListDecl) -> Option<crucible.ir.Shape> {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive", "sparse"])
+    let common = shape_common(mut lw, m, file, item, "list", modifiers)
+    // Its own constraints first: a member reaching this list again (recursion) reads them
+    // while it is pending.
+    let info = constraint_block(mut lw, file, list.constraints)
+    check_constraints(mut lw, file, list.constraints, .List, false)
+    lw.pending.insert(id.clone(), .List(info.constraints.clone()))
+    let .Some(target) = resolve_type(mut lw, m, file, list.member) else { return .None }
+    let member = collection_member(mut lw, m, id, "member", target)
+    let traits = common.traits.clone()
+    extend_traits(mut traits, info.traits)
+    let sparse = modifiers.contains("sparse")
+    if sparse {
+        lw_require(mut lw, id, .Sparse, builtin("sparse"))
+    }
+    .Some(.List(crucible.ir.ListShape {
+        internal: common.internal, sensitive: common.sensitive, sparse, member, constraints: info.constraints,
+        docs: common.docs, notes: common.notes, traits,
+    }))
+}
+
+priv fn map_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, map: MapDecl) -> Option<crucible.ir.Shape> {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive", "sparse"])
+    let common = shape_common(mut lw, m, file, item, "map", modifiers)
+    let info = constraint_block(mut lw, file, map.constraints)
+    check_constraints(mut lw, file, map.constraints, .Map, false)
+    lw.pending.insert(id.clone(), .Map(info.constraints.clone()))
+    let .Some(key_id) = resolve_type(mut lw, m, file, map.key) else { return .None }
+    let .Some(value_id) = resolve_type(mut lw, m, file, map.value) else { return .None }
+    lw_visit(mut lw, m, key_id)
+    let on = on_shape(lw, key_id)
+    if on != .Text && on != .StringEnum {
+        lw_error(mut lw, file, map.key.span, "a map key is a string or a string enum: JSON object keys are text")
+    }
+    let key = collection_member(mut lw, m, id, "key", key_id)
+    let value = collection_member(mut lw, m, id, "value", value_id)
+    let traits = common.traits.clone()
+    extend_traits(mut traits, info.traits)
+    let sparse = modifiers.contains("sparse")
+    if sparse {
+        lw_require(mut lw, id, .Sparse, builtin("sparse"))
+    }
+    .Some(.Map(crucible.ir.MapShape {
+        internal: common.internal, sensitive: common.sensitive, sparse, key, value, constraints: info.constraints,
+        docs: common.docs, notes: common.notes, traits,
+    }))
+}
+
+priv fn structure_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, s: Structure) -> crucible.ir.Shape {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive", "strict"])
+    let common = shape_common(mut lw, m, file, item, "structure", modifiers)
+    let traits = common.traits.clone()
+    let strict = modifiers.contains("strict")
+    if strict {
+        traits.insert(strict_trait(), json_empty())
+    }
+    let context = MemberContext { owner: id.clone(), site: .Structure }
+    if s.resource is .Some(resource) {
+        if is_resource(m, resource.name) {
+            context.resource = .Some(resource.name.clone())
+            context.also = view_siblings(mut lw, m, file, s, resource.name)
+            context.is_view = true
+        } else {
+            lw_error(mut lw, file, resource.span, "`${resource.name}` is not a resource")
+        }
+    }
+    let members = lw_members(mut lw, m, file, s.members, context)
+    .Structure(crucible.ir.StructureShape {
+        internal: common.internal, sensitive: common.sensitive, strict, members, docs: common.docs, notes: common.notes, traits,
+    })
+}
+
+/// The `retryable` entry of an error.
+priv struct RetryClause {
+    throttling: bool
+    reasons: Option<Vec<Ident>>
+    span: Span
+}
+
+priv fn error_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, file: u64, item: Item, e: ErrorDecl) -> Option<crucible.ir.Shape> {
+    let modifiers = lw_modifiers(mut lw, file, item, ["internal", "sensitive"])
+    let common = shape_common(mut lw, m, file, item, "error", modifiers)
+    let traits = common.traits.clone()
+    let status: Option<u16> = .None
+    let retry: Option<RetryClause> = .None
+    let written: Vec<Member> = []
+    for entry in e.entries {
+        match entry {
+            .Status(literal) => {
+                if status.is_some() {
+                    lw_error(mut lw, file, literal.span, "an error has one `status`")
+                } else if parse_status(literal.text, 400, 599) is .Some(code) {
+                    status = .Some(code)
+                } else {
+                    lw_error(mut lw, file, literal.span, "an error status is a 4xx or 5xx HTTP status code")
+                }
+            }
+            .Retryable { throttling, reasons, span } => {
+                if retry.is_some() {
+                    lw_error(mut lw, file, span, "an error is `retryable` once")
+                } else {
+                    retry = .Some(RetryClause { throttling, reasons: reasons.clone(), span })
+                }
+            }
+            .Member(member) => written.push(member.clone()),
+        }
+    }
+    let .Some(code) = status else {
+        lw_error(mut lw, file, e.name.span, "an error needs a `status`, such as `status 404`")
+        return .None
+    }
+    let fault: crucible.ir.Fault = if code >= 500 { .Server } else { .Client }
+    traits.insert(builtin("error"), json_text(if code >= 500 { "server" } else { "client" }))
+    traits.insert(builtin("httpError"), json_uint(code.to_u64()))
+    let retryable: Option<crucible.ir.Retryable> = .None
+    if retry is .Some(clause) {
+        if clause.reasons.is_none() {
+            retryable = .Some(crucible.ir.Retryable { throttling: clause.throttling })
+            let value = JsonObject.new()
+            if clause.throttling {
+                let _ = value.insert("throttling", .Bool { value: true })
+            }
+            traits.insert(builtin("retryable"), value.into_value())
+        }
+    }
+    let context = MemberContext { owner: id.clone(), site: .Error }
+    let members = lw_members(mut lw, m, file, written, context)
+    let info = error_info(mut lw, id, members, fault, code, retryable)
+    if retry is .Some(clause) {
+        if clause.reasons is .Some(reasons) {
+            info.retryable_reasons = retryable_reasons(mut lw, file, members, info.reason_member, reasons, clause.span, clause.throttling)
+        }
+    }
+    .Some(.Structure(crucible.ir.StructureShape {
+        internal: common.internal, sensitive: common.sensitive, members, error: .Some(info), docs: common.docs, notes: common.notes, traits,
+    }))
+}
+
+priv fn error_info(mut lw: Lowerer, id: crucible.ir.ShapeId, members: Vec<crucible.ir.Member>, fault: crucible.ir.Fault, status: u16, retryable: Option<crucible.ir.Retryable>) -> crucible.ir.ErrorInfo {
+    for member in members {
+        if member.traits.contains(builtin("httpPayload")) {
+            lw_require(mut lw, id.with_member(member.name), .ErrorPayload, builtin("httpPayload"))
+        }
+    }
+    let bindings = lw_bindings(mut lw, id, members, false)
+    let reasons: Vec<str> = [member.name.clone() for member in members if member.traits.contains(builtin("errorReason"))]
+    if reasons.len() > 1 {
+        lw_error_at(mut lw, id, "an error designates at most one `@errorReason` member")
+    }
+    crucible.ir.ErrorInfo {
+        reason_member: reasons.get_cloned(0),
+        protocol_headers: lw.protocol.response_headers(bindings, true),
+        body_discriminator: .Some(id.name.clone()),
+        discriminator_header: lw.protocol.error_header(),
+        timestamp_formats: bindings.timestamp_formats,
+        wire_code: id.name.clone(),
+        payload: bindings.payload,
+        header_encodings: bindings.header_encodings,
+        fault,
+        status,
+        retryable,
+        retryable_reasons: .None,
+        headers: bindings.headers,
+    }
+}
+
+priv fn retryable_reasons(mut lw: Lowerer, file: u64, members: Vec<crucible.ir.Member>, reason_member: Option<str>, reasons: Vec<Ident>, span: Span, throttling: bool) -> Option<crucible.ir.RetryableReasons> {
+    if reasons.is_empty() {
+        lw_error(mut lw, file, span, "`retryable reasons` must list at least one enum variant")
+    }
+    let target: Option<crucible.ir.ShapeId> = .None
+    if reason_member is .Some(name) {
+        for member in members {
+            if member.name == name && target.is_none() {
+                target = .Some(member.target.clone())
+            }
+        }
+    }
+    let .Some(id) = target else {
+        lw_error(mut lw, file, span, "`retryable reasons` requires an `@errorReason` member")
+        return .None
+    }
+    let variants: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    match lw.shapes.get(id) {
+        .Some(.Enum(e)) => {
+            for value in e.values {
+                variants.insert(value.name.clone(), value.value.clone())
+            }
+        }
+        _ => return .None
+    }
+    let values: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let names: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for reason in reasons {
+        if !names.insert(reason.name.clone()) {
+            lw_error(mut lw, file, reason.span, "duplicate retryable reason `${reason.name}`")
+        } else if variants.get(reason.name) is .Some(value) {
+            values.insert(value.to_owned())
+        } else {
+            lw_error(mut lw, file, reason.span, "unknown retryable reason `${reason.name}`")
+        }
+    }
+    if values.is_empty() { .None } else { .Some(crucible.ir.RetryableReasons { values, throttling }) }
+}
+
+priv fn body_shape(mut lw: Lowerer, m: Model, id: crucible.ir.ShapeId, source: BodySource) -> crucible.ir.Shape {
+    let file = source.body.file
+    let traits: crucible.ir.IdMap<std.json.Value> = crucible.ir.IdMap.new()
+    let d = DeclRef { file, item: source.body.item }
+    let .Some(operation) = operation_at(m, d) else { return .Unit { internal: false } }
+    let .Some(body) = body_at(m, source.body) else { return .Unit { internal: false } }
+    let input = body.kind is .Input
+    traits.insert(builtin(if input { "input" } else { "output" }), json_empty())
+    let strict = false
+    for word in body.modifiers {
+        if word.name == "strict" && input {
+            strict = true
+            traits.insert(strict_trait(), json_empty())
+        } else {
+            lw_error(mut lw, file, word.span, "`${word.name}` does not apply here; only an input can be `strict`")
+        }
+    }
+    let context = MemberContext { owner: id.clone(), site: if input { .Input } else { .Output } }
+    if input {
+        context.labels = source.labels.clone()
+    }
+    if operation.attachment is .Some(attachment) {
+        context.resource = .Some(attachment.resource.name.clone())
+        context.role = .Some(attachment.role.name.clone())
+        context.collection = input && (attachment.collection || attachment.role.name == "creates" || attachment.role.name == "lists")
+    }
+    let members = members_extended(mut lw, m, file, body.members, context, .Some(side_key(operation.name.name, body.kind)), operation.name.span)
+    let docs = lw_doc(mut lw, file, body.doc)
+    if docs is .Some(text) {
+        traits.insert(builtin("documentation"), json_text(text))
+    }
+    .Structure(crucible.ir.StructureShape { strict, input, members, docs, traits })
+}
+
+priv fn member_use(lw: Lowerer, owner: crucible.ir.ShapeId) -> crucible.ir.MemberUse {
+    crucible.ir.MemberUse { input: lw.http_inputs.contains(owner), output: lw.http_outputs.contains(owner) }
+}
+
+priv fn collection_member(mut lw: Lowerer, m: Model, owner: crucible.ir.ShapeId, name: str, target: crucible.ir.ShapeId) -> crucible.ir.Member {
+    lw_visit(mut lw, m, target)
+    let traits: crucible.ir.IdMap<std.json.Value> = crucible.ir.IdMap.new()
+    let format = match explicit_format(lw, target) {
+        .Some(f) => f,
+        .None => lw.protocol.member_timestamp_format(traits, member_use(lw, owner)),
+    }
+    crucible.ir.Member { name: name.clone(), target: target.clone(), constraints: constraints_of(lw, target), wire_timestamp_format: format }
+}
+
+priv fn constraints_of(lw: Lowerer, id: crucible.ir.ShapeId) -> crucible.ir.Constraints {
+    if lw.shapes.get(id) is .Some(shape) {
+        return match shape {
+            .Simple(s) => s.constraints.clone(),
+            .List(l) => l.constraints.clone(),
+            .Map(x) => x.constraints.clone(),
+            _ => crucible.ir.Constraints {},
+        }
+    }
+    if lw.pending.get(id) is .Some(pending) {
+        return match pending {
+            .List(c) => c.clone(),
+            .Map(c) => c.clone(),
+            _ => crucible.ir.Constraints {},
+        }
+    }
+    crucible.ir.Constraints {}
+}
+
+priv fn explicit_format(lw: Lowerer, id: crucible.ir.ShapeId) -> Option<crucible.ir.TimestampFormat> {
+    match lw.shapes.get(id) {
+        .Some(.Simple(s)) => s.timestamp_format,
+        _ => .None,
+    }
+}
