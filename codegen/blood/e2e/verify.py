@@ -9,19 +9,25 @@ In a temporary workspace, outside this repository, it:
 2. runs `blood check` and `blood lint` on them, and on the program the README hosts Weather with,
    and expects no error and no finding;
 3. runs `blood test`: generated clients call generated servers in one process, with no socket;
-4. with `--all`, does 1 and 2 for every model of the Rust repository's `tests/models`, server and
+4. makes a workspace of a client package exactly as it is generated, its runtime from a Git
+   repository, and of the program its README shows, declared as the README says, and runs that
+   program against a service on this machine;
+5. with `--all`, does 1 and 2 for every model of the Rust repository's `tests/models`, server and
    client, with each program the client's guide shows, under every generator option.
 
     python3 codegen/blood/e2e/verify.py --rust-repo /path/to/crucible [--all] [--update-golden]
 """
 import argparse
 import concurrent.futures
+import http.server
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -183,6 +189,79 @@ def corpus(work, models, side, options):
     expect(work, "lint", "gen/")
 
 
+HELLO = """/// A greeting service.
+service HelloService {
+    version "1"
+    protocol json
+    operations [SayHello]
+}
+
+/// Return a greeting for the supplied name.
+operation SayHello {
+    http POST "/hello" -> 200
+    input { name: string { length 1.. } }
+    output { message: string }
+}
+"""
+
+
+class Greeter(http.server.BaseHTTPRequestHandler):
+    """The service of `HELLO`."""
+
+    def do_POST(self):
+        name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["name"]
+        body = json.dumps({"message": f"Hello, {name}!"}).encode()
+        self.send_response(200 if self.path == "/hello" else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+def package_as_generated(work):
+    """A client package as a workspace member, and its README's program against a local service."""
+    origin, place = f"{work}/origin", f"{work}/member"
+    # The runtime this checkout has, as the repository a released generator pins.
+    for folder in ("compiler", "runtime"):
+        shutil.copytree(f"{work}/{folder}", f"{origin}/{folder}")
+    shutil.copy(f"{REPO}/package.lock", origin)
+    write(f"{origin}/workspace.blood", re.sub(r"(?s)members: \[.*?\]", 'members: ["compiler/*", "runtime/*"]', read(f"{REPO}/workspace.blood"), count=1))
+    git = lambda *args: subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], cwd=origin, check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "runtime")
+
+    write(f"{work}/hello/hello.cru", HELLO)
+    write(f"{work}/hello/crucible.toml", 'schema_version = 1\n\n[model]\nnamespace = "example.hello"\nlanguage = 1\nsources = ["."]\nimports = []\n')
+    ok, said = generate(work, "client", f"{work}/hello", f"{place}/sdk", [f"runtime=file://{origin}#{git('rev-parse', 'HEAD')}"])
+    if not ok:
+        sys.exit(f"hello: {said}")
+    shutil.rmtree(f"{place}/sdk/snippets")
+    declared, program = (re.search(rf"(?ms)^```blood\n({start}.*?)^```", read(f"{place}/sdk/README.md")).group(1) for start in ("caps:", "namespace app\n"))
+    # As the README says: in a workspace the grants go in its `workspace.blood`.
+    declared, grants = declared[: declared.index("grants: [")], declared[declared.index("grants: [") :]
+    write(f"{place}/app/package.blood", f'Package {{\n    name: "app"\n    version: "0.1.0"\n{declared}}}\n')
+    write(f"{place}/app/app.blood", f"/// The program the README shows.\n{program}")
+    write(f"{place}/workspace.blood", f'Workspace {{\n    toolchain: "0.0.20"\n    members: ["sdk", "app"]\n{grants}}}\n')
+    print("a client package as generated, in a workspace:", flush=True)
+    # Blood takes a runtime from this machine only in tests.
+    os.environ["BLOOD_PKG_ALLOW_LOCAL"] = "1"
+    expect(place, "pkg", "lock")
+    expect(place, "check")
+    expect(place, "build", "--dev", "app.main", "-o", f"{place}/program")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Greeter) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "HELLO_SERVICE_ENDPOINT": f"http://localhost:{server.server_port}"}
+        ran = subprocess.run([f"{place}/program"], env=env, capture_output=True, text=True, timeout=60)
+        server.shutdown()
+    print(f"  the README's program: {ran.stdout.strip() or 'FAILED'}", flush=True)
+    if ran.returncode != 0 or not re.fullmatch(r"Hello, \w+!\n", ran.stdout):
+        sys.exit(f"exit {ran.returncode}\n{ran.stdout}{ran.stderr}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rust-repo", required=True, help="a checkout of Rust Crucible, which is only read")
@@ -222,6 +301,7 @@ def main():
         expect(work, "check", "gen/")
         expect(work, "lint", "gen/")
         expect(work, "test", "gen/e2e")
+        package_as_generated(work)
         if args.all:
             for side, choices in (("server", SERVER_OPTIONS), ("client", CLIENT_OPTIONS)):
                 for options in choices:

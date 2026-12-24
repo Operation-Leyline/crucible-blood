@@ -114,7 +114,8 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     # Named for the commit it was built from, so a change of reference builds a new one.
     commit = reference.git(rust_repo, "rev-parse", "HEAD")
     cached = CACHE_DIR / f"crucible-rust-{commit[:12]}"
-    if reference.problem(rust_repo) is None and os.access(cached, os.X_OK):
+    # It says its own: one built without a revision writes other output.
+    if reference.problem(rust_repo) is None and os.access(cached, os.X_OK) and f"({commit})" in run_cmd([str(cached), "--version"])[1]:
         return cached
 
     # Build into reusable cache dir OUTSIDE the read-only Rust repo so we never dirty it.
@@ -123,8 +124,6 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env.setdefault("CARGO_BUILD_JOBS", "4")
-    # Built without a source revision, as the Blood binary is, so `new` writes the same manifest.
-    env["GIT_DIR"] = "/nonexistent"
     print(f"[parity] Building Rust crucible into {target_dir} (read-only against {rust_repo})...", flush=True)
     proc = subprocess.run(
         [
@@ -160,18 +159,9 @@ def resolve_blood_bin(explicit: str | None) -> Path:
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     out = CACHE_DIR / "crucible-blood"
-    env = os.environ.copy()
-    blood_bin_dir = str(Path.home() / ".blood" / "bin")
-    env["PATH"] = f"{blood_bin_dir}:{env.get('PATH', '')}"
-    blood_exe = shutil.which("blood", path=env["PATH"])
-    if not blood_exe:
-        raise SystemExit("error: `blood` CLI not found on PATH or in ~/.blood/bin")
-
     print(f"[parity] Building Blood crucible -> {out} ...", flush=True)
     proc = subprocess.run(
-        [blood_exe, "build", "crucible.cli.main", "-o", str(out)],
-        cwd=str(REPO_ROOT),
-        env=env,
+        [str(REPO_ROOT / "tools" / "build_cli.sh"), str(out)],
         capture_output=True,
         text=True,
         check=False,
@@ -179,7 +169,7 @@ def resolve_blood_bin(explicit: str | None) -> Path:
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)
-        raise SystemExit(f"error: blood build failed (exit {proc.returncode})")
+        raise SystemExit(f"error: tools/build_cli.sh failed (exit {proc.returncode})")
     return out
 
 
@@ -486,7 +476,7 @@ def main() -> int:
     parser.add_argument(
         "--blood-bin",
         default=None,
-        help="Path to Blood crucible binary (auto-built via `blood build crucible.cli.main` if omitted)",
+        help="Path to Blood crucible binary (auto-built via `tools/build_cli.sh` if omitted)",
     )
     parser.add_argument(
         "--layer",

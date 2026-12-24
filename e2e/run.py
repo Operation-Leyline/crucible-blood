@@ -373,7 +373,7 @@ class Run:
     def cli(self):
         def make():
             os.makedirs(f"{WORK}/bin", exist_ok=True)
-            blood(REPO, "build", "--dev", "crucible.cli.main", "-o", f"{WORK}/bin/crucible")
+            done(subprocess.run([*SLOT, f"{REPO}/tools/build_cli.sh", f"{WORK}/bin/crucible", "--dev"], capture_output=True, text=True))
             return f"{WORK}/bin/crucible"
 
         return self.once("the Blood crucible", make)
@@ -393,10 +393,7 @@ class Run:
                 for tool, out in ((ours, f"e2e/generated/{name}-ts"), ("target/debug/crucible", f"e2e/generated-by-rust/{name}-ts")):
                     shutil.rmtree(f"{root}/{out}", ignore_errors=True)
                     done(subprocess.run([tool, "generate", "ts", *options, "--out", out, "--package-name", f"@example/{name}"], cwd=root, capture_output=True, text=True))
-                    files = contents(f"{root}/{out}")
-                    # The commit each generator was built from. A source build of Blood's names none.
-                    files["crucible.json"] = re.sub(rb'(?m)^  "generatorRevision": ".*",\n', b"", files["crucible.json"])
-                    trees.append(files)
+                    trees.append(contents(f"{root}/{out}"))
                 differ = [file for file in sorted({*trees[0], *trees[1]}) if trees[0].get(file) != trees[1].get(file)]
                 same = len({*trees[0], *trees[1]}) - len(differ)
                 self.tally.add(f"files of the TypeScript client {name}: Blood's and Rust's compared", same, len(differ), "\n".join(differ))
