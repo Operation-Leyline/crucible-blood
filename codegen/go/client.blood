@@ -1,0 +1,115 @@
+/// `client.go`: the client struct, a method for each operation, and paginators.
+namespace crucible.codegen.go
+
+/// The runtime schema as compact JSON: the shared one, with each streaming operation's response
+/// mode and each sensitive shape marked.
+priv fn wire_schema_text(service: crucible.ir.Service) -> str {
+    let described = crucible.codegen.common.native_streaming_schema(service) { name => exported(name) }
+    let schema = crucible.codegen.common.JsonObject.from_value(described)
+    let shapes = crucible.codegen.common.JsonObject.new()
+    if (schema.get("shapes") ?? .Null) is .Object { keys, values } {
+        // The schema lists the service's shapes in the service's order.
+        for i in 0..keys.len() {
+            let shape = crucible.codegen.common.JsonObject.from_value(values[i].clone())
+            let sensitive = match service.shapes.entries.get_view(i) {
+                .Some(entry) => entry.value.sensitive()
+                .None => false
+            }
+            if sensitive { shape.flag("sensitive", true) }
+            shapes.push(keys[i], shape.build())
+        }
+    }
+    schema.set("shapes", shapes.build())
+    crucible.ir.json_compact(schema.build())
+}
+
+/// The file's source, with `schema` as the runtime reads it.
+priv fn client_source(service: crucible.ir.Service, options: Options, header: str, schema: str) -> str {
+    let client = client_name(service)
+    let out = std.text.Builder.from_str(header)
+    if !service.operations.is_empty() { out.push_str("import \"context\"\n\n") }
+    out.push_str("var wireSchema = mustSchema(${literal(schema)})\n\n")
+    push_doc(mut out, service, .Client, client, "${service.docs ?? ""}\n\nHTTP client. Construct with New$client(Config). It can be shared across goroutines if supplied transports, callbacks and middleware are concurrency-safe. There is no close method; callers own custom transport cleanup. Do not mutate shared configuration maps after construction.")
+    out.push_str("type $client struct { *clientRuntime }\n\n")
+    out.push_str("// New$client validates configuration and applies defaults without sending a request.\n")
+    out.push_str("func New$client(config Config) (*$client, error) {\n")
+    out.push_str(" if config.Endpoint == \"\" { config.Endpoint = ${literal(options.endpoint ?? "")} }\n")
+    out.push_str(" runtime, err := newClient(config, wireSchema)\n if err != nil { return nil, err }\n")
+    out.push_str(" return &$client{clientRuntime: runtime}, nil\n}\n\n")
+    push_modeled_errors(mut out, service)
+    for op in service.operations {
+        push_operation(mut out, service, client, op)
+        if op.paginated is .Some(paginated) { push_paginator(mut out, service, client, op, paginated) }
+    }
+    out.finish()
+}
+
+/// `modeledError`: a response's error as the struct of the shape it names.
+priv fn push_modeled_errors(mut out: std.text.Builder, service: crucible.ir.Service) {
+    out.push_str("func modeledError(target string, values map[string]any, metadata *ServiceError) error {\n switch target {\n")
+    for entry in service.shapes.entries {
+        let .Structure(shape) = entry.value else { continue }
+        if shape.error.is_none() { continue }
+        out.push_str(" case ${literal(entry.key.text())}:\n  result := &${type_name(service, entry.key)}{Metadata: metadata}\n")
+        out.push_str("  if err := decodeModel(wireSchema, target, values, result); err != nil { return metadata }\n")
+        if service.error_docs_base.is_some() {
+            out.push_str("  metadata.Metadata.DocURL = errorDocURL(wireSchema.Shapes[target].Error.Documentation, values)\n")
+        }
+        out.push_str("  return result\n")
+    }
+    out.push_str(" }\n return metadata\n}\n\n")
+}
+
+/// The Go type of an operation's input or output; `Unit` where it has none.
+priv fn payload_type(service: crucible.ir.Service, id: Option<crucible.ir.ShapeId>) -> str {
+    match id {
+        .Some(target) => go_type(service, target, "")
+        .None => "Unit"
+    }
+}
+
+/// An operation's input or output shape as the runtime looks it up: empty where it has none.
+priv fn payload_target(id: Option<crucible.ir.ShapeId>) -> str {
+    literal(crucible.codegen.common.id_text(id) ?? "")
+}
+
+priv fn push_operation(mut out: std.text.Builder, service: crucible.ir.Service, client: str, op: crucible.ir.Operation) {
+    let method = exported(op.name())
+    let input = payload_type(service, op.input)
+    let output = payload_type(service, op.output)
+    let name = literal(op.name())
+    push_noted_doc(mut out, service, .Client, "", method, .Some(crucible.codegen.common.operation_documentation(service, op)), op.notes)
+    if op.response_mode == .ServerStream {
+        out.push_str("func (c *$client) $method(ctx context.Context, input $input) (*ResponseStream[$output], error) {\n")
+        out.push_str(" return openResponseStream[$output](c.clientRuntime, ctx, $name, input)\n}\n\n")
+        return
+    }
+    out.push_str("func (c *$client) $method(ctx context.Context, input $input) ($output, error) {\n var output $output\n")
+    out.push_str(" values, err := c.call(ctx, $name, input)\n if err != nil { return output, err }\n")
+    out.push_str(" err = decodeModel(c.schema, ${payload_target(op.output)}, values, &output)\n return output, err\n}\n\n")
+}
+
+priv fn push_paginator(mut out: std.text.Builder, service: crucible.ir.Service, client: str, op: crucible.ir.Operation, paginated: crucible.ir.Paginated) {
+    let pages = pages_name(op.name())
+    let paginator = paginator_name(op.name())
+    let input = payload_type(service, op.input)
+    let output = payload_type(service, op.output)
+    let input_token = literal(paginated.input_token)
+    out.push_str("// $paginator fetches pages sequentially and rejects repeated tokens. Do not share it across goroutines.\n")
+    out.push_str("type $paginator struct { client *$client; input map[string]any; seen map[string]bool; done bool }\n")
+    out.push_str("// $pages snapshots input and creates a paginator without sending a request.\n")
+    out.push_str("func (c *$client) $pages(input $input) (*$paginator, error) {\n")
+    out.push_str(" values, err := encodeModel(c.schema, ${payload_target(op.input)}, input)\n if err != nil { return nil, err }\n")
+    out.push_str(" seen := map[string]bool{}\n if token, ok := values[$input_token].(string); ok && token != \"\" { seen[token] = true }\n")
+    out.push_str(" return &$paginator{client:c, input:values, seen:seen}, nil\n}\n")
+    out.push_str("// HasMorePages reports whether pagination has reached the end.\n")
+    out.push_str("func (p *$paginator) HasMorePages() bool { return !p.done }\n")
+    out.push_str("// NextPage fetches one page using ctx and advances its token; returns an error for exhausted or repeated tokens.\n")
+    out.push_str("func (p *$paginator) NextPage(ctx context.Context) ($output, error) {\n var result $output\n")
+    out.push_str(" if p.done { return result, errNoMorePages }\n")
+    out.push_str(" values, err := p.client.callValues(ctx, ${literal(op.name())}, p.input)\n if err != nil { return result, err }\n")
+    out.push_str(" if err = decodeModel(p.client.schema, ${payload_target(op.output)}, values, &result); err != nil { return result, err }\n")
+    out.push_str(" token, err := pageToken(values, ${literal(paginated.output_token)})\n if err != nil { return result, err }\n")
+    out.push_str(" if token == \"\" { p.done = true } else if p.seen[token] { p.done = true; return result, errRepeatedToken } else { p.seen[token] = true; p.input[$input_token] = token }\n")
+    out.push_str(" return result, nil\n}\n\n")
+}
