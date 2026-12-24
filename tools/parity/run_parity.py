@@ -11,9 +11,9 @@ modifies or dirties it) and compares outputs across four parity layers:
            `scaffold`, `export-artifact` and `sdk` over every model and golden directory
 
 Usage:
-  python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 1 --filter weather
-  python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer all --json-report tools/parity/reports/latest.json
-  python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 4 --target go
+  python3 tools/parity/run_parity.py --layer 1 --filter weather
+  python3 tools/parity/run_parity.py --layer all --json-report tools/parity/reports/latest.json
+  python3 tools/parity/run_parity.py --layer 4 --target go
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import layer4
+import reference
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = REPO_ROOT / "tools" / "parity" / ".cache"
@@ -110,15 +111,11 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
             raise SystemExit(f"error: --rust-bin not found: {p}")
         return p
 
-    candidates = [
-        rust_repo / "target" / "release" / "crucible",
-        rust_repo / "target" / "debug" / "crucible",
-        CACHE_DIR / "rust-target" / "release" / "crucible",
-        CACHE_DIR / "rust-target" / "debug" / "crucible",
-    ]
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
+    # Named for the commit it was built from, so a change of reference builds a new one.
+    commit = reference.git(rust_repo, "rev-parse", "HEAD")
+    cached = CACHE_DIR / f"crucible-rust-{commit[:12]}"
+    if reference.problem(rust_repo) is None and os.access(cached, os.X_OK):
+        return cached
 
     # Build into reusable cache dir OUTSIDE the read-only Rust repo so we never dirty it.
     target_dir = CACHE_DIR / "rust-target"
@@ -148,7 +145,10 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     built = target_dir / "release" / "crucible"
     if not built.is_file():
         raise SystemExit(f"error: expected built Rust binary at {built}")
-    return built
+    if reference.problem(rust_repo) is not None:
+        return built
+    shutil.copy2(built, cached)
+    return cached
 
 
 def resolve_blood_bin(explicit: str | None) -> Path:
@@ -470,13 +470,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Crucible Blood vs Rust differential parity harness")
     parser.add_argument(
         "--rust-repo",
-        default="/home/orca/projects/crucible/crucible",
-        help="Path to read-only Rust Operation-Leyline/crucible checkout",
+        default=str(reference.CHECKOUT),
+        help=f"Path to a Rust Operation-Leyline/crucible checkout at {reference.COMMIT[:8]}, which is only read (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--any-commit",
+        action="store_true",
+        help="Compare with whatever commit --rust-repo is at, not only the reference that reference.py names",
     )
     parser.add_argument(
         "--rust-bin",
         default=None,
-        help="Path to Rust crucible binary (auto-detected or built into tools/parity/.cache/rust-target)",
+        help="Path to Rust crucible binary (built from --rust-repo into tools/parity/.cache if omitted)",
     )
     parser.add_argument(
         "--blood-bin",
@@ -520,6 +525,8 @@ def main() -> int:
     rust_repo = Path(args.rust_repo).expanduser().resolve()
     if not (rust_repo / "Cargo.toml").is_file():
         raise SystemExit(f"error: --rust-repo does not look like a Rust crucible checkout: {rust_repo}")
+    if not args.any_commit and (problem := reference.problem(rust_repo)):
+        raise SystemExit(f"error: {problem}\n(--any-commit compares with it all the same)")
 
     layers = parse_layers(args.layer)
     rust_bin = resolve_rust_bin(rust_repo, args.rust_bin)
@@ -548,6 +555,7 @@ def main() -> int:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "rust_repo": str(rust_repo),
+            "rust_commit": reference.git(rust_repo, "rev-parse", "HEAD"),
             "rust_bin": str(rust_bin),
             "rust_version": rust_ver,
             "blood_bin": str(blood_bin),
