@@ -89,7 +89,7 @@ def blood(cwd, *args):
 def driver():
     """The generator, built from this checkout."""
     work = f"{WORK}/gen"
-    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli")))
+    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release")))
     if os.path.isfile(f"{work}/stamp") and open(f"{work}/stamp").read() == stamp:
         return f"{work}/driver"
     say("building the generator")
@@ -173,6 +173,8 @@ def rust_overlay(rust_repo):
     os.makedirs(work, exist_ok=True)
     for entry in ("crates", "tests", "docs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md"):
         link = f"{work}/{entry}"
+        if os.path.islink(link) and os.readlink(link) != f"{rust_repo}/{entry}":
+            os.remove(link)
         if not os.path.islink(link):
             os.symlink(f"{rust_repo}/{entry}", link)
     changed = rust_changes(rust_repo)
@@ -443,7 +445,8 @@ def compared(run, name, results):
 
 def same_answers(run):
     """The same bytes to both servers over HTTP: the end-to-end services, and those of the Rust
-    tests that need models or handlers of their own."""
+    tests that need models or handlers of their own. Both trust one issuer of tokens."""
+    os.environ["E2E_ISSUER"] = f"http://{run.servers.serve(run.rust_server('e2e_tests'), 'issuer')}"
     services = [
         (name, cases, programs)
         for suite, programs in (

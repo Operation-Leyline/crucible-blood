@@ -89,10 +89,11 @@ UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 TIME = re.compile(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)")
 
 
-EPOCH = re.compile(r'("createdAt":)\d+(\.\d+)?')
+EPOCH = re.compile(r'(\\?"createdAt\\?":)\d+(\.\d+)?')
 
 
 def settled(text):
+    text = re.sub(r"p1\.k1\.[\w-]+", "<page token>", text)
     return EPOCH.sub(r"\1<time>", TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 
@@ -372,6 +373,8 @@ def runner():
 
 
 CASES = {"weather": weather, "shop": shop, "runner": runner}
+# The services that remember: their cases are sent in turn. The others' each stand alone.
+STORIES = {"idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
 
 
 # What differs from Rust on purpose or by the limits of Blood 0.0.20, by `service: case: part`,
@@ -392,6 +395,22 @@ KNOWN = {
     r"weather: a broken escape in a label: .*": (
         lambda rust, blood: True,
         "`pkg/http` refuses a path with a broken escape before the service sees it",
+    ),
+    r"observability: the query '.*%GG.*': .*": (
+        lambda rust, blood: True,
+        "`pkg/http` refuses a query with a broken escape before the service sees it",
+    ),
+    r"auth: an ID token whose iat is 9999999999: .*": (
+        lambda rust, blood: True,
+        "`crucible.auth` refuses a token issued in the future; Rust does not read `iat`",
+    ),
+    r"auth: a token too long: .*": (
+        lambda rust, blood: True,
+        "`pkg/http` refuses a header over 8 KiB with a 431 of its own; Rust reads it and refuses the token",
+    ),
+    r"auth-modelled: MCP with .*": (
+        lambda rust, blood: True,
+        "pull request 43 makes a credential refused over MCP an HTTP refusal here too",
     ),
     r"weather: an expectation: .*": (
         lambda rust, blood: True,
@@ -425,6 +444,10 @@ KNOWN = {
         lambda rust, blood: rust is None and blood == '"event-request"',
         "the tests' own layer about the hub answers before Rust's pipeline, and inside Blood's",
     ),
+    r"(auth|auth-headers|auth-keys|auth-modelled|desk|desk-shadow|mail|mail-.*|roles): .*: (crucible-version|vary)": (
+        lambda rust, blood: rust is None,
+        "the Rust test lists these operations by hand, without the release a generated service names itself",
+    ),
     r"streams: HEAD of a stream .*: content-length": (
         lambda rust, blood: rust is None and blood == "0",
         "`pkg/http` writes a length on every answer it sends whole, as it does the one to a HEAD",
@@ -450,15 +473,16 @@ KNOWN = {
 
 def differences(name, cases, rust, blood):
     """Sends every one of `cases` of service `name` to both addresses, and compares the answers."""
-    # The weather service remembers: its cases are one story. The others' stand alone.
-    workers = 1 if name == "weather" else 16
+    workers = 1 if name in STORIES else 16
 
     def both(case):
         title, raw, frames = (*case, ())[:3]
-        return title, answer(rust, raw, frames), answer(blood, raw, frames)
+        # A request that carries what a server sealed for itself is a pair, one for each.
+        theirs, ours = raw if isinstance(raw, tuple) else (raw, raw)
+        return title, answer(rust, theirs, frames), answer(blood, ours, frames)
 
     with ThreadPoolExecutor(workers) as pool:
-        return compare(name, pool.map(both, list(cases())))
+        return compare(name, pool.map(both, list(cases(*(rust, blood)[: cases.__code__.co_argcount]))))
 
 
 def compare(name, answers):
