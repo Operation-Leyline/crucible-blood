@@ -35,9 +35,9 @@ CLIENT_CAPS = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 SERVER_CAPS = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 # Model, server package, client package.
 RUN = [
-    ("weather", "weather", "weather-sdk"),
-    ("server-stream", "streams", "streams-sdk"),
-    ("runner-channel", "runner-service", "runner-service-sdk"),
+    ("weather", "weather", "weather_sdk"),
+    ("server-stream", "streams", "streams_sdk"),
+    ("runner-channel", "runner-service", "runner_service_sdk"),
     ("version-line-renames", "shop", None),
 ]
 # The README and the tests host Weather's tools too.
@@ -134,18 +134,18 @@ def golden(work, update):
     write(f"{work}/golden/model.cru", model)
     write(f"{work}/golden/crucible.toml", 'schema_version = 1\n\n[model]\nnamespace = "example.test"\nlanguage = 1\nsources = ["."]\nimports = []\n')
     text = "/// What `DEPOT` generates. Written by `e2e/verify.py --update-golden`: do not edit by hand.\nnamespace crucible.codegen.blood\n"
-    for side, name, file in (("server", "depot", "crucible_service"), ("client", "depot-sdk", "client")):
+    for side, name, file in (("server", "depot", "crucible_service"), ("client", "depot_sdk", "client")):
         ok, said = generate(work, side, f"{work}/golden", f"{work}/gen/{name}", [])
         if not ok:
             sys.exit(f"golden: {said}")
         text += f'\nconst DEPOT_{side.upper()}: str = r##"{read(f"{work}/gen/{name}/{file}.blood")}"##\n'
     write(f"{work}/gen/depot/package.blood", manifest("depot", SERVER_CAPS, SERVER_DEPS))
     shown = ""
-    for file in sorted(os.listdir(f"{work}/gen/depot-sdk/snippets")):
+    for file in sorted(os.listdir(f"{work}/gen/depot_sdk/snippets")):
         title = file[: -len(".txt")].replace("example.test_", "example.test#").replace("_pages", ", pages")
-        shown += f"=====> {title}\n" + read(f"{work}/gen/depot-sdk/snippets/{file}")
+        shown += f"=====> {title}\n" + read(f"{work}/gen/depot_sdk/snippets/{file}")
     text += f'\nconst DEPOT_PROGRAMS: str = r##"{shown}"##\n'
-    programs(work, "depot-sdk", "depot_sdk")
+    programs(work, "depot_sdk", "depot_sdk")
     if update:
         write(files, text)
     elif read(files) != text:
@@ -221,27 +221,34 @@ class Greeter(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def committed(folder):
+    """Makes `folder` a Git repository, and answers its only commit."""
+    git = lambda *args: subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], cwd=folder, check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "generated")
+    return git("rev-parse", "HEAD")
+
+
 def package_as_generated(work):
-    """A client package as a workspace member, and its README's program against a local service."""
+    """A client package as a workspace member and fetched from Git, and its README's program against a local service."""
     origin, place = f"{work}/origin", f"{work}/member"
     # The runtime this checkout has, as the repository a released generator pins.
     for folder in ("compiler", "runtime"):
         shutil.copytree(f"{work}/{folder}", f"{origin}/{folder}")
     shutil.copy(f"{REPO}/package.lock", origin)
     write(f"{origin}/workspace.blood", re.sub(r"(?s)members: \[.*?\]", 'members: ["compiler/*", "runtime/*"]', read(f"{REPO}/workspace.blood"), count=1))
-    git = lambda *args: subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], cwd=origin, check=True, capture_output=True, text=True).stdout.strip()
-    git("init", "-q")
-    git("add", "-A")
-    git("commit", "-q", "-m", "runtime")
+    runtime = committed(origin)
 
     write(f"{work}/hello/hello.cru", HELLO)
     write(f"{work}/hello/crucible.toml", 'schema_version = 1\n\n[model]\nnamespace = "example.hello"\nlanguage = 1\nsources = ["."]\nimports = []\n')
-    ok, said = generate(work, "client", f"{work}/hello", f"{place}/sdk", [f"runtime=file://{origin}#{git('rev-parse', 'HEAD')}"])
+    ok, said = generate(work, "client", f"{work}/hello", f"{place}/sdk", [f"runtime=file://{origin}#{runtime}"])
     if not ok:
         sys.exit(f"hello: {said}")
     shutil.rmtree(f"{place}/sdk/snippets")
     declared, program = (re.search(rf"(?ms)^```blood\n({start}.*?)^```", read(f"{place}/sdk/README.md")).group(1) for start in ("caps:", "namespace app\n"))
     # As the README says: in a workspace the grants go in its `workspace.blood`.
+    whole = declared
     declared, grants = declared[: declared.index("grants: [")], declared[declared.index("grants: [") :]
     write(f"{place}/app/package.blood", f'Package {{\n    name: "app"\n    version: "0.1.0"\n{declared}}}\n')
     write(f"{place}/app/app.blood", f"/// The program the README shows.\n{program}")
@@ -260,6 +267,16 @@ def package_as_generated(work):
     print(f"  the README's program: {ran.stdout.strip() or 'FAILED'}", flush=True)
     if ran.returncode != 0 or not re.fullmatch(r"Hello, \w+!\n", ran.stdout):
         sys.exit(f"exit {ran.returncode}\n{ran.stdout}{ran.stderr}")
+    # Blood is stricter about the name of a package it fetches than about a member's.
+    print("the same package from Git, without a workspace:", flush=True)
+    source = f'source: .Git {{ url: "file://{place}/sdk", rev: "{committed(f"{place}/sdk")}" }}, '
+    fetched, own = re.subn(r'(Dep \{ name: "hello_service_sdk", )', lambda found: found[1] + source, whole)
+    if own != 1:
+        sys.exit(f"the README does not depend on hello_service_sdk:\n{whole}")
+    shutil.copytree(f"{place}/app", f"{work}/alone")
+    write(f"{work}/alone/package.blood", f'Package {{\n    name: "app"\n    version: "0.1.0"\n{fetched}}}\n')
+    expect(f"{work}/alone", "pkg", "lock")
+    expect(f"{work}/alone", "check")
 
 
 def main():

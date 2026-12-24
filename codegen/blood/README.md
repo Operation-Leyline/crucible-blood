@@ -78,6 +78,10 @@ tool answers 403 to everyone.
 permissions and roles are open, so a value from a newer service is kept rather than refused. A
 program chooses the network by the layers it provides; `http.Call.Loopback` opens no socket.
 
+The package's name is also its namespace: `HelloService` is `hello_service_sdk`. Blood fetches no
+package with a hyphen or an upper-case letter in its name, so `--package-name` refuses one and says
+what to write instead.
+
 A model Blood cannot spell (two members with one spelling, a name over 128 characters, a shape
 with the name of a generated type) is refused with a diagnostic at the shape.
 
