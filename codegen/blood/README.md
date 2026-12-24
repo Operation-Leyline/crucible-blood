@@ -37,7 +37,7 @@ priv fn serving() -> crucible.server.AppConfig {
     crucible.server.AppConfig { mcp: .Some(crucible.server.McpConfig { allow_operations: ["GetCity", "ListCities"] }) }
 }
 
-pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucible.server.BuildError, regex.Refused, std.os.Errno } {
+pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucible.server.BuildError, crucible.compat_pure.PatternRefused, std.os.Errno } {
     let seed = provide { std.sys.Random.Live } { crucible.auth.CacheSeed.random()? }
     provide {
         http.Client.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}),

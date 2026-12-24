@@ -70,7 +70,7 @@ def dep(name, caps=None, source=None):
     return f'name: "{name}"' + (f", source: {source}" if source else "") + (f", caps: {caps}" if caps else "")
 
 
-SERVER_DEPS = [dep("crucible.compat_pure"), dep("crucible.wire"), dep("regex", source=".Blood"), dep("crucible.server", SERVER_CAPS)]
+SERVER_DEPS = [dep("crucible.compat_pure"), dep("crucible.wire"), dep("crucible.server", SERVER_CAPS)]
 PROGRAM_DEPS = [dep("crucible.client", CLIENT_CAPS), dep("crucible.wire"), dep("http", CLIENT_CAPS, ".Blood")]
 
 

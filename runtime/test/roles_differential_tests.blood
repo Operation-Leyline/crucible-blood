@@ -1,0 +1,595 @@
+/// `RoleCatalogue` decisions against a deliberately naive interpreter written straight from the IR,
+/// over random models, bindings and checks (Rust `tests/roles_differential.rs`). Each case writes a
+/// `.cru` model (a resource tree, permissions of every tier, scopes of every kind, roles with
+/// inclusion, `*`, `except`, holders, assigners, `by service` grants and sometimes `custom`),
+/// compiles it, lays its catalogue out as the generator does, and asks both for every check. A
+/// check on every instance (`R(*)`) is also asked as a `filters` listing of that collection.
+///
+/// The interpreter shares nothing with the runtime but the IR: grants are the role's `effective`
+/// and `by_service` lists, compared by name, and no bitset, index or table is involved.
+namespace crucible.test
+
+// ── Random cases ─────────────────────────────────────────────────────────────────────────
+
+/// Repeatable random choices (splitmix64).
+@derive(Copy)
+priv struct Dice { pub state: u64 }
+
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let z = (d.state ^ (d.state >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31)
+}
+
+/// A number under `n`.
+priv fn Dice.under(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+/// A number from `low` to `high`.
+priv fn Dice.between(mut d: Dice, low: u64, high: u64) -> u64 { low + d.under(high - low + 1) }
+
+/// True `percent` times in a hundred.
+priv fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.under(100) < percent }
+
+@derive(Copy)
+priv struct RandomGrant {
+    pub resource: u64
+    /// 0 named, 1 `*`, 2 `* except`.
+    pub how: u64
+    pub mask: u64
+    pub by_service: bool
+}
+
+/// Text joined by `, `.
+priv fn comma(items: Vec<str>) -> str { std.text.join(items, ", ") }
+
+/// Whether resource `r` is `ancestor` or beneath it.
+priv fn is_within(parents: Vec<Option<u64>>, r: u64, ancestor: u64) -> bool {
+    let at = r
+    loop {
+        if at == ancestor { return true }
+        let .Some(up) = parents[at] else { return false }
+        at = up
+    }
+    false
+}
+
+/// Whether one of the scopes `at`, each a kind (0 service, 1 one instance, 2 every instance) and a
+/// resource, reaches `resource`.
+priv fn scopes_reach(parents: Vec<Option<u64>>, scopes: Vec<(u64, u64)>, at: Vec<u64>, resource: u64) -> bool {
+    for s in at {
+        let (kind, on) = scopes[s]
+        if kind == 0 || is_within(parents, resource, on) { return true }
+    }
+    false
+}
+
+/// A random model. What the compiler would refuse is made valid: a parent is declared earlier, a
+/// grant no scope of its role reaches is `by service`, and an inclusion whose grants the role's
+/// scopes do not reach is dropped.
+priv fn random_model(mut d: Dice) -> str {
+    let n = d.between(1, 5)
+    let parents: Vec<Option<u64>> = []
+    let tiers: Vec<Vec<u64>> = []
+    for i in 0..n {
+        parents.push(if i > 0 && d.chance(50) { .Some(d.under(i)) } else { .None })
+        let count = d.between(1, 3)
+        tiers.push([d.under(4) for _ in 0..count])
+    }
+    let scope_count = d.between(1, 4)
+    let scopes: Vec<(u64, u64)> = [(d.under(3), d.under(n)) for _ in 0..scope_count]
+    let role_count = d.between(1, 5)
+    let out: str = ""
+    let roots = ["R$i" for i in 0..n if parents[i] is .None]
+    let custom = if d.chance(50) { " custom" } else { "" }
+    let scope_names = comma(["s$i" for i in 0..scope_count])
+    let role_names = comma(["r$i" for i in 0..role_count])
+    out.push("service Gen {\n    version \"1\"\n    protocol json\n    auth bearer\n    resources [${comma(roots)}]\n    principals Kind\n    scopes [$scope_names]\n    roles [$role_names]$custom direct\n}\n\n")
+    out.push("enum Kind {\n    A = \"a\"\n    B = \"b\"\n}\n\nstring Id { length 1..40 }\n\n")
+    for i in 0..n {
+        let parent = if parents[i] is .Some(p) { " in R$p" } else { "" }
+        out.push("resource R$i$parent {\n    id r${i}Id: Id\n")
+        for k in 0..tiers[i].len() {
+            let prefix = match tiers[i][k] {
+                1 => "@notGrantable "
+                2 => "@permissionOnly "
+                3 => "internal "
+                _ => ""
+            }
+            out.push("    ${prefix}permission p$k = \"r$i:p$k\"\n")
+        }
+        out.push("}\n\n")
+    }
+    for i in 0..scope_count {
+        let (kind, on) = scopes[i]
+        let target = if kind == 0 { "service" } else if kind == 1 { "R$on" } else { "R$on(*)" }
+        out.push("scope s$i = \"s$i\" on $target\n")
+    }
+    // Per role, the resources its outright grants are on, inclusion followed.
+    let outright: Vec<Vec<u64>> = []
+    for i in 0..role_count {
+        out.push(random_role(mut d, i, role_count, parents, tiers, scopes, mut outright))
+    }
+    out
+}
+
+priv fn random_role(mut d: Dice, i: u64, role_count: u64, parents: Vec<Option<u64>>, tiers: Vec<Vec<u64>>, scopes: Vec<(u64, u64)>, mut outright: Vec<Vec<u64>>) -> str {
+    let at: Vec<u64> = []
+    let places = d.between(1, 3)
+    for _ in 0..places {
+        let s = d.under(scopes.len())
+        if !at.contains(s) { at.push(s) }
+    }
+    at.sort()
+    let mine: Vec<u64> = []
+    let grants: str = ""
+    let granted: Vec<u64> = []
+    let grant_count = d.under(4)
+    for _ in 0..grant_count {
+        let grant = RandomGrant { resource: d.under(parents.len()), how: d.under(3), mask: d.under(256), by_service: d.chance(25) }
+        let r = grant.resource
+        if granted.contains(r) { continue }
+        granted.push(r)
+        let star = [k for k in 0..tiers[r].len() if tiers[r][k] != 2]
+        let picked = ["p$k" for k in 0..tiers[r].len() if (grant.mask >> k) & 1 == 1]
+        if picked.is_empty() { picked.push("p0") }
+        let list = if grant.how == 1 && !star.is_empty() { "*" } else if grant.how == 2 && star.len() >= 2 { "* except [p${star[0]}]" } else { comma(picked) }
+        let by_service = grant.by_service || !scopes_reach(parents, scopes, at, r)
+        if !by_service { mine.push(r) }
+        grants.push("    grants R$r [$list]${if by_service { " by service" } else { "" }}\n")
+    }
+    let includes: Vec<u64> = []
+    let include_count = d.under(3)
+    for _ in 0..include_count {
+        let raw = d.under(8)
+        if i == 0 { continue }
+        let j = raw % i
+        let reached = !includes.contains(j)
+        for r in outright[j] {
+            if !scopes_reach(parents, scopes, at, r) { reached = false }
+        }
+        if !reached { continue }
+        includes.push(j)
+        for r in outright[j].clone() { mine.push(r) }
+    }
+    outright.push(mine)
+    let out: str = "role r$i = \"r$i\" {\n    at [${comma(["s$s" for s in at])}]\n"
+    if !includes.is_empty() { out.push("    includes [${comma(["r$j" for j in includes])}]\n") }
+    out.push(grants)
+    out.push(match d.under(4) {
+        1 => "    holders [A]\n"
+        2 => "    holders [B]\n"
+        3 => "    holders [A, B]\n"
+        _ => ""
+    })
+    if d.chance(50) { out.push("    assignedBy [r${d.under(role_count)}]\n") }
+    out.push("}\n")
+    out
+}
+
+priv fn compiled_model(files: Vec<crucible.lang.SourceFile>) -> crucible.ir.Service fails { ContractError } {
+    let compiled = crucible.lang.compile(crucible.lang.Package.new("example.gen", files), .None)
+    match compiled.service {
+        .Some(service) => service.clone()
+        .None => fail ContractError.Model { message: compiled.render() }
+    }
+}
+
+// ── The catalogue ────────────────────────────────────────────────────────────────────────
+
+/// A permission the catalogue holds, and where the IR declares it.
+priv struct LaidOut {
+    pub resource: crucible.ir.ShapeId
+    pub declared: crucible.ir.Permission
+    pub info: crucible.wire.PermissionInfo
+}
+
+priv fn laid_out(service: crucible.ir.Service) -> Vec<LaidOut> {
+    let out: Vec<LaidOut> = []
+    for e in service.permissions.entries {
+        let resource = crucible.wire.ResourceInfo { name: e.value.name.clone(), identifiers: e.value.identifiers.clone(), not_found: "" }
+        for p in e.value.permissions {
+            if p.alias_of is .Some(_) { continue }
+            let tier: crucible.wire.Tier = match p.tier {
+                .Public => .Public
+                .PermissionOnly => .PermissionOnly
+                .NotGrantable => .NotGrantable
+                .Internal => .Internal
+            }
+            out.push(LaidOut { resource: e.key.clone(), declared: p.clone(), info: crucible.wire.PermissionInfo { resource: resource.clone(), symbol: p.symbol.clone(), value: p.value.clone(), tier, denied: "" } })
+        }
+    }
+    out
+}
+
+/// The names and values of the model's `principals`.
+priv fn principal_kinds(service: crucible.ir.Service) -> Vec<(str, str)> {
+    let .Some(id) = service.role_settings.principals else { return [] }
+    let .Some(shape) = service.shapes.get(id) else { return [] }
+    match shape {
+        .Enum(e) => [(v.name.clone(), v.value.clone()) for v in e.values]
+        _ => []
+    }
+}
+
+priv fn bits_where(permissions: Vec<LaidOut>, resource: crucible.ir.ShapeId, symbol: str) -> u64 {
+    for i in 0..permissions.len() {
+        if permissions[i].resource == resource && permissions[i].declared.symbol == symbol { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn resource_names(service: crucible.ir.Service, ids: Vec<crucible.ir.ShapeId>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        if service.permissions.get(id) is .Some(p) { out.push(p.name.clone()) }
+    }
+    out
+}
+
+/// `service`'s catalogue, laid out as the generated code states it: bits in declaration order,
+/// scopes and roles in the service's, coverage from the IR.
+priv fn catalogue_of(service: crucible.ir.Service) -> crucible.server.RoleCatalogue {
+    let permissions = laid_out(service)
+    let kinds = principal_kinds(service)
+    let roles: Vec<crucible.server.RoleInfo> = []
+    for role in service.roles {
+        let holders: Vec<str> = []
+        for name in role.holders {
+            for (n, value) in kinds {
+                if n == name { holders.push(value.clone()) }
+            }
+        }
+        roles.push(crucible.server.RoleInfo {
+            symbol: role.symbol.clone()
+            value: role.value.clone()
+            scopes: [i for i in 0..service.role_scopes.len() if role.scopes.contains(service.role_scopes[i].symbol)]
+            holders
+            assigned_by: [i for i in 0..service.roles.len() if role.assigned_by.contains(service.roles[i].symbol)]
+            grants: crucible.server.PermissionSet.with_bits([bits_where(permissions, g.resource, g.permission) for g in role.effective])
+            by_service: crucible.server.PermissionSet.with_bits([bits_where(permissions, g.resource, g.permission) for g in role.by_service])
+        })
+    }
+    let scopes: Vec<crucible.server.ScopeInfo> = []
+    for scope in service.role_scopes {
+        let coverage = crucible.ir.scope_coverage(service, scope.on)
+        let kind: crucible.server.ScopeKind = match scope.on {
+            .Service => .Service
+            .Instance(_) => .Instance
+            .Every(_) => .Every
+        }
+        scopes.push(crucible.server.ScopeInfo {
+            symbol: scope.symbol.clone()
+            value: scope.value.clone()
+            kind
+            identifiers: crucible.ir.scope_identifiers(service, scope.on)
+            instances: resource_names(service, coverage.instances)
+            every: resource_names(service, coverage.every)
+            covers_scopes: [i for i in 0..service.role_scopes.len() if crucible.ir.scope_covers_scope(service, scope.on, service.role_scopes[i].on)]
+        })
+    }
+    crucible.server.RoleCatalogue {
+        roles
+        scopes
+        permissions: [p.info.clone() for p in permissions]
+        principals: [k.1.clone() for k in kinds]
+        custom: service.role_settings.custom
+        grantable: crucible.server.PermissionSet.with_bits([i for i in 0..permissions.len() if is_grantable(permissions[i].declared)])
+    }
+}
+
+/// Whether a custom role may grant `p`.
+priv fn is_grantable(p: crucible.ir.Permission) -> bool {
+    p.tier == .Public || p.tier == .PermissionOnly
+}
+
+// ── The service's own answers, the same for both sides ───────────────────────────────────
+
+/// How many of the target's identifiers are `a`.
+priv fn count_a(target: crucible.wire.ResourceRef) -> u64 {
+    let out: u64 = 0
+    for t in target.identifiers {
+        if t.as_one() == .Some("a") { out += 1 }
+    }
+    out
+}
+
+/// The `by service` rule: a function of the binding and the target alone, so the order in which
+/// bindings are asked cannot matter.
+priv fn is_related(binding: crucible.server.RoleBinding, target: crucible.wire.ResourceRef) -> bool {
+    (binding.identifiers.len() + count_a(target)) % 2 == 0
+}
+
+/// The `by service` listing rule, with every answer a service may give.
+priv fn related_listing(binding: crucible.server.RoleBinding, collection: crucible.wire.ResourceRef) -> crucible.server.Visibility {
+    match (binding.identifiers.len() + count_a(collection)) % 3 {
+        0 => .All
+        1 => .Only { ids: ["s${binding.identifiers.len()}"] }
+        _ => .Only { ids: [] }
+    }
+}
+
+/// Whether the custom role `role` holds the permission `value`: `c0` every one whose value has an
+/// even length, `c1` an odd one. `.None` for a role that is not custom.
+priv fn custom_holds(role: str, value: str) -> Option<bool> {
+    if role == "c0" { .Some(value.len() % 2 == 0) } else if role == "c1" { .Some(value.len() % 2 == 1) } else { .None }
+}
+
+/// Everything the service supplies: the caller's kind, its bindings under any root, and its rules.
+priv layer HoldsRoles(move held: Vec<crucible.server.RoleBinding>, move held_kind: Option<str>, move held_catalogue: crucible.server.RoleCatalogue): crucible.server.BindingSource, crucible.server.ServiceGrants, crucible.server.CustomRoles {
+    fn bindings(_principal: crucible.server.Principal, _root: crucible.server.Root, _fresh: bool) -> Vec<crucible.server.RoleBinding> fails { crucible.server.Unavailable } {
+        held.clone()
+    }
+
+    fn kind(_principal: crucible.server.Principal) -> Option<str> {
+        held_kind.clone()
+    }
+
+    fn decide(_principal: crucible.server.Principal, grant: crucible.server.ByService) -> bool fails { crucible.server.Unavailable } {
+        is_related(grant.binding, grant.target)
+    }
+
+    fn visible(_principal: crucible.server.Principal, grant: crucible.server.ByService) -> crucible.server.Visibility fails { crucible.server.Unavailable } {
+        related_listing(grant.binding, grant.target)
+    }
+
+    fn custom_role(_principal: crucible.server.Principal, _root: crucible.server.Root, role: str) -> Option<crucible.server.PermissionSet> fails { crucible.server.Unavailable } {
+        if custom_holds(role, "") is .None { return .None }
+        .Some(held_catalogue.permission_set([p.clone() for p in held_catalogue.permissions if custom_holds(role, p.value) == .Some(true)]))
+    }
+}
+
+// ── The interpreter ──────────────────────────────────────────────────────────────────────
+
+/// What a binding means for one permission: its scope, how many identifiers name its instance,
+/// and whether its role grants the permission outright and `by service`.
+priv struct NaiveHeld {
+    pub on: crucible.ir.ScopeTarget
+    pub count: u64
+    pub grants: bool
+    pub by_service: bool
+}
+
+/// How many identifiers name an instance of a scope on `on`, from the resources' own declarations.
+priv fn naive_count(service: crucible.ir.Service, on: crucible.ir.ScopeTarget) -> u64 {
+    let resource: Option<crucible.ir.ShapeId> = match on {
+        .Service => .None
+        .Instance(r) => .Some(r.clone())
+        .Every(r) => crucible.ir.resource_parent(service, r)
+    }
+    let .Some(id) = resource else { return 0 }
+    if service.resources.get(id) is .Some(r) { r.identifiers.len() } else { 0 }
+}
+
+/// What `binding` holds of `p`; `.None` for one that grants nothing: at a scope the model lacks,
+/// with another count of identifiers, or of a role not valid there for the kind.
+priv fn naive_held(service: crucible.ir.Service, kind: Option<str>, binding: crucible.server.RoleBinding, p: LaidOut) -> Option<NaiveHeld> {
+    for scope in service.role_scopes {
+        if scope.value != binding.scope { continue }
+        let count = naive_count(service, scope.on)
+        if binding.identifiers.len() != count { return .None }
+        for role in service.roles {
+            if role.value != binding.role { continue }
+            let holds = role.holders.is_empty()
+            for (name, value) in principal_kinds(service) {
+                if kind == .Some(value.clone()) && role.holders.contains(name) { holds = true }
+            }
+            if !role.scopes.contains(scope.symbol) || !holds { return .None }
+            let grants = false
+            for g in role.effective {
+                if g.resource == p.resource && g.permission == p.declared.symbol { grants = true }
+            }
+            let by_service = false
+            for g in role.by_service {
+                if g.resource == p.resource && g.permission == p.declared.symbol { by_service = true }
+            }
+            return .Some(NaiveHeld { on: scope.on.clone(), count, grants, by_service })
+        }
+        if !service.role_settings.custom { return .None }
+        let .Some(defined) = custom_holds(binding.role, p.info.value) else { return .None }
+        return .Some(NaiveHeld { on: scope.on.clone(), count, grants: defined && is_grantable(p.declared), by_service: false })
+    }
+    .None
+}
+
+/// Whether the first `count` identifiers of the target are the binding's.
+priv fn same_start(target: crucible.wire.ResourceRef, binding: crucible.server.RoleBinding, count: u64) -> bool {
+    if target.identifiers.len() < count { return false }
+    for i in 0..count {
+        if target.identifiers[i].as_one() != .Some(binding.identifiers[i].clone()) { return false }
+    }
+    true
+}
+
+/// Whether every identifier is given, only the last one perhaps `*`.
+priv fn is_whole(target: crucible.wire.ResourceRef) -> bool {
+    let ids = target.identifiers.clone()
+    if ids.len() != target.resource.identifiers.len() { return false }
+    for i in 0..ids.len() - 1 {
+        if ids[i] == .All { return false }
+    }
+    true
+}
+
+priv fn naive_verdict(service: crucible.ir.Service, kind: Option<str>, bindings: Vec<crucible.server.RoleBinding>, p: LaidOut, target: crucible.wire.ResourceRef) -> crucible.server.Verdict {
+    if !is_whole(target) { return .Hidden }
+    let every = target.identifiers[target.identifiers.len() - 1] == .All
+    let shape: crucible.ir.CoverTarget = if every { .Every(p.resource.clone()) } else { .Instance(p.resource.clone()) }
+    let root = target.identifiers[0].as_one()
+    let covered = false
+    let asked = false
+    for b in bindings {
+        // A target that names no tenant is under only what names none.
+        if !b.identifiers.is_empty() && root != .Some(b.identifiers[0].clone()) { continue }
+        let .Some(h) = naive_held(service, kind, b, p) else { continue }
+        if h.by_service && is_related(b, target) { asked = true }
+        if crucible.ir.scope_covers(service, h.on, shape) && same_start(target, b, h.count) {
+            covered = true
+            if h.grants { return .Allowed }
+        }
+    }
+    if asked { .Allowed } else if covered { .Denied } else { .Hidden }
+}
+
+/// A `filters` listing of `collection` (`R(parents, *)`): a covering binding that grants the
+/// permission shows all, one on a single instance shows it, `by service` grants answer by
+/// `related_listing`; the union, or the refusal a check would get.
+priv fn naive_visibility(service: crucible.ir.Service, kind: Option<str>, bindings: Vec<crucible.server.RoleBinding>, p: LaidOut, collection: crucible.wire.ResourceRef) -> crucible.server.Visibility {
+    if !is_whole(collection) { return .Hidden }
+    let root = collection.identifiers[0].as_one()
+    let covered = false
+    let only: Vec<str> = []
+    for b in bindings {
+        // A root resource's instances are each a tenant: its listing reads every binding.
+        if collection.identifiers.len() > 1 && !b.identifiers.is_empty() && root != .Some(b.identifiers[0].clone()) { continue }
+        let .Some(h) = naive_held(service, kind, b, p) else { continue }
+        if h.by_service {
+            match related_listing(b, collection) {
+                .All => return .All
+                .Only { ids } => for id in ids { only.push(id.clone()) }
+                _ => ()
+            }
+        }
+        if crucible.ir.scope_covers(service, h.on, .Every(p.resource.clone())) && same_start(collection, b, h.count) {
+            covered = true
+            if h.grants { return .All }
+        } else if crucible.ir.scope_covers(service, h.on, .Instance(p.resource.clone())) && h.count == collection.identifiers.len() && same_start(collection, b, h.count - 1) {
+            covered = true
+            if h.grants { only.push(b.identifiers[h.count - 1].clone()) }
+        }
+    }
+    if only.is_empty() { return if covered { .Denied } else { .Hidden } }
+    only.sort()
+    let ids: Vec<str> = []
+    for id in only {
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    .Only { ids }
+}
+
+// ── Asking both ──────────────────────────────────────────────────────────────────────────
+
+/// How often each answer came up, so that a run says it tried them all.
+@derive(Copy)
+priv struct RoleTally {
+    pub allowed: u64 = 0
+    pub denied: u64 = 0
+    pub hidden: u64 = 0
+    pub all: u64 = 0
+    pub only: u64 = 0
+    pub models: u64 = 0
+}
+
+priv fn a_or_b(mut d: Dice) -> str { if d.chance(50) { "a" } else { "b" } }
+
+/// One caller's random bindings and checks over `service`, asked of both.
+priv fn compare_roles(service: crucible.ir.Service, catalogue: crucible.server.RoleCatalogue, permissions: Vec<LaidOut>, mut d: Dice, mut tally: RoleTally) needs { std.test.Asserts } {
+    let bindings: Vec<crucible.server.RoleBinding> = []
+    let binding_count = d.under(5)
+    for _ in 0..binding_count {
+        let r = d.under(catalogue.roles.len() + 3)
+        let role = if r < catalogue.roles.len() { catalogue.roles[r].value.clone() } else { ["c0", "c1", "retired"][r - catalogue.roles.len()].clone() }
+        let s = d.under(catalogue.scopes.len() + 1)
+        let known = s < catalogue.scopes.len()
+        let given = d.under(4)
+        let ids: Vec<str> = [a_or_b(mut d) for _ in 0..given]
+        // Most bindings have their scope's count of identifiers.
+        if d.chance(85) {
+            let count = if known { catalogue.scopes[s].identifiers.len() } else { 1 }
+            while ids.len() < count { ids.push("a") }
+            ids = ids.slice(0, count)
+        }
+        bindings.push(crucible.server.RoleBinding { role, scope: if known { catalogue.scopes[s].value.clone() } else { "nowhere" }, identifiers: ids })
+    }
+    let k = d.under(3)
+    let kind: Option<str> = if k == 0 || catalogue.principals.is_empty() { .None } else { .Some(catalogue.principals[(k - 1) % catalogue.principals.len()].clone()) }
+    let asked: Vec<u64> = []
+    let checks: Vec<crucible.wire.Check> = []
+    let check_count = d.between(1, 5)
+    for _ in 0..check_count {
+        let p = d.under(permissions.len())
+        let info = permissions[p].info.clone()
+        let every = d.chance(30)
+        let count = info.resource.identifiers.len()
+        let ids: Vec<str> = [a_or_b(mut d) for _ in 0..std.num.min(count, 3)]
+        let target = if every { crucible.wire.ResourceRef.all(info.resource, ids.slice(0, std.num.min(count - 1, ids.len()))) } else { crucible.wire.ResourceRef.new(info.resource, ids) }
+        asked.push(p)
+        checks.push(crucible.wire.Check.handler(info, target))
+    }
+    provide { HoldsRoles(bindings.clone(), kind.clone(), catalogue.clone()) } {
+        let caller = crucible.server.Principal { id: "u" }
+        let rulings: Vec<crucible.server.Ruling> = crucible.server.explain_checks(catalogue, caller, checks, false) catch { crucible.server.Unavailable { .. } => [] }
+        assert rulings.len() == checks.len()
+        for i in 0..rulings.len() {
+            let p = permissions[asked[i]].clone()
+            let target = checks[i].resource.clone()
+            let about = "${p.info.value} on ${target.text()} for ${std.text.show(kind)} holding ${comma([b.text() for b in bindings])}"
+            let want = naive_verdict(service, kind, bindings, p, target)
+            assert "$about: ${std.text.show(rulings[i].verdict)}" == "$about: ${std.text.show(want)}"
+            match want {
+                .Allowed => tally.allowed += 1
+                .Denied => tally.denied += 1
+                .Hidden => tally.hidden += 1
+            }
+            if target.identifiers[target.identifiers.len() - 1] != .All { continue }
+            let listing = crucible.server.Listing { permission: p.info.clone(), resource: target.clone() }
+            let seen: Option<crucible.server.Visibility> = try { .Some(crucible.server.visible_for(catalogue, caller, listing, false)?) } catch { crucible.server.Unavailable { .. } => .None }
+            let visible = naive_visibility(service, kind, bindings, p, target)
+            assert "listing $about: ${std.text.show(seen)}" == "listing $about: ${std.text.show(Option<crucible.server.Visibility>.Some(visible.clone()))}"
+            match visible {
+                .All => tally.all += 1
+                .Only { .. } => tally.only += 1
+                _ => ()
+            }
+        }
+    }
+}
+
+/// `models` random models from `seed`, each asked by 8 random callers.
+priv fn compare_random_models(seed: u64, models: u64) -> RoleTally needs { std.test.Asserts } fails { ContractError } {
+    let d = Dice { state: seed }
+    let tally = RoleTally {}
+    for _ in 0..models {
+        let text = random_model(mut d)
+        let service = compiled_model([crucible.lang.SourceFile { path: "gen.cru", text: text.clone() }]) catch {
+            ContractError.Model { message } => fail ContractError.Model { message: "the generated model compiles:\n$text\n$message" }
+            e => fail e
+        }
+        assert !service.roles.is_empty()
+        let catalogue = catalogue_of(service)
+        let permissions = laid_out(service)
+        for _ in 0..8 { compare_roles(service, catalogue, permissions, mut d, mut tally) }
+        tally.models += 1
+    }
+    tally
+}
+
+/// Which answers a run never got.
+priv fn untried(t: RoleTally) -> str {
+    let out: Vec<str> = []
+    for (name, count) in [("allowed", t.allowed), ("denied", t.denied), ("hidden", t.hidden), ("all", t.all), ("only", t.only)] {
+        if count == 0 { out.push(name.clone()) }
+    }
+    comma(out)
+}
+
+// Four runs, so they go side by side.
+test "roles decide as the naive interpreter does, 1 of 4" { assert untried(compare_random_models(1, 64)?) == "" }
+test "roles decide as the naive interpreter does, 2 of 4" { assert untried(compare_random_models(2, 64)?) == "" }
+test "roles decide as the naive interpreter does, 3 of 4" { assert untried(compare_random_models(3, 64)?) == "" }
+test "roles decide as the naive interpreter does, 4 of 4" { assert untried(compare_random_models(4, 64)?) == "" }
+
+// Leyline's checks are mostly allowed or covered, so the cases do not drift towards refusals.
+test "roles decide as the naive interpreter does over a real catalogue" {
+    let service = compiled_model([
+        crucible.lang.SourceFile { path: "service.cru", text: LEYLINE_SERVICE },
+        crucible.lang.SourceFile { path: "resources.cru", text: LEYLINE_RESOURCES },
+        crucible.lang.SourceFile { path: "roles.cru", text: LEYLINE_ROLES },
+    ])?
+    let catalogue = catalogue_of(service)
+    let permissions = laid_out(service)
+    let d = Dice { state: 5 }
+    let tally = RoleTally {}
+    for _ in 0..256 { compare_roles(service, catalogue, permissions, mut d, mut tally) }
+    assert untried(tally) == "all"
+}
