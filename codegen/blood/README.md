@@ -32,13 +32,18 @@ priv fn authenticators(seed: crucible.auth.CacheSeed) -> crucible.auth.Authentic
     move chain
 }
 
+/// JSON over HTTP, and two operations as tools for agents.
+priv fn serving() -> crucible.server.AppConfig {
+    crucible.server.AppConfig { mcp: .Some(crucible.server.McpConfig { allow_operations: ["GetCity", "ListCities"] }) }
+}
+
 pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucible.server.BuildError, regex.Refused, std.os.Errno } {
     let seed = provide { std.sys.Random.Live } { crucible.auth.CacheSeed.random()? }
     provide {
         http.Client.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}),
         crucible.auth.AuthHost, crucible.auth.ApiKeyStore.Memory, crucible.server.ChannelHub.Memory,
         Cities, weather.Dispatcher, crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(authenticators(seed)?),
-        crucible.server.App.JsonProtocol, crucible.server.HttpHost, crucible.server.LambdaRunner.None,
+        crucible.server.App.With(serving()), crucible.server.HttpHost, crucible.server.LambdaRunner.None,
     } {
         crucible.server.host_from_env()?
     }
@@ -46,13 +51,27 @@ pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucib
 ```
 
 A service whose model declares authentication does not start without `Authenticate` in the same
-`provide` as `Core`. This one takes no API keys, so the store for them is the empty in-memory one.
+`provide` as `Core`. This one takes no API keys, so the store for them is the empty in-memory one. A
+service without tools takes `App.JsonProtocol` in place of `App.With(..)`.
 
 **MCP.** With the server option `mcp`, the file also has `mcp_tools()`: a description of each
 operation of the External audience an agent can call, with what `@mcp` says of it. An operation that
 answers with a stream is left out, for a tool returns one result, and so is one a third party signs.
 
-Descriptions alone serve nothing: a host opens the endpoint with `AppConfig.mcp`.
+Descriptions alone serve nothing. A host opens the endpoint, `/mcp`, with `AppConfig.mcp`, and the
+endpoint has no tools until the host chooses them. `serving` above chooses two:
+
+- `allow_operations` names operations as the model does, even one that `@mcp` renames. Prefer it.
+- `allow_annotated: true` adds every operation the model marks with `@mcp`.
+- `tools` adds operations with settings of the host's own.
+- `allow_all_external: true` adds the whole catalogue, and each operation the model gains later. Set
+  it only where that is the intent.
+- `deny_operations` wins over all of them.
+
+A tool's operation is authenticated as over HTTP, so `Authenticate` covers its calls too. The scope
+that `@mcp` may give a tool is asked of the caller whom the endpoint's own guard admitted: list
+`EndpointGuard.Authenticate(.., ["mcp"])` with `Stages` in place of `Core`. Without the guard such a
+tool answers 403 to everyone.
 
 **Client.** `<Service>Client` has a method for each operation, with `_with_options`, `_response` and
 `_pages` variants; streams are `<Name>Stream` and channels `<Name>Client`. Enums, unions,
