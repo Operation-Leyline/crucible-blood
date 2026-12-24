@@ -1,0 +1,217 @@
+/// Which tokens an authenticator trusts: its issuer, algorithms, client rules and timing.
+namespace crucible.auth
+
+/// The signature algorithms a token may use. `none` has no spelling here.
+@derive(std.Eq, std.Show, Copy)
+pub enum JwtAlgorithm {
+    RS256,
+    RS384,
+    RS512,
+    ES256,
+    EdDSA,
+    HS256,
+    HS384,
+    HS512,
+}
+
+pub fn JwtAlgorithm.parse(name: str) -> Option<JwtAlgorithm> {
+    if name == "RS256" { return .Some(JwtAlgorithm.RS256) }
+    if name == "RS384" { return .Some(JwtAlgorithm.RS384) }
+    if name == "RS512" { return .Some(JwtAlgorithm.RS512) }
+    if name == "ES256" { return .Some(JwtAlgorithm.ES256) }
+    if name == "EdDSA" { return .Some(JwtAlgorithm.EdDSA) }
+    if name == "HS256" { return .Some(JwtAlgorithm.HS256) }
+    if name == "HS384" { return .Some(JwtAlgorithm.HS384) }
+    if name == "HS512" { return .Some(JwtAlgorithm.HS512) }
+    .None
+}
+
+/// Whether the algorithm uses a shared secret, which a public key set must never supply.
+pub fn JwtAlgorithm.is_symmetric(a: JwtAlgorithm) -> bool {
+    a is .HS256 | .HS384 | .HS512
+}
+
+/// Which claim identifies a token's intended client. Neither falls back to the other.
+@derive(std.Eq, std.Show, Copy)
+pub enum ClientClaim {
+    Audience,
+    ClientId,
+}
+
+/// A string claim a token must carry with exactly this value.
+@derive(std.Eq, std.Show)
+pub struct RequiredClaim {
+    pub name: str
+    pub value: str
+}
+
+/// A signed token must satisfy one complete rule, including its type discriminator.
+@derive(std.Eq, std.Show)
+pub struct TokenRule {
+    pub kind: TokenKind
+    pub client_claim: ClientClaim
+    pub allowed_clients: Vec<str>
+    pub required_claims: Vec<RequiredClaim> = []
+    pub required_scopes: Vec<str> = []
+    /// Optional JOSE `typ` requirement (for example `at+jwt`), compared exactly.
+    pub header_type: Option<str> = .None
+}
+
+/// An ID-token rule on `aud`.
+pub fn TokenRule.audience(clients: Vec<str>) -> TokenRule {
+    TokenRule { kind: TokenKind.Id, client_claim: ClientClaim.Audience, allowed_clients: clients.clone() }
+}
+
+/// One issuer's trust policy. Neither `iss` nor `jku` from a token ever selects a URL.
+@derive(std.Eq, std.Show)
+pub struct IssuerConfig {
+    pub issuer: str
+    /// Not used by an authenticator with shared secrets.
+    pub jwks_url: str
+    pub algorithms: Vec<JwtAlgorithm> = [JwtAlgorithm.RS256, JwtAlgorithm.ES256]
+    pub token_rules: Vec<TokenRule>
+    /// Allowed clock skew, in seconds.
+    pub leeway: u64 = 30
+    pub cache_ttl: std.time.Duration = std.time.seconds(3600)
+    /// No fetch for this long after a failed one, nor for a `kid` that a successful fetch did
+    /// not contain. A `kid` not looked up yet may fetch one second after the last fetch (or
+    /// after this, if shorter), so a forged `kid` cannot hold a rotated key off for the whole
+    /// interval; forged key IDs can therefore cause about one fetch a second.
+    pub min_refresh_interval: std.time.Duration = std.time.seconds(30)
+    /// How long past `cache_ttl` a cached key still verifies during an outage.
+    pub max_stale: std.time.Duration = std.time.seconds(86400)
+    /// Permits `http` URLs on a loopback host, for tests against a local issuer.
+    pub allow_insecure_loopback: bool = false
+}
+
+pub fn IssuerConfig.new(issuer: str, jwks_url: str, clients: Vec<str>) -> IssuerConfig {
+    IssuerConfig {
+        issuer: issuer.clone(),
+        jwks_url: jwks_url.clone(),
+        token_rules: [TokenRule.audience(clients)],
+    }
+}
+
+/// An ID-token policy for an Amazon Cognito user pool.
+pub fn IssuerConfig.cognito(aws_region: str, pool_id: str, clients: Vec<str>) -> IssuerConfig {
+    cognito_config(aws_region, pool_id, clients, TokenKind.Id, ClientClaim.Audience, "id")
+}
+
+/// An access-token policy for an Amazon Cognito user pool.
+pub fn IssuerConfig.cognito_access(aws_region: str, pool_id: str, clients: Vec<str>) -> IssuerConfig {
+    cognito_config(aws_region, pool_id, clients, TokenKind.Access, ClientClaim.ClientId, "access")
+}
+
+priv fn cognito_config(
+    aws_region: str,
+    pool_id: str,
+    clients: Vec<str>,
+    kind: TokenKind,
+    client_claim: ClientClaim,
+    token_use: str,
+) -> IssuerConfig {
+    let issuer: str = "https://cognito-idp.$aws_region.amazonaws.com/$pool_id"
+    let config = IssuerConfig.new(issuer, "$issuer/.well-known/jwks.json", clients)
+    config.algorithms = [JwtAlgorithm.RS256]
+    config.token_rules = [TokenRule {
+        kind: kind.clone(),
+        client_claim,
+        allowed_clients: clients.clone(),
+        required_claims: [RequiredClaim { name: "token_use", value: token_use.clone() }],
+    }]
+    config
+}
+
+/// Checks what every token authenticator needs, whichever keys it uses.
+priv fn check_issuer_config(c: IssuerConfig) fails { AuthError } {
+    check_trust_url(c.issuer, c.allow_insecure_loopback)?
+    if c.token_rules.is_empty() {
+        fail AuthError.Configuration("every token rule needs allowed clients")
+    }
+    for rule in c.token_rules {
+        if rule.allowed_clients.is_empty() {
+            fail AuthError.Configuration("every token rule needs allowed clients")
+        }
+        for client in rule.allowed_clients {
+            if crucible.wire.is_blank(client) {
+                fail AuthError.Configuration("every token rule needs allowed clients")
+            }
+        }
+        if rule.kind != c.token_rules[0].kind {
+            fail AuthError.Configuration("install separate authenticators for distinct token kinds")
+        }
+        if rule.kind == TokenKind.Access && !rule_separates_access_tokens(rule) {
+            fail AuthError.Configuration("access tokens require client_id and token_use=access")
+        }
+    }
+    if c.cache_ttl.ns <= 0 || c.min_refresh_interval.ns <= 0 {
+        fail AuthError.Configuration("cache and refresh intervals must be positive")
+    }
+    if c.max_stale.ns < 0 {
+        fail AuthError.Configuration("the stale limit must not be negative")
+    }
+}
+
+/// Without both checks an ID token could pass as an access token.
+priv fn rule_separates_access_tokens(rule: TokenRule) -> bool {
+    rule.client_claim == ClientClaim.ClientId
+        && rule.required_claims.contains(RequiredClaim { name: "token_use", value: "access" })
+}
+
+/// Requires an absolute HTTPS URL with a host and without credentials, query or fragment.
+priv fn check_trust_url(url: str, allow_insecure_loopback: bool) fails { AuthError } {
+    if !trust_url_is_valid(url, allow_insecure_loopback) {
+        fail AuthError.Configuration("issuer/JWKS URLs must be HTTPS without credentials, query or fragment")
+    }
+}
+
+priv fn trust_url_is_valid(url: str, allow_insecure_loopback: bool) -> bool {
+    let bytes: [u8] = url
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c <= ' ' || c >= 0x7Fu8 || c == '?' || c == '#' || c == '@' || c == '\\' {
+            return false
+        }
+    }
+    let secure: bool = url.starts_with("https://")
+    let prefix: u64 = if secure { 8 } else if url.starts_with("http://") { 7 } else { return false }
+    let end: u64 = prefix
+    while end < bytes.len && bytes[end] != '/' {
+        end += 1
+    }
+    let authority: view str = url[prefix..end]
+    let .Some(host) = authority_host(authority.to_owned()) else { return false }
+    if secure {
+        return crucible.compat.validate_tls_server_name(host)
+    }
+    allow_insecure_loopback && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+}
+
+/// The host of an all-ASCII `host[:port]` authority, brackets removed from an IPv6 literal.
+priv fn authority_host(authority: str) -> Option<str> {
+    let bytes: [u8] = authority
+    let end: u64 = 0
+    let bracketed: bool = bytes.len > 0 && bytes[0] == '['
+    let start: u64 = if bracketed { 1 } else { 0 }
+    let stop: u8 = if bracketed { ']' } else { ':' }
+    end = start
+    while end < bytes.len && bytes[end] != stop {
+        end += 1
+    }
+    if end == start || (bracketed && end == bytes.len) {
+        return .None
+    }
+    let host: view str = authority[start..end]
+    let after: u64 = if bracketed { end + 1 } else { end }
+    if after < bytes.len {
+        if bytes[after] != ':' {
+            return .None
+        }
+        let port: view str = authority[after + 1..]
+        let parsed: u16 = std.num.parse_u16(port.to_owned()) ?? 0
+        if parsed == 0 {
+            return .None
+        }
+    }
+    .Some(host.to_owned())
+}

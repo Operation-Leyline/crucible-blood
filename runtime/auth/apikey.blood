@@ -1,0 +1,484 @@
+/// Bearer API keys, checked against a service-owned store.
+///
+/// The authenticator supplies the caching every store needs: valid keys for a TTL, refused keys
+/// with backoff, one read per digest at a time, and a bounded number of reads at once. It
+/// recognizes only credentials with its prefix, so beside a `JwtAuthenticator` in a chain a
+/// token falls through to the JWT verifier without a store read.
+namespace crucible.auth
+
+/// Longer values are not keys any store mints; not recognizing them bounds the hashing a
+/// request can cause.
+pub const MAX_CREDENTIAL_LEN: u64 = 1024
+
+/// How much longer than the leader's own deadline a request waits for a shared read.
+priv const FOLLOWER_GRACE: std.time.Duration = std.time.seconds(1)
+
+/// The lookup key for a credential: lowercase hex SHA-256 of the whole credential, prefix
+/// included. Services store this when minting a key, so minting and checking cannot disagree;
+/// the credential itself is never stored. A fast unsalted hash is enough because a key is
+/// high-entropy random data: there is nothing to guess from the digest.
+pub fn api_key_digest(credential: str) -> str {
+    crucible.compat_pure.sha256_hex(credential)
+}
+
+/// The lookup key under a secret pepper (HMAC-SHA-256), for stores that must not be searchable
+/// by whoever can read them.
+pub fn api_key_digest_with_pepper(pepper: std.Redacted<Vec<u8>>, credential: str) -> str {
+    crucible.compat_pure.hmac_sha256_hex(pepper.expose().view_of(), credential)
+}
+
+/// Whether a key may be used.
+@derive(std.Eq, std.Show, Copy)
+pub enum ApiKeyState {
+    Active,
+    Disabled,
+    Revoked,
+}
+
+/// What a store knows about one key, already mapped from the store's own row.
+@derive(std.Eq)
+pub struct ApiKeyRecord {
+    /// Becomes `Principal.subject`. A stable identifier, never the key itself.
+    pub key_id: str
+    /// Becomes `Principal.tenant`: the workspace or organization the key is bound to.
+    pub tenant: str
+    pub state: ApiKeyState
+    /// The key is refused at and after this instant, including on cache hits.
+    pub expires: Option<std.time.Timestamp> = .None
+    /// Becomes `Principal.claims` (a display name, rate limits and so on).
+    pub attributes: std.json.Value = std.json.Value.Null
+    /// The digest the row holds, when the store returns it: compared in constant time with the
+    /// one looked up, so a store that matches loosely (a case-insensitive collation, a prefix
+    /// index) cannot admit another key.
+    pub digest: Option<str> = .None
+}
+
+/// A record with no expiry and no attributes. An active one with a blank key ID or tenant is a
+/// store mapping fault, answered as an outage and never as a principal with an empty tenant.
+pub fn ApiKeyRecord.new(key_id: str, tenant: str, state: ApiKeyState) -> ApiKeyRecord {
+    ApiKeyRecord { key_id: key_id.clone(), tenant: tenant.clone(), state }
+}
+
+priv fn record_identifies(r: ApiKeyRecord) -> bool {
+    !crucible.wire.is_blank(r.key_id) && !crucible.wire.is_blank(r.tenant)
+}
+
+/// Fails closed: an expiry at or before `now` refuses the key.
+priv fn record_admits(r: ApiKeyRecord, now: std.time.Timestamp) -> bool {
+    let unexpired: bool = match r.expires {
+        .Some(at) => now.ns < at.ns,
+        .None => true,
+    }
+    r.state == ApiKeyState.Active && unexpired
+}
+
+/// Why a store could not answer. It reaches the service log, so it must not name the digest.
+@derive(std.Eq, std.Show)
+pub struct ApiKeyStoreError {
+    pub message: str
+}
+
+/// The service's key tables, read by digest. `store` is the name the authenticator was
+/// configured with, for a service with more than one. A read past `lookup_timeout` is
+/// cancelled, so `lookup` must be safe to cancel (a plain read is).
+pub shareable service ApiKeyStore {
+    /// `.None` when no key has this digest: the credential is refused. A failure means the store
+    /// cannot answer: the request gets a sanitized 5xx and nothing is cached.
+    fn lookup(store: str, digest: str) -> Option<ApiKeyRecord> fails { ApiKeyStoreError };
+
+    /// An extra check on the whole credential (a checksum, an alphabet), run before any read. A
+    /// credential that fails it is not this authenticator's and falls through to the next one.
+    fn well_formed(_store: str, _credential: str) -> bool {
+        true
+    }
+
+    /// While true, every key gets a sanitized 5xx without a read or a cache hit: an unhealthy
+    /// credential replica is an outage, so valid keys are never told they are invalid.
+    fn fenced(_store: str) -> bool {
+        false
+    }
+}
+
+/// Receives an authenticated key's use, at most once per key per `last_used_resolution`. The
+/// request waits at most `last_used_timeout` and cannot fail with it: report a failed write
+/// yourself. A call past the timeout is cancelled.
+pub shareable service ApiKeyUsageRecorder {
+    fn record_use(store: str, digest: str, record: ApiKeyRecord);
+}
+
+/// Records nothing.
+pub layer ApiKeyUsageRecorder.Null: ApiKeyUsageRecorder {
+    fn record_use(_store: str, _digest: str, _record: ApiKeyRecord) {}
+}
+
+/// An authenticator's settings. Durations must not be negative.
+pub struct ApiKeyPolicy {
+    /// What every key starts with (`"pgn_"`): nonempty printable ASCII without spaces. An empty
+    /// prefix would claim every token.
+    pub prefix: str
+    /// Which store `ApiKeyStore` is asked for.
+    pub store: str = "default"
+    /// Headers to read, in order; the first one present is the only one read. Repeated values of
+    /// it are refused.
+    pub headers: Vec<str> = [AUTHORIZATION]
+    /// Also accept a key with no `Bearer ` scheme.
+    pub allow_bare: bool = false
+    /// `Principal.issuer` for keys from this store.
+    pub issuer: str = "api-key"
+    /// Digests are HMACs under this secret, or plain SHA-256 when it is empty. It is not an
+    /// `Option`: matching one would copy the secret.
+    pub pepper: std.Redacted<Vec<u8>> = crucible.compat_pure.redact_bytes([])
+    /// How long a valid key is served from cache, measured from its read. This is the longest a
+    /// revocation made on another instance goes unseen. Zero reads the store for every request.
+    pub valid_ttl: std.time.Duration = std.time.seconds(300)
+    /// A hit this close to the end of its TTL queues one re-read. Defaults to the last fifth of
+    /// the TTL; zero disables refresh-ahead.
+    pub refresh_ahead: Option<std.time.Duration> = .None
+    /// Valid keys cached at once.
+    pub valid_capacity: u64 = 10_000
+    /// An unknown digest is refused without a read for `refusal_initial`, doubling each time it
+    /// is still unknown, up to `refusal_ceiling`; a revoked, disabled or expired key is refused
+    /// for the ceiling at once. Both zero disables refusal caching.
+    pub refusal_initial: std.time.Duration = std.time.seconds(2)
+    pub refusal_ceiling: std.time.Duration = std.time.seconds(60)
+    /// Refused digests remembered at once, apart from valid keys.
+    pub refused_capacity: u64 = 20_000
+    /// Store reads for cache misses at once, at least 1. Refresh-ahead reads have slots of their
+    /// own, a quarter as many, so a flood of misses cannot stop cached keys from refreshing.
+    pub lookup_concurrency: u64 = 32
+    /// The longest one read may take, including its wait for a slot. Past it is an outage.
+    pub lookup_timeout: std.time.Duration = std.time.seconds(5)
+    /// Whether uses go to `ApiKeyUsageRecorder`.
+    pub record_usage: bool = false
+    /// Zero records every use.
+    pub last_used_resolution: std.time.Duration = std.time.seconds(3600)
+    pub last_used_timeout: std.time.Duration = std.time.seconds(1)
+}
+
+pub fn ApiKeyPolicy.new(prefix: str) -> ApiKeyPolicy {
+    ApiKeyPolicy { prefix: prefix.clone() }
+}
+
+priv fn check_api_key_policy(p: ApiKeyPolicy) fails { AuthError } {
+    if !is_credential_text(p.prefix) {
+        fail AuthError.Configuration("an API key prefix must be nonempty printable ASCII without spaces")
+    }
+    check_credential_headers(p.headers, "API key")?
+    let refusals_off: bool = p.refusal_initial.ns == 0 && p.refusal_ceiling.ns == 0
+    if !refusals_off && (p.refusal_initial.ns <= 0 || p.refusal_initial.ns > p.refusal_ceiling.ns) {
+        fail AuthError.Configuration(
+            "API key refusal backoff needs 0 < initial <= ceiling, or both zero to disable it",
+        )
+    }
+    if p.lookup_timeout.ns <= 0 {
+        fail AuthError.Configuration("the API key lookup timeout must be positive")
+    }
+    if p.last_used_timeout.ns <= 0 {
+        fail AuthError.Configuration("the API key last-used timeout must be positive")
+    }
+    let refresh_ahead: std.time.Duration = p.refresh_ahead ?? std.time.seconds(0)
+    if p.valid_ttl.ns < 0 || refresh_ahead.ns < 0 || p.last_used_resolution.ns < 0 {
+        fail AuthError.Configuration("API key durations must not be negative")
+    }
+    let pepper_bytes: u64 = p.pepper.expose().len()
+    if pepper_bytes > 0 && pepper_bytes < 32 {
+        fail AuthError.Configuration("an API key pepper needs at least 32 bytes")
+    }
+}
+
+/// API keys behind a cache. It holds locks: close it with `close()`. Requests share it by
+/// borrowing.
+pub struct ApiKeyAuthenticator {
+    priv policy: ApiKeyPolicy
+    priv seed: CacheSeed
+    /// Read slots for requests that missed the cache.
+    priv lookups: std.sync.Semaphore
+    /// Read slots for refresh-ahead.
+    priv refreshes: std.sync.Semaphore
+    /// One per flight slot: followers sleep on it until the leader publishes.
+    priv signals: Vec<std.sync.Semaphore>
+    priv cache: std.sync.Mutex<ApiKeyCache>
+}
+
+pub fn ApiKeyAuthenticator.new(move policy: ApiKeyPolicy, seed: CacheSeed) -> ApiKeyAuthenticator fails { AuthError } {
+    check_api_key_policy(policy)?
+    let signals: Vec<std.sync.Semaphore> = Vec.new_linear<std.sync.Semaphore>()
+    for _ in 0..FLIGHT_SLOTS {
+        signals.push_linear(std.sync.Semaphore.new(0))
+    }
+    let slots: u64 = std.num.max(policy.lookup_concurrency, 1)
+    let cache = api_key_cache(policy, seed)?
+    ApiKeyAuthenticator {
+        policy,
+        seed: seed_copy(seed),
+        lookups: std.sync.Semaphore.new(slots),
+        refreshes: std.sync.Semaphore.new(std.num.max(slots / 4, 1)),
+        signals,
+        cache: std.sync.Mutex.new(move cache),
+    }
+}
+
+/// Wipes the secrets and releases the locks. No request may still be using the authenticator.
+pub fn ApiKeyAuthenticator.close(move a: ApiKeyAuthenticator) {
+    let ApiKeyAuthenticator { policy, seed, lookups: _, refreshes: _, signals: _, cache } = move a
+    wipe_redacted(policy.pepper)
+    seed_wipe(move seed)
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+/// The digest this authenticator looks a credential up by.
+pub fn ApiKeyAuthenticator.digest(a: ApiKeyAuthenticator, credential: str) -> str {
+    if a.policy.pepper.expose().is_empty() {
+        api_key_digest(credential)
+    } else {
+        api_key_digest_with_pepper(a.policy.pepper, credential)
+    }
+}
+
+/// The key a request carries. Recognition happens before any read, so a credential meant for
+/// another authenticator never costs a store lookup.
+pub fn ApiKeyAuthenticator.presented(a: ApiKeyAuthenticator, h: crucible.wire.Headers)
+    -> PresentedCredential
+    needs { ApiKeyStore }
+{
+    let .Some(name) = credential_header(h, a.policy.headers) else { return PresentedCredential.absent() }
+    let values: Vec<str> = h.get_all(name)
+    for value in values {
+        let key = recognize_key(a.policy, value)
+        if key.presence == Presence.Present {
+            return if values.len() > 1 { PresentedCredential.ambiguous() } else { key }
+        }
+    }
+    PresentedCredential.absent()
+}
+
+priv fn recognize_key(p: ApiKeyPolicy, value: str) -> PresentedCredential needs { ApiKeyStore } {
+    let shown = parse_bearer(value)
+    if shown.presence == Presence.Absent && p.allow_bare {
+        shown = parse_bare(value)
+    }
+    if shown.presence == Presence.Absent {
+        return shown
+    }
+    let key: view str = shown.credential.expose()
+    let recognized: bool = key.len() > p.prefix.len()
+        && key.len() <= MAX_CREDENTIAL_LEN
+        && key.starts_with(p.prefix)
+        && ApiKeyStore.well_formed(p.store, key.to_owned())
+    if recognized { shown } else { PresentedCredential.absent() }
+}
+
+/// Verifies the key a request carries.
+pub fn ApiKeyAuthenticator.authenticate(a: ApiKeyAuthenticator, h: crucible.wire.Headers)
+    -> AuthenticateResult
+    needs { ApiKeyStore, ApiKeyUsageRecorder, std.sys.Clock, std.tasks.Tasks }
+{
+    let shown = a.presented(h)
+    if shown.presence != Presence.Present {
+        return AuthenticateResult.Refused
+    }
+    a.verify(shown.credential.expose())
+}
+
+/// Verifies a recognized key.
+pub fn ApiKeyAuthenticator.verify(a: ApiKeyAuthenticator, credential: str)
+    -> AuthenticateResult
+    needs { ApiKeyStore, ApiKeyUsageRecorder, std.sys.Clock, std.tasks.Tasks }
+{
+    // A fence answers before any cache or read: a cached answer is no better than the replica
+    // it came from.
+    if ApiKeyStore.fenced(a.policy.store) {
+        return AuthenticateResult.Unavailable(crucible.wire.Error.internal(
+            "API key lookups fenced: credential store degraded",
+        ))
+    }
+    let digest: str = a.digest(credential)
+    let key: str = cache_key(a.seed, digest)
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cached = a.cache.with({ mut c => cached_outcome(mut c, a.policy, key, digest, now) })
+    let outcome = match cached {
+        .Some(known) => known.clone(),
+        .None => a.shared_lookup(digest, key, a.lookups),
+    }
+    match outcome {
+        .Valid { record } => a.admit(digest, key, record),
+        .Refused => AuthenticateResult.Refused,
+        .Unavailable { cause } => AuthenticateResult.Unavailable(
+            crucible.wire.Error.new("API key store unavailable").caused_by(cause),
+        ),
+    }
+}
+
+/// Reads the store once for every concurrent request for this digest.
+///
+/// An answer is only as fresh as the moment its read started. One older than the valid TTL when
+/// it arrives (a slow store, a process frozen in between) is not served: the read is repeated
+/// once, and a second stale answer is an outage.
+priv fn ApiKeyAuthenticator.shared_lookup(a: ApiKeyAuthenticator, digest: str, key: str, slots: std.sync.Semaphore)
+    -> LookupOutcome
+    needs { ApiKeyStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let stale_reads: u64 = 0
+    while stale_reads < 2 {
+        let place: FlightPlace = a.cache.with({ mut c => join_flight(mut c, digest) })
+        let answer: Option<ReadAnswer> = match place {
+            .Leader { slot } => a.lead_flight(digest, key, slot, slots),
+            .Follower { slot } => a.follow_flight(slot),
+            .Alone => Option.Some(a.read_store(digest, key, slots)),
+        }
+        // Without an answer the leader's own request was cancelled: join again.
+        if answer is .Some(found) {
+            if !too_old(a.policy, found.read_at, std.sys.Clock.wall()) {
+                return found.outcome.clone()
+            }
+            stale_reads += 1
+        }
+    }
+    LookupOutcome.Unavailable(crucible.wire.Error.internal(
+        "API key store reads take longer than the valid-key TTL",
+    ))
+}
+
+priv fn ApiKeyAuthenticator.lead_flight(
+    a: ApiKeyAuthenticator,
+    digest: str,
+    key: str,
+    slot: u64,
+    slots: std.sync.Semaphore,
+) -> Option<ReadAnswer> needs { ApiKeyStore, std.sys.Clock, std.tasks.Tasks } {
+    let answer = a.read_store(digest, key, slots)
+    // A reader whose own request was cancelled learned nothing about the key. Its followers are
+    // told so and read again, rather than sharing its failure.
+    let shared: Option<ReadAnswer> = if std.tasks.scope_cancelled() { .None } else { .Some(answer.clone()) }
+    let followers: u64 = a.cache.with({ mut c => finish_flight(mut c, digest, slot, shared) })
+    a.signals[slot].release(followers)
+    .Some(answer)
+}
+
+/// The leader's answer, or `.None` when it has none to share.
+priv fn ApiKeyAuthenticator.follow_flight(a: ApiKeyAuthenticator, slot: u64) -> Option<ReadAnswer> needs { std.sys.Clock } {
+    let patience = std.time.Duration { ns: a.policy.lookup_timeout.ns.saturating_add(FOLLOWER_GRACE.ns) }
+    if !a.signals[slot].acquire_timeout(1, patience) {
+        let left: bool = a.cache.with({ mut c => abandon_flight(mut c, slot) })
+        if left {
+            return .Some(ReadAnswer {
+                read_at: std.sys.Clock.wall(),
+                outcome: LookupOutcome.Unavailable(crucible.wire.Error.internal(
+                    "API key store read exceeded its deadline",
+                )),
+            })
+        }
+        // Published just now: the wake-up is ours to take.
+        a.signals[slot].acquire(1)
+    }
+    a.cache.with({ mut c => follower_answer(mut c, slot) })
+}
+
+/// One read. A single deadline covers the wait for a slot and the read itself: a hung store
+/// gives its slot back, and a request behind a flood of misses fails instead of waiting without
+/// bound.
+priv fn ApiKeyAuthenticator.read_store(a: ApiKeyAuthenticator, digest: str, key: str, slots: std.sync.Semaphore)
+    -> ReadAnswer
+    needs { ApiKeyStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let epoch: u64 = a.cache.with({ mut c => c.epoch })
+    let started: u64 = std.sys.Clock.now()
+    if !slots.acquire_timeout(1, a.policy.lookup_timeout) {
+        return outage(std.sys.Clock.wall(), "API key store read exceeded its deadline")
+    }
+    defer slots.release(1)
+    let waited: u64 = elapsed_ns(std.sys.Clock.now(), started)
+    let left: u64 = duration_ns(a.policy.lookup_timeout).saturating_sub(waited)
+    // Stamped before the read, not when the reply arrives: the reply may describe the row as it
+    // was at any point since.
+    let read_at: std.time.Timestamp = std.sys.Clock.wall()
+    if left == 0 {
+        return outage(read_at, "API key store read exceeded its deadline")
+    }
+    let found = try { with_timeout(std.time.Duration { ns: left.to_i64() }) { ApiKeyStore.lookup(a.policy.store, digest)? } } catch {
+        ApiKeyStoreError { message } => return outage(read_at, message)
+        std.tasks.Timeout { .. } => return outage(read_at, "API key store read exceeded its deadline")
+    }
+    let matching: Option<ApiKeyRecord> = match found {
+        .Some(record) => if digest_matches(record, digest) { .Some(record.clone()) } else { .None },
+        .None => .None,
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let outcome = a.cache.with({ mut c => settle(mut c, a.policy, key, epoch, read_at, now, matching) })
+    ReadAnswer { read_at, outcome }
+}
+
+/// Nothing is cached: an outage is not evidence about the key, and a valid entry keeps serving
+/// until its TTL runs out.
+priv fn outage(read_at: std.time.Timestamp, message: str) -> ReadAnswer {
+    ReadAnswer { read_at, outcome: LookupOutcome.Unavailable(crucible.wire.Error.internal(message)) }
+}
+
+priv fn digest_matches(r: ApiKeyRecord, digest: str) -> bool {
+    match r.digest {
+        .Some(held) => crucible.compat_pure.ct_eq_str(held, digest),
+        .None => true,
+    }
+}
+
+priv fn ApiKeyAuthenticator.admit(a: ApiKeyAuthenticator, digest: str, key: str, record: ApiKeyRecord)
+    -> AuthenticateResult
+    needs { ApiKeyUsageRecorder, std.sys.Clock, std.tasks.Tasks }
+{
+    if a.policy.record_usage {
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let due: bool = a.cache.with({ mut c => mark_used(mut c, a.policy, key, now) })
+        if due {
+            // A hung recorder cannot hold the request: a write cut short counts as a failed one.
+            let _recorded: bool = try {
+                with_timeout(a.policy.last_used_timeout) {
+                    ApiKeyUsageRecorder.record_use(a.policy.store, digest, record)
+                }
+                true
+            } catch { std.tasks.Timeout { .. } => false }
+        }
+    }
+    AuthenticateResult.Authenticated(
+        Principal.new(record.key_id, a.policy.issuer, TokenKind.ApiKey)
+            .with_method(AuthMethod.ApiKey)
+            .with_tenant(record.tenant)
+            .with_claims(record.attributes),
+    )
+}
+
+/// Runs the queued refresh-ahead reads and returns how many it ran. Call it from a background
+/// task, or between Lambda invocations: a cached key near the end of its TTL then never makes a
+/// request wait. Skipping it is safe, since an entry nobody refreshes ends at its TTL.
+pub fn ApiKeyAuthenticator.run_refreshes(a: ApiKeyAuthenticator)
+    -> u64
+    needs { ApiKeyStore, std.sys.Clock, std.tasks.Tasks }
+{
+    let ran: u64 = 0
+    loop {
+        let next: Option<str> = a.cache.with({ mut c => take_refresh(mut c) })
+        let .Some(digest) = next else { break }
+        let key: str = cache_key(a.seed, digest)
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let due: bool = a.cache.with({ mut c => still_due(c, a.policy, key, now) })
+        if due {
+            let _ = a.shared_lookup(digest, key, a.refreshes)
+            ran += 1
+        }
+        a.cache.with({ mut c => end_refresh(mut c, digest) })
+    }
+    ran
+}
+
+/// Drops a digest from this instance's caches, for a service's revoke or delete path. Call it
+/// after the store write has committed, and make `lookup` strongly consistent: otherwise a read
+/// just after can still see the key active. Reads already in flight do not cache their result.
+/// Other instances see the revocation within `valid_ttl`.
+pub fn ApiKeyAuthenticator.forget(a: ApiKeyAuthenticator, digest: str) {
+    let key: str = cache_key(a.seed, digest)
+    a.cache.with({ mut c => forget_digest(mut c, key, digest) })
+}
+
+/// `forget` by credential.
+pub fn ApiKeyAuthenticator.forget_credential(a: ApiKeyAuthenticator, credential: str) {
+    a.forget(a.digest(credential))
+}
