@@ -1,0 +1,230 @@
+/// Authentication in the pipeline, over `crucible.auth`: its authenticators as an operation
+/// middleware, and as the guard of the runtime's own endpoints.
+///
+/// ```
+/// let chain = crucible.auth.AuthenticatorChain.new()
+/// chain.add_jwt(crucible.auth.JwtAuthenticator.new(issuer, crucible.auth.CacheSeed.random()?)?)
+/// provide {
+///     ..., crucible.auth.AuthHost, ApiKeyStore.Service, Dispatcher.Weather, Core,
+///     TypedInterceptor.Permissions(PermissionOptions {}), OperationAwareMiddleware.Authenticate(move chain),
+///     App.JsonProtocol,
+/// } { .. }
+/// ```
+///
+/// Every request is authenticated once its operation is known and before its input is read. The
+/// caller is `ctx.principal()` from then on: for handlers, `CallerBinding`, `Authorizer` and
+/// `BindingSource`. What a scope, group or role allows stays the service's to say there.
+namespace crucible.server
+
+/// Upkeep of the authenticators `OperationAwareMiddleware.Authenticate` holds.
+pub service AuthenticatorControl {
+    /// Runs the queued refresh-ahead reads of cached API keys, and returns how many: call it
+    /// between requests. Without it a cached key is read again when its time ends.
+    fn run_refreshes() -> u64
+
+    /// Drops an API key from the caches: call it when one is revoked or changed.
+    fn forget_credential(credential: str)
+
+    /// `forget_credential` by digest, for a service that no longer has the credential.
+    fn forget_digest(digest: str)
+}
+
+/// Authenticates every operation as its model declares, with the authenticators of `chain`.
+///
+/// An operation without a scheme is public, and one the chain was told is optional serves
+/// callers without a credential; a credential that is presented must be valid either way. A
+/// caller without a valid one gets 401 with its `www-authenticate` challenge, and an
+/// authenticator that cannot answer is the service's internal error, never a refusal. A
+/// modelled refusal (`set_refusal`) must be an error each authenticated operation declares.
+///
+/// The service refuses to start when an operation names a scheme no authenticator supports.
+/// List it in the same `provide` as `Core`: a stage already provided further out does not see it,
+/// and would authenticate no one.
+/// The layer closes the chain when it ends.
+pub layer OperationAwareMiddleware.Authenticate(move chain: crucible.auth.AuthenticatorChain): OperationAwareMiddleware, AuthenticatorControl needs {
+    OperationAwareMiddleware, Dispatcher, crucible.auth.JwksSource, crucible.auth.ApiKeyStore, crucible.auth.ApiKeyUsageRecorder,
+    crucible.auth.ExternalAuthenticator, std.sys.Clock, std.tasks.Tasks,
+} fails { BuildError } {
+    let planned: crucible.auth.AuthenticatorChain = planned_chain(move chain)?
+    defer crucible.auth.AuthenticatorChain.close(move planned)
+
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        note_optional(planned, spec, mut p)
+        OperationAwareMiddleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: ServiceSpec, op: ServedOperation, mut ctx: RequestContext, call: OperationCall) -> WireOutput {
+        match planned.authenticate(authenticated_entry(op), call.request.head.headers) {
+            .Anonymous => admit_anonymous(ctx)
+            .Authenticated { principal } => ctx.set_principal(Principal.authenticated(principal))
+            .Rejected { rejection } => return WireOutput.Failed { failure: refuse_credential(ctx, rejection) }
+        }
+        OperationAwareMiddleware.handle(spec, op, mut ctx, call)
+    }
+
+    fn run_refreshes() -> u64 {
+        planned.run_refreshes()
+    }
+
+    fn forget_credential(credential: str) {
+        planned.forget_credential(credential)
+    }
+
+    fn forget_digest(digest: str) {
+        planned.forget_digest(digest)
+    }
+}
+
+/// The chain with a plan for every entry served, or closed when it cannot have one.
+priv fn planned_chain(move chain: crucible.auth.AuthenticatorChain) -> crucible.auth.AuthenticatorChain needs { Dispatcher } fails { BuildError } {
+    let planned: crucible.auth.AuthenticatorChain = chain
+    errdefer crucible.auth.AuthenticatorChain.close(move planned)
+    let entries: Vec<crucible.wire.OperationDescriptor> = []
+    for op in served_entries()? {
+        entries.push(authenticated_entry(op))
+    }
+    try { planned.prepare(entries)? } catch {
+        crucible.auth.AuthError.Configuration { message } => fail BuildError.Prepare { reason: "Authenticate: $message" },
+        e => fail BuildError.Prepare { reason: "Authenticate: ${e.message()}" },
+    }
+    move planned
+}
+
+/// What the chain reads of an entry: its id, its release and that release's own schemes. An
+/// older entry has `anonymous` from the operation serving it, which says nothing of its schemes.
+priv fn authenticated_entry(op: ServedOperation) -> crucible.wire.OperationDescriptor {
+    let info: crucible.wire.OperationInfo = op.descriptor.info
+    crucible.wire.OperationDescriptor {
+        info: crucible.wire.OperationInfo { id: info.id.clone(), name: info.name.clone(), method: info.method.clone() },
+        api_version: op.version.clone(),
+        auth_schemes: op.descriptor.auth_schemes.clone(),
+        anonymous: op.version.is_none() && op.descriptor.anonymous,
+    }
+}
+
+/// Tells the interceptors which entries name a scheme and still serve callers without a
+/// credential. The chain says so itself, asked with no header at all.
+priv fn note_optional(chain: crucible.auth.AuthenticatorChain, spec: ServiceSpec, mut p: Prepare) needs {
+    crucible.auth.JwksSource, crucible.auth.ApiKeyStore, crucible.auth.ApiKeyUsageRecorder, crucible.auth.ExternalAuthenticator,
+    std.sys.Clock, std.tasks.Tasks,
+} {
+    let nothing: crucible.wire.Headers = crucible.wire.Headers.new()
+    for op in spec.served() {
+        if op.requires_authentication() && chain.authenticate(authenticated_entry(op), nothing) is .Anonymous {
+            p.optional.push(op.label())
+        }
+    }
+}
+
+/// The failure a rejection is answered with. Its challenge goes on the response whatever the
+/// protocol, and the cause of an outage goes to the log alone, beyond `ExceptionTranslator`: a
+/// rule for the service's own errors must not turn an outage into a verdict on the caller.
+priv fn refuse_credential(ctx: RequestContext, rejection: crucible.auth.AuthRejection) -> Failure {
+    if rejection.challenge is .Some(challenge) {
+        ctx.set_response_header(crucible.auth.WWW_AUTHENTICATE, challenge)
+    }
+    if rejection.modelled is .Some(error) {
+        return Failure.Modelled { error: error.clone() }
+    }
+    match rejection.status {
+        401u16 => Failure.Framework { error: crucible.wire.FrameworkError.Unauthenticated },
+        403u16 => Failure.Framework { error: crucible.wire.FrameworkError.Forbidden },
+        _ => Failure.Internal { error: InternalError { error: rejection.cause.clone() ?? crucible.wire.Error.new(rejection.message), opaque: true } },
+    }
+}
+
+/// The verified identity as the pipeline carries it.
+pub fn Principal.authenticated(p: crucible.auth.Principal) -> Principal {
+    Principal {
+        id: p.subject.clone(),
+        issuer: p.issuer.clone(),
+        tenant: p.tenant.clone(),
+        scheme: if p.method == crucible.auth.AuthMethod.ApiKey { "apiKey" } else { "bearer" },
+        client_id: p.client_id.clone(),
+        scopes: p.scopes.clone(),
+        groups: p.groups.clone(),
+        roles: p.roles(),
+        claims: p.claims.clone(),
+    }
+}
+
+/// Fails unless the caller's credential carries every one of `scopes`: 401 without a caller,
+/// else 403 whose challenge names the scopes to ask for.
+pub fn require_scopes(ctx: RequestContext, scopes: Vec<str>) fails { OpError } {
+    let .Some(principal) = ctx.principal() else {
+        fail OpError { failure: Failure.Framework { error: crucible.wire.FrameworkError.Unauthenticated } }
+    }
+    for scope in scopes {
+        if !principal.scopes.contains(scope) {
+            fail OpError { failure: refuse_credential(ctx, crucible.auth.AuthRejection.insufficient_scope(scopes)) }
+        }
+    }
+}
+
+/// An endpoint authenticator's outcome as the guard's answer.
+pub fn EndpointAdmission.of(outcome: crucible.auth.AuthOutcome) -> EndpointAdmission {
+    match outcome {
+        .Anonymous => EndpointAdmission.Admit,
+        .Authenticated { principal } => EndpointAdmission.AdmitAs { principal: Principal.authenticated(principal) },
+        .Rejected { rejection } => EndpointAdmission.Respond { response: ServerResponse { status: rejection.status, headers: rejection.headers() } },
+    }
+}
+
+/// Requires a credential for all of `endpoints` (`mcp`, `explorer`), discovery and assets
+/// included. The layer closes the authenticator when it ends.
+pub layer EndpointGuard.Authenticate(move authenticator: crucible.auth.EndpointAuthenticator, move endpoints: Vec<str>): EndpointGuard needs {
+    crucible.auth.JwksSource, crucible.auth.ApiKeyStore, crucible.auth.ApiKeyUsageRecorder, crucible.auth.ExternalAuthenticator,
+    std.sys.Clock, std.tasks.Tasks,
+} {
+    defer crucible.auth.EndpointAuthenticator.close(move authenticator)
+
+    fn guards(endpoint: str) -> bool {
+        endpoints.contains(endpoint)
+    }
+
+    fn admit(endpoint: str, head: RequestHead) -> EndpointAdmission {
+        if endpoints.contains(endpoint) { EndpointAdmission.of(authenticator.admit(head.headers)) } else { EndpointAdmission.Admit }
+    }
+}
+
+/// Requires an access token for the MCP endpoint, bound to it and holding its scope. Configure
+/// the endpoint with `McpAuthorization.of` the same authenticator, before it is moved here.
+/// The layer closes the authenticator when it ends.
+pub layer EndpointGuard.McpTokens(move authenticator: crucible.auth.McpAuthenticator): EndpointGuard needs { crucible.auth.JwksSource, std.sys.Clock } {
+    defer crucible.auth.McpAuthenticator.close(move authenticator)
+
+    fn guards(endpoint: str) -> bool {
+        endpoint == "mcp"
+    }
+
+    fn admit(endpoint: str, head: RequestHead) -> EndpointAdmission {
+        if endpoint == "mcp" { EndpointAdmission.of(authenticator.admit(head.headers)) } else { EndpointAdmission.Admit }
+    }
+}
+
+/// The protected resource that `authenticator` verifies tokens for.
+pub fn McpAuthorization.of(authenticator: crucible.auth.McpAuthenticator) -> McpAuthorization {
+    McpAuthorization {
+        resource: authenticator.resource(),
+        authorization_servers: authenticator.authorization_servers(),
+        required_scopes: authenticator.required_scopes(),
+    }
+}
+
+/// For a service that accepts no API keys: no key exists.
+pub layer NoApiKeys: crucible.auth.ApiKeyStore {
+    fn lookup(_store: str, _digest: str) -> Option<crucible.auth.ApiKeyRecord> fails { crucible.auth.ApiKeyStoreError } {
+        .None
+    }
+
+    fn fenced(_store: str) -> bool {
+        false
+    }
+}
+
+/// For a service whose issuers' keys are all pinned: a fetch is an outage, never a refusal.
+pub layer PinnedKeysOnly: crucible.auth.JwksSource {
+    fn fetch(_url: str) -> Vec<u8> fails { crucible.auth.JwksSourceError } {
+        fail crucible.auth.JwksSourceError { message: "the service pins its issuers' keys and fetches none" }
+    }
+}

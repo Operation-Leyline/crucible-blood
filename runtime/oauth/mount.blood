@@ -1,0 +1,215 @@
+/// The authorization server, and the resources it issues tokens for, inside a service of
+/// `crucible.server`. The same `App` then serves them over HTTP and from Lambda.
+///
+/// ```
+/// let server = OAuthServer.new(OAuthCore.new(config), OAuthServerOptions { dcr: true })?
+/// provide {
+///     ..., MyOAuthStore, OAuthHost, Dispatcher.Weather, crucible.server.Core,
+///     OAuthEndpoints(move server), ProtectedResources([metadata]),
+///     App.JsonProtocol,
+/// } { .. }
+/// ```
+///
+/// List these layers in the same `provide` as `Core`, and after it, so that nothing meant for the
+/// service's operations (authentication above all) sees a request of the sign-in flow. On
+/// Lambda, list `crucible.lambda.LambdaStages` after them: it is what tells them the caller's
+/// address.
+namespace crucible.oauth
+
+/// Serves the paths `server` owns: `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`,
+/// `/oauth/register` when registration is on, and
+/// `/.well-known/oauth-authorization-server`. Every other request goes on to the service.
+///
+/// The service refuses to start when one of its operations, or its MCP endpoint, has such a
+/// path. A direct invocation or a channel handshake is never one of these requests.
+///
+/// `DcrRateLimiter` is asked with the address of the connection's other end, when the host
+/// knows it, or with the `sourceIp` API Gateway and Function URLs report. The HTTP host and a
+/// load balancer give none: every caller is then `unknown`, and shares one limit.
+pub layer OAuthEndpoints(move server: OAuthServer): crucible.server.Middleware needs {
+    crucible.server.Middleware, OAuthStore, CimdStore, CimdSource, DcrRateLimiter, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} {
+    fn prepare(spec: crucible.server.ServiceSpec, mut p: crucible.server.Prepare) fails { crucible.server.BuildError } {
+        for path in served_paths(spec) {
+            if server.owns(path) {
+                fail crucible.server.BuildError.Prepare { reason: "OAuthEndpoints: the service already serves `$path`, a path of the authorization server" }
+            }
+        }
+        crucible.server.Middleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: crucible.server.ServiceSpec, mut ctx: crucible.server.RequestContext, req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+        if req.head.kind != crucible.server.RequestKind.Http || !server.owns(req.head.path) {
+            return crucible.server.Middleware.handle(spec, mut ctx, req)
+        }
+        let asked = mounted_request(ctx, req)
+        if req.body_length() > MAX_OAUTH_BODY_BYTES {
+            return mounted_response(server.refuse_body(asked))
+        }
+        mounted_response(server.handle(asked) ?? empty_response(404u16))
+    }
+
+    ..
+}
+
+/// Publishes the metadata of `resources` (RFC 9728), and points the bearer challenges of the
+/// operations beneath each one's path at its document, so a refused client finds where to sign
+/// in. Use it with or without `OAuthEndpoints`: the issuer may be another service.
+///
+/// The MCP endpoint needs none of this: `OpaqueMcpAuthenticator.authorization` describes it to
+/// the server, which publishes it itself.
+pub layer ProtectedResources(move resources: Vec<ProtectedResourceMetadata>): crucible.server.Middleware needs { crucible.server.Middleware } {
+    fn prepare(spec: crucible.server.ServiceSpec, mut p: crucible.server.Prepare) fails { crucible.server.BuildError } {
+        let taken: Vec<str> = served_paths(spec)
+        for resource in resources {
+            let path: str = resource.path()
+            if taken.contains(path) {
+                fail crucible.server.BuildError.Prepare { reason: "ProtectedResources: `$path` is served twice" }
+            }
+            taken.push(path)
+        }
+        crucible.server.Middleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: crucible.server.ServiceSpec, mut ctx: crucible.server.RequestContext, req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+        if req.head.kind != crucible.server.RequestKind.Http {
+            return crucible.server.Middleware.handle(spec, mut ctx, req)
+        }
+        for resource in resources {
+            if resource.document.path == req.head.path {
+                return mounted_response(resource.respond(req.head.method))
+            }
+        }
+        let response = crucible.server.Middleware.handle(spec, mut ctx, req)
+        if resource_of(resources, req.head.path) is .Some(resource) {
+            point_to(resource, mut response)
+        }
+        response
+    }
+
+    ..
+}
+
+/// Admits MCP requests that carry an access token `authenticator` accepts. Give the endpoint
+/// `authenticator.authorization()`, before it is moved here.
+pub layer OAuthMcpTokens(move authenticator: OpaqueMcpAuthenticator): crucible.server.EndpointGuard needs { OAuthStore, GrantAuthorizer, std.sys.Clock } {
+    fn guards(endpoint: str) -> bool {
+        endpoint == "mcp"
+    }
+
+    fn admit(endpoint: str, head: crucible.server.RequestHead) -> crucible.server.EndpointAdmission {
+        if endpoint == "mcp" {
+            crucible.server.EndpointAdmission.of(authenticator.admit(head.headers))
+        } else {
+            crucible.server.EndpointAdmission.Admit
+        }
+    }
+}
+
+/// The MCP endpoint as `crucible.server.McpConfig.authorization` describes it.
+pub fn OpaqueMcpAuthenticator.authorization(a: OpaqueMcpAuthenticator) -> crucible.server.McpAuthorization {
+    crucible.server.McpAuthorization {
+        resource: a.resource.clone(),
+        authorization_servers: a.issuers.clone(),
+        required_scopes: a.scopes.clone(),
+    }
+}
+
+/// The paths the service answers whatever a request says: its operations' without labels, its
+/// MCP endpoint's, and the discovery documents that go with it.
+priv fn served_paths(spec: crucible.server.ServiceSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in spec.served() {
+        if literal_path(op.descriptor.info.path) is .Some(path) {
+            out.push(path)
+        }
+    }
+    if spec.config.mcp is .Some(mcp) {
+        out.push(mcp.path.clone())
+        if mcp.authorization.is_some() {
+            out.push("$PROTECTED_RESOURCE_WELL_KNOWN${mcp.path}")
+        }
+        if mcp.authorization_server is .Some(other) {
+            out.push("$AUTHORIZATION_SERVER_WELL_KNOWN${issuer_path(other.issuer)}")
+        }
+    }
+    out
+}
+
+/// An operation's path, when it has no label.
+priv fn literal_path(segments: Vec<crucible.wire.Segment>) -> Option<str> {
+    let out: str = ""
+    for segment in segments {
+        match segment {
+            .Literal { text } => {
+                out.push("/")
+                out.push(text)
+            }
+            _ => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn issuer_path(issuer: str) -> str {
+    let url = try { std.url.parse(issuer)? } catch { std.Malformed { .. } => return "" }
+    without_trailing_slashes(url.path)
+}
+
+/// The request as the endpoints read it. A client chooses its headers, so none names its peer.
+priv fn mounted_request(ctx: crucible.server.RequestContext, req: crucible.server.ServerRequest) -> OAuthHttpRequest {
+    OAuthHttpRequest {
+        method: req.head.method.clone(),
+        path: req.head.path.clone(),
+        query: if req.head.query.is_empty() { .None } else { .Some(req.head.query.clone()) },
+        headers: req.head.headers.clone(),
+        body: if req.body_length() > MAX_OAUTH_BODY_BYTES { [] } else { req.body.clone() },
+        peer: if req.head.peer is .Some(peer) { .Some(peer.clone()) } else { event_peer(ctx) },
+    }
+}
+
+/// The address a Lambda event's source saw: a REST API's `identity`, or the `http` member of an
+/// HTTP API or a Function URL. A load balancer's event has only headers.
+priv fn event_peer(ctx: crucible.server.RequestContext) -> Option<str> {
+    let event = ctx.attribute(crucible.lambda.REQUEST_CONTEXT_ATTRIBUTE)?
+    let seen = crucible.wire.json_get(event, "http") ?? crucible.wire.json_get(event, "identity")?
+    let peer: str = crucible.wire.json_as_str(crucible.wire.json_get(seen, "sourceIp")?)?
+    if peer.is_empty() { .None } else { .Some(peer) }
+}
+
+priv fn mounted_response(r: OAuthHttpResponse) -> crucible.server.ServerResponse {
+    let bytes: [u8] = r.body
+    crucible.server.ServerResponse {
+        status: r.status,
+        headers: r.headers.clone(),
+        body: if r.body.is_empty() {
+            crucible.server.ResponseBody.Empty
+        } else {
+            crucible.server.ResponseBody.Bytes { bytes: bytes.to_vec() }
+        },
+    }
+}
+
+/// The resource whose path `path` is at or beneath: the longest, when one lies within another.
+priv fn resource_of(resources: Vec<ProtectedResourceMetadata>, path: str) -> Option<ProtectedResourceMetadata> {
+    let best: Option<ProtectedResourceMetadata> = .None
+    let longest: u64 = 0
+    for resource in resources {
+        let endpoint: str = resource.endpoint.clone()
+        let beneath: bool = endpoint.ends_with("/") || path == endpoint || path.starts_with("$endpoint/")
+        if beneath && path.starts_with(endpoint) && endpoint.len() > longest {
+            longest = endpoint.len()
+            best = .Some(resource.clone())
+        }
+    }
+    best
+}
+
+/// Names the resource's document in a bearer challenge. A refusal without one is about
+/// something a token does not change, such as a role.
+priv fn point_to(resource: ProtectedResourceMetadata, mut response: crucible.server.ServerResponse) {
+    let challenge: str = response.headers.get(crucible.auth.WWW_AUTHENTICATE) ?? ""
+    if crucible.wire.ascii_eq_ignore_case(first_word(challenge), "Bearer") {
+        resource.decorate(response.status, mut response.headers)
+    }
+}
