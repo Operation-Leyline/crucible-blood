@@ -1,0 +1,274 @@
+/// Directional comparison of two shapes and everything they reach (Rust
+/// `crucible_policy::checker::Checker::{shape, members, member, constraints}`).
+namespace crucible.policy
+
+/// Compares `old` with `new` and every shape beneath them.
+priv fn compare_shape(m: Models, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, direction: Direction, mut d: Diff) {
+    d.pending.push(Pending { old: old.clone(), new: new.clone(), direction })
+    drain(m, mut d)
+}
+
+/// Makes every comparison still pending.
+priv fn drain(m: Models, mut d: Diff) {
+    let none = crucible.ir.Bindings {}
+    loop {
+        let next = d.pending.pop() catch { NotFound { .. } => break }
+        visit(m, next, none, none, mut d)
+    }
+}
+
+priv fn seen_key(p: Pending) -> str {
+    let way = if p.direction == .Input { "in" } else { "out" }
+    // Neither a direction nor a shape id holds a space.
+    "$way ${p.bound} ${p.old.text()} ${p.new.text()}"
+}
+
+/// Compares one pair of shapes, once in each direction. What their members target is left
+/// pending.
+priv fn visit(m: Models, p: Pending, old_bindings: crucible.ir.Bindings, new_bindings: crucible.ir.Bindings, mut d: Diff) {
+    let .Some(old) = m.old.shape(p.old) else {
+        note(mut d, "compatibility.type", p.old, "referenced type is missing")
+        return
+    }
+    let .Some(new) = m.new.shape(p.new) else {
+        note(mut d, "compatibility.type", p.old, "referenced type is missing")
+        return
+    }
+    let enums = (old is .Enum(_) && new is .Enum(_)) || (old is .IntEnum(_) && new is .IntEnum(_))
+    // A whole-member conversion covers this use only. Compare any other use of the same enum
+    // pair independently of the hooked member.
+    let hooked = p.retyped.is_some() && p.old != p.new && enums
+    if !hooked {
+        if !d.seen.insert(seen_key(p)) { return }
+    }
+    match old {
+        .Unit { .. } => if !(new is .Unit { .. }) { kind_changed(p.old, mut d) }
+        .Simple(a) => match new {
+            // Incoming members already carry effective constraints and timestamp formats. Raw
+            // target traits may be overridden at every wire use.
+            .Simple(b) => if a.kind != b.kind { note(mut d, "compatibility.type", p.old, "scalar type changed") }
+            _ => kind_changed(p.old, mut d)
+        }
+        .Enum(a) => match new {
+            .Enum(b) => compare_values(p, hooked, [v.value.clone() for v in a.values], [v.value.clone() for v in b.values], mut d)
+            _ => kind_changed(p.old, mut d)
+        }
+        .IntEnum(a) => match new {
+            .IntEnum(b) => compare_values(p, hooked, ["${v.value}" for v in a.values], ["${v.value}" for v in b.values], mut d)
+            _ => kind_changed(p.old, mut d)
+        }
+        .Structure(a) => match new {
+            .Structure(b) => {
+                if p.direction == .Input && !a.strict && b.strict {
+                    note(mut d, "compatibility.constraints", p.old, "input now rejects unknown members")
+                }
+                compare_members(m, p, a, b, false, old_bindings, new_bindings, mut d)
+            }
+            _ => kind_changed(p.old, mut d)
+        }
+        .Union(a) => match new {
+            .Union(b) => compare_members(m, p, a, b, true, old_bindings, new_bindings, mut d)
+            _ => kind_changed(p.old, mut d)
+        }
+        .List(a) => match new {
+            .List(b) => {
+                compare_sparse(p, a.sparse, b.sparse, mut d)
+                compare_member(m, p.old.with_member("member"), p.new, a.member, b.member, p.direction, old_bindings, new_bindings, mut d)
+            }
+            _ => kind_changed(p.old, mut d)
+        }
+        .Map(a) => match new {
+            .Map(b) => {
+                compare_sparse(p, a.sparse, b.sparse, mut d)
+                compare_member(m, p.old.with_member("key"), p.new, a.key, b.key, p.direction, old_bindings, new_bindings, mut d)
+                compare_member(m, p.old.with_member("value"), p.new, a.value, b.value, p.direction, old_bindings, new_bindings, mut d)
+            }
+            _ => kind_changed(p.old, mut d)
+        }
+    }
+}
+
+priv fn kind_changed(id: crucible.ir.ShapeId, mut d: Diff) {
+    note(mut d, "compatibility.type", id, "shape kind changed")
+}
+
+priv fn compare_sparse(p: Pending, old: bool, new: bool, mut d: Diff) {
+    if (p.direction == .Input && old && !new) || (p.direction == .Output && !old && new) {
+        note(mut d, "compatibility.nullability", p.old, "collection nullability changed incompatibly")
+    }
+}
+
+/// Whether every value of `a` is in `b`.
+priv fn is_subset(a: Vec<str>, b: Vec<str>) -> bool {
+    let all = crucible.ir.StrSet.new()
+    for v in b { let _ = all.insert(v.clone()) }
+    for v in a {
+        if !all.contains(v) { return false }
+    }
+    true
+}
+
+/// Enum values, by wire value. A hooked retype reports at its member, for the migration to
+/// cover.
+priv fn compare_values(p: Pending, hooked: bool, old: Vec<str>, new: Vec<str>, mut d: Diff) {
+    let kept = if p.direction == .Input { is_subset(old, new) } else { is_subset(new, old) }
+    if kept { return }
+    let message = "accepted input values were removed or possible output values were added"
+    if hooked {
+        if p.retyped is .Some(member) { note(mut d, "compatibility.type", member, message) }
+    } else {
+        note(mut d, "compatibility.enum", p.old, message)
+    }
+}
+
+/// Where a member travels: `label:id`, `query:page-size`, `header:x-trace`, `payload` or
+/// `body:name`.
+priv fn location(member: crucible.ir.Member, bindings: crucible.ir.Bindings) -> str {
+    if bindings.labels.contains(member.name) { return "label:${member.name}" }
+    for b in bindings.query {
+        if b.member == member.name { return "query:${b.name}" }
+    }
+    for b in bindings.headers {
+        if b.member == member.name { return "header:${crucible.ir.ascii_lower(b.name)}" }
+    }
+    if bindings.payload is .Some(payload) {
+        if payload.member == member.name { return "payload" }
+    }
+    "body:${member.name}"
+}
+
+/// The new member an old one is compared with: its new name when it was renamed, else the one at
+/// its wire location. A change made along with a rename is still reported, and a member added
+/// under the old name does not stand in for the renamed one.
+priv fn successor(m: Models, id: crucible.ir.ShapeId, old: crucible.ir.Member, at: str, new: crucible.ir.StructureShape, new_at: Vec<str>) -> Option<u64> {
+    let renamed = renamed_member(m.renames, id, old.name)
+    for i in 0..new.members.len() {
+        let found = match renamed {
+            .Some(to) => new.members[i].name == to
+            .None => new_at[i] == at
+        }
+        if found { return .Some(i) }
+    }
+    .None
+}
+
+priv fn compare_members(m: Models, p: Pending, old: crucible.ir.StructureShape, new: crucible.ir.StructureShape, union: bool, old_bindings: crucible.ir.Bindings, new_bindings: crucible.ir.Bindings, mut d: Diff) {
+    let old_at: Vec<str> = [location(x, old_bindings) for x in old.members]
+    let new_at: Vec<str> = [location(x, new_bindings) for x in new.members]
+    for i in 0..old.members.len() {
+        let before = old.members[i].clone()
+        let site = p.old.with_member(before.name)
+        let after = successor(m, p.old, before, old_at[i], new, new_at)
+        let gone = match after {
+            .Some(at) => new.members[at].internal && was_public(m, p.old, before.name)
+            .None => true
+        }
+        if gone && (p.direction == .Input || !union) {
+            // Input readers may reject unknown fields; removal cannot promise compatibility.
+            note(mut d, "compatibility.member", site, "member at ${debug_text(old_at[i])} was removed or rebound")
+        }
+        if after is .Some(at) {
+            compare_member(m, site, p.new, before, new.members[at], p.direction, old_bindings, new_bindings, mut d)
+        }
+    }
+    for i in 0..new.members.len() {
+        let added = new.members[i].clone()
+        // An old member that was renamed away no longer holds its location: a member added there
+        // is new.
+        let held = false
+        for j in 0..old.members.len() {
+            if old_at[j] == new_at[i] && renamed_member(m.renames, p.old, old.members[j].name).is_none() { held = true }
+        }
+        if held || renamed_to(m.renames, p.old, added.name) { continue }
+        let site = p.old.with_member(added.name)
+        if union && p.direction == .Output {
+            note(mut d, "compatibility.enum", site, "new output union variant can reach old clients")
+        } else if !union && p.direction == .Input && !added.optional_on_server() && added.default.is_none() {
+            note(mut d, "compatibility.required", site, "new required input has no default for old callers")
+        }
+    }
+}
+
+priv fn wire_timestamp(service: crucible.ir.Service, member: crucible.ir.Member, bindings: crucible.ir.Bindings) -> crucible.ir.TimestampFormat {
+    match bindings.timestamp_formats.get(member.name) {
+        .Some(f) => f.to_owned()
+        .None => service.timestamp_format(member)
+    }
+}
+
+/// Compares one member's presence, default, format and constraints, and leaves its target
+/// pending. `new_owner` is the new structure it belongs to.
+priv fn compare_member(m: Models, id: crucible.ir.ShapeId, new_owner: crucible.ir.ShapeId, old: crucible.ir.Member, new: crucible.ir.Member, direction: Direction, old_bindings: crucible.ir.Bindings, new_bindings: crucible.ir.Bindings, mut d: Diff) {
+    let input = direction == .Input
+    let old_optional = if input { old.optional_on_server() } else { old.optional_on_client() }
+    let new_optional = if input { new.optional_on_server() } else { new.optional_on_client() }
+    if (input && old_optional && !new_optional && new.default.is_none()) || (!input && !old_optional && new_optional) {
+        note(mut d, "compatibility.nullability", id, "input became mandatory or output lost its non-null guarantee")
+    }
+    // Required/defaulted transitions already have presence/default findings. For optional
+    // inputs, changing null from no-op to clear (or back) is observable even though both
+    // versions accept the same JSON values.
+    if input && old_optional && new_optional && old.clearable != new.clearable {
+        note(mut d, "compatibility.clearable", id, if new.clearable { "adding clearable makes JSON null clear a value it previously left unchanged" } else { "removing clearable makes existing clear requests ignored or refused" })
+    }
+    if !same_opt_json(old.wire_default, new.wire_default) || !same_opt_json(old.default, new.default) {
+        note(mut d, "compatibility.default", id, "default changed; omission can now have different semantics")
+    }
+    if wire_timestamp(m.old, old, old_bindings) != wire_timestamp(m.new, new, new_bindings) {
+        note(mut d, "compatibility.timestamp", id, "effective timestamp wire format changed")
+    }
+    let kind: Option<crucible.ir.SimpleKind> = match m.new.shape(new.target) {
+        .Some(.Simple(s)) => .Some(s.kind)
+        _ => .None
+    }
+    if constraints_broken(kind, old.constraints, new.constraints, input) {
+        note(mut d, "compatibility.constraints", id, "constraints changed outside the previous contract (changed patterns require review)")
+    }
+    let retyped = match m.retypes.get(id) {
+        .Some(to) => to.root() == new_owner && to.member == Option<str>.Some(new.name.clone())
+        .None => false
+    }
+    d.pending.push(Pending { old: old.target.clone(), new: new.target.clone(), direction, retyped: if retyped { .Some(id.clone()) } else { .None } })
+}
+
+/// Whether the reader's constraints refuse values the writer's allow.
+priv fn constraints_broken(kind: Option<crucible.ir.SimpleKind>, old: crucible.ir.Constraints, new: crucible.ir.Constraints, input: bool) -> bool {
+    let accepted = if input { new.clone() } else { old.clone() }
+    let produced = if input { old.clone() } else { new.clone() }
+    let length = match accepted.length {
+        .None => false
+        .Some(a) => match produced.length {
+            .Some(b) => length_widened(a, b)
+            .None => a.min.is_some() || a.max.is_some()
+        }
+    }
+    let range = match accepted.range {
+        .None => false
+        .Some(a) => match produced.range {
+            .Some(b) => range_widened(kind, a, b)
+            .None => a.min.is_some() || a.max.is_some()
+        }
+    }
+    let pattern = old.pattern != new.pattern && accepted.pattern.is_some()
+    let uniqueness = accepted.unique_items && !produced.unique_items
+    length || range || pattern || uniqueness
+}
+
+/// Whether `produced` admits a length `accepted` refuses.
+priv fn length_widened(accepted: crucible.ir.LengthBounds, produced: crucible.ir.LengthBounds) -> bool {
+    let below = match accepted.min {
+        .Some(v) => match produced.min {
+            .Some(w) => w < v
+            .None => true
+        }
+        .None => false
+    }
+    let above = match accepted.max {
+        .Some(v) => match produced.max {
+            .Some(w) => w > v
+            .None => true
+        }
+        .None => false
+    }
+    below || above
+}

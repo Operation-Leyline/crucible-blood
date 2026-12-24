@@ -1,0 +1,176 @@
+/// SDK source compatibility: whether code written against the old generated client still
+/// compiles against the new one (Rust `crucible_policy::checker::Checker::sdk`). Both models
+/// are client views, without the operations a third party calls.
+namespace crucible.policy
+
+priv fn compare_sdk(m: Models, whole: crucible.ir.Service, mut d: Diff) {
+    if m.old.id != m.new.id || m.old.title != m.new.title {
+        note(mut d, "compatibility.sdk", m.old.id, "service identity or public client title changed")
+    }
+    for old in m.old.operations { compare_sdk_operation(m, whole, old, mut d) }
+    let old_channel_only = crucible.ir.channel_only_shapes(m.old)
+    let new_channel_only = crucible.ir.channel_only_shapes(m.new)
+    for e in m.old.shapes.entries {
+        if e.key.is_prelude() || old_channel_only.contains(e.key) { continue }
+        if new_channel_only.contains(e.key) {
+            note(mut d, "compatibility.sdk", e.key, "type is now reached only through channels, which do not generate SDK models")
+            continue
+        }
+        let .Some(new) = m.new.shape(e.key) else {
+            note(mut d, "compatibility.sdk", e.key, if whole.shape(e.key).is_some() { "type is now reached only by sender-signed operations (`@sender`); client SDKs drop it" } else { "public type symbol was removed or renamed" })
+            continue
+        }
+        compare_sdk_shape(m, e.key, e.value, new, mut d)
+    }
+}
+
+priv fn compare_sdk_operation(m: Models, whole: crucible.ir.Service, old: crucible.ir.Operation, mut d: Diff) {
+    let .Some(new) = m.new.operation(old.id) else {
+        let signed = match whole.operation(old.id) {
+            .Some(op) => op.sender.is_some()
+            .None => false
+        }
+        note(mut d, "compatibility.sdk", old.id, if signed { "operation is now sender-signed (`@sender`); client SDKs drop it" } else { "public operation symbol was removed" })
+        return
+    }
+    let errors = new.errors.clone()
+    if attached_not_found(m, old, new) {
+        let not_found = m.new.not_found_error()
+        errors.retain { e => e != not_found }
+    }
+    if old.input != new.input || old.output != new.output || old.response_mode != new.response_mode || old.errors != errors {
+        note(mut d, "compatibility.sdk", old.id, "operation's public input, output, response mode, or error types changed")
+    }
+}
+
+priv fn compare_sdk_shape(m: Models, id: crucible.ir.ShapeId, old: crucible.ir.Shape, new: crucible.ir.Shape, mut d: Diff) {
+    let same_kind = match old {
+        .Unit { .. } => new is .Unit { .. }
+        .Simple(a) => match new {
+            .Simple(b) => {
+                if a.kind != b.kind { note(mut d, "compatibility.sdk", id, "public scalar type changed") }
+                true
+            }
+            _ => false
+        }
+        .Enum(a) => match new {
+            .Enum(b) => {
+                compare_symbols(id, [(v.name.clone(), v.value.clone()) for v in a.values], [(v.name.clone(), v.value.clone()) for v in b.values], mut d)
+                true
+            }
+            _ => false
+        }
+        .IntEnum(a) => match new {
+            .IntEnum(b) => {
+                compare_symbols(id, [(v.name.clone(), "${v.value}") for v in a.values], [(v.name.clone(), "${v.value}") for v in b.values], mut d)
+                true
+            }
+            _ => false
+        }
+        .Structure(a) => match new {
+            .Structure(b) => {
+                compare_sdk_members(m, id, a, b, b.error.is_none(), mut d)
+                true
+            }
+            _ => false
+        }
+        .Union(a) => match new {
+            .Union(b) => {
+                compare_sdk_members(m, id, a, b, false, mut d)
+                true
+            }
+            _ => false
+        }
+        .List(a) => match new {
+            .List(b) => {
+                if a.member.target != b.member.target || a.sparse != b.sparse {
+                    note(mut d, "compatibility.sdk", id, "public collection type changed")
+                }
+                true
+            }
+            _ => false
+        }
+        .Map(a) => match new {
+            .Map(b) => {
+                if a.key.target != b.key.target || a.value.target != b.value.target || a.sparse != b.sparse {
+                    note(mut d, "compatibility.sdk", id, "public map type changed")
+                }
+                true
+            }
+            _ => false
+        }
+    }
+    if !same_kind { note(mut d, "compatibility.sdk", id, "public type kind changed") }
+}
+
+/// The generated constants of an enum, name and value.
+priv fn compare_symbols(id: crucible.ir.ShapeId, old: Vec<(str, str)>, new: Vec<(str, str)>, mut d: Diff) {
+    let values = crucible.ir.StrMap<crucible.ir.StrSet>.new()
+    for (name, value) in new {
+        let all = match values.get(name) {
+            .Some(s) => s.to_owned()
+            .None => crucible.ir.StrSet.new()
+        }
+        let _ = all.insert(value.clone())
+        let _ = values.insert(name.clone(), all)
+    }
+    let names = crucible.ir.StrSet.new()
+    for (name, value) in old {
+        let _ = names.insert(name.clone())
+        let kept = match values.get(name) {
+            .Some(s) => s.contains(value)
+            .None => false
+        }
+        if !kept { note(mut d, "compatibility.sdk", id.with_member(name), "public enum symbol was removed or its value changed") }
+    }
+    for (name, _) in new {
+        if !names.contains(name) {
+            note(mut d, "compatibility.sdk", id, "new public enum variants can break exhaustive matching")
+            return
+        }
+    }
+}
+
+/// The public members of a structure or union. `extensible` is a structure that is not an error.
+///
+/// A structure member that is optional (no `required`, no default) and comes after every member
+/// the structure had is an addition no generated client turns into a source break: builders,
+/// keyword and named arguments and trailing optional parameters all accept it. Any other new
+/// member can: a required or defaulted one is a new constructor argument in most languages, one
+/// in the middle shifts positional ones (C, C++, PHP, R), and a union arm breaks exhaustive
+/// matches. An error structure is excluded: C++ and PHP put its metadata parameter after the
+/// members, so any new member shifts it.
+priv fn compare_sdk_members(m: Models, id: crucible.ir.ShapeId, old: crucible.ir.StructureShape, new: crucible.ir.StructureShape, extensible: bool, mut d: Diff) {
+    for member in old.members {
+        if member.internal { continue }
+        let site = id.with_member(member.name)
+        let lost_clear = false
+        let kept = match new.member(member.name) {
+            .Some(now) => {
+                lost_clear = member.clearable && !now.clearable
+                member.target == now.target && member.optional_on_client() == now.optional_on_client() && !(now.internal && was_public(m, id, member.name))
+            }
+            .None => false
+        }
+        if !kept {
+            note(mut d, "compatibility.sdk", site, "public member was removed or its type/nullability changed")
+        } else if lost_clear {
+            note(mut d, "compatibility.sdk", site, "clearable input lost its public clear method and nullable input type")
+        }
+    }
+    // One past the last member the old structure already had, publicly on both sides.
+    let known_end: u64 = 0
+    for i in 0..new.members.len() {
+        if new.members[i].internal { continue }
+        if old.member(new.members[i].name) is .Some(before) {
+            if !before.internal { known_end = i + 1 }
+        }
+    }
+    for i in 0..new.members.len() {
+        let member = new.members[i].clone()
+        if member.internal || old.member(member.name).is_some() { continue }
+        let optional = extensible && member.optional_on_server()
+        if optional && i >= known_end { continue }
+        note(mut d, "compatibility.sdk", id.with_member(member.name), if optional { "new optional member before an existing one can shift positional construction APIs; add it after them" } else { "new public member can change construction or exhaustive matching APIs" })
+    }
+}

@@ -1,0 +1,379 @@
+/// Reads the values of a `crucible.toml` as Rust `crucible-policy` does through `serde`, with
+/// the same messages, spans and order: `unknown field`, `invalid type`, `unknown variant`,
+/// `missing field`, `invalid length`.
+///
+/// Two readers meet here. Plain fields come straight from the document (`toml_edit`), so an
+/// error points at the innermost value that has a span. A check, `"PascalCase"` or
+/// `{ case = "PascalCase", severity = "warning" }`, is first read whole as a TOML value; its
+/// errors are about the whole check, are worded by the `toml` crate, and end in a line break
+/// when they come from it.
+namespace crucible.policy
+
+/// One field of a struct as written: by key in a table, by position in an array.
+priv struct Slot {
+    pub field: str
+    pub node: u64
+    /// Where an error in the value lands when the value itself has no span: at its key.
+    pub at: ByteSpan
+    /// Where an error in a check lands: at the whole value, or, by position, at the array.
+    pub whole: ByteSpan
+    /// Whether the struct has such a field.
+    pub known: bool = true
+}
+
+priv fn config_error(message: str, at: ByteSpan) -> ConfigError {
+    ConfigError { message: message.clone(), span: .Some(at) }
+}
+
+/// Where an error about `node` is reported.
+priv fn node_span(t: TomlTree, node: u64, outer: ByteSpan) -> ByteSpan {
+    t.nodes[node].span ?? outer
+}
+
+priv fn is_table(k: TomlKind) -> bool {
+    k is .Table | .InlineTable
+}
+
+priv fn is_array(k: TomlKind) -> bool {
+    k is .Array | .ArrayOfTables
+}
+
+/// How `serde` names a value it did not expect.
+priv fn unexpected(n: TomlNode) -> str {
+    match n.kind {
+        .Text => "string ${debug_text(n.text)}"
+        .Integer => "integer `${n.text}`"
+        .Float => "floating point `${n.text}`"
+        .Boolean => "boolean `${n.text}`"
+        .Array | .ArrayOfTables => "sequence"
+        .DateTime | .Table | .InlineTable => "map"
+    }
+}
+
+priv fn invalid_type(t: TomlTree, node: u64, expected: str, at: ByteSpan) -> ConfigError {
+    config_error("invalid type: ${unexpected(t.nodes[node])}, expected $expected", at)
+}
+
+/// `serde`'s list of alternatives: `` `a` ``, `` `a` or `b` ``, `` one of `a`, `b`, `c` ``.
+priv fn one_of(names: Vec<str>) -> str {
+    if names.len() == 2 { return std.text.join(["`$n`" for n in names], " or ") }
+    if names.len() == 1 { ticked(names) } else { "one of ${ticked(names)}" }
+}
+
+/// The fields of the struct `name` that `node` holds, in the order `serde` reads them. A
+/// date-time reads as a table of one private key.
+priv fn read_slots(t: TomlTree, node: u64, name: str, fields: Vec<str>, outer: ByteSpan) -> Vec<Slot> fails { ConfigError } {
+    let at = node_span(t, node, outer)
+    let n = t.nodes[node].kind
+    let out: Vec<Slot> = []
+    if is_table(n) {
+        for i in 0..t.nodes[node].keys.len() {
+            let key = t.nodes[node].keys[i].name.clone()
+            out.push(Slot { known: fields.contains(key), field: key, node: t.nodes[node].items[i], at: t.nodes[node].keys[i].span, whole: node_span(t, t.nodes[node].items[i], t.nodes[node].keys[i].span) })
+        }
+    } else if is_array(n) {
+        for i in 0..std.num.min(fields.len(), t.nodes[node].items.len()) {
+            out.push(Slot { field: fields[i].clone(), node: t.nodes[node].items[i], at, whole: at })
+        }
+    } else if n is .DateTime {
+        out.push(Slot { field: "$$__toml_private_datetime", node, at, whole: at, known: false })
+    } else {
+        fail invalid_type(t, node, "struct $name", at)
+    }
+    out
+}
+
+/// Refuses a field its struct does not have.
+priv fn check_known(s: Slot, fields: Vec<str>) fails { ConfigError } {
+    if !s.known { fail config_error("unknown field `${s.field}`, expected ${one_of(fields)}", s.at) }
+}
+
+priv fn read_u32(t: TomlTree, node: u64, outer: ByteSpan) -> u32 fails { ConfigError } {
+    let at = node_span(t, node, outer)
+    if !(t.nodes[node].kind is .Integer) { fail invalid_type(t, node, "u32", at) }
+    let value = t.nodes[node].number
+    if value < 0 || value > 4294967295 { fail config_error("invalid value: ${unexpected(t.nodes[node])}, expected u32", at) }
+    value.to_u32()
+}
+
+priv fn read_bool(t: TomlTree, node: u64, outer: ByteSpan) -> bool fails { ConfigError } {
+    if !(t.nodes[node].kind is .Boolean) { fail invalid_type(t, node, "a boolean", node_span(t, node, outer)) }
+    t.nodes[node].text == "true"
+}
+
+priv fn read_text(t: TomlTree, node: u64, outer: ByteSpan) -> str fails { ConfigError } {
+    if !(t.nodes[node].kind is .Text) { fail invalid_type(t, node, "a string", node_span(t, node, outer)) }
+    t.nodes[node].text.clone()
+}
+
+/// The items of an array.
+priv fn read_items(t: TomlTree, node: u64, outer: ByteSpan) -> Vec<u64> fails { ConfigError } {
+    if !is_array(t.nodes[node].kind) { fail invalid_type(t, node, "a sequence", node_span(t, node, outer)) }
+    t.nodes[node].items.clone()
+}
+
+priv fn severity_names() -> Vec<str> {
+    ["off", "warning", "error"]
+}
+
+/// What a value is called where a table was expected. Only the plain reader tells an inline
+/// table from another.
+priv fn kind_text(k: TomlKind) -> str {
+    match k {
+        .Text => "string"
+        .Integer => "integer"
+        .Float => "float"
+        .Boolean => "boolean"
+        .DateTime => "datetime"
+        .Array => "array"
+        .ArrayOfTables => "array of tables"
+        .InlineTable => "inline table"
+        .Table => "table"
+    }
+}
+
+/// A group's own `severity`: a string, or a table naming the variant, `{ error = {} }`.
+priv fn read_severity(t: TomlTree, node: u64, outer: ByteSpan) -> Severity fails { ConfigError } {
+    let at = node_span(t, node, outer)
+    let kind = t.nodes[node].kind
+    if kind is .Text { return parse_severity(t.nodes[node].text, at)? }
+    if !is_table(kind) { fail config_error("wanted string or table", at) }
+    let count = t.nodes[node].items.len()
+    if count != 1 { fail config_error(if count == 0 { "wanted exactly 1 element, found 0 elements" } else { "wanted exactly 1 element, more than 1 element" }, at) }
+    let severity = parse_severity(t.nodes[node].keys[0].name, t.nodes[node].keys[0].span)?
+    let held = t.nodes[node].items[0]
+    let held_kind = t.nodes[held].kind
+    if !is_table(held_kind) && !is_array(held_kind) {
+        fail config_error("expected table, found ${kind_text(held_kind)}", node_span(t, held, at))
+    }
+    if !t.nodes[held].items.is_empty() {
+        fail config_error(if held_kind is .ArrayOfTables { "expected empty array" } else { "expected empty table" }, node_span(t, held, at))
+    }
+    severity
+}
+
+priv fn parse_severity(name: str, at: ByteSpan) -> Severity fails { ConfigError } {
+    match Severity.parse(name) {
+        .Some(s) => s
+        .None => fail config_error("unknown variant `$name`, expected ${one_of(severity_names())}", at)
+    }
+}
+
+/// The name of the variant a check's value spells: a string, or a table holding one empty
+/// table. `at` is the whole check.
+priv fn read_variant(t: TomlTree, node: u64, names: Vec<str>, at: ByteSpan) -> str fails { ConfigError } {
+    let kind = t.nodes[node].kind
+    if !(kind is .Text) && !is_table(kind) { fail config_error("invalid type: unit variant, expected string only\n", at) }
+    if kind is .Text {
+        let name = t.nodes[node].text.clone()
+        if !names.contains(name) { fail config_error("unknown variant `$name`, expected ${one_of(names)}\n", at) }
+        return name
+    }
+    let count = t.nodes[node].items.len()
+    if count != 1 { fail config_error(if count == 0 { "wanted exactly 1 element, found 0 elements\n" } else { "wanted exactly 1 element, more than 1 element\n" }, at) }
+    let name = t.nodes[node].keys[0].name.clone()
+    if !names.contains(name) { fail config_error("unknown variant `$name`, expected ${one_of(names)}\n", at) }
+    let held = t.nodes[node].items[0]
+    let held_kind = t.nodes[held].kind
+    if !is_table(held_kind) && !is_array(held_kind) { fail config_error("expected table, found ${kind_text(held_kind)}\n", at) }
+    if !t.nodes[held].items.is_empty() { fail config_error(if is_array(held_kind) { "expected empty array\n" } else { "expected empty table\n" }, at) }
+    name
+}
+
+/// A check whose table form names its value `key`: the node of the value, and its severity.
+priv fn read_check(t: TomlTree, node: u64, key: str, at: ByteSpan) -> (u64, Option<Severity>) fails { ConfigError } {
+    if !is_table(t.nodes[node].kind) { return (node, .None) }
+    let severity: Option<Severity> = match find_member(t, node, "severity") {
+        .Some(n) => Severity.parse(read_variant(t, n, severity_names(), at)?)
+        .None => .None
+    }
+    let .Some(value) = find_member(t, node, key) else { fail config_error("missing `$key`", at) }
+    let extra: Vec<str> = []
+    for k in t.nodes[node].keys {
+        if k.name != key && k.name != "severity" { extra.push(k.name.clone()) }
+    }
+    extra.sort()
+    if extra.get_view(0) is .Some(first) {
+        fail config_error("unknown field `$first`, expected `$key` or `severity`", at)
+    }
+    (value, severity)
+}
+
+/// `"PascalCase"` or `{ case = "PascalCase", severity = ".." }`.
+priv fn read_case(t: TomlTree, node: u64, at: ByteSpan) -> Option<Check<NameCase>> fails { ConfigError } {
+    let (value, severity) = read_check(t, node, "case", at)?
+    let name = read_variant(t, value, [c.name() for c in NameCase.all()], at)?
+    match NameCase.parse(name) {
+        .Some(c) => .Some(Check { value: c, severity })
+        .None => .None
+    }
+}
+
+/// `"Get.*"` or `{ pattern = "Get.*", severity = ".." }`, with the value's key given.
+priv fn read_text_check(t: TomlTree, node: u64, key: str, at: ByteSpan) -> Option<Check<str>> fails { ConfigError } {
+    let (value, severity) = read_check(t, node, key, at)?
+    // A date-time reads as the text it is displayed as.
+    if !(t.nodes[value].kind is .Text | .DateTime) {
+        fail config_error("invalid type: ${unexpected(t.nodes[value])}, expected a string\n", at)
+    }
+    .Some(Check { value: t.nodes[value].text.clone(), severity })
+}
+
+/// `true` or `{ enabled = true, severity = ".." }`.
+priv fn read_enabled(t: TomlTree, node: u64, at: ByteSpan) -> Check<bool> fails { ConfigError } {
+    let (value, severity) = read_check(t, node, "enabled", at)?
+    let kind = t.nodes[value].kind
+    if !(kind is .Boolean) {
+        let found = if kind is .DateTime { "string ${debug_text(t.nodes[value].text)}" } else { unexpected(t.nodes[value]) }
+        fail config_error("invalid type: $found, expected a boolean\n", at)
+    }
+    Check { value: t.nodes[value].text == "true", severity }
+}
+
+/// `["operations", { target = "errors", severity = "warning" }]`.
+priv fn read_targets(t: TomlTree, node: u64, outer: ByteSpan, at: ByteSpan) -> Vec<Check<DocumentationTarget>> fails { ConfigError } {
+    let out: Vec<Check<DocumentationTarget>> = []
+    for item in read_items(t, node, outer)? {
+        let (value, severity) = read_check(t, item, "target", at)?
+        let name = read_variant(t, value, ["service", "operations", "shapes", "members", "errors", "enums"], at)?
+        if DocumentationTarget.parse(name) is .Some(target) { out.push(Check { value: target, severity }) }
+    }
+    out
+}
+
+priv fn read_naming(t: TomlTree, node: u64, outer: ByteSpan) -> Naming fails { ConfigError } {
+    let fields: Vec<str> = ["severity", "shapes", "operations", "members", "enum_values", "enum_wire_values", "operations_pattern", "shapes_pattern", "members_pattern", "enum_values_pattern", "enum_wire_values_pattern"]
+    let out = Naming {}
+    for s in read_slots(t, node, "Naming", fields, outer)? {
+        check_known(s, fields)?
+        let f = s.field.clone()
+        if f == "severity" { out.severity = read_severity(t, s.node, s.at)? }
+        else if f == "shapes" { out.shapes = read_case(t, s.node, s.whole)? }
+        else if f == "operations" { out.operations = read_case(t, s.node, s.whole)? }
+        else if f == "members" { out.members = read_case(t, s.node, s.whole)? }
+        else if f == "enum_values" { out.enum_values = read_case(t, s.node, s.whole)? }
+        else if f == "enum_wire_values" { out.enum_wire_values = read_case(t, s.node, s.whole)? }
+        else if f == "operations_pattern" { out.operations_pattern = read_text_check(t, s.node, "pattern", s.whole)? }
+        else if f == "shapes_pattern" { out.shapes_pattern = read_text_check(t, s.node, "pattern", s.whole)? }
+        else if f == "members_pattern" { out.members_pattern = read_text_check(t, s.node, "pattern", s.whole)? }
+        else if f == "enum_values_pattern" { out.enum_values_pattern = read_text_check(t, s.node, "pattern", s.whole)? }
+        else { out.enum_wire_values_pattern = read_text_check(t, s.node, "pattern", s.whole)? }
+    }
+    out
+}
+
+priv fn read_paths(t: TomlTree, node: u64, outer: ByteSpan) -> Paths fails { ConfigError } {
+    let fields: Vec<str> = ["severity", "prefix", "segment_case", "parameter_case"]
+    let out = Paths {}
+    for s in read_slots(t, node, "Paths", fields, outer)? {
+        check_known(s, fields)?
+        if s.field == "severity" { out.severity = read_severity(t, s.node, s.at)? }
+        else if s.field == "prefix" { out.prefix = read_text_check(t, s.node, "path", s.whole)? }
+        else if s.field == "segment_case" { out.segment_case = read_case(t, s.node, s.whole)? }
+        else { out.parameter_case = read_case(t, s.node, s.whole)? }
+    }
+    out
+}
+
+priv fn read_documentation(t: TomlTree, node: u64, outer: ByteSpan) -> Documentation fails { ConfigError } {
+    let fields: Vec<str> = ["severity", "targets"]
+    let out = Documentation {}
+    for s in read_slots(t, node, "Documentation", fields, outer)? {
+        check_known(s, fields)?
+        if s.field == "severity" { out.severity = read_severity(t, s.node, s.at)? }
+        else { out.targets = read_targets(t, s.node, s.at, s.whole)? }
+    }
+    out
+}
+
+priv fn read_intent(t: TomlTree, node: u64, outer: ByteSpan) -> Intent fails { ConfigError } {
+    let fields: Vec<str> = ["severity"]
+    let out = Intent {}
+    for s in read_slots(t, node, "Intent", fields, outer)? {
+        check_known(s, fields)?
+        out.severity = read_severity(t, s.node, s.at)?
+    }
+    out
+}
+
+priv fn read_examples(t: TomlTree, node: u64, outer: ByteSpan) -> Examples fails { ConfigError } {
+    let fields: Vec<str> = ["severity", "public_only", "operations", "errors"]
+    let out = Examples {}
+    for s in read_slots(t, node, "Examples", fields, outer)? {
+        check_known(s, fields)?
+        if s.field == "severity" { out.severity = read_severity(t, s.node, s.at)? }
+        else if s.field == "public_only" { out.public_only = read_bool(t, s.node, s.at)? }
+        else if s.field == "operations" { out.operations = read_enabled(t, s.node, s.whole)? }
+        else { out.errors = read_enabled(t, s.node, s.whole)? }
+    }
+    out
+}
+
+priv fn read_rules(t: TomlTree, node: u64, outer: ByteSpan) -> Rules fails { ConfigError } {
+    let fields: Vec<str> = ["namespaces", "naming", "paths", "documentation", "intent", "examples"]
+    let out = Rules {}
+    for s in read_slots(t, node, "Rules", fields, outer)? {
+        check_known(s, fields)?
+        if s.field == "namespaces" {
+            let at = node_span(t, s.node, s.at)
+            out.namespaces = [read_text(t, item, at)? for item in read_items(t, s.node, s.at)?]
+        }
+        else if s.field == "naming" { out.naming = .Some(read_naming(t, s.node, s.at)?) }
+        else if s.field == "paths" { out.paths = .Some(read_paths(t, s.node, s.at)?) }
+        else if s.field == "documentation" { out.documentation = .Some(read_documentation(t, s.node, s.at)?) }
+        else if s.field == "intent" { out.intent = .Some(read_intent(t, s.node, s.at)?) }
+        else { out.examples = .Some(read_examples(t, s.node, s.at)?) }
+    }
+    out
+}
+
+priv fn read_compatibility(t: TomlTree, node: u64, outer: ByteSpan) -> Compatibility fails { ConfigError } {
+    let fields: Vec<str> = ["severity", "wire", "sdk_source"]
+    let out = Compatibility {}
+    for s in read_slots(t, node, "Compatibility", fields, outer)? {
+        check_known(s, fields)?
+        if s.field == "severity" { out.severity = read_severity(t, s.node, s.at)? }
+        else if s.field == "wire" { out.wire = read_enabled(t, s.node, s.whole)? }
+        else { out.sdk_source = read_enabled(t, s.node, s.whole)? }
+    }
+    out
+}
+
+/// One `[[exceptions]]` entry, whose fields are all required.
+priv fn read_exception(t: TomlTree, node: u64, outer: ByteSpan) -> Exception fails { ConfigError } {
+    let fields: Vec<str> = ["rule", "shape", "reason"]
+    let out = Exception { rule: "", shape: "", reason: "" }
+    let missing = fields.clone()
+    let slots = read_slots(t, node, "Exception", fields, outer)?
+    for s in slots {
+        check_known(s, fields)?
+        let value = read_text(t, s.node, s.at)?
+        if s.field == "rule" { out.rule = value }
+        else if s.field == "shape" { out.shape = value }
+        else { out.reason = value }
+        missing.retain { f => f != s.field }
+    }
+    if missing.get_view(0) is .Some(first) {
+        let at = node_span(t, node, outer)
+        fail config_error(if is_array(t.nodes[node].kind) { "invalid length ${slots.len()}, expected struct Exception with 3 elements" } else { "missing field `$first`" }, at)
+    }
+    out
+}
+
+/// The whole document. `model`, the package manifest beside the policy, is checked by
+/// `crucible.lang`.
+priv fn read_document(t: TomlTree) -> Config fails { ConfigError } {
+    let fields: Vec<str> = ["schema_version", "rules", "compatibility", "exceptions", "model"]
+    let out = Config {}
+    for s in read_slots(t, 0, "Document", fields, ByteSpan { start: 0, end: 0 })? {
+        check_known(s, fields)?
+        if s.field == "schema_version" { out.schema_version = read_u32(t, s.node, s.at)? }
+        else if s.field == "rules" { out.rules = read_rules(t, s.node, s.at)? }
+        else if s.field == "compatibility" { out.compatibility = read_compatibility(t, s.node, s.at)? }
+        else if s.field == "exceptions" {
+            let at = node_span(t, s.node, s.at)
+            out.exceptions = [read_exception(t, item, at)? for item in read_items(t, s.node, s.at)?]
+        }
+    }
+    out
+}

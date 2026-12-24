@@ -1,0 +1,176 @@
+namespace crucible.policy
+
+// Replays what the Rust reference answered: snapshots are `FORMAT = 5` JSON, kept whole or as edits
+// of an earlier one, and a case names the snapshots, the policy and the answer.
+
+/// Calls recorded from the Rust reference.
+priv struct Recorded {
+    pub models: str
+    pub configs: Vec<str>
+    pub cases: str
+}
+
+/// `text[at..]` up to the next line feed.
+priv fn line_at(text: str, at: u64) -> str {
+    let end = text.find_from("\n", at) ?? text.len()
+    text[at..end].clone()
+}
+
+/// The snapshot `name`: a line `@name` and the whole of it, or `@name base` and lines `from to
+/// text`, each putting `text` where `base` has the bytes `from..to`.
+priv fn snapshot_text(models: str, name: str) -> str {
+    let chain: Vec<u64> = []
+    let wanted = name.clone()
+    let whole: str = ""
+    loop {
+        let at = models.find("@$wanted") ?? models.len()
+        let head = line_at(models, at)
+        let body = at + head.len() + 1
+        if head.len() == wanted.len() + 1 {
+            whole = line_at(models, body)
+            break
+        }
+        chain.push(body)
+        wanted = head[wanted.len() + 2..head.len()].clone()
+    }
+    while !chain.is_empty() {
+        let at = chain.pop() ?? 0
+        let next: str = ""
+        let kept: u64 = 0
+        while at < models.len() && models.byte(at) != '@' {
+            let edit = line_at(models, at)
+            at += edit.len() + 1
+            let first = edit.find(" ") ?? 0
+            let second = edit.find_from(" ", first + 1) ?? 0
+            let from = std.num.parse_u64(edit[0..first]) ?? 0
+            next.push(whole[kept..from])
+            next.push(edit[second + 1..edit.len()])
+            kept = std.num.parse_u64(edit[first + 1..second]) ?? 0
+        }
+        next.push(whole[kept..whole.len()])
+        whole = next
+    }
+    whole
+}
+
+priv fn snapshot_model(models: str, name: str) -> crucible.ir.Service {
+    let read = try crucible.ir.read_snapshot(snapshot_text(models, name))
+    match read {
+        .Ok(service) => service.clone()
+        .Err(e) => {
+            assert "snapshot $name" == e.message
+            crucible.ir.Service.new(shape_named("a#b"))
+        }
+    }
+}
+
+/// The shape id `text`, which must be one.
+priv fn shape_named(text: str) -> crucible.ir.ShapeId {
+    match crucible.ir.ShapeId.try_parse(text) {
+        .Some(id) => id.clone()
+        .None => {
+            assert text == "a shape id"
+            crucible.ir.ShapeId.prelude("String")
+        }
+    }
+}
+
+priv fn case_field(case: std.json.Value, key: str) -> std.json.Value {
+    let found = crucible.ir.json_get(case, key)
+    if found is .Some(v) { return v.to_owned() }
+    .Null
+}
+
+priv fn case_text(case: std.json.Value, key: str) -> str { crucible.ir.json_str(case_field(case, key)) ?? "" }
+
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let .List { items } = v else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+/// The strings of a JSON array.
+priv fn json_texts(v: std.json.Value) -> Vec<str> {
+    [crucible.ir.json_str(x) ?? "" for x in json_items(v)]
+}
+
+priv fn json_lines(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in text.split("\n") {
+        if !line.is_empty() { out.push(std.json.decode<std.json.Value>(line) catch { std.json.Bad { .. } => .Null }) }
+    }
+    out
+}
+
+priv fn parsed_policy(text: str) -> Config {
+    let read = try Config.parse(text)
+    match read {
+        .Ok(config) => config.clone()
+        .Err(e) => {
+            assert text == e.message
+            Config {}
+        }
+    }
+}
+
+priv fn case_renames(case: std.json.Value) -> Renames {
+    let out = Renames.new()
+    for entry in json_items(case_field(case, "renames")) {
+        let t = json_texts(entry)
+        out.insert(shape_named(t[0]), t[1], shape_named(t[2]), t[3])
+    }
+    out
+}
+
+priv fn case_retypes(case: std.json.Value) -> crucible.ir.IdMap<crucible.ir.ShapeId> {
+    let out = crucible.ir.IdMap.new<crucible.ir.ShapeId>()
+    for entry in json_items(case_field(case, "retypes")) {
+        let t = json_texts(entry)
+        let _ = out.insert(shape_named(t[0]), shape_named(t[1]))
+    }
+    out
+}
+
+/// The member `[shape, name]` says.
+priv fn case_member(service: crucible.ir.Service, at: Vec<str>) -> Option<crucible.ir.Member> {
+    if service.shape(shape_named(at[0])) is .Some(shape) {
+        for m in shape.members() {
+            if m.name == at[1] { return .Some(m.clone()) }
+        }
+    }
+    .None
+}
+
+/// What this package answers for one recorded call.
+priv fn answer(calls: Recorded, case: std.json.Value) -> str {
+    let kind = case_text(case, "kind")
+    let new = snapshot_model(calls.models, case_text(case, "new"))
+    let config = match case_field(case, "config") {
+        .Null => Config {}
+        n => parsed_policy(calls.configs[std.num.parse_u64(crucible.ir.json_compact(n)) ?? 0])
+    }
+    if kind == "check" { return check(new, config).text() }
+    let old = snapshot_model(calls.models, case_text(case, "old"))
+    if kind == "diff" { return diff_migrated(old, new, config, case_renames(case), case_retypes(case)).text() }
+    if kind == "narrowed" { return "${role_narrowed(old, new, case_text(case, "symbol"))}" }
+    if kind == "member" {
+        let .Some(a) = case_member(old, json_texts(case_field(case, "old_member"))) else { return "no old member" }
+        let .Some(b) = case_member(new, json_texts(case_field(case, "new_member"))) else { return "no new member" }
+        return "${output_member_compatible(old, a, new, b)}"
+    }
+    let frozen = [snapshot_model(calls.models, name) for name in json_texts(case_field(case, "frozen"))]
+    reused_values(frozen, old, new, config).text()
+}
+
+/// Replays every call recorded under `name`, and says how many there were.
+priv fn replay(calls: Recorded, name: str) -> u64 {
+    let count: u64 = 0
+    for line in calls.cases.split("\n") {
+        if !line.starts_with("{\"test\":\"$name\"") { continue }
+        for case in json_lines(line) {
+            let want = case_field(case, "want")
+            assert answer(calls, case) == (crucible.ir.json_str(want) ?? crucible.ir.json_compact(want))
+            count += 1
+        }
+    }
+    count
+}
