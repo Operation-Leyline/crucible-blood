@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Iterable
 
+import reference
 from layer4 import PACKAGES, SDK_FILES, SHOP_SDKS, WEATHER_SDKS, Case, Setup, chain, directories, files, links, remove
 
 RUNTIME = 'runtime = { git = "https://github.com/Operation-Leyline/crucible", rev = "0123456789abcdef0123456789abcdef01234567", version = "0.6" }'
@@ -182,6 +183,13 @@ def read_cases(suite, one) -> Iterable[Case]:
         "broken": "[[package",
     }.items():
         yield one(f"lock {name}", ["config"], ["describe", "--sdk", "go"], sdks=small, more={"Cargo.lock": text})
+    # A service at the reference commit, whose Rust client takes its runtime from the CLI.
+    pinned = "".join(pin.format(package, "", reference.COMMIT) for package in ["crucible-build", "crucible-server-runtime-rust"])
+    yield one(
+        "lock at the reference", ["config"], ["config", "--json"], ["describe"], ["generate"], ["plan"], ["plan", "--json"],
+        ["build", "--out", "../release"], ["verify", "../release"],
+        sdks=small + '\n[sdk.rust]\npackage = "weather-sdk"\nout = "generated/rust"\n', more={"Cargo.lock": pinned},
+    )
     yield one("lock above", ["config"], sdks=small, cwd="service/inner", repository=False, more={"Cargo.lock": lock("1.0.0"), "inner/crucible-sdk.toml": 'schema_version = 1\nmodel = "../model"\n'})
 
     # Which SDKs.

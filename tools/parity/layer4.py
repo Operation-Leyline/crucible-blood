@@ -1000,6 +1000,7 @@ class Known:
 
 KNOWN = [
     Known("args", "*", "the program is called crucible, not crucible-cli", r"^crucible-cli (?=\d)", "crucible "),
+    Known("args", "*", "the Blood CLI also names its own commit", r"^crucible-blood .*\n"),
     Known("args", "*", "`blood` is a target of the Blood CLI only", r"^  blood  .*\n|(?<=, r), blood(?=[],])|(?<=^\{\n)  \"blood\": \[\n(?:    .*\n)*  \],\n"),
     Known("args", "*", "`fmt` is a command of the Blood CLI only", r"^  fmt  .*\n"),
     Known("args", "*", "`check --json` is an option of the Blood CLI only", r"^ +--json +Print the diagnostics as JSON\n"),

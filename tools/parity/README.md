@@ -36,7 +36,8 @@ python3 tools/parity/run_parity.py \
 
 - **The reference:** `reference.py` names the Rust commit everything here is compared with, and the checkout of it on the shared machine. The runner refuses a checkout at another commit, or with changed files; `--any-commit` compares with it all the same. To move the reference, change `COMMIT` there.
 - **Read-only on Rust Crucible:** If `--rust-bin` is not supplied, the runner builds `crucible-cli` into `tools/parity/.cache/rust-target` (`CARGO_TARGET_DIR`), so the Rust checkout is never modified, and keeps the binary as `tools/parity/.cache/crucible-rust-<commit>`.
-- **Blood binary:** If `--blood-bin` is not supplied, the runner builds `crucible.cli.main` into `tools/parity/.cache/crucible-blood`.
+- **Blood binary:** If `--blood-bin` is not supplied, the runner builds it with `tools/build_cli.sh` into `tools/parity/.cache/crucible-blood`.
+- **Revisions:** the Rust CLI is built with its commit, and the Blood CLI carries the same one (`REFERENCE_REVISION` in `compiler/revision/revision.blood`), so both write it in manifests and provenance. `test_revision.py` tests that it is the one in `reference.py`.
 - **Not yet implemented:** Commands that exit `2` with `"not yet implemented"` are tallied under `NotImpl`.
 
 ## Layer 4
