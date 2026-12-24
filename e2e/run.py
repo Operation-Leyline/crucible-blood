@@ -23,8 +23,12 @@ WORK = os.path.join(HERE, ".work")
 sys.path.insert(0, f"{REPO}/codegen/blood/e2e")
 import lambda_events  # noqa: E402
 import models  # noqa: E402  the model of each generated package
+import test_cases  # noqa: E402
 import verify  # noqa: E402  the generator's own workspace, driver and manifests
 import wire  # noqa: E402
+
+# The Blood packages beside this file.
+BLOOD = ("hosting", "test_services", "weather_client", "weather_service")
 
 SLOT = os.environ.get("BLOOD_SLOT", "").split()
 
@@ -106,7 +110,7 @@ def generate(rust_repo):
     for name, (side, model, options) in models.PACKAGES.items():
         out = f"{WORK}/out/{name}"
         shutil.rmtree(out, ignore_errors=True)
-        ok, said = verify.generate(f"{WORK}/gen", side, f"{rust_repo}/{model}", out, options)
+        ok, said = verify.generate(f"{WORK}/gen", side, models.path(rust_repo, model, WORK), out, options)
         if not ok:
             sys.exit(f"{model}: {said}")
         file = f"{out}/{'crucible_service' if side == 'server' else 'client'}.blood"
@@ -132,8 +136,9 @@ def workspace(rust_repo):
     mirror(f"{REPO}/runtime", f"{work}/runtime", lambda path: path.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(f"{REPO}/compiler/{folder}", f"{work}/compiler/{folder}", lambda path: path.endswith("_tests.blood"))
-    for package in ("weather_service", "weather_client"):
+    for package in BLOOD:
         mirror(f"{HERE}/{package}", f"{work}/e2e/{package}")
+    put(f"{work}/e2e/test_services/additive.blood", additive_shop())
     root = open(f"{REPO}/workspace.blood").read()
     put(f"{work}/workspace.blood", re.sub(r'(?s)members: \[.*?\]', 'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]', root, count=1))
     if not os.path.isfile(f"{work}/package.lock"):
@@ -145,6 +150,20 @@ def workspace(rust_repo):
         blood(work, "pkg", "fetch")
     blood(work, "pkg", "lock")
     return work
+
+
+def additive_shop():
+    """The shop's handlers and hooks over the additive model: they are to compile against it
+    unchanged, with the one operation it adds."""
+    text = open(f"{HERE}/weather_service/shop.blood").read()
+    for old, new in (
+        ("namespace weather_service", "namespace test_services"),
+        ("pub layer Shop:\n    shop.DeleteItemOp,", "pub layer Additive:\n    shop.FindLabelsOp, shop.DeleteItemOp,"),
+        ("    fn get_item(", "    fn find_labels(_ctx: crucible.server.RequestContext, input: shop.FindLabelsInput) -> shop.FindLabelsOutput {\n"
+         "        shop.FindLabelsOutput { labels: [shop.Label { title: input.title.clone(), size: .Some(\"4\"), shelf: .Some(\"top\") }] }\n    }\n\n    fn get_item("),
+    ):
+        text = replaced(text, old, new)
+    return re.sub(r"\bshop\.", "additive.", text)
 
 
 def rust_overlay(rust_repo):
@@ -202,8 +221,13 @@ def rust_changes(rust_repo):
     channels = replaced(channels, rust_function(channels, "async fn serve() -> Server {\n    let hub"), "mod live;\n")
     channels = replaced(channels, "use weather_service::runner::{self, Hub, RunnerChannelSender, RunnerEvent as ServerEvent};\n", "")
     channels = replaced(channels, "use crucible_server_runtime_rust::Crucible;\n", "")
+    ours = lambda path: open(f"{HERE}/rust/{path}").read()
+    served = {f"weather-service/tests/{file}": read(f"weather-service/tests/{file}") + "\n" + ours(f"tests/{file}") for file in sorted(os.listdir(f"{HERE}/rust/tests"))}
     return {
-        "weather-service/examples/e2e_server.rs": open(f"{HERE}/rust/server.rs").read(),
+        **served,
+        "weather-service/examples/e2e_server.rs": ours("server.rs"),
+        "weather-service/examples/e2e_tests.rs": ours("test_services.rs"),
+        "weather-service/examples/serving/mod.rs": ours("serving.rs"),
         "weather-client/tests/live/mod.rs": live,
         "weather-client/tests/live_client.rs": client,
         "weather-client/tests/live_channels.rs": channels,
@@ -317,23 +341,23 @@ class Run:
     def rust(self):
         return self.once("the Rust overlay", lambda: rust_overlay(self.rust_repo))
 
-    def blood_server(self):
+    def blood_server(self, package="weather_service"):
         def make():
-            program = f"{WORK}/bin/weather_service"
+            program = f"{WORK}/bin/{package}"
             os.makedirs(f"{WORK}/bin", exist_ok=True)
-            blood(self.blood(), "build", "--dev", "weather_service.main", "-o", program)
+            blood(work, "build", "--dev", f"{package}.main", "-o", program)
             return program
 
         work = self.blood()
-        assert work
-        return self.once("the Blood services", make)
+        return self.once(f"the Blood {package}", make)
 
-    def rust_server(self):
+    def rust_server(self, example="e2e_server"):
         def make():
-            cargo(f"{self.rust()}/e2e", "build", "--locked", "-p", "weather-service", "--example", "e2e_server")
-            return f"{self.rust()}/e2e/target/debug/examples/e2e_server"
+            cargo(f"{work}/e2e", "build", "--locked", "-p", "weather-service", "--example", example)
+            return f"{work}/e2e/target/debug/examples/{example}"
 
-        return self.once("the Rust services", make)
+        work = self.rust()
+        return self.once(f"the Rust {example}", make)
 
     def typescript(self):
         def make():
@@ -418,10 +442,23 @@ def compared(run, name, results):
 
 
 def same_answers(run):
-    """The same bytes to both servers over HTTP."""
-    pairs = [(name, run.servers.serve(run.rust_server(), name), run.servers.serve(run.blood_server(), name)) for name in wire.CASES]
-    with ThreadPoolExecutor(len(pairs)) as pool:
-        for (name, *_), results in zip(pairs, list(pool.map(lambda pair: wire.differences(*pair), pairs))):
+    """The same bytes to both servers over HTTP: the end-to-end services, and those of the Rust
+    tests that need models or handlers of their own."""
+    services = [
+        (name, cases, programs)
+        for suite, programs in (
+            (wire.CASES, (run.rust_server(), run.blood_server())),
+            (test_cases.CASES, (run.rust_server("e2e_tests"), run.blood_server("test_services"))),
+        )
+        for name, cases in suite.items()
+    ]
+
+    def answers(service):
+        name, cases, programs = service
+        return wire.differences(name, cases, *(run.servers.serve(program, name) for program in programs))
+
+    with ThreadPoolExecutor(8) as pool:
+        for (name, *_), results in zip(services, pool.map(answers, services)):
             compared(run, name, results)
 
 

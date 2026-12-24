@@ -385,7 +385,7 @@ KNOWN = {
         lambda rust, blood: re.sub(r" at line \d+ column \d+", "", rust) == blood,
         "`std.json` does not say where in the text a value was, so a message does not either",
     ),
-    r"(lambda )?weather: .*: body ": (
+    r".*: body ": (
         lambda rust, blood: '"cannotParse"' in rust and '"message":"invalid JSON"' in blood,
         "`std.json` does not say what is wrong with text that is no JSON",
     ),
@@ -397,8 +397,8 @@ KNOWN = {
         lambda rust, blood: True,
         "`pkg/http` reads a body it was promised without `100 Continue` when it has arrived already",
     ),
-    r"weather: a union (of nothing|of two|that is text): body": (
-        lambda rust, blood: re.sub(r'"message":"[^"]*"', "", rust) == re.sub(r'"message":"[^"]*"', "", blood),
+    r"weather: a union (of nothing|of two|that is text): body|clearable-payloads: /union: .*: body": (
+        lambda rust, blood: '"cannotParse"' in rust and "expected a union object with exactly one member" in blood,
         "a union that is not one member is refused in the runtime's own words; serde's name its derived reader",
     ),
     r"lambda .*: an event .*: answer|lambda .*: invoke: an operation that is no text: answer": (
@@ -425,6 +425,10 @@ KNOWN = {
         lambda rust, blood: rust is None and blood == '"event-request"',
         "the tests' own layer about the hub answers before Rust's pipeline, and inside Blood's",
     ),
+    r"streams: HEAD of a stream .*: content-length": (
+        lambda rust, blood: rust is None and blood == "0",
+        "`pkg/http` writes a length on every answer it sends whole, as it does the one to a HEAD",
+    ),
     r"runner: a broken key: .*": (
         lambda rust, blood: True,
         "Rust accepts a `Sec-WebSocket-Key` that is not 16 bytes of base64; RFC 6455 does not",
@@ -444,8 +448,8 @@ KNOWN = {
 }
 
 
-def differences(name, rust, blood):
-    """Sends every case of service `name` to both addresses, and compares the answers."""
+def differences(name, cases, rust, blood):
+    """Sends every one of `cases` of service `name` to both addresses, and compares the answers."""
     # The weather service remembers: its cases are one story. The others' stand alone.
     workers = 1 if name == "weather" else 16
 
@@ -454,7 +458,7 @@ def differences(name, rust, blood):
         return title, answer(rust, raw, frames), answer(blood, raw, frames)
 
     with ThreadPoolExecutor(workers) as pool:
-        return compare(name, pool.map(both, list(CASES[name]())))
+        return compare(name, pool.map(both, list(cases())))
 
 
 def compare(name, answers):

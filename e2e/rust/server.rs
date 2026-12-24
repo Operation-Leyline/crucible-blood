@@ -8,6 +8,8 @@ use std::sync::Arc;
 use crucible_server_runtime_rust::mcp::McpConfig;
 use crucible_server_runtime_rust::{Crucible, Job, Unversioned, raw_before_fn};
 
+mod serving;
+
 mod shop_model {
     include!(concat!(env!("OUT_DIR"), "/versioned.rs"));
     include!("../tests/support/versioned_shop.rs");
@@ -146,18 +148,5 @@ fn service(name: &str) -> Crucible {
 
 #[tokio::main]
 async fn main() {
-    let mut args = std::env::args().skip(1);
-    let service = service(&args.next().expect("a service name"));
-    if std::env::var_os("AWS_LAMBDA_RUNTIME_API").is_some() {
-        crucible_server_runtime_rust::host::run(service)
-            .await
-            .expect("serve");
-        return;
-    }
-    let address = args.next().unwrap_or_else(|| "127.0.0.1:0".to_owned());
-    let listener = tokio::net::TcpListener::bind(&address).await.expect("bind");
-    println!("listening on {}", listener.local_addr().expect("address"));
-    crucible_server_runtime_rust::host::http_on(service, listener)
-        .await
-        .expect("serve");
+    serving::main(service).await;
 }
