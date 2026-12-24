@@ -45,9 +45,11 @@ let tree = provide { crucible.codegen.ts.Ts } { crucible.codegen.emit(model, opt
 ```
 
 `emit` first checks `opts` against the registry, projects the model to the audience, drops
-operations a third party calls (clients only) and refuses constructs `capabilities` leaves out.
+operations a third party calls (clients and the service CLI) and refuses constructs `capabilities`
+leaves out, each at its shape and all at once: those lowering recorded, and channels, retry reasons,
+error documentation, a renamed version header and required versions, which the model itself shows.
 Afterwards it adds `crucible.json` and `crucible-model.json` where the target is stamped. So a
-generator must not project, check options, or write those files.
+generator must not project, check options or capabilities, or write those files.
 
 Rules for `generate`:
 

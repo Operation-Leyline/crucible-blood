@@ -47,9 +47,9 @@ A host resolves a checkout's path and looks for its runtimes, as Rust's `crucibl
 ## Capabilities
 
 The target supports the original subset only: no streams, channels, clearable members, big numbers,
-integer enums or raw structured payloads. `generate` checks this itself, after it removes the operations a third party
-signs, because what only those use is not a reason to refuse. Rust's `crucible generate cli` checks
-the same; its library entry point does not check, and there a big number panics.
+integer enums or raw structured payloads. `crucible.codegen.emit` refuses the rest, after it removes the
+operations a third party signs, because what only those use is not a reason to refuse. Rust's `crucible
+generate cli` checks the same; its library entry point does not check, and there a big number panics.
 
 ## Parity
 
