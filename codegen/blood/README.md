@@ -34,6 +34,7 @@ generated code compiles, lints clean and works over a loopback is proven by
 ```sh
 python3 codegen/blood/e2e/verify.py --rust-repo <crucible checkout>         # weather, stream, channel, versions
 python3 codegen/blood/e2e/verify.py --rust-repo <crucible checkout> --all   # and every model of tests/models
+python3 codegen/blood/e2e/verify.py --rust-repo <crucible checkout> --update-golden   # rewrite golden_files_tests.blood
 ```
 
 It works in a temporary workspace and only reads the checkout.

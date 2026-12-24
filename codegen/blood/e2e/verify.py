@@ -4,13 +4,14 @@
 In a temporary workspace, outside this repository, it:
 
 1. generates the server and the client of the Weather model (what the Rust repository's
-   `e2e/weather-model` publishes) and of the models `*.blood.txt` here talk to;
+   `e2e/weather-model` publishes), of the models `*.blood.txt` here talk to, and of the model
+   `golden_tests.blood` asserts the whole output of;
 2. runs `blood check` and `blood lint` on them, and expects no error and no finding;
 3. runs `blood test`: generated clients call generated servers in one process, with no socket;
 4. with `--all`, does 1 and 2 for every model of the Rust repository's `tests/models`, server and
    client, with each program the client's guide shows, under every generator option.
 
-    python3 codegen/blood/e2e/verify.py --rust-repo /path/to/crucible [--all]
+    python3 codegen/blood/e2e/verify.py --rust-repo /path/to/crucible [--all] [--update-golden]
 """
 import argparse
 import concurrent.futures
@@ -103,6 +104,26 @@ def renamed(text, old, new):
     return re.sub(rf'(?<![\w."#]){re.escape(old)}\.(?=[a-zA-Z])', f"{new}.", text)
 
 
+def golden(work, update):
+    """The model whose whole output the unit tests assert, generated beside the others."""
+    tests, files = f"{HERE}/../golden_tests.blood", f"{HERE}/../golden_files_tests.blood"
+    model = re.search(r'(?s)const DEPOT: str = r##"\n(.*?)"##', read(tests)).group(1)
+    write(f"{work}/golden/model.cru", model)
+    write(f"{work}/golden/crucible.toml", 'schema_version = 1\n\n[model]\nnamespace = "example.test"\nlanguage = 1\nsources = ["."]\nimports = []\n')
+    text = "/// What `DEPOT` generates. Written by `e2e/verify.py --update-golden`: do not edit by hand.\nnamespace crucible.codegen.blood\n"
+    for side, name, file in (("server", "depot", "crucible_service"), ("client", "depot-sdk", "client")):
+        ok, said = generate(work, side, f"{work}/golden", f"{work}/gen/{name}", [])
+        if not ok:
+            sys.exit(f"golden: {said}")
+        shutil.rmtree(f"{work}/gen/{name}/snippets", ignore_errors=True)
+        text += f'\nconst DEPOT_{side.upper()}: str = r##"{read(f"{work}/gen/{name}/{file}.blood")}"##\n'
+    write(f"{work}/gen/depot/package.blood", manifest("depot", SERVER_CAPS, SERVER_DEPS))
+    if update:
+        write(files, text)
+    elif read(files) != text:
+        sys.exit("golden_files_tests.blood is not what golden_tests.blood generates: run with --update-golden")
+
+
 def corpus_model(work, models, side, options, path):
     """One model of the corpus, as a package of its own. Answers why it was refused, if it was."""
     name = f"{side[0]}_" + re.sub(r"[^a-z0-9]+", "_", os.path.relpath(path, models).lower())
@@ -150,6 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rust-repo", required=True, help="a checkout of Rust Crucible, which is only read")
     parser.add_argument("--all", action="store_true", help="also generate and check every model of tests/models")
+    parser.add_argument("--update-golden", action="store_true", help="rewrite golden_files_tests.blood")
     parser.add_argument("--keep", metavar="DIR", help="work in this new directory, and leave it")
     args = parser.parse_args()
     models = os.path.join(os.path.abspath(args.rust_repo), "tests/models")
@@ -172,6 +194,7 @@ def main():
                 if side == "server":
                     write(f"{work}/gen/{name}/package.blood", manifest(name, SERVER_CAPS, SERVER_DEPS))
                 deps.append(dep(name, SERVER_CAPS if side == "server" else CLIENT_CAPS))
+        golden(work, args.update_golden)
         write(f"{work}/gen/e2e/package.blood", manifest("e2e", SERVER_CAPS, deps))
         for file in ("weather.blood.txt", "features.blood.txt"):
             shutil.copy(f"{HERE}/{file}", f"{work}/gen/e2e/{file[:-4]}")
