@@ -96,16 +96,11 @@ def driver():
     return f"{work}/driver"
 
 
-import re  # noqa: E402
-
-from models import PACKAGES  # noqa: E402
-
-
 def generate(rust_repo):
     """Every package of `models.PACKAGES`, under `gen/` of the runner's Blood workspace."""
     tool = driver()
     names = {}
-    for name, (side, model, options) in PACKAGES.items():
+    for name, (side, model, options) in models.PACKAGES.items():
         out = f"{WORK}/out/{name}"
         shutil.rmtree(out, ignore_errors=True)
         ok, said = verify.generate(f"{WORK}/gen", side, f"{rust_repo}/{model}", out, options)
@@ -373,8 +368,8 @@ def node_tests(run, pairing, file, **env):
 def blood_tests(run, pairing, target, **env):
     """Runs the Blood tests of `target`, natively, since they use sockets."""
     ok, said = run.servers.run([*SLOT, "blood", "test", target, "--engine", "native"], run.blood(), **env)
-    found = re.search(r"(\d+) passed(?:, (\d+) failed)?", said)
-    passed, failed = (int(found[1]), int(found[2] or 0)) if found else (0, 1)
+    found = re.search(r"passed=(\d+) failed=(\d+)", said)
+    passed, failed = (int(n) for n in found.groups()) if found else (0, 1)
     run.tally.add(pairing, passed, failed or int(not ok), said)
 
 
