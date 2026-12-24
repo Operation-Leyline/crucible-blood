@@ -1,0 +1,544 @@
+/// Python index discovery and publishing of the tested wheel and sdist.
+namespace crucible.sdk.release
+
+priv const PYPI_INDEX_LIMIT: u64 = 33554432
+priv const PYPI_ARTIFACT_LIMIT: u64 = 134217728
+priv const PYPI_RECORD_LIMIT: u64 = 16777216
+
+/// The most of Twine's output an error shows, in characters.
+priv const TWINE_DETAIL: u64 = 4096
+
+/// The upload repository and distribution name from the SDK declaration.
+@derive(Eq, Show)
+pub struct PypiChannelConfig {
+    pub repository: str
+    pub package: str
+}
+
+/// Whether this repository accepts public PyPI releases.
+pub fn PypiChannelConfig.is_public(c: PypiChannelConfig) -> bool {
+    crucible.codegen.common.is_public_pypi_registry(c.repository)
+}
+
+pub fn PypiChannelConfig.to_json(c: PypiChannelConfig) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("repository", c.repository)
+    o.text("package", c.package)
+    o.build()
+}
+
+pub fn PypiChannelConfig.from_json(v: std.json.Value) -> PypiChannelConfig fails { Refused } {
+    need_object(v, "struct PypiChannelConfig")?
+    PypiChannelConfig { repository: need_text(v, "repository")?, package: need_text(v, "package")? }
+}
+
+/// Reads a Python package index and publishes tested distributions.
+@derive(Show)
+pub struct PypiChannel {
+    priv upload: std.url.Url
+    priv index: std.url.Url
+    /// The origin that mints Trusted Publishing tokens.
+    priv oidc: std.url.Url
+    /// The normalized distribution name.
+    priv package: str
+    /// The index speaks PyPI's own JSON API, not the Simple API.
+    priv warehouse: bool
+    /// PEM certificates to trust instead of the system's (`TWINE_CERT`).
+    priv roots: str = ""
+}
+
+priv struct Distribution {
+    priv version: Version
+    priv filename: str
+    priv url: std.url.Url
+    priv sha256: Option<str>
+    priv yanked: bool
+}
+
+priv fn valid_distribution_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if !std.text.is_ascii_alnum(name.byte(0)) || !std.text.is_ascii_alnum(name.byte(name.len() - 1)) { return false }
+    is_file_word(name)
+}
+
+/// Only letters, digits, `-`, `_` and `.`.
+priv fn is_file_word(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+/// A name as Python indexes compare it: lower case, runs of `-`, `_` and `.` as one `-`.
+priv fn normalized_name(name: str) -> str {
+    let out = ""
+    for piece in std.text.replace(std.text.replace(name, "_", "-"), ".", "-").split("-") {
+        if piece.is_empty() { continue }
+        if !out.is_empty() { out.push("-") }
+        out.push(lower(piece))
+    }
+    out
+}
+
+/// `path` on `base`, for a path this module wrote.
+priv fn pypi_at(base: std.url.Url, path: str) -> std.url.Url fails { ChannelError } {
+    try { base.resolve(path)? } catch {
+        std.Malformed { .. } => fail invalid_channel("PyPI", "the upload URL must use HTTPS and contain no credentials, query, or fragment")
+    }
+}
+
+pub fn PypiChannel.new(config: PypiChannelConfig) -> PypiChannel fails { ChannelError } {
+    if crucible.codegen.common.pypi_url_problem(config.repository) is .Some(problem) { fail invalid_channel("PyPI", problem) }
+    let upload = https_url(config.repository) ?? fail invalid_channel("PyPI", "the upload URL must use HTTPS and contain no credentials, query, or fragment")
+    if upload.query.is_some() { fail invalid_channel("PyPI", "the upload URL must use HTTPS and contain no credentials, query, or fragment") }
+    if !valid_distribution_name(config.package) { fail invalid_channel("PyPI", "invalid Python distribution name") }
+    let package = normalized_name(config.package)
+    let public_index = match crucible.codegen.common.canonical_host(upload.href()) ?? "" {
+        "pypi.org" => "https://pypi.org/"
+        "upload.pypi.org" => "https://pypi.org/"
+        "test.pypi.org" => "https://test.pypi.org/"
+        _ => ""
+    }
+    if !public_index.is_empty() {
+        let oidc = parsed_url(public_index) ?? upload.clone()
+        let index = pypi_at(oidc, "/pypi/$package/json")?
+        return PypiChannel { upload, index, oidc, package, warehouse: true }
+    }
+    // An upload URL `…/legacy/` has its Simple API beside it at `…/simple/`.
+    let parent = match cut_last(crucible.codegen.common.trim_end_byte(upload.path, '/'), "/") {
+        .Some(sides) => sides.0
+        .None => ""
+    }
+    let oidc = pypi_at(upload, "/")?
+    let index = pypi_at(oidc, "$parent/simple/$package/")?
+    PypiChannel { upload, index, oidc, package, warehouse: false }
+}
+
+/// The token of `TWINE_PASSWORD`, or else `PYPI_TOKEN`; empty for neither.
+priv fn pypi_env_token() -> SecretText needs { std.sys.Env } {
+    if worded(std.sys.Env.var("TWINE_PASSWORD")) is .Some(token) { return SecretText.new(token) }
+    if worded(std.sys.Env.var("PYPI_TOKEN")) is .Some(token) { return SecretText.new(token) }
+    SecretText.none()
+}
+
+priv fn pypi_username() -> str needs { std.sys.Env } {
+    worded(std.sys.Env.var("TWINE_USERNAME")) ?? "__token__"
+}
+
+/// The real channel, with the token and certificates Twine's own variables name.
+priv fn open_pypi(config: PypiChannelConfig) -> Channel needs { std.sys.Env, std.sys.Fs } fails { ChannelError } {
+    let channel = PypiChannel.new(config)?
+    if std.sys.Env.var("TWINE_CERT") is .Some(path) {
+        channel.roots = read_roots(path, "TWINE_CERT") catch { Refused { message } => fail invalid_channel("PyPI", message) }
+    }
+    let token = pypi_env_token()
+    defer token.wipe()
+    Channel.pypi(channel, pypi_username(), token)
+}
+
+/// `username:token` in base64, as `Authorization: Basic` carries it.
+priv fn basic_pair(username: str, token: SecretText) -> SecretText {
+    let pair = std.bytes.of_str("$username:")
+    for b in std.bytes.of_str(token.reveal()) { pair.push(b) }
+    let encoded = std.enc.base64_str(pair, std.enc.Base64.Standard)
+    crucible.compat_pure.wipe_slice(mut pair)
+    SecretText.new(encoded)
+}
+
+/// The upload token can also read a private index on the same origin. The public indexes are
+/// read without it.
+priv fn pypi_read_credential(c: PypiChannel, username: str, token: SecretText) -> Credential {
+    if c.warehouse || token.is_empty() { return Credential.none() }
+    let pair = basic_pair(username, token)
+    defer pair.wipe()
+    Credential.basic(c.upload, pair)
+}
+
+priv fn pypi_describe(c: PypiChannel) -> str {
+    "PyPI ${c.package} (${display(c.upload)})"
+}
+
+/// The release a file name on the index stands for: `.None` for another project's file, a format
+/// Crucible does not publish, or a pre-release.
+priv fn distribution(c: PypiChannel, base: std.url.Url, filename: str, url: str, sha256: Option<str>, yanked: bool) -> Option<Distribution> {
+    let (package, text) = match without_suffix(filename, ".whl") {
+        .Some(wheel) => {
+            let (name, rest) = cut_first(wheel, "-")?
+            match cut_first(rest, "-") {
+                .Some(sides) => (name, sides.0)
+                .None => (name, rest)
+            }
+        }
+        .None => cut_last(without_suffix(filename, ".tar.gz")?, "-")?
+    }
+    if normalized_name(package) != c.package { return .None }
+    let padded = match text.split(".").len() {
+        1 => "$text.0.0"
+        2 => "$text.0"
+        _ => text.clone()
+    }
+    let version = Version.parse(padded) catch { Refused { .. } => return .None }
+    if !version.is_stable() || !version.build.is_empty() { return .None }
+    let joined = try { base.resolve(url)? } catch { std.Malformed { .. } => return .None }
+    let digest = sha256.clone()
+    if digest.is_none() {
+        if joined.fragment is .Some(fragment) { digest = without_prefix(fragment, "sha256=") }
+    }
+    let bare = match cut_first(joined.href(), "#") {
+        .Some(sides) => parsed_url(sides.0)?
+        .None => joined
+    }
+    .Some(Distribution { version, filename: filename.clone(), url: bare, sha256: digest, yanked })
+}
+
+/// One file of either JSON index. `yanked` is a flag or, in the Simple API, the reason.
+priv fn json_distribution(c: PypiChannel, base: std.url.Url, entry: std.json.Value) -> Option<Distribution> fails { Refused } {
+    let filename = need_text(entry, "filename")?
+    let url = need_text(entry, "url")?
+    let hashes = if json_member(entry, "hashes") is .Some(found) { Option.Some(found) } else { json_member(entry, "digests") }
+    let sha256: Option<str> = match hashes {
+        .Some(found) => opt_field_text(found, "sha256")?
+        .None => .None
+    }
+    let yanked = match json_member(entry, "yanked") {
+        .Some(.Bool(flag)) => flag
+        .Some(found) => !(crucible.ir.json_str(found) ?? "").is_empty()
+        .None => false
+    }
+    distribution(c, base, filename, url, sha256, yanked)
+}
+
+priv fn warehouse_files(c: PypiChannel, base: std.url.Url, body: [u8]) -> Vec<Distribution> fails { Refused } {
+    let v = read_value(body)?
+    need_object(need_field(v, "releases")?, "a map")?
+    let out: Vec<Distribution> = []
+    for (_version, files) in object_members(v, "releases") {
+        for entry in as_items(files)? {
+            if json_distribution(c, base, entry)? is .Some(found) { out.push(found) }
+        }
+    }
+    out
+}
+
+priv fn simple_files(c: PypiChannel, base: std.url.Url, body: [u8]) -> Vec<Distribution> fails { Refused } {
+    let out: Vec<Distribution> = []
+    for entry in as_items(need_field(read_value(body)?, "files")?)? {
+        if json_distribution(c, base, entry)? is .Some(found) { out.push(found) }
+    }
+    out
+}
+
+/// Whether the body's first character that is not a space opens a tag.
+priv fn looks_like_html(body: [u8]) -> bool {
+    for i in 0..body.len {
+        if !std.text.is_ascii_space(body[i]) { return body[i] == '<' }
+    }
+    false
+}
+
+/// Every distribution the index lists, yanked ones included.
+priv fn pypi_index(c: PypiChannel, credential: Credential) -> Vec<Distribution> needs { HttpTransport } fails { ChannelError } {
+    let shown = pypi_describe(c)
+    let accept = if c.warehouse { "application/json" } else { "application/vnd.pypi.simple.v1+json, text/html;q=0.5" }
+    let (response, base) = download_with_url(c.index, accept, credential, PYPI_INDEX_LIMIT, c.roots) catch {
+        Refused { message } => fail unreadable(shown, message)
+    }
+    if response.status == 404 { return [] }
+    if response.status != 200 { fail unreadable(shown, "index returned HTTP ${response.status}") }
+    if c.warehouse {
+        return warehouse_files(c, base, response.body) catch { Refused { message } => fail unreadable(shown, "invalid PyPI JSON: $message") }
+    }
+    if looks_like_html(response.body) {
+        let html = utf8(response.body) ?? fail unreadable(shown, "Simple API HTML is not UTF-8")
+        let out: Vec<Distribution> = []
+        for link in html_links(html) {
+            if distribution(c, base, trimmed(link.text), link.href, .None, link.yanked) is .Some(found) { out.push(found) }
+        }
+        return out
+    }
+    simple_files(c, base, response.body) catch { Refused { message } => fail unreadable(shown, "invalid Simple API JSON: $message") }
+}
+
+priv fn pypi_download(c: PypiChannel, credential: Credential, url: std.url.Url) -> Vec<u8> needs { HttpTransport } fails { ChannelError } {
+    let shown = pypi_describe(c)
+    if !url.userinfo.is_empty() { fail unreadable(shown, "distribution URL carries credentials") }
+    let response = download(url, "*/*", credential, PYPI_ARTIFACT_LIMIT, c.roots) catch { Refused { message } => fail unreadable(shown, message) }
+    if response.status != 200 { fail unreadable(shown, "distribution download returned HTTP ${response.status}") }
+    response.body
+}
+
+/// The SHA-256 the index gives, or that of the file itself when it gives none.
+priv fn pypi_hash(c: PypiChannel, credential: Credential, file: Distribution) -> str needs { HttpTransport } fails { ChannelError } {
+    let .Some(hash) = file.sha256 else { return sha256_bytes(pypi_download(c, credential, file.url)?) }
+    if hash.len() != 64 || !all_hex(hash) { fail unreadable(pypi_describe(c), "index contains an invalid SHA-256") }
+    lower(hash)
+}
+
+/// Whether `a` is the better file to stand for the latest release: the higher version, then one
+/// that is not yanked, then a wheel, then the later name.
+priv fn outranks(a: Distribution, b: Distribution) -> bool {
+    if a.version != b.version { return a.version > b.version }
+    if a.yanked != b.yanked { return b.yanked }
+    let (wheel_a, wheel_b) = (a.filename.ends_with(".whl"), b.filename.ends_with(".whl"))
+    if wheel_a != wheel_b { return wheel_a }
+    std.bytes.cmp(a.filename, b.filename) != Ordering.Less
+}
+
+/// The latest release, leaving out `except`. Yanked distributions still reserve their version.
+priv fn pypi_latest(c: PypiChannel, credential: Credential, except: Option<Version>) -> Option<ReleaseRef> needs { HttpTransport } fails { ChannelError } {
+    let best: Option<Distribution> = .None
+    for file in pypi_index(c, credential)? {
+        if except is .Some(version) {
+            if version == file.version { continue }
+        }
+        let better = match best {
+            .Some(current) => outranks(file, current)
+            .None => true
+        }
+        if better { best = .Some(file.clone()) }
+    }
+    let .Some(file) = best else { return .None }
+    let artifact = "sha256:${pypi_hash(c, credential, file)?}"
+    .Some(ReleaseRef { version: file.version.clone(), artifact, locator: file.url.href() })
+}
+
+/// The record a file at `path` in a distribution is: `<module>/crucible.json` or
+/// `<module>/crucible-model.json`.
+priv fn python_record(path: str) -> Option<str> {
+    let (module, name) = cut_first(path, "/")?
+    if name != PROVENANCE_FILE && name != MODEL_FILE { return .None }
+    if module.is_empty() { return .None }
+    for i in 0..module.len() {
+        let c = module.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' { return .None }
+    }
+    .Some(name)
+}
+
+priv fn sdist_record(path: str) -> Option<str> {
+    python_record(without_prefix(path, "src/")?)
+}
+
+priv fn wheel_records(bytes: [u8]) -> Vec<ArchivedFile> fails { Refused } {
+    let entries = zip_entries(bytes) catch { Refused { message } => fail refused("invalid wheel: $message") }
+    let out: Vec<ArchivedFile> = []
+    for entry in entries {
+        let .Some(name) = python_record(std.text.from_utf8_lossy(entry.name)) else { continue }
+        let contents = zip_contents(bytes, entry, PYPI_RECORD_LIMIT) catch { Refused { message } => fail refused("invalid wheel: $message") }
+        let .Some(read) = contents else { fail refused("wheel contains an oversized or repeated $name") }
+        if archived(out, name).is_some() { fail refused("wheel contains an oversized or repeated $name") }
+        out.push(ArchivedFile { path: name, contents: read })
+    }
+    out
+}
+
+/// The provenance and model a downloaded distribution carries.
+priv fn distribution_records(bytes: [u8]) -> (Option<Provenance>, Option<str>) fails { Refused } {
+    let zipped = bytes.len >= 2 && bytes[0] == 'P' && bytes[1] == 'K'
+    let files = if zipped { wheel_records(bytes)? } else { read_tarball(bytes, PYPI_RECORD_LIMIT, "", |path| sdist_record(path))? }
+    let provenance: Option<Provenance> = match archived(files, PROVENANCE_FILE) {
+        .Some(record) => .Some(Provenance.parse(record)?)
+        .None => .None
+    }
+    let model: Option<str> = match archived(files, MODEL_FILE) {
+        .Some(record) => .Some(utf8(record) ?? fail refused("the released model is not UTF-8"))
+        .None => .None
+    }
+    (provenance, model)
+}
+
+priv fn pypi_read_release(c: PypiChannel, credential: Credential, release: ReleaseRef) -> LastRelease needs { HttpTransport } fails { ChannelError } {
+    let shown = pypi_describe(c)
+    let url = parsed_url(release.locator) ?? fail unreadable(shown, "invalid distribution URL")
+    let bytes = pypi_download(c, credential, url)?
+    if "sha256:${sha256_bytes(bytes)}" != release.artifact {
+        fail unreadable(shown, "the distribution does not match the index SHA-256")
+    }
+    let (provenance, model) = distribution_records(bytes) catch { Refused { message } => fail unreadable(shown, message) }
+    LastRelease { version: release.version.clone(), artifact: release.artifact.clone(), provenance, model }
+}
+
+/// The wheel and the sdist in the bundle at `archive`, unpacked into `dir`.
+priv fn pypi_bundle(c: PypiChannel, version: Version, archive: str, dir: str) -> Vec<PackageFile> needs { std.sys.Fs } fails { ChannelError } {
+    let shown = pypi_describe(c)
+    let files = try {
+        extract_tree_archive(archive, dir)?
+        package_files(dir)?
+    } catch { Refused { message } => fail bad_artifact(shown, archive, message) }
+    let (wheels, sdists): (u64, u64) = (0, 0)
+    let ours = files.len() == 2
+    for file in files {
+        if !is_file_word(file.path) { ours = false }
+        match distribution(c, c.index, file.path, "", .None, false) {
+            .Some(found) => if found.version != version { ours = false }
+            .None => { ours = false }
+        }
+        if file.path.ends_with(".whl") { wheels += 1 }
+        if file.path.ends_with(".tar.gz") { sdists += 1 }
+    }
+    if !ours || wheels != 1 || sdists != 1 { fail bad_artifact(shown, archive, "expected one wheel and one sdist") }
+    files
+}
+
+/// A scratch directory for the bundle. The caller removes it.
+priv fn pypi_scratch(c: PypiChannel, archive: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError } {
+    scratch_dir() catch { Refused { message } => fail bad_artifact(pypi_describe(c), archive, message) }
+}
+
+/// The names of the bundle's files the index does not have yet. One it has must be the same.
+priv fn missing_files(c: PypiChannel, credential: Credential, version: Version, files: Vec<PackageFile>) -> Vec<str>
+    needs { HttpTransport, std.sys.Fs } fails { ChannelError }
+{
+    let shown = pypi_describe(c)
+    let remote = pypi_index(c, credential)?
+    let missing: Vec<str> = []
+    for file in files {
+        let present = false
+        for entry in remote {
+            if present || entry.version != version || entry.filename != file.path { continue }
+            present = true
+            let local = sha256_file(file.absolute) catch { Refused { message } => fail upload_failed(shown, message) }
+            if local != pypi_hash(c, credential, entry)? {
+                fail upload_failed(shown, "${file.path} already exists with a different SHA-256")
+            }
+        }
+        if !present { missing.push(file.path.clone()) }
+    }
+    missing
+}
+
+priv fn pypi_check_published(c: PypiChannel, credential: Credential, version: Version, artifact: str) -> Published
+    needs { HttpTransport, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    let dir = pypi_scratch(c, artifact)?
+    defer remove_quietly(dir)
+    let files = pypi_bundle(c, version, artifact, dir)?
+    let matched: Vec<str> = []
+    for entry in pypi_index(c, credential)? {
+        if entry.version != version { continue }
+        let local: Option<str> = .None
+        for file in files {
+            if file.path == entry.filename { local = .Some(file.absolute.clone()) }
+        }
+        let .Some(path) = local else { return .DifferentBytes { detail: "unexpected distribution ${entry.filename}" } }
+        let digest = sha256_file(path) catch { Refused { message } => fail unreadable(pypi_describe(c), message) }
+        if digest != pypi_hash(c, credential, entry)? { return .DifferentBytes { detail: "${entry.filename} has a different SHA-256" } }
+        if !holds(matched, entry.filename) { matched.push(entry.filename.clone()) }
+    }
+    match matched.len() {
+        0 => .Absent
+        1 => .Partial
+        _ => .SameBytes
+    }
+}
+
+priv fn twine_command(c: PypiChannel, files: Vec<str>) -> CommandLine {
+    CommandLine.new("python3")
+        .with_args(["-m", "twine", "upload", "--non-interactive", "--disable-progress-bar", "--repository-url"])
+        .arg(c.upload.href())
+        .with_args(["--config-file", ".pypirc"])
+        .with_args(files)
+}
+
+priv fn pypi_describe_publish(c: PypiChannel, credential: Credential, request: PublishRequest) -> Vec<str>
+    needs { HttpTransport, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    let dir = pypi_scratch(c, request.artifact)?
+    defer remove_quietly(dir)
+    let files = missing_files(c, credential, request.version, pypi_bundle(c, request.version, request.artifact, dir)?)?
+    if files.is_empty() { return [] }
+    ["${twine_command(c, files).text()} (from ${request.artifact}, with an empty .pypirc)"]
+}
+
+priv fn pypi_publish(c: PypiChannel, credential: Credential, request: PublishRequest) -> str
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    let shown = pypi_describe(c)
+    let dir = pypi_scratch(c, request.artifact)?
+    defer remove_quietly(dir)
+    let files = missing_files(c, credential, request.version, pypi_bundle(c, request.version, request.artifact, dir)?)?
+    if files.is_empty() { return "both distributions are already published" }
+    let given = pypi_env_token()
+    defer given.wipe()
+    let username = if given.is_empty() { "__token__" } else { pypi_username() }
+    let token = if given.is_empty() { pypi_trusted_token(c)? } else { given.clone() }
+    defer token.wipe()
+    let command = twine_command(c, files)
+        .in_dir(dir)
+        .with_env("NO_COLOR", "1")
+        .with_env("TWINE_USERNAME", username)
+        .with_secret("TWINE_PASSWORD", token)
+    defer command.wipe()
+    let output = try {
+        write_file(under(dir, ".pypirc"), [])?
+        CommandRunner.run(command)?
+    } catch { Refused { message } => fail upload_failed(shown, "could not run Twine: $message") }
+    if !output.success {
+        let pair = basic_pair(username, token)
+        defer pair.wipe()
+        let said = "${std.text.from_utf8_lossy(output.stdout)}\n${std.text.from_utf8_lossy(output.stderr)}"
+        let detail = first_chars(printable(trimmed(pair.redact(token.redact(said)))), TWINE_DETAIL)
+        fail upload_failed(shown, "Twine exited with ${output.status_text()}:\n$detail")
+    }
+    "uploaded ${files.len()} distribution(s)"
+}
+
+/// `text` without control characters, but for line ends and tabs.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let code: u32 = c
+        let control = code < 32 || (code >= 127 && code < 160)
+        if !control || code == 10 || code == 9 { out.push_char(c) }
+    }
+    out
+}
+
+/// A short-lived upload token for this GitHub Actions workflow.
+priv fn pypi_trusted_token(c: PypiChannel) -> SecretText needs { HttpTransport, std.sys.Env } fails { ChannelError } {
+    let shown = pypi_describe(c)
+    let unset = "set TWINE_PASSWORD or PYPI_TOKEN, or configure GitHub Actions Trusted Publishing"
+    let .Some(url) = std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_URL") else { fail upload_failed(shown, unset) }
+    let .Some(bearer) = std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_TOKEN") else { fail upload_failed(shown, unset) }
+    let request_token = SecretText.new(bearer)
+    defer request_token.wipe()
+    pypi_exchange_token(c, url, request_token)?
+}
+
+priv fn pypi_exchange_token(c: PypiChannel, request_url: str, request_token: SecretText) -> SecretText needs { HttpTransport } fails { ChannelError } {
+    let base = https_url(request_url) ?? fail upload_failed(pypi_describe(c), "invalid GitHub Actions OIDC URL")
+    if names_audience(base) { fail upload_failed(pypi_describe(c), "invalid GitHub Actions OIDC URL") }
+    let audience = pypi_oidc_field(c, pypi_at(c.oidc, "/_/oidc/audience")?, SecretText.none(), SecretText.none(), "audience")?
+    let asked = ""
+    std.url.push_with_query(mut asked, base.href(), "audience", audience.reveal())
+    let at = parsed_url(asked) ?? fail upload_failed(pypi_describe(c), "invalid GitHub Actions OIDC URL")
+    let identity = pypi_oidc_field(c, at, request_token, SecretText.none(), "value")?
+    defer identity.wipe()
+    let body = crucible.codegen.common.JsonObject.new()
+    body.text("token", identity.reveal())
+    let json = SecretText.new(crucible.ir.json_compact(body.build()))
+    defer json.wipe()
+    pypi_oidc_field(c, pypi_at(c.oidc, "/_/oidc/mint-token")?, SecretText.none(), json, "token")?
+}
+
+/// Whether a request URL already names an audience, or has a query that cannot be read.
+priv fn names_audience(url: std.url.Url) -> bool {
+    let .Some(query) = url.query else { return false }
+    try {
+        let _ = std.url.query_param(query, "audience")?
+        true
+    } catch {
+        NotFound {} => false
+        std.Malformed { .. } => true
+    }
+}
+
+/// One Trusted Publishing request, and the `field` its answer must hold.
+priv fn pypi_oidc_field(c: PypiChannel, url: std.url.Url, bearer: SecretText, json: SecretText, field: str) -> SecretText needs { HttpTransport } fails { ChannelError } {
+    let answer = HttpTransport.exchange(url, bearer, json, c.roots) catch {
+        Refused { message } => fail upload_failed(pypi_describe(c), "Trusted Publishing could not obtain $field: $message")
+    }
+    let found: Option<str> = try { worded(json_text_at(read_value(answer)?, field)) } catch { Refused { .. } => .None }
+    SecretText.new(found ?? fail upload_failed(pypi_describe(c), "Trusted Publishing returned no $field (check the publisher and workflow permissions)"))
+}

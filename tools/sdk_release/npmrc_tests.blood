@@ -1,0 +1,150 @@
+namespace crucible.sdk.release
+
+/// The header `lookup`'s credential sends to `url`, or empty for none.
+priv fn header_for(lookup: NpmLookup, url: str) -> str {
+    let at = url_of(url)
+    if lookup.credential.applies_to(at) { lookup.credential.authorization.reveal() } else { "" }
+}
+
+priv fn looked_up(registry: str, text: str) -> NpmLookup needs { std.sys.Env } {
+    npm_credential_in(url_of(registry), text)
+}
+
+priv fn set_tokens() needs { std.sys.Env.TestControl } {
+    std.sys.Env.TestControl.set("NODE_AUTH_TOKEN", "ghp_token")
+    std.sys.Env.TestControl.set("EMPTY", "")
+}
+
+test "reads what setup-node writes" {
+    provide { std.sys.Env.Test } {
+        set_tokens()
+        let text = "//npm.pkg.github.com/:_authToken=$${NODE_AUTH_TOKEN}\n@operation-pigeon:registry=https://npm.pkg.github.com/\nalways-auth=true\n"
+        let found = looked_up("https://npm.pkg.github.com", text)
+        assert header_for(found, "https://npm.pkg.github.com/x") == "Bearer ghp_token"
+        assert found.note == .None
+        assert found.publish_problem == .None
+        assert !"$found".contains("ghp_token")
+    }
+}
+
+test "matches the registry path and its parents only" {
+    provide { std.sys.Env.Test } {
+        let text = "; comment\n# comment\n//other.example/:_authToken=nope\n//NPM.pkg.github.com/:_authToken = \"quoted\"\n"
+        // The host compares without case.
+        assert header_for(looked_up("https://npm.pkg.github.com/owner/", text), "https://npm.pkg.github.com/x") == "Bearer quoted"
+        // The most specific path wins, whatever the order.
+        let paths = "//r.example/:_authToken=root\n//r.example/npm/repo/:_authToken=deep\n"
+        assert header_for(looked_up("https://r.example/npm/repo/", paths), "https://r.example/npm/repo/x") == "Bearer deep"
+        assert header_for(looked_up("https://r.example/other/", paths), "https://r.example/other/x") == "Bearer root"
+        // Another host or port matches nothing.
+        assert looked_up("https://r.example:8443/", paths).credential.is_none()
+        assert looked_up("https://npm.pkg.github.com/", paths).credential.is_none()
+    }
+}
+
+/// A registry may serve tenants at `/Internal` and `/internal`: a token for one never goes to the
+/// other.
+test "registry paths compare exactly" {
+    provide { std.sys.Env.Test } {
+        let text = "//r.example/Internal/:_authToken=secret\n"
+        assert looked_up("https://r.example/internal/", text).credential.is_none()
+        assert !looked_up("https://r.example/Internal/", text).credential.is_none()
+    }
+}
+
+test "basic auth forms" {
+    provide { std.sys.Env.Test } {
+        let registry = "https://npm.pkg.github.com/"
+        let auth = looked_up(registry, "//npm.pkg.github.com/:_auth=dXNlcjpwYXNz\n")
+        assert header_for(auth, registry) == "Basic dXNlcjpwYXNz"
+        // username + base64 _password make the same header.
+        let pair = looked_up(registry, "//npm.pkg.github.com/:username=user\n//npm.pkg.github.com/:_password=cGFzcw==\n")
+        assert header_for(pair, registry) == "Basic dXNlcjpwYXNz"
+        let bad = looked_up(registry, "//npm.pkg.github.com/:username=user\n//npm.pkg.github.com/:_password=!!\n")
+        assert bad.note == .Some("the .npmrc _password for //npm.pkg.github.com/ is not base64")
+    }
+}
+
+/// As in npm, an unset variable leaves the credential unusable; it is skipped with a note, never
+/// an error, and the note never shows the value around it.
+test "an unset variable skips the credential and says why" {
+    provide { std.sys.Env.Test } {
+        set_tokens()
+        for (value, says) in [
+            ("ghp_secret$${MISSING}", "names $${MISSING}, which is not set"),
+            ("$${MISSING?}", "is empty"),
+            ("$${EMPTY}", "is empty"),
+            ("ghp_secret$${UNTERMINATED", "has an unterminated $${"),
+        ] {
+            let found = looked_up("https://npm.pkg.github.com/", "//npm.pkg.github.com/:_authToken=$value\n")
+            assert found.credential.is_none()
+            assert found.note == .Some("the .npmrc _authToken for //npm.pkg.github.com/ $says")
+        }
+        // An optional variable that is set expands.
+        let optional = looked_up("https://npm.pkg.github.com/", "//npm.pkg.github.com/:_authToken=$${NODE_AUTH_TOKEN?}\n")
+        assert header_for(optional, "https://npm.pkg.github.com/x") == "Bearer ghp_token"
+    }
+}
+
+test "a bare NODE_AUTH_TOKEN is not a credential" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_tokens()
+        let found = npm_credential(url_of("https://registry.npmjs.org/"), "/work")?
+        assert found.credential.is_none()
+        assert found.note == .None
+    }
+}
+
+/// Layers merge key by key, and then the longest scope wins, whichever layer it came from.
+test "npmrc layers merge before the longest scope is chosen" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/project/.npmrc", "//r.example/:_authToken=project-host\n//r.example/npm/:_authToken=project-npm\n")
+        put("/user/npmrc", "//r.example/npm/team/:_authToken=user-team\n//r.example/npm/:_authToken=user-npm\n")
+        std.sys.Env.TestControl.set("NPM_CONFIG_USERCONFIG", "/user/npmrc")
+        for (registry, sent) in [
+            // The user's team scope is longer than anything in the project.
+            ("https://r.example/npm/team/", "Bearer user-team"),
+            // The same key in both layers: the project's wins.
+            ("https://r.example/npm/other/", "Bearer project-npm"),
+            ("https://r.example/", "Bearer project-host"),
+        ] {
+            assert header_for(npm_credential(url_of(registry), "/project")?, registry) == sent
+        }
+        std.sys.Env.TestControl.unset("NPM_CONFIG_USERCONFIG")
+        std.sys.Env.TestControl.set("HOME", "/home/u")
+        std.sys.Env.TestControl.set("NPM_CONFIG_GLOBALCONFIG", "/etc/npmrc")
+        assert npmrc_files("/project") == ["/project/.npmrc", "/home/u/.npmrc", "/etc/npmrc"]
+    }
+}
+
+/// npm publishes only with the key at the registry's exact URL; reads accept a parent path's, so
+/// the gap is reported before npm fails.
+test "publishing needs the exact registry key" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TOKEN", "t")
+        let registry = "https://r.example/npm/repo"
+        assert npm_registry_key(url_of(registry)) == "//r.example/npm/repo/"
+        let exact = looked_up(registry, "//r.example/npm/repo/:_authToken=$${TOKEN}\n")
+        assert !exact.credential.is_none()
+        assert exact.publish_problem == .None
+        for key in ["//r.example/", "//r.example/npm/", "//r.example/npm/repo", "//R.example/npm/repo/"] {
+            let found = looked_up(registry, "$key:_authToken=$${TOKEN}\n")
+            assert !found.credential.is_none()
+            let problem = found.publish_problem ?? ""
+            assert problem == "npm publish reads only `//r.example/npm/repo/:_authToken` (lowercase host, the registry's whole path, a trailing slash), but the credential is at `$key`"
+        }
+        assert (looked_up(registry, "").publish_problem ?? "").contains("`//r.example/npm/repo/:_authToken`")
+    }
+}
+
+test "the project is where npm finds it" {
+    provide { std.sys.MemFs } {
+        make_dirs("/root/mono/service")?
+        // No package.json anywhere: the start directory.
+        assert npm_project_dir("/root/mono/service") == "/root/mono/service"
+        put("/root/mono/package.json", "{}")
+        assert npm_project_dir("/root/mono/service") == "/root/mono"
+        make_dirs("/root/mono/service/node_modules")?
+        assert npm_project_dir("/root/mono/service") == "/root/mono/service"
+    }
+}

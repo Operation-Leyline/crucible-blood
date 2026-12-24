@@ -1,0 +1,227 @@
+namespace crucible.sdk.release
+
+test "reads files under the top directory" {
+    let tgz = tarball([("package/package.json", "{}"), ("package/crucible.json", "{\"a\":1}"), ("package/dist/index.js", "x")])
+    let files = read_tarball_files(tgz, ["crucible.json", "crucible-model.json"], 100)?
+    assert files.len() == 1
+    assert utf8(archived(files, "crucible.json") ?? []) == .Some("{\"a\":1}")
+    assert archived(files, "crucible-model.json") == .None
+    assert said(try read_tarball_files(tgz, ["crucible.json"], 3)) == "crucible.json in the tarball is over 3 bytes"
+    assert said(try read_tarball_files(b"garbage", ["x"], 3)).starts_with("not a tarball: ")
+    let two_roots = tarball([("package/a", ""), ("other/b", "")])
+    assert said(try read_tarball_files(two_roots, ["a"], 3)) == "the tarball has more than one top directory (package and other)"
+    let twice = tarball([("package/a", ""), ("package/a", "")])
+    assert said(try read_tarball_files(twice, ["a"], 3)) == "a appears more than once in the tarball"
+    assert said(try read_tarball(tgz, 100, "crate-1.0.0", |path| Option.Some(path.clone()))) == "the tarball top directory is package, expected crate-1.0.0"
+}
+
+test "tree archives are deterministic and round trip" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let source = under(dir, "source")
+        put("$source/Cargo.toml", "[package]\n")
+        put("$source/src/nested/lib.rs", "pub fn f() {}\n")
+        put("$source/.crucible", "[]")
+        put("$source/run.sh", "#!/bin/sh\n")
+        set_mode("$source/run.sh", 493)?
+        let long = "${std.text.repeat("d", 90)}/${std.text.repeat("e", 90)}/deep.txt"
+        put("$source/$long", "deep")
+        let longest = "${std.text.repeat("n", 180)}.txt"
+        put("$source/$longest", "long name")
+        write_tree_archive(source, "$dir/a.tar")?
+        write_tree_archive(source, "$dir/b.tar")?
+        let bytes = read_file("$dir/a.tar")?
+        assert bytes == read_file("$dir/b.tar")?
+        assert bytes.len() % 512 == 0
+        let unpacked = under(dir, "unpacked")
+        extract_tree_archive("$dir/a.tar", unpacked)?
+        let paths: Vec<str> = []
+        for file in package_files(unpacked)? {
+            paths.push(file.path.clone())
+            assert file.executable == (file.path == "run.sh")
+        }
+        assert paths == [".crucible", "Cargo.toml", long.clone(), longest.clone(), "run.sh", "src/nested/lib.rs"]
+        assert read_text_at("$unpacked/src/nested/lib.rs") == "pub fn f() {}\n"
+        assert read_text_at("$unpacked/$long") == "deep"
+        assert read_text_at("$unpacked/$longest") == "long name"
+    }
+}
+
+/// The field layout of the Rust `tar` crate: zero-filled octal ending in a NUL, no owner names.
+test "a tree archive's header holds only the name, mode and size" {
+    let bytes: Vec<u8> = []
+    push_tar_file(mut bytes, "a/b.txt", b"hi", 420)?
+    assert bytes.len() == 1024
+    assert utf8(span(bytes, 0, 7)) == .Some("a/b.txt")
+    assert utf8(span(bytes, 100, 156)) == .Some("0000644\x000000000\x000000000\x0000000000002\x0000000000000\x000007137\0")
+    assert utf8(span(bytes, 156, 265)) == .Some("0${std.text.repeat("\0", 100)}ustar\x0000")
+    assert all_zero(span(bytes, 265, 512))
+    assert utf8(span(bytes, 512, 514)) == .Some("hi")
+}
+
+test "archives with unsafe paths are refused" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        for bad in ["../escape", ".git/config", "/etc/x", "a//b"] {
+            let bytes: Vec<u8> = []
+            push_tar_file(mut bytes, bad, b"x", 420)?
+            write_file("$dir/bad.tar", bytes)?
+            assert said(try extract_tree_archive("$dir/bad.tar", "$dir/into")) == "the archive holds an unsafe path: \"$bad\""
+            assert !is_file("$dir/escape")
+        }
+    }
+}
+
+test "archives with links or damage are refused" {
+    provide { std.sys.MemFs } {
+        make_dirs("/t")?
+        let link = blank_header('2', 0, 420, b"ustar\x0000")
+        put_bytes(mut link, 0, b"link")
+        let bytes: Vec<u8> = []
+        push_header(mut bytes, mut link)
+        write_file("/t/a.tar", bytes)?
+        assert said(try extract_tree_archive("/t/a.tar", "/t/into")) == "the archive holds link, which is a Symlink, not a file"
+        bytes.set(0, 'L')?
+        write_file("/t/a.tar", bytes)?
+        assert said(try extract_tree_archive("/t/a.tar", "/t/into")) == "archive header checksum mismatch"
+        write_file("/t/a.tar", b"short")?
+        assert said(try extract_tree_archive("/t/a.tar", "/t/into")) == "failed to read entire block"
+        let cut = blank_header('0', 5000, 420, b"ustar\x0000")
+        let claims: Vec<u8> = []
+        push_header(mut claims, mut cut)
+        write_file("/t/a.tar", claims)?
+        assert said(try extract_tree_archive("/t/a.tar", "/t/into")) == "unexpected end of file"
+    }
+}
+
+test "pax records name and size an entry" {
+    let records = "19 path=package/a.b\n9 size=2\n"
+    let bytes: Vec<u8> = []
+    let pax = blank_header('x', records.len(), 420, b"ustar\x0000")
+    push_header(mut bytes, mut pax)
+    push_padded(mut bytes, std.bytes.of_str(records))
+    push_tar_file(mut bytes, "short", b"hi", 420)?
+    // The declared length of a record covers all of it, so a wrong one is damage.
+    assert said(try tar_entries(bytes)) == "a malformed pax record"
+    let right = "20 path=package/a.b\n9 size=2\n"
+    let good: Vec<u8> = []
+    let header = blank_header('x', right.len(), 420, b"ustar\x0000")
+    push_header(mut good, mut header)
+    push_padded(mut good, std.bytes.of_str(right))
+    push_tar_file(mut good, "short", b"hi", 420)?
+    let found = tar_entries(good)?
+    assert found.len() == 1
+    assert utf8(found[0].path) == .Some("package/a.b")
+    assert utf8(entry_contents(found[0], good)) == .Some("hi")
+}
+
+test "package trees refuse git directories and symlinks" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        put("$dir/one/.git/HEAD", "x")
+        assert said(try package_files("$dir/one")) == "$dir/one holds a .git entry: .git"
+        put("$dir/two/a", "x")
+        std.sys.Fs.symlink("a", "$dir/two/b")?
+        assert said(try package_files("$dir/two")) == "$dir/two holds a symlink: b"
+    }
+}
+
+test "relative paths" {
+    for good in ["a", "a/b.txt", ".crucible", "src/.hidden"] { assert is_relative_path(good) }
+    for bad in ["", "/a", "a/../b", "./a", "a//b", "a\\b", "C:a", "a/", ".git", "x/.GIT/config", "./x", "/etc/passwd", "../x"] {
+        assert !is_relative_path(bad)
+    }
+}
+
+test "integrity strings" {
+    let sri = sri_sha512(b"hello")
+    assert sri == "sha512-m3HSJL1i83hdltRq0+o9czGb+8KJDKra4t/3JRlnPKcjI8PZm6XBHXx6zG4UuMXaDEZjR1wuXDre9G9zvN7AQw=="
+    assert sri_matches(sri, b"hello") == .Matches
+    assert sri_matches("sha1-abc $sri", b"hello") == .Matches
+    assert sri_matches("$sri?ct=x", b"hello") == .Matches
+    assert sri_matches(sri, b"other") == .Differs
+    assert sri_matches("sha1-abc", b"hello") == .Unknown
+}
+
+test "sha256 hashing" {
+    assert sha256_bytes(b"hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert sha256_bytes(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+priv fn push_little(mut out: Vec<u8>, value: u64, count: u64) {
+    let rest = value
+    for _i in 0..count {
+        out.push((rest % 256).to_u8())
+        rest = rest / 256
+    }
+}
+
+/// A wheel of `files`, deflated.
+priv fn wheel(files: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for (path, text) in files {
+        let contents = std.bytes.of_str(text)
+        let packed = std.compress.deflate.deflate(contents)
+        let at = out.len()
+        let common: Vec<u8> = []
+        push_little(mut common, 0, 2)
+        push_little(mut common, 8, 2)
+        push_little(mut common, 0, 4)
+        push_little(mut common, std.hash.crc32(contents).to_u64(), 4)
+        push_little(mut common, packed.len(), 4)
+        push_little(mut common, contents.len(), 4)
+        push_little(mut common, path.len(), 2)
+        push_little(mut common, 0, 2)
+        push_little(mut out, ZIP_ENTRY, 4)
+        push_little(mut out, 20, 2)
+        out.push_bytes(common)
+        out.push_bytes(std.bytes.of_str(path))
+        out.push_bytes(packed)
+        push_little(mut directory, ZIP_DIRECTORY, 4)
+        push_little(mut directory, 20, 2)
+        push_little(mut directory, 20, 2)
+        directory.push_bytes(common)
+        push_little(mut directory, 0, 10)
+        push_little(mut directory, at, 4)
+        directory.push_bytes(std.bytes.of_str(path))
+    }
+    let start = out.len()
+    out.push_bytes(directory)
+    push_little(mut out, ZIP_END, 4)
+    push_little(mut out, 0, 4)
+    push_little(mut out, files.len(), 2)
+    push_little(mut out, files.len(), 2)
+    push_little(mut out, directory.len(), 4)
+    push_little(mut out, start, 4)
+    push_little(mut out, 0, 2)
+    out
+}
+
+test "wheels are read entry by entry and checked" {
+    let bytes = wheel([("weather/crucible.json", "{\"schemaVersion\":2}"), ("weather/a.py", "pass\n")])
+    let entries = zip_entries(bytes)?
+    assert entries.len() == 2
+    assert utf8(entries[0].name) == .Some("weather/crucible.json")
+    let contents = zip_contents(bytes, entries[0], 100)? ?? []
+    assert utf8(contents) == .Some("{\"schemaVersion\":2}")
+    assert zip_contents(bytes, entries[0], 5)? is .None
+    // One changed byte inside the first entry's data is caught.
+    let damaged = bytes.clone()
+    let at = 30 + "weather/crucible.json".len() + 4
+    damaged.set(at, damaged[at] ^ 0x55)?
+    assert (try zip_contents(damaged, entries[0], 100)) is .Err(_)
+    assert said(try zip_entries(b"PK nothing here to read, honestly")) == "no zip directory"
+    // A name that runs past the end of the archive is damage, not an entry without a name.
+    let overlong = bytes.clone()
+    let last_record = bytes.len() - 22 - (46 + "weather/a.py".len())
+    overlong.set(last_record + 28, 0xff)?
+    overlong.set(last_record + 29, 0xff)?
+    assert said(try zip_entries(overlong)) == "the zip directory is damaged"
+    // A directory cut out of its archive points outside it.
+    let tail = copied(span(bytes, bytes.len() - 22, bytes.len()))
+    assert said(try zip_entries(tail)) == "a zip field is out of bounds"
+}

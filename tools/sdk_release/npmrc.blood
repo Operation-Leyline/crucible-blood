@@ -1,0 +1,270 @@
+/// npm registry credentials, found the way `npm` finds them.
+///
+/// - Layers. The project's `.npmrc`, the user config (`NPM_CONFIG_USERCONFIG`, which
+///   `actions/setup-node` points at the file it writes, or `~/.npmrc`) and the global config
+///   (`NPM_CONFIG_GLOBALCONFIG`, when set) are merged key by key, the project's winning; within a
+///   file the last line wins.
+/// - Scope. Only per-registry keys count (`//npm.pkg.github.com/:_authToken=…`). The merged keys
+///   are matched against the registry URL without its scheme, then each parent path, so the
+///   longest matching scope wins whichever file it came from. Host and port compare without
+///   case; the path is compared exactly, as npm does, since a registry may serve separate
+///   tenants at `/Team` and `/team`.
+/// - Expansion. `${NAME}` is the environment variable, so setup-node's `${NODE_AUTH_TOKEN}`
+///   works. As in npm, an unset `${NAME}` stays as written and `${NAME?}` becomes empty; either
+///   way the credential is unusable, so it is skipped and reads go without credentials, with a
+///   note naming the variable (a fork's pull request has no secrets, and a public package must
+///   still plan).
+///
+/// A bare `NODE_AUTH_TOKEN` is never sent by itself: nothing would say which registry it was
+/// issued for, and a GitHub token must not reach registry.npmjs.org. Nothing here ever prints a
+/// credential's value.
+namespace crucible.sdk.release
+
+/// What the configuration says about one registry.
+@derive(Show)
+pub struct NpmLookup {
+    /// `Credential.none()` when there is none to use.
+    pub credential: Credential
+    /// Why a configured credential was not used, for an error message. Never holds it.
+    pub note: Option<str> = .None
+    /// Why `npm publish` would find no credential although reads might have one: npm publishes
+    /// with the key at the registry's exact URL only (`//npm.pkg.github.com/:_authToken`:
+    /// lowercase host, the registry's whole path, a trailing slash), never a parent path's.
+    pub publish_problem: Option<str> = .None
+}
+
+/// One per-registry line: `scope:field`, normalized, its value, and the scope as written.
+priv struct RcEntry {
+    priv key: str
+    priv value: SecretText
+    priv written: str
+}
+
+/// Trusted publishing applies to the public registry when npm has no token.
+priv fn npm_trusted_publishing(registry: std.url.Url, lookup: NpmLookup) -> bool needs { std.sys.Env } {
+    if lookup.publish_problem.is_none() || registry.href() != "https://registry.npmjs.org/" { return false }
+    let .Some(request) = std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_URL") else { return false }
+    if !is_oidc_url(request) { return false }
+    worded(std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_TOKEN")).is_some()
+}
+
+/// An HTTPS URL with a host and no credentials or fragment.
+priv fn is_oidc_url(text: str) -> bool {
+    match parsed_url(text) {
+        .Some(url) => url.scheme == "https" && url.userinfo.is_empty() && url.fragment.is_none()
+        .None => false
+    }
+}
+
+/// The credential for `registry` from the merged `.npmrc` layers. `project` is the directory
+/// `npm publish` runs in.
+pub fn npm_credential(registry: std.url.Url, project: str) -> NpmLookup needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let merged: Vec<RcEntry> = []
+    defer wipe_entries(mut merged)
+    for file in npmrc_files(project) {
+        let bytes = try { std.sys.Fs.read(file)? } catch {
+            e => if e.kind == .NotFound { continue } else { fail refused("cannot read $file: ${io_words(e)}") }
+        }
+        let text = utf8(bytes) ?? fail refused("cannot read $file: stream did not contain valid UTF-8")
+        // Earlier layers win, key by key.
+        for entry in npmrc_entries(text) {
+            if rc_index(merged, entry.key) is .None { merged.push(entry.clone()) }
+        }
+    }
+    npm_resolve(registry, merged)
+}
+
+/// The credential one `.npmrc`'s text holds for `registry`.
+pub fn npm_credential_in(registry: std.url.Url, text: str) -> NpmLookup needs { std.sys.Env } {
+    let entries = npmrc_entries(text)
+    defer wipe_entries(mut entries)
+    npm_resolve(registry, entries)
+}
+
+priv fn wipe_entries(mut entries: Vec<RcEntry>) {
+    for entry in mut entries { entry.value.wipe() }
+}
+
+priv fn rc_index(entries: Vec<RcEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The `.npmrc` files npm reads, highest precedence first.
+priv fn npmrc_files(project: str) -> Vec<str> needs { std.sys.Env } {
+    let files: Vec<str> = [under(project, ".npmrc")]
+    if first_var("NPM_CONFIG_USERCONFIG", "npm_config_userconfig") is .Some(path) {
+        files.push(path)
+    } else if first_var("HOME", "USERPROFILE") is .Some(home) {
+        files.push(under(home, ".npmrc"))
+    }
+    if first_var("NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig") is .Some(path) { files.push(path) }
+    files
+}
+
+priv fn first_var(first: str, second: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(first) {
+        .Some(value) => .Some(value)
+        .None => std.sys.Env.var(second)
+    }
+}
+
+/// The `.npmrc` key prefix npm publishes to `registry` with: its exact URL, without the scheme.
+pub fn npm_registry_key(registry: std.url.Url) -> str {
+    npm_scopes(registry).get_cloned(0) ?? ""
+}
+
+/// The directory npm treats as the project: the nearest of `start` and its parents holding
+/// `package.json` or `node_modules`, else `start`. Its `.npmrc` is the project layer, and npm
+/// runs there.
+pub fn npm_project_dir(start: str) -> str needs { std.sys.Fs } {
+    let at = start.clone()
+    loop {
+        if is_file(under(at, "package.json")) || is_dir(under(at, "node_modules")) { return at }
+        let parent = std.path.parent(at) catch { std.NotFound {} => return start.clone() }
+        if parent == at || parent.len() >= at.len() { return start.clone() }
+        at = parent
+    }
+}
+
+/// A file's per-registry keys, normalized, the last line winning. Each keeps the key's registry
+/// part as written.
+priv fn npmrc_entries(text: str) -> Vec<RcEntry> {
+    let entries: Vec<RcEntry> = []
+    for raw in std.text.lines(text) {
+        let line = trimmed(raw)
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") || line.starts_with("[") { continue }
+        let .Some(sides) = cut_first(line, "=") else { continue }
+        let .Some(key) = cut_last(trimmed(sides.0), ":") else { continue }
+        if !key.0.starts_with("//") { continue }
+        let entry = RcEntry {
+            key: "${normalized_scope(key.0)}:${key.1}"
+            value: SecretText.new(npmrc_unquoted(trimmed(sides.1)))
+            written: key.0
+        }
+        match rc_index(entries, entry.key) {
+            .Some(i) => entries[i] = move entry
+            .None => entries.push(move entry)
+        }
+    }
+    entries
+}
+
+priv fn npm_unusable(what: str, scope: str, problem: str) -> NpmLookup {
+    let note = "the .npmrc $what for $scope $problem"
+    NpmLookup { credential: Credential.none(), note: .Some(note.clone()), publish_problem: .Some(note) }
+}
+
+/// A usable credential, sent only under the path its key names, as npm sends it. npm publishes
+/// only with the key at the registry's exact URL.
+priv fn npm_found(move credential: Credential, scope: str, exact: str, written: str) -> NpmLookup {
+    let host_and_path = without_prefix(scope, "//") ?? ""
+    let path = match cut_first(host_and_path, "/") {
+        .Some(sides) => sides.1
+        .None => ""
+    }
+    let problem: Option<str> = if written == exact { .None } else {
+        .Some("npm publish reads only `$exact:_authToken` (lowercase host, the registry's whole path, a trailing slash), but the credential is at `$written`")
+    }
+    NpmLookup { credential: credential.under(path), publish_problem: problem }
+}
+
+priv fn npm_resolve(registry: std.url.Url, entries: Vec<RcEntry>) -> NpmLookup needs { std.sys.Env } {
+    let exact = npm_registry_key(registry)
+    for scope in npm_scopes(registry) {
+        if rc_index(entries, "$scope:_authToken") is .Some(i) {
+            let token = npm_expanded(entries[i].value) catch { Refused { message } => return npm_unusable("_authToken", scope, message) }
+            defer token.wipe()
+            return npm_found(Credential.bearer(registry, token), scope, exact, entries[i].written)
+        }
+        if rc_index(entries, "$scope:_auth") is .Some(i) {
+            let auth = npm_expanded(entries[i].value) catch { Refused { message } => return npm_unusable("_auth", scope, message) }
+            defer auth.wipe()
+            return npm_found(Credential.basic(registry, auth), scope, exact, entries[i].written)
+        }
+        let .Some(user_at) = rc_index(entries, "$scope:username") else { continue }
+        let .Some(password_at) = rc_index(entries, "$scope:_password") else { continue }
+        let what = "username/_password"
+        let user = npm_expanded(entries[user_at].value) catch { Refused { message } => return npm_unusable(what, scope, message) }
+        defer user.wipe()
+        let password = npm_expanded(entries[password_at].value) catch { Refused { message } => return npm_unusable(what, scope, message) }
+        defer password.wipe()
+        let pair = SecretText { bytes: copied(user.bytes) }
+        defer pair.wipe()
+        pair.bytes.push(':')
+        let decoded = std.enc.base64_decode_vec(password.bytes, std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => return npm_unusable("_password", scope, "is not base64")
+        }
+        pair.bytes.push_bytes(decoded)
+        crucible.compat_pure.wipe_slice(mut decoded)
+        let encoded = SecretText.new(std.enc.base64_str(pair.bytes, std.enc.Base64.Standard))
+        defer encoded.wipe()
+        return npm_found(Credential.basic(registry, encoded), scope, exact, entries[user_at].written)
+    }
+    NpmLookup {
+        credential: Credential.none()
+        publish_problem: .Some("npm publish needs `$exact:_authToken` in .npmrc (actions/setup-node writes it from registry-url)")
+    }
+}
+
+/// `//host[:port]/path/`, then each parent path, as npm tries them.
+priv fn npm_scopes(registry: std.url.Url) -> Vec<str> {
+    if registry.host.is_empty() { return [] }
+    let authority = lower(registry.host)
+    if registry.port is .Some(port) { authority.push(":$port") }
+    let scope = "//$authority/"
+    let growing: Vec<str> = [scope.clone()]
+    for segment in registry.path.split("/") {
+        if segment.is_empty() { continue }
+        scope.push("$segment/")
+        growing.push(scope.clone())
+    }
+    growing.reverse()
+    growing
+}
+
+/// A key's registry part: the authority without case, the path exactly, with the trailing slash
+/// npm also accepts missing.
+priv fn normalized_scope(scope: str) -> str {
+    let rest = crucible.codegen.common.trim_start_byte(scope, '/')
+    let (authority, path) = cut_first(rest, "/") ?? (rest, "")
+    let out = "//${lower(authority)}/$path"
+    if !out.ends_with("/") { out.push("/") }
+    out
+}
+
+priv fn npmrc_unquoted(value: str) -> str {
+    for quote in ["\"", "'"] {
+        if without_prefix(value, quote) is .Some(rest) {
+            if without_suffix(rest, quote) is .Some(inner) { return inner }
+        }
+    }
+    value.clone()
+}
+
+/// Expands `${NAME}` and `${NAME?}` as npm does, but refuses a result npm would send uselessly:
+/// one with an unset `${NAME}` left in it, or an empty one. The refusal names variables, never
+/// the value.
+priv fn npm_expanded(value: SecretText) -> SecretText needs { std.sys.Env } fails { Refused } {
+    let out = ""
+    let rest = value.reveal()
+    let missing: Vec<str> = []
+    while cut_first(rest, "$${") is .Some(sides) {
+        out.push(sides.0)
+        let .Some(tail) = cut_first(sides.1, "}") else { fail refused("has an unterminated $${") }
+        let optional = without_suffix(tail.0, "?")
+        let name = optional ?? tail.0
+        if std.sys.Env.var(name) is .Some(found) {
+            out.push(found)
+        } else if optional.is_none() {
+            missing.push("$${$name}")
+        }
+        rest = tail.1
+    }
+    out.push(rest)
+    if missing.len() > 0 { fail refused("names ${std.text.join(missing, ", ")}, which is not set") }
+    if out.is_empty() { fail refused("is empty") }
+    SecretText.new(out)
+}

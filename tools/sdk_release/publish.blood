@@ -1,0 +1,171 @@
+/// One resumable upload.
+///
+/// In order:
+///
+/// 1. Already journalled in `publication.json`: done.
+/// 2. The plan's version is on the channel with the same bytes: done (a rerun that lost its
+///    journal). With other bytes: a conflict, since a published version is never replaced.
+/// 3. The channel's latest release is not the plan's baseline: stop and ask for a new plan.
+/// 4. Upload (to execute; otherwise describe the upload), then journal it.
+namespace crucible.sdk.release
+
+/// One SDK's planned upload, as the release directory records it.
+@derive(Eq, Show)
+pub struct PublishItem {
+    pub sdk: str
+    pub version: Version
+    /// The release the plan was made against; `.None` for a first release.
+    pub baseline: Option<Baseline> = .None
+    /// The tested artifact (see `PublishRequest.artifact`).
+    pub artifact: str
+    /// The artifact's SHA-256 from `release.json`, checked before upload when the artifact is a
+    /// file.
+    pub artifact_sha256: Option<str> = .None
+    pub source_commit: Option<str> = .None
+    /// The package name, for messages and commits.
+    pub package: Option<str> = .None
+}
+
+/// Whether `publish` uploads or only says what it would do.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    DryRun
+    Execute
+}
+
+/// What happened to one SDK.
+@derive(Eq, Show)
+pub enum Step {
+    /// The journal says it is done.
+    Journaled(Upload)
+    /// The channel already has it with the same bytes. In a dry run nothing is settled or
+    /// journalled.
+    AlreadyPublished { notes: Vec<str> }
+    Published { detail: str }
+    /// A dry run: what `--execute` would do.
+    WouldPublish(Vec<str>)
+}
+
+@derive(Eq, Show)
+pub enum PublishError {
+    Channel(ChannelError)
+    Conflict { sdk: str, version: Version, channel: str, detail: str }
+    /// The channel's latest release is no longer the plan's baseline.
+    Moved { sdk: str, channel: str, baseline: Option<Baseline>, latest: Option<Baseline> }
+    ArtifactChanged { sdk: str, path: str, expected: str, actual: str }
+    NotNewer { sdk: str, version: Version, latest: Version }
+    JournalMismatch { sdk: str, version: Version, detail: str }
+    Io { message: str }
+}
+
+pub fn PublishError.text(e: PublishError) -> str {
+    match e {
+        .Channel(error) => error.text()
+        .Conflict { sdk, version, channel, detail } => "$sdk: $channel already has $version with other bytes ($detail); a published version is never replaced, so make a new plan"
+        .Moved { sdk, channel, baseline, latest } => "$sdk: $channel moved since the plan: the plan was made against ${baseline_text(baseline)}, and the channel's latest release is now ${baseline_text(latest)}; make a new plan"
+        .ArtifactChanged { sdk, path, expected, actual } => "$sdk: $path is not the tested artifact (SHA-256 $actual, release.json says $expected)"
+        .NotNewer { sdk, version, latest } => "$sdk: $version is not above the channel's latest release $latest"
+        .JournalMismatch { sdk, version, detail } => "$sdk: publication.json already lists $version, but not this upload: $detail; remove the entry only if that upload really happened elsewhere"
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn baseline_text(baseline: Option<Baseline>) -> str {
+    match baseline {
+        .Some(release) => "${release.version} (${first_chars(release.artifact, 20)})"
+        .None => "no release"
+    }
+}
+
+/// Publishes one SDK, resumably. `release_dir` holds the journal.
+pub fn publish(channel: Channel, item: PublishItem, release_dir: str, mut journal: Journal, mode: Mode) -> Step
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { PublishError }
+{
+    let digest = tested_digest(item)?
+    if journaled(channel, item, digest, journal)? is .Some(upload) { return .Journaled(upload) }
+    publish_unjournaled(channel, item, digest, release_dir, mut journal, mode)?
+}
+
+/// The artifact's SHA-256 when it is a file, refused when it is not the tested one.
+priv fn tested_digest(item: PublishItem) -> Option<str> needs { std.sys.Fs } fails { PublishError } {
+    if !is_file(item.artifact) { return .None }
+    let actual = sha256_file(item.artifact) catch { Refused { message } => fail PublishError.Io { message } }
+    if item.artifact_sha256 is .Some(expected) {
+        if expected != actual { fail PublishError.ArtifactChanged { sdk: item.sdk.clone(), path: item.artifact.clone(), expected: expected.clone(), actual } }
+    }
+    .Some(actual)
+}
+
+/// The journal's entry for this upload. An entry counts only for this channel and these bytes: a
+/// restored or stale journal must not skip a different upload.
+priv fn journaled(channel: Channel, item: PublishItem, digest: Option<str>, journal: Journal) -> Option<Upload> fails { PublishError } {
+    let .Some(upload) = journal.find(item.sdk, item.version) else { return .None }
+    if upload.channel != channel.describe() || upload.artifact_sha256 != digest {
+        let recorded = upload.artifact_sha256 ?? "(a directory)"
+        let ours = digest ?? "(a directory)"
+        fail PublishError.JournalMismatch {
+            sdk: item.sdk.clone()
+            version: item.version.clone()
+            detail: "it records ${upload.channel} with artifact $recorded, and this upload is ${channel.describe()} with $ours"
+        }
+    }
+    .Some(upload)
+}
+
+priv fn publish_unjournaled(channel: Channel, item: PublishItem, digest: Option<str>, release_dir: str, mut journal: Journal, mode: Mode) -> Step
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { PublishError }
+{
+    let request = PublishRequest {
+        sdk: item.sdk.clone()
+        version: item.version.clone()
+        artifact: item.artifact.clone()
+        source_commit: item.source_commit.clone()
+        package: item.package.clone()
+    }
+    let done = Upload {
+        sdk: item.sdk.clone()
+        version: item.version.clone()
+        channel: channel.describe()
+        artifact_sha256: digest.clone()
+        outcome: .Published
+        detail: ""
+        completed_at: 0
+    }
+    let latest: Option<ReleaseRef> = .None
+    let published = channel.check_published(item.version, item.artifact) catch { e => fail PublishError.Channel(e) }
+    match published {
+        .SameBytes => {
+            if mode == .DryRun { return .AlreadyPublished { notes: [] } }
+            let notes = channel.settle(item.version) catch { e => fail PublishError.Channel(e) }
+            done.detail = "${item.version} was already published with the same bytes"
+            for note in notes { done.detail.push("; $note") }
+            done.outcome = .AlreadyPublished
+            done.completed_at = epoch_seconds()
+            journal.record(release_dir, done) catch { Refused { message } => fail PublishError.Io { message } }
+            return .AlreadyPublished { notes }
+        }
+        .DifferentBytes { detail } => fail PublishError.Conflict { sdk: item.sdk.clone(), version: item.version.clone(), channel: channel.describe(), detail }
+        .Absent => { latest = channel.latest() catch { e => fail PublishError.Channel(e) } }
+        .Partial => { latest = channel.latest_before_partial(item.version) catch { e => fail PublishError.Channel(e) } }
+    }
+    let baseline: Option<Baseline> = match latest {
+        .Some(release) => .Some(release.baseline())
+        .None => .None
+    }
+    if baseline != item.baseline {
+        fail PublishError.Moved { sdk: item.sdk.clone(), channel: channel.describe(), baseline: item.baseline.clone(), latest: baseline }
+    }
+    if baseline is .Some(release) {
+        if release.version >= item.version { fail PublishError.NotNewer { sdk: item.sdk.clone(), version: item.version.clone(), latest: release.version } }
+    }
+    if mode == .DryRun {
+        return .WouldPublish(channel.describe_publish(request) catch { e => fail PublishError.Channel(e) })
+    }
+    done.detail = channel.publish(request) catch { e => fail PublishError.Channel(e) }
+    done.completed_at = epoch_seconds()
+    let detail = done.detail.clone()
+    journal.record(release_dir, done) catch { Refused { message } => fail PublishError.Io { message } }
+    .Published { detail }
+}

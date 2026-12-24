@@ -1,0 +1,227 @@
+/// What every module's tests share: a scripted web and a scripted command line.
+namespace crucible.sdk.release
+
+/// One canned answer; the first unused one for a URL is served.
+@derive(Eq, Show)
+pub struct Canned {
+    pub url: str
+    pub response: HttpResponse
+    /// Serve it every time, not once.
+    pub always: bool = true
+}
+
+/// One request as the web saw it. `sent` is the revealed credential or JSON body.
+@derive(Eq, Show)
+pub struct SeenRequest {
+    pub method: str
+    pub url: str
+    pub sent: str
+}
+
+pub service FakeWeb {
+    fn serve(canned: Canned);
+    fn seen() -> Vec<SeenRequest>;
+}
+
+priv struct WebState {
+    priv canned: Vec<Canned>
+    priv seen: Vec<SeenRequest>
+}
+
+priv fn answered(mut w: WebState, method: str, url: str, sent: str) -> Option<HttpResponse> {
+    w.seen.push(SeenRequest { method: method.clone(), url: url.clone(), sent: sent.clone() })
+    let found: Option<HttpResponse> = .None
+    let at: Option<u64> = .None
+    for i in 0..w.canned.len() {
+        if found is .None && w.canned[i].url == url {
+            found = .Some(w.canned[i].response.clone())
+            if !w.canned[i].always { at = .Some(i) }
+        }
+    }
+    if at is .Some(i) { let _ = w.canned.try_remove(i) }
+    found
+}
+
+/// Answers from what `FakeWeb.serve` was given; anything else is refused.
+pub layer Web: HttpTransport, FakeWeb {
+    let state: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex<WebState>(WebState { canned: [], seen: [] })
+
+    fn serve(canned: Canned) {
+        std.sync.Shared.with_mutex<WebState, ()>(state, |mut w: WebState| { w.canned.push(canned.clone()) })
+    }
+    fn seen() -> Vec<SeenRequest> {
+        std.sync.Shared.with_mutex<WebState, Vec<SeenRequest>>(state, |mut w: WebState| -> Vec<SeenRequest> { w.seen.clone() })
+    }
+    fn get(request: HttpRequest) -> HttpResponse fails { Refused } {
+        let url = request.url.href()
+        let sent = request.authorization.reveal()
+        let answer = std.sync.Shared.with_mutex<WebState, Option<HttpResponse>>(state, |mut w: WebState| -> Option<HttpResponse> { answered(mut w, "GET", url, sent) })
+        let response = answer ?? fail refused("unexpected $url")
+        if response.body.len() > request.limit { fail refused("${display(request.url)}: the body is larger than the limit of ${request.limit} bytes") }
+        response
+    }
+    fn revoke(url: std.url.Url, token: SecretText, _roots: str) fails { Refused } {
+        let href = url.href()
+        let sent = token.reveal()
+        let answer = std.sync.Shared.with_mutex<WebState, Option<HttpResponse>>(state, |mut w: WebState| -> Option<HttpResponse> { answered(mut w, "DELETE", href, sent) })
+        let response = answer ?? fail refused("token revocation is unavailable")
+        if !response.is_success() { fail refused("token revocation returned HTTP ${response.status}") }
+    }
+    fn exchange(url: std.url.Url, bearer: SecretText, json: SecretText, _roots: str) -> Vec<u8> fails { Refused } {
+        let href = url.href()
+        let method = if json.is_empty() { "GET" } else { "POST" }
+        let sent = if json.is_empty() { bearer.reveal() } else { json.reveal() }
+        let answer = std.sync.Shared.with_mutex<WebState, Option<HttpResponse>>(state, |mut w: WebState| -> Option<HttpResponse> { answered(mut w, method, href, sent) })
+        let response = answer ?? fail refused("OIDC exchange is unavailable")
+        if !response.is_success() { fail refused("OIDC returned HTTP ${response.status}") }
+        response.body
+    }
+}
+
+priv fn serve_bytes(url: str, body: [u8]) needs { FakeWeb } {
+    let owned: Vec<u8> = []
+    for b in body { owned.push(b) }
+    FakeWeb.serve(Canned { url: url.clone(), response: HttpResponse { status: 200, body: owned } })
+}
+
+priv fn serve_text(url: str, body: str) needs { FakeWeb } {
+    serve_bytes(url, std.bytes.of_str(body))
+}
+
+priv fn serve_status(url: str, status: u16) needs { FakeWeb } {
+    FakeWeb.serve(Canned { url: url.clone(), response: HttpResponse { status } })
+}
+
+/// Redirects one request for `url`.
+priv fn serve_redirect(url: str, status: u16, location: str) needs { FakeWeb } {
+    FakeWeb.serve(Canned { url: url.clone(), response: HttpResponse { status, location: .Some(location.clone()) }, always: false })
+}
+
+/// A URL a test knows is good; one that is not matches no scripted answer.
+priv fn url_of(text: str) -> std.url.Url {
+    parsed_url(text) ?? std.url.Url { text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None }
+}
+
+/// The sentence of a refusal, or `ok`.
+priv fn said<T>(result: Result<T, Refused>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// A directory of its own for one test, on the real file system.
+priv fn test_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let dir = try { scratch_dir()? } catch { Refused { message } => message }
+    dir
+}
+
+/// Writes `text` at `path`, making its directory. A failure shows as the missing file.
+priv fn put(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try make_dirs(directory_of(path))
+    let _ = try write_file(path, std.bytes.of_str(text))
+}
+
+/// The text at `path`, or empty.
+priv fn read_text_at(path: str) -> str needs { std.sys.Fs } {
+    utf8(read_file(path) ?? []) ?? ""
+}
+
+/// A gzipped tarball of `files`, as `npm pack` and `cargo package` make them.
+priv fn tarball(files: Vec<(str, str)>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for (path, text) in files {
+        let _ = try push_tar_file(mut bytes, path, std.bytes.of_str(text), MODE_PLAIN)
+    }
+    push_zeros(mut bytes, 1024)
+    std.compress.gzip.compress(bytes)
+}
+
+/// The text of a channel's error, or `ok`.
+priv fn channel_said<T>(result: Result<T, ChannelError>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.text()
+    }
+}
+
+/// The text of a publishing error, or `ok`.
+priv fn publish_said<T>(result: Result<T, PublishError>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => e.text()
+    }
+}
+
+/// What a scripted tool does when its command line contains `matches`.
+@derive(Eq, Show)
+pub struct Scripted {
+    pub matches: str
+    pub output: CommandOutput = CommandOutput { success: true, code: .Some(0) }
+    /// A file it leaves behind, relative to its directory; empty for none.
+    pub writes: str = ""
+    pub contents: Vec<u8> = []
+}
+
+/// One command as the scripted tools saw it. The environment is revealed.
+@derive(Eq, Show)
+pub struct Ran {
+    pub text: str
+    pub cwd: str
+    pub env: Vec<str>
+    /// The names removed from the environment.
+    pub removed: Vec<str>
+    /// The `Cargo.lock` in its directory, or empty.
+    pub lock: str
+}
+
+pub service FakeTools {
+    fn script(rule: Scripted);
+    fn ran() -> Vec<Ran>;
+}
+
+priv struct ToolState {
+    priv rules: Vec<Scripted>
+    priv ran: Vec<Ran>
+}
+
+/// Answers from the last matching `FakeTools.script`; any other command cannot be started.
+pub layer Tools: CommandRunner, FakeTools needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<ToolState>> = std.sync.Shared.new_mutex<ToolState>(ToolState { rules: [], ran: [] })
+
+    fn script(rule: Scripted) {
+        std.sync.Shared.with_mutex<ToolState, ()>(state, |mut t: ToolState| { t.rules.push(rule.clone()) })
+    }
+    fn ran() -> Vec<Ran> {
+        std.sync.Shared.with_mutex<ToolState, Vec<Ran>>(state, |mut t: ToolState| -> Vec<Ran> { t.ran.clone() })
+    }
+    fn run(command: CommandLine) -> CommandOutput fails { Refused } {
+        let seen = Ran {
+            text: command.text()
+            cwd: command.cwd.clone()
+            env: ["${change.name}=${change.value.reveal()}" for change in command.env]
+            removed: command.env_remove.clone()
+            lock: read_text_at(under(command.cwd, "Cargo.lock"))
+        }
+        let text = seen.text.clone()
+        let answer = std.sync.Shared.with_mutex<ToolState, Option<Scripted>>(state, |mut t: ToolState| -> Option<Scripted> {
+            t.ran.push(seen.clone())
+            let found: Option<Scripted> = .None
+            for rule in t.rules {
+                if text.contains(rule.matches) { found = .Some(rule.clone()) }
+            }
+            found
+        })
+        let rule = answer ?? fail refused("unexpected command $text")
+        if !rule.writes.is_empty() {
+            let path = under(command.cwd, rule.writes)
+            make_dirs(directory_of(path))?
+            write_file(path, rule.contents)?
+        }
+        rule.output
+    }
+}
+
+priv fn failing(stderr: str) -> CommandOutput {
+    CommandOutput { success: false, code: .Some(1), stderr: std.bytes.of_str(stderr) }
+}

@@ -1,0 +1,225 @@
+/// Package trees and archives: walking a package's files, the git channel's archived tree,
+/// reading files out of an npm tarball or a wheel, and the digests the channels compare.
+///
+/// Archives are untrusted: every offset and size in one is checked against the bytes at hand,
+/// and what it unpacks to is bounded before it is held.
+namespace crucible.sdk.release
+
+/// One file of a package tree.
+@derive(Eq, Show)
+pub struct PackageFile {
+    /// Relative, `/`-separated.
+    pub path: str
+    pub absolute: str
+    pub executable: bool
+}
+
+/// The largest file a tree archive may hold, and the most it may unpack.
+pub const TREE_FILE_LIMIT: u64 = 268435456
+pub const TREE_TOTAL_LIMIT: u64 = 1073741824
+
+/// The most a gzipped tarball may unpack to. It is held whole while it is read.
+priv const UNPACKED_LIMIT: u64 = 1073741824
+
+/// How deep a package tree may nest.
+priv const TREE_DEPTH: u64 = 128
+
+priv const EXECUTABLE_BITS: u64 = 73 // 0o111
+priv const MODE_EXECUTABLE: u32 = 493 // 0o755
+priv const MODE_PLAIN: u32 = 420 // 0o644
+
+/// Every file under `root`, sorted by path bytes. A symlink, or anything that is neither file
+/// nor directory, is an error: a release never carries one. `.git` is refused too, since a
+/// package tree written into a distribution checkout must not replace its repository.
+pub fn package_files(root: str) -> Vec<PackageFile> needs { std.sys.Fs } fails { Refused } {
+    let files: Vec<PackageFile> = []
+    walk_package(root, "", 0, mut files)?
+    files.sort_by(|a, b| std.bytes.cmp(a.path, b.path))
+    files
+}
+
+priv fn walk_package(root: str, inside: str, depth: u64, mut files: Vec<PackageFile>) needs { std.sys.Fs } fails { Refused } {
+    if depth > TREE_DEPTH { fail refused("$root nests more than $TREE_DEPTH directories: $inside") }
+    let dir = if inside.is_empty() { root.clone() } else { under(root, inside) }
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail refused(io_words(e)) }
+    if listing.invalid.len() > 0 { fail refused("$dir holds a name that is not UTF-8") }
+    for entry in listing.entries {
+        let relative = if inside.is_empty() { entry.name.clone() } else { "$inside/${entry.name}" }
+        let path = under(root, relative)
+        if same_ignoring_case(entry.name, ".git") { fail refused("$root holds a .git entry: $relative") }
+        match entry.kind {
+            .Symlink => fail refused("$root holds a symlink: $relative")
+            .Dir => walk_package(root, relative, depth + 1, mut files)?
+            .File => {
+                let stat = try { std.sys.Fs.stat(path)? } catch { e => fail refused(io_words(e)) }
+                files.push(PackageFile { path: relative, absolute: path, executable: stat.mode.to_u64() & EXECUTABLE_BITS != 0 })
+            }
+            .Other => fail refused("$root holds something that is not a file: $relative")
+        }
+    }
+}
+
+/// Whether `path` is a safe relative package path: `/`-separated, with no empty, `.` or `..`
+/// segment, no drive or backslash, not absolute, and no repository (on a case-insensitive
+/// filesystem too).
+pub fn is_relative_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == ':' || c == 0 { return false }
+    }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." || same_ignoring_case(segment, ".git") { return false }
+    }
+    true
+}
+
+/// Archives a package tree as an uncompressed tar, the git channel's artifact: entries sorted,
+/// no timestamps, owners or other host data, so the same tree always makes the same bytes.
+pub fn write_tree_archive(root: str, out: str) needs { std.sys.Fs } fails { Refused } {
+    let bytes: Vec<u8> = []
+    for file in package_files(root)? {
+        let contents = read_file(file.absolute)?
+        push_tar_file(mut bytes, file.path, contents, if file.executable { MODE_EXECUTABLE } else { MODE_PLAIN })?
+    }
+    push_zeros(mut bytes, 2 * TAR_BLOCK)
+    write_file(out, bytes)?
+}
+
+/// Unpacks a tree archive into `into`, refusing anything but regular files and directories at
+/// safe relative paths, and more than the size limits.
+pub fn extract_tree_archive(archive: str, into: str) needs { std.sys.Fs } fails { Refused } {
+    let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(archive))?.len } catch { e => fail refused(io_words(e)) }
+    if size > TREE_TOTAL_LIMIT { fail refused("the archive is over its size limit") }
+    let bytes = read_file(archive)?
+    let total: u64 = 0
+    for entry in tar_entries(bytes)? {
+        let path = entry_path(entry)?
+        let target = under(into, path)
+        if entry.kind == '5' {
+            make_dirs(target)?
+        } else if entry_is_file(entry) {
+            make_dirs(directory_of(target))?
+            total = total.saturating_add(entry_size(entry))
+            if entry_size(entry) > TREE_FILE_LIMIT || total > TREE_TOTAL_LIMIT {
+                fail refused("the archive is over its size limit at $path")
+            }
+            write_file(target, entry_contents(entry, bytes))?
+            if entry.mode & EXECUTABLE_BITS != 0 { set_mode(target, MODE_EXECUTABLE)? }
+        } else {
+            fail refused("the archive holds $path, which is a ${entry_kind_name(entry)}, not a file")
+        }
+    }
+}
+
+priv fn entry_path(entry: TarEntry) -> str fails { Refused } {
+    let text = utf8(entry.path) ?? fail refused("an archive path is not UTF-8")
+    let path = crucible.codegen.common.trim_end_byte(std.text.replace(text, "\\", "/"), '/')
+    if !is_relative_path(path) { fail refused("the archive holds an unsafe path: ${quoted(path)}") }
+    path
+}
+
+/// One file read out of an archive.
+@derive(Eq, Show)
+pub struct ArchivedFile {
+    pub path: str
+    pub contents: Vec<u8>
+}
+
+/// The contents of `path` among `files`.
+pub fn archived(files: Vec<ArchivedFile>, path: str) -> Option<Vec<u8>> {
+    for file in files {
+        if file.path == path { return .Some(file.contents.clone()) }
+    }
+    .None
+}
+
+/// Reads the `wanted` files from a gzipped npm tarball, relative to its single top directory
+/// (`package/` as `npm pack` writes it). Files not present are absent from the result; `limit`
+/// bounds each file.
+pub fn read_tarball_files(tgz: [u8], wanted: [str], limit: u64) -> Vec<ArchivedFile> fails { Refused } {
+    read_tarball(tgz, limit, "", |path| if holds(wanted, path) { Option.Some(path.clone()) } else { Option.None })?
+}
+
+priv fn holds(names: [str], name: str) -> bool {
+    for i in 0..names.len {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+/// The files `key` names, in archive order. `expected_root` is the top directory's name, or empty
+/// for any single one.
+priv fn read_tarball(tgz: [u8], limit: u64, expected_root: str, key: |str| -> Option<str>) -> Vec<ArchivedFile> fails { Refused } {
+    let bytes = std.compress.gzip.decompress(tgz, UNPACKED_LIMIT) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail refused("the tarball unpacks to more than $UNPACKED_LIMIT bytes")
+        std.compress.gzip.Error.BadMagic => fail refused("not a tarball: invalid gzip header")
+        _ => fail refused("a damaged tarball: corrupt deflate stream")
+    }
+    let entries = tar_entries(bytes) catch { Refused { message } => fail refused("a damaged tarball: $message") }
+    let found: Vec<ArchivedFile> = []
+    let top = ""
+    for entry in entries {
+        if !entry_is_file(entry) { continue }
+        let path = std.text.replace(std.text.from_utf8_lossy(entry.path), "\\", "/")
+        let .Some(sides) = cut_first(path, "/") else { continue }
+        let (root, rest) = sides
+        if !expected_root.is_empty() && root != expected_root {
+            fail refused("the tarball top directory is $root, expected $expected_root")
+        }
+        if top.is_empty() { top = root.clone() }
+        if top != root { fail refused("the tarball has more than one top directory ($top and $root)") }
+        let .Some(name) = key(rest) else { continue }
+        if entry_size(entry) > limit { fail refused("$rest in the tarball is over $limit bytes") }
+        for earlier in found {
+            if earlier.path == name { fail refused("$name appears more than once in the tarball") }
+        }
+        let contents: Vec<u8> = []
+        contents.push_bytes(entry_contents(entry, bytes))
+        found.push(ArchivedFile { path: name, contents })
+    }
+    found
+}
+
+/// The lower-case hex SHA-256 of a file, as `release.json` records it.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    sha256_bytes(read_file(path)?)
+}
+
+/// The lower-case hex SHA-256 of bytes.
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    crucible.compat_pure.sha256_hex(bytes)
+}
+
+/// The npm `dist.integrity` of these bytes: `sha512-<base64>`.
+pub fn sri_sha512(bytes: [u8]) -> str {
+    let digest = crucible.compat_pure.sha512(bytes)
+    "sha512-${std.enc.base64_str(digest, std.enc.Base64.Standard)}"
+}
+
+/// What an SRI string says about some bytes.
+@derive(Copy, Eq, Show)
+pub enum Integrity {
+    Matches
+    Differs
+    /// It names no SHA-512 to check.
+    Unknown
+}
+
+/// Whether an SRI string (`sha512-… sha1-…`, space-separated) holds the SHA-512 of `bytes`.
+pub fn sri_matches(integrity: str, bytes: [u8]) -> Integrity {
+    let ours = ""
+    let found: Integrity = .Unknown
+    for entry in std.text.split_whitespace(integrity) {
+        if !entry.starts_with("sha512-") { continue }
+        if ours.is_empty() { ours = sri_sha512(bytes) }
+        // An SRI entry may carry `?options` after the digest.
+        let digest = match cut_first(entry, "?") {
+            .Some(sides) => sides.0
+            .None => entry.clone()
+        }
+        if digest == ours { return .Matches }
+        found = .Differs
+    }
+    found
+}

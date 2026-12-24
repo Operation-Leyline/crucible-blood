@@ -1,0 +1,298 @@
+/// A release channel: one SDK's line on a registry or repository.
+///
+/// `Channel` pairs what is known about the place (`ChannelRoute`, never a secret) with the
+/// credentials used there, held flat so that no `match` copies one. Its functions are what
+/// `plan`, `verify` and `publish` call, whichever kind of channel it is.
+namespace crucible.sdk.release
+
+/// Where one SDK is released. `crucible sdk` makes it from the resolved
+/// `crucible.codegen.SdkChannel` (adding the SDK's package name) and records it in `plan.json`,
+/// so `publish` reads it from there.
+@derive(Eq, Show)
+pub enum ChannelConfig {
+    Npm(NpmChannelConfig)
+    Git(GitChannelConfig)
+    Pypi(PypiChannelConfig)
+    Cargo(CargoChannelConfig)
+}
+
+/// `channel` for the SDK named `package` there. `cargo_index` is an alternative Cargo registry's
+/// index URL, frozen when the plan is written.
+pub fn ChannelConfig.of(channel: crucible.codegen.SdkChannel, package: str, cargo_index: Option<str> = .None) -> ChannelConfig {
+    match channel {
+        .Npm { url, access, dist_tag } => ChannelConfig.Npm(NpmChannelConfig {
+            registry: url.clone()
+            package: package.clone()
+            access: match access {
+                .Some(text) => NpmAccess.parse(text)
+                .None => .None
+            }
+            dist_tag: dist_tag.clone()
+        })
+        .Pypi { url } => ChannelConfig.Pypi(PypiChannelConfig { repository: url.clone(), package: package.clone() })
+        .Cargo { registry } => ChannelConfig.Cargo(CargoChannelConfig { registry: registry.clone(), package: package.clone(), index: cargo_index.clone() })
+        .Git(git) => ChannelConfig.Git(GitChannelConfig {
+            url: git.url.clone()
+            branch: git.branch.clone()
+            path: git.path.clone()
+            tag: git.tag.clone()
+            adopt: git.adopt.clone()
+        })
+    }
+}
+
+/// `{"npm": {…}}`, as `plan.json` holds it.
+pub fn ChannelConfig.to_json(c: ChannelConfig) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    match c {
+        .Npm(config) => o.set("npm", config.to_json())
+        .Git(config) => o.set("git", config.to_json())
+        .Pypi(config) => o.set("pypi", config.to_json())
+        .Cargo(config) => o.set("cargo", config.to_json())
+    }
+    o.build()
+}
+
+pub fn ChannelConfig.from_json(v: std.json.Value) -> ChannelConfig fails { Refused } {
+    need_object(v, "a channel")?
+    if json_member(v, "npm") is .Some(found) { return ChannelConfig.Npm(NpmChannelConfig.from_json(found)?) }
+    if json_member(v, "git") is .Some(found) { return ChannelConfig.Git(GitChannelConfig.from_json(found)?) }
+    if json_member(v, "pypi") is .Some(found) { return ChannelConfig.Pypi(PypiChannelConfig.from_json(found)?) }
+    if json_member(v, "cargo") is .Some(found) { return ChannelConfig.Cargo(CargoChannelConfig.from_json(found)?) }
+    fail refused("unknown channel, expected one of `npm`, `git`, `pypi`, `cargo`")
+}
+
+/// The four kinds of place, configured and checked. No part of one is secret.
+@derive(Show)
+pub enum ChannelRoute {
+    Npm(NpmChannel)
+    Git(GitTagChannel)
+    Pypi(PypiChannel)
+    Cargo(CargoChannel)
+}
+
+/// An open channel.
+@derive(Show)
+pub struct Channel {
+    priv route: ChannelRoute
+    /// Sent with reads, only to the origin it was issued for.
+    priv credential: Credential
+    /// The Cargo registry token `publish` hands to `cargo`; empty for none.
+    priv token: SecretText
+}
+
+pub fn Channel.npm(move channel: NpmChannel, move credential: Credential) -> Channel {
+    Channel { route: .Npm(channel), credential, token: SecretText.none() }
+}
+
+pub fn Channel.git(move channel: GitTagChannel) -> Channel {
+    Channel { route: .Git(channel), credential: Credential.none(), token: SecretText.none() }
+}
+
+/// `token` also reads a private index on the upload's own origin, as `username`.
+pub fn Channel.pypi(move channel: PypiChannel, username: str, token: SecretText) -> Channel {
+    let credential = pypi_read_credential(channel, username, token)
+    Channel { route: .Pypi(channel), credential, token: SecretText.none() }
+}
+
+/// `token` publishes, and reads any registry but crates.io.
+pub fn Channel.cargo(move channel: CargoChannel, move token: SecretText) -> Channel {
+    let credential = cargo_read_credential(channel, token)
+    Channel { route: .Cargo(channel), credential, token }
+}
+
+/// Opens a channel the way the real tools would: npm with the credential from `.npmrc` (`project`
+/// is where the command runs), PyPI and Cargo with their environment variables, and the `git` on
+/// `PATH`, which finds its own credentials.
+pub fn Channel.open(config: ChannelConfig, project: str) -> Channel needs { std.sys.Env, std.sys.Fs } fails { ChannelError } {
+    match config {
+        .Npm(npm) => open_npm(npm, project)?
+        .Git(git) => Channel.git(GitTagChannel.new(git)?)
+        .Pypi(pypi) => open_pypi(pypi)?
+        .Cargo(cargo) => open_cargo(cargo)?
+    }
+}
+
+/// Whether reads carry a credential.
+pub fn Channel.authenticated(c: Channel) -> bool {
+    !c.credential.is_none()
+}
+
+/// Zeroes the credentials. The channel must not be used after.
+pub fn Channel.wipe(mut c: Channel) {
+    c.credential.wipe()
+    c.token.wipe()
+}
+
+/// The channel for messages and records: never a credential.
+pub fn Channel.describe(c: Channel) -> str {
+    match c.route {
+        .Npm(npm) => npm_describe(npm)
+        .Git(git) => git_describe(git)
+        .Pypi(pypi) => pypi_describe(pypi)
+        .Cargo(cargo) => cargo_describe(cargo)
+    }
+}
+
+/// The highest stable release the channel lists, without reading its artifact. `.None` is an
+/// empty channel; a channel that cannot be read is an error, never `.None`.
+pub fn Channel.latest(c: Channel) -> Option<ReleaseRef> needs { HttpTransport, CommandRunner } fails { ChannelError } {
+    match c.route {
+        .Npm(npm) => npm_latest(npm, c.credential)?
+        .Git(git) => git_latest(git)?
+        .Pypi(pypi) => pypi_latest(pypi, c.credential, .None)?
+        .Cargo(cargo) => cargo_latest(cargo, c.credential)?
+    }
+}
+
+/// Reads a release's provenance from inside its artifact (the tarball, the tag's tree), never
+/// from registry metadata.
+pub fn Channel.read_release(c: Channel, release: ReleaseRef) -> LastRelease
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    match c.route {
+        .Npm(npm) => npm_read_release(npm, c.credential, release)?
+        .Git(git) => git_read_release(git, release)?
+        .Pypi(pypi) => pypi_read_release(pypi, c.credential, release)?
+        .Cargo(cargo) => cargo_read_release(cargo, c.credential, release)?
+    }
+}
+
+/// The last release, read: what `plan` versions against.
+pub fn Channel.read_last(c: Channel) -> ChannelRead
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    match c.latest()? {
+        .None => .Empty
+        .Some(release) => .Released(c.read_release(release)?)
+    }
+}
+
+/// Whether a version is already on the channel, compared by its bytes.
+@derive(Eq, Show)
+pub enum Published {
+    Absent
+    /// At least one file is present and matches, but the upload is incomplete.
+    Partial
+    /// There, with the same bytes: npm's `dist.integrity` is the tarball's, or the tag's tree
+    /// holds the package's paths exactly.
+    SameBytes
+    /// There, with other bytes. A published version is never replaced.
+    DifferentBytes { detail: str }
+}
+
+/// Whether `version` is already published, compared by bytes with `artifact` (as in
+/// `PublishRequest.artifact`).
+pub fn Channel.check_published(c: Channel, version: Version, artifact: str) -> Published
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    match c.route {
+        .Npm(npm) => npm_check_published(npm, c.credential, version, artifact)?
+        .Git(git) => git_check_published(git, version, artifact)?
+        .Pypi(pypi) => pypi_check_published(pypi, c.credential, version, artifact)?
+        .Cargo(cargo) => cargo_check_published(cargo, c.credential, version, artifact)?
+    }
+}
+
+/// One upload.
+@derive(Eq, Show)
+pub struct PublishRequest {
+    /// The SDK's name in `crucible-sdk.toml`, for messages and commits.
+    pub sdk: str
+    pub version: Version
+    /// The tested artifact: an npm `.tgz`, a `.crate`, a bundle of Python distributions; for a
+    /// git channel, the package directory or its tree archive (`.tar`).
+    pub artifact: str
+    /// The service commit the release was built from, for the git channel's commit message.
+    pub source_commit: Option<str> = .None
+    /// The package name (`pigeon-sdk`), for the git channel's commit message; the SDK's name when
+    /// unknown.
+    pub package: Option<str> = .None
+}
+
+/// What `publish` would do, one line per step, for `publish` without `--execute`.
+pub fn Channel.describe_publish(c: Channel, request: PublishRequest) -> Vec<str>
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    match c.route {
+        .Npm(npm) => npm_describe_publish(npm, c.credential, request)?
+        .Git(git) => git_describe_publish(git, request)?
+        .Pypi(pypi) => pypi_describe_publish(pypi, c.credential, request)?
+        .Cargo(cargo) => cargo_describe_publish(cargo, request)
+    }
+}
+
+/// Uploads, and returns what it did for the journal and the log: the dist-tag set, or the tag and
+/// commit pushed. The caller has checked that the version is absent and the channel has not moved
+/// since the plan.
+pub fn Channel.publish(c: Channel, request: PublishRequest) -> str
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { ChannelError }
+{
+    match c.route {
+        .Npm(npm) => npm_publish(npm, c.credential, request)?
+        .Git(git) => git_publish(git, request)?
+        .Pypi(pypi) => pypi_publish(pypi, c.credential, request)?
+        .Cargo(cargo) => cargo_publish(cargo, c.credential, c.token, request)?
+    }
+}
+
+/// The baseline to recheck when resuming a multi-file upload.
+pub fn Channel.latest_before_partial(c: Channel, version: Version) -> Option<ReleaseRef>
+    needs { HttpTransport, CommandRunner } fails { ChannelError }
+{
+    match c.route {
+        .Pypi(pypi) => pypi_latest(pypi, c.credential, .Some(version.clone()))?
+        _ => c.latest()?
+    }
+}
+
+/// After finding `version` already published with the same bytes (a rerun), finishes what the
+/// upload would have: npm points the dist-tag at it unless that would move it backwards. Returns
+/// what it did.
+pub fn Channel.settle(c: Channel, version: Version) -> Vec<str>
+    needs { HttpTransport, CommandRunner, std.sys.Clock } fails { ChannelError }
+{
+    match c.route {
+        .Npm(npm) => npm_settle(npm, c.credential, version)?
+        _ => []
+    }
+}
+
+/// A channel failed.
+@derive(Eq, Show)
+pub enum ChannelError {
+    /// The channel could not be read, so nothing can be planned or published against it. Never
+    /// taken for an empty channel.
+    Unreadable { channel: str, reason: str }
+    /// The channel's configuration is unusable.
+    Invalid { channel: str, reason: str }
+    /// The artifact is not what this channel publishes.
+    Artifact { channel: str, path: str, reason: str }
+    /// The upload itself failed.
+    Publish { channel: str, reason: str }
+}
+
+pub fn ChannelError.text(e: ChannelError) -> str {
+    match e {
+        .Unreadable { channel, reason } => "$channel cannot be read: $reason"
+        .Invalid { channel, reason } => "$channel: $reason"
+        .Artifact { channel, path, reason } => "$path cannot be published to $channel: $reason"
+        .Publish { channel, reason } => "publishing to $channel failed: $reason"
+    }
+}
+
+priv fn unreadable(channel: str, reason: str) -> ChannelError {
+    ChannelError.Unreadable { channel: channel.clone(), reason: reason.clone() }
+}
+
+priv fn invalid_channel(channel: str, reason: str) -> ChannelError {
+    ChannelError.Invalid { channel: channel.clone(), reason: reason.clone() }
+}
+
+priv fn bad_artifact(channel: str, path: str, reason: str) -> ChannelError {
+    ChannelError.Artifact { channel: channel.clone(), path: path.clone(), reason: reason.clone() }
+}
+
+priv fn upload_failed(channel: str, reason: str) -> ChannelError {
+    ChannelError.Publish { channel: channel.clone(), reason: reason.clone() }
+}

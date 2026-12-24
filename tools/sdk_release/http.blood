@@ -1,0 +1,326 @@
+/// Downloads from a channel: HTTPS only, and a credential goes only where it was issued.
+///
+/// `download` follows redirects itself, so the rule is one function, tested against a fake
+/// `HttpTransport`: every hop must be `https`, and the `Authorization` header is sent only to
+/// the credential's own scheme, host and port. A registry that hands its tarballs to a CDN
+/// (GitHub Packages does) gets a signed URL there, and the token stays home.
+namespace crucible.sdk.release
+
+/// More redirects than this is an error.
+pub const MAX_REDIRECTS: u64 = 10
+
+/// How long one whole request may take.
+priv const REQUEST_TIMEOUT_MS: u64 = 300000
+
+/// The most an OIDC endpoint may answer.
+priv const EXCHANGE_LIMIT: u64 = 1048576
+
+/// An HTTP authorization for one origin. It shows without its secret, and nothing here prints or
+/// records that. `Credential.none()` is sent nowhere.
+@derive(Show)
+pub struct Credential {
+    /// `scheme://host[:port]`, the default port left out.
+    priv origin: str
+    /// The path the credential was issued for (`/` for the whole host), always ending in `/`.
+    priv path: str
+    priv authorization: SecretText
+}
+
+pub fn Credential.none() -> Credential {
+    Credential { origin: "", path: "/", authorization: SecretText.none() }
+}
+
+pub fn Credential.is_none(c: Credential) -> bool {
+    c.origin.is_empty()
+}
+
+/// `Authorization: Bearer <token>` for `registry`'s origin.
+pub fn Credential.bearer(registry: std.url.Url, token: SecretText) -> Credential {
+    credential_for(registry, "Bearer ", token)
+}
+
+/// `Authorization: Basic <encoded>` for `registry`'s origin, where `encoded` is already base64
+/// (`user:password`), as npm's `_auth` is.
+pub fn Credential.basic(registry: std.url.Url, encoded: SecretText) -> Credential {
+    credential_for(registry, "Basic ", encoded)
+}
+
+/// The whole header value, as a Cargo registry takes its token.
+pub fn Credential.raw(registry: std.url.Url, token: SecretText) -> Credential {
+    credential_for(registry, "", token)
+}
+
+/// Never a credential for plain HTTP, even to build one.
+priv fn credential_for(registry: std.url.Url, scheme: str, secret: SecretText) -> Credential {
+    if registry.scheme != "https" || registry.host.is_empty() { return Credential.none() }
+    let bytes: Vec<u8> = std.bytes.of_str(scheme)
+    for b in secret.bytes { bytes.push(b) }
+    Credential { origin: registry.origin(), path: "/", authorization: SecretText { bytes } }
+}
+
+/// The credential, limited to requests under `path` on its origin, as npm limits a key such as
+/// `//r.example/team/:_authToken`.
+pub fn Credential.under(move c: Credential, path: str) -> Credential {
+    let limited = "/${crucible.codegen.common.trim_start_byte(path, '/')}"
+    if !limited.ends_with("/") { limited.push("/") }
+    c.path = limited
+    c
+}
+
+/// Whether this credential may be sent to `url`: the same scheme, host and port it was issued
+/// for, and HTTPS.
+pub fn Credential.applies_to(c: Credential, url: std.url.Url) -> bool {
+    !c.is_none() && url.scheme == "https" && url.origin() == c.origin && url.path.starts_with(c.path)
+}
+
+/// `text` with this credential's secret replaced, for a tool's output that might echo it.
+pub fn Credential.redact(c: Credential, text: str) -> str {
+    let whole = c.authorization.reveal()
+    let secret = match cut_first(whole, " ") {
+        .Some(pair) => pair.1
+        .None => whole
+    }
+    if secret.is_empty() { text.clone() } else { std.text.replace(text, secret, "<redacted>") }
+}
+
+pub fn Credential.wipe(mut c: Credential) {
+    c.authorization.wipe()
+}
+
+/// One request, without following redirects.
+@derive(Show)
+pub struct HttpRequest {
+    pub url: std.url.Url
+    pub accept: str
+    /// The `Authorization` header, when `download` decided it may go here; empty for none.
+    pub authorization: SecretText
+    /// The most body bytes to read; more is an error.
+    pub limit: u64
+    /// Trust these PEM certificates instead of the system's; empty for the system's.
+    pub roots: str = ""
+}
+
+/// One response. A redirect's body is empty.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub location: Option<str> = .None
+    pub body: Vec<u8> = []
+}
+
+pub fn HttpResponse.is_success(r: HttpResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+/// Sends one request and returns its response, never following a redirect.
+pub service HttpTransport {
+    fn get(request: HttpRequest) -> HttpResponse fails { Refused };
+    /// Revokes an ephemeral publishing token.
+    fn revoke(url: std.url.Url, token: SecretText, roots: str) fails { Refused };
+    /// A single OIDC request: a POST of `json` when it is not empty, or else a GET that carries
+    /// `bearer` when that is not empty. A failure never holds the body.
+    fn exchange(url: std.url.Url, bearer: SecretText, json: SecretText, roots: str) -> Vec<u8> fails { Refused };
+}
+
+/// HTTPS through `crucible.compat`, over the system's certificates or the request's own. Private
+/// addresses are allowed: a company's registry usually has one.
+pub layer HttpTransport.Live: HttpTransport needs {
+    http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    fn get(request: HttpRequest) -> HttpResponse fails { Refused } {
+        live_get(request)?
+    }
+    fn revoke(url: std.url.Url, token: SecretText, roots: str) fails { Refused } {
+        live_revoke(url, token, roots)?
+    }
+    fn exchange(url: std.url.Url, bearer: SecretText, json: SecretText, roots: str) -> Vec<u8> fails { Refused } {
+        live_exchange(url, bearer, json, roots)?
+    }
+}
+
+/// The certificates of a `TWINE_CERT` or `CARGO_HTTP_CAINFO` file.
+priv layer FileRoots(move pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(pem)) }
+    }
+}
+
+priv fn https_only_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+}
+
+priv fn send(move request: http.ClientRequest, limit: u64, roots: str) -> http.ClientResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError }
+{
+    let options = crucible.compat.HttpRequestOptions { timeout_ms: REQUEST_TIMEOUT_MS, max_response_bytes: limit }
+    if roots.is_empty() {
+        provide { http.ClientFetch(https_only_config()) } {
+            crucible.compat.http_execute(move request, options)?
+        }
+    } else {
+        provide { FileRoots(roots.clone()) } {
+            provide { http.ClientFetch(https_only_config()) } {
+                crucible.compat.http_execute(move request, options)?
+            }
+        }
+    }
+}
+
+priv fn headed(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Refused } {
+    try { request.with_header(name, value)? } catch {
+        _ => fail refused("the $name header is not valid")
+    }
+}
+
+priv fn agent_named(move request: http.ClientRequest) -> http.ClientRequest fails { Refused } {
+    headed(move request, "User-Agent", "crucible/${crucible.revision.VERSION}")?
+}
+
+priv fn is_redirect_class(status: u16) -> bool {
+    status >= 300 && status < 400
+}
+
+priv fn live_get(request: HttpRequest) -> HttpResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Refused }
+{
+    if request.url.scheme != "https" {
+        fail refused("refusing ${display(request.url)}: HTTPS only")
+    }
+    let sent = headed(agent_named(http.ClientRequest.get(request.url.href()))?, "Accept", request.accept)?
+    if !request.authorization.is_empty() {
+        sent = headed(move sent, "Authorization", request.authorization.reveal())?
+    }
+    let response = try { send(move sent, request.limit, request.roots)? } catch {
+        e => fail refused("${display(request.url)}: ${failure_words(e)}")
+    }
+    HttpResponse {
+        status: response.status
+        location: response.headers.get("location")
+        body: if is_redirect_class(response.status) { [] } else { response.body.clone() }
+    }
+}
+
+priv fn live_revoke(url: std.url.Url, token: SecretText, roots: str)
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Refused }
+{
+    let sent = headed(agent_named(http.ClientRequest.delete(url.href()))?, "Authorization", "Bearer ${token.reveal()}")?
+    let response = try { send(move sent, EXCHANGE_LIMIT, roots)? } catch {
+        _ => fail refused("token revocation request failed")
+    }
+    if !response.is_ok() { fail refused("token revocation returned HTTP ${response.status}") }
+}
+
+priv fn live_exchange(url: std.url.Url, bearer: SecretText, json: SecretText, roots: str) -> Vec<u8>
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Refused }
+{
+    if !json.is_empty() && !bearer.is_empty() {
+        fail refused("OIDC JSON exchanges cannot carry bearer authorization")
+    }
+    let sent = if json.is_empty() {
+        let plain = headed(agent_named(http.ClientRequest.get(url.href()))?, "Accept", "application/json")?
+        if bearer.is_empty() { plain } else { headed(move plain, "Authorization", "Bearer ${bearer.reveal()}")? }
+    } else {
+        agent_named(http.ClientRequest.post(url.href()))?.with_json_body(json.reveal())
+    }
+    let response = try { send(move sent, EXCHANGE_LIMIT, roots)? } catch {
+        http.ClientError.Response { .. } => fail refused("could not read the OIDC response")
+        _ => fail refused("OIDC request failed")
+    }
+    if !response.is_ok() { fail refused("OIDC returned HTTP ${response.status}") }
+    response.body.clone()
+}
+
+/// What went wrong, naming the host at most: a URL's query and a header can hold a secret.
+priv fn failure_words(e: http.ClientError) -> str {
+    match e {
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { max, .. } => "the body is larger than the limit of $max bytes"
+            http.ResponseError.Status => "the response could not be read"
+            http.ResponseError.Decode { .. } => "the response body could not be decoded"
+            http.ResponseError.Malformed { .. } => "the response is malformed"
+        }
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.InvalidUrl { .. } => "the URL is not valid"
+            http.RequestError.InvalidHeader { .. } => "a header is not valid"
+            http.RequestError.Insecure => "HTTPS only"
+            http.RequestError.Dns { detail, .. } => "cannot resolve the host: $detail"
+            http.RequestError.Connect { detail } => "cannot connect: $detail"
+            http.RequestError.Tls { detail, .. } => "TLS failed: $detail"
+            http.RequestError.Timeout { .. } => "timed out"
+            http.RequestError.Transport { detail } => "the connection failed: $detail"
+            http.RequestError.BodyRead { detail } => "cannot read the body: $detail"
+            _ => "the request failed"
+        }
+    }
+}
+
+/// The certificates in the file that `variable` names, checked to hold at least one.
+priv fn read_roots(path: str, variable: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => fail refused("cannot read $variable: ${io_words(e)}")
+    }
+    let text = utf8(bytes) ?? fail refused("cannot parse $variable: it is not text")
+    if !text.contains("-----BEGIN CERTIFICATE-----") { fail refused("$variable contains no certificates") }
+    text
+}
+
+/// GETs `url`, following up to `MAX_REDIRECTS` redirects. Every hop must be HTTPS; `credential`
+/// is attached only to hops it applies to.
+pub fn download(url: std.url.Url, accept: str, credential: Credential, limit: u64, roots: str = "") -> HttpResponse
+    needs { HttpTransport } fails { Refused }
+{
+    download_with_url(url, accept, credential, limit, roots)?.0
+}
+
+/// Like `download`, and also returns the final URL for resolving relative links.
+priv fn download_with_url(url: std.url.Url, accept: str, credential: Credential, limit: u64, roots: str) -> (HttpResponse, std.url.Url)
+    needs { HttpTransport } fails { Refused }
+{
+    let at: std.url.Url = url.clone()
+    for _hop in 0..=MAX_REDIRECTS {
+        if at.scheme != "https" {
+            fail refused("refusing ${display(at)}: Crucible downloads over HTTPS only")
+        }
+        if !at.userinfo.is_empty() {
+            fail refused("refusing ${display(at)}: URL contains credentials")
+        }
+        let request = HttpRequest {
+            url: at.clone()
+            accept: accept.clone()
+            authorization: if credential.applies_to(at) { credential.authorization.clone() } else { SecretText.none() }
+            limit
+            roots: roots.clone()
+        }
+        defer request.authorization.wipe()
+        let response = HttpTransport.get(request)?
+        if !redirects(response.status) { return (response, at) }
+        let location = response.location ?? fail refused("${display(at)} redirected (${response.status}) without a Location")
+        at = try { at.resolve(location)? } catch {
+            std.Malformed { .. } => fail refused("${display(at)} redirected to an invalid URL")
+        }
+    }
+    fail refused("more than $MAX_REDIRECTS redirects, the last to ${display(at)}")
+}
+
+priv fn redirects(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// `url` for a message: scheme, host, port and path. User info, query and fragment can hold a
+/// signature or token, so they never appear.
+pub fn display(url: std.url.Url) -> str {
+    let shown = "${url.scheme}://${url.host}"
+    if url.port is .Some(port) { shown.push(":$port") }
+    shown.push(url.path)
+    shown
+}
+
+/// `text` as a URL with a host.
+priv fn parsed_url(text: str) -> Option<std.url.Url> {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => return .None }
+    if url.host.is_empty() { .None } else { .Some(url) }
+}
