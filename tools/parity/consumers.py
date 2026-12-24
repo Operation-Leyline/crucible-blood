@@ -78,7 +78,8 @@ ELSEWHERE = {
 }
 
 PASSED, BOTH, ONLY_BLOOD = "passed", "failed on both", "failed only with Blood"
-# No result, or one that says nothing about the Blood CLI: the suite did not use it, or was killed.
+# No result, or none that compares the two: a run was killed or did not use its CLI, or the run
+# with Rust that should have told whose failure it is did not finish.
 BROKEN = "not run"
 
 # The reference documents the docs-site suite renders that are a model's plain output, as
@@ -259,11 +260,23 @@ def run_suite(name: str, suite: Suite, cli: str, binary: Path, workspace: Worksp
     return {
         "passed": not problem,
         "used": not unused,
+        "finished": isinstance(code, int),
         "problem": problem,
         "seconds": round(time.monotonic() - start),
         "calls": dict(sorted(calls.items())),
         "tail": [] if not problem else output.read_text(encoding="utf-8", errors="replace").splitlines()[-40:],
     }
+
+
+def verdict(blood: dict, rust: dict | None) -> str:
+    """What the two runs say together; `rust` is None when Blood's needed no second one."""
+    if blood["passed"]:
+        return PASSED
+    if not blood["used"] or rust is None:
+        return BROKEN
+    if rust["passed"]:
+        return ONLY_BLOOD
+    return BOTH if rust["used"] and rust["finished"] else BROKEN
 
 
 def command_of(line: str) -> str:
@@ -278,6 +291,8 @@ def table(reports: list[dict]) -> str:
         blood = item.get("blood") or {}
         calls = ", ".join(f"{command} ×{count}" for command, count in blood.get("calls", {}).items())
         note = blood.get("problem") or SUITES[item["suite"]].no_cli
+        if rust := (item.get("rust") or {}).get("problem"):
+            note += f"; with Rust: {rust}"
         lines.append(f"| {item['suite']} | {item['result']} | {calls or '–'} | {blood.get('seconds', '–')} | {note} |")
     return "\n".join(lines)
 
@@ -341,13 +356,9 @@ def main() -> int:
             return outcome
 
         item = {"suite": name, "reference": reference.COMMIT, "blood": attempt("blood")}
-        if item["blood"]["passed"]:
-            item["result"] = PASSED
-        elif not item["blood"]["used"]:
-            item["result"] = BROKEN
-        else:
+        if not item["blood"]["passed"] and item["blood"]["used"]:
             item["rust"] = attempt("rust")
-            item["result"] = ONLY_BLOOD if item["rust"]["passed"] else BOTH
+        item["result"] = verdict(item["blood"], item.get("rust"))
         (report / f"{name}.json").write_text(json.dumps(item, indent=2) + "\n", encoding="utf-8")
         results.append(item)
     print(table(results))
