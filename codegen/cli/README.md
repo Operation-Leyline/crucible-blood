@@ -54,7 +54,7 @@ generate cli` checks the same; its library entry point does not check, and there
 ## Parity
 
 - `cli_tests.blood` ports every test of the Rust suite, the golden tree among them.
-- `generated_tests.blood` compares 321 outputs with what Rust writes: all 107 packages of `tests/models`
+- `generated_tests.blood` compares 330 outputs with what Rust writes: all 110 packages of `tests/models`
   that compile, each under three option sets, 218 trees and 103 refusals. `models_tests.blood`,
   `generated_digests_tests.blood` and `golden_files_tests.blood` are generated from the Rust reference; do
   not edit them.
