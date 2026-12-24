@@ -1,0 +1,601 @@
+/// Telling event sources apart, and what the HTTP ones share: the request an event carries, and
+/// the answer in the shape its source takes back.
+namespace crucible.lambda
+
+/// What tells a direct invocation from the other events, read without building the event.
+@derive(std.Eq)
+priv struct Envelope {
+    /// `operation`, when it is a string: an HTTP event may carry an unrelated one of any type.
+    operation: Option<str> = .None
+    /// `input` as it was written.
+    input: Vec<u8> = []
+    has_method: bool = false
+    /// `requestContext` as it was written.
+    request_context: Vec<u8> = []
+    has_context: bool = false
+}
+
+/// Reads the envelope, checking that the whole event is one JSON object that names no member
+/// of the envelope twice.
+priv fn read_envelope(event: [u8]) -> Envelope fails { EventError } {
+    try { scan_envelope(event)? } catch {
+        std.json.Bad { .. } => fail EventError { message: "the event is not a JSON object" },
+        EventError { message } => fail EventError { message },
+    }
+}
+
+priv fn scan_envelope(event: [u8]) -> Envelope fails { std.json.Bad, EventError } {
+    let p: std.json.Pull = std.json.Pull.new(event)
+    let out = Envelope {}
+    let seen: Vec<str> = []
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key: str = std.json.key_str(raw)?
+        let kind: std.json.Kind = p.peek_kind()?
+        if key is "operation" | "input" | "requestContext" | "httpMethod" | "version" {
+            if seen.contains(key) {
+                fail EventError { message: "the event names `$key` twice" }
+            }
+            seen.push(key.clone())
+        }
+        let absent: bool = kind is .Null
+        match key {
+            "operation" => if kind is .Str { out.operation = .Some(p.read_str()?) } else { p.skip_value()? },
+            "input" => if absent { p.skip_value()? } else { out.input = p.read_raw()?.to_vec() },
+            "requestContext" => {
+                out.has_context = !absent
+                out.request_context = p.read_raw()?.to_vec()
+            }
+            "httpMethod" => {
+                out.has_method = !absent
+                p.skip_value()?
+            }
+            _ => p.skip_value()?,
+        }
+    }
+    if !p.at_end() {
+        fail EventError { message: "the event is followed by something else" }
+    }
+    out
+}
+
+/// What an event is, before all of it is read.
+@derive(std.Eq)
+priv enum Source {
+    Invoke { operation: str, input: Vec<u8> },
+    WebSocket,
+    Http,
+}
+
+/// A direct invocation has a string `operation` and neither a request context nor a method. A
+/// WebSocket event has a connection and no method.
+priv fn source_of(event: [u8]) -> Source fails { EventError } {
+    let envelope: Envelope = read_envelope(event)?
+    if envelope.operation is .Some(operation) {
+        if !envelope.has_context && !envelope.has_method {
+            let input: Vec<u8> = if envelope.input.is_empty() { bytes_of("{}") } else { envelope.input.clone() }
+            return Source.Invoke { operation, input }
+        }
+    }
+    if !envelope.has_method && envelope.has_context {
+        let context: std.json.Value = crucible.wire.parse_json_opt(envelope.request_context.view_of()) ?? std.json.Value.Null
+        if crucible.wire.json_get(context, "connectionId").is_some() && crucible.wire.json_get(context, "eventType").is_some() {
+            return Source.WebSocket
+        }
+    }
+    Source.Http
+}
+
+/// What sent `event`. An HTTP event is told by its request context: a REST API's names the
+/// method, an HTTP API's or Function URL's has `http`, a load balancer's `elb`.
+pub fn event_kind(event: [u8]) -> LambdaEventKind fails { EventError } {
+    match source_of(event)? {
+        .Invoke { operation: _, input: _ } => LambdaEventKind.DirectInvoke,
+        .WebSocket => LambdaEventKind.WebSocket,
+        .Http => http_kind(parse_event(event)?)?,
+    }
+}
+
+priv fn parse_event(event: [u8]) -> std.json.Value fails { EventError } {
+    let .Some(value) = crucible.wire.parse_json_opt(event) else { fail EventError { message: "the event is not JSON this host can read" } }
+    value
+}
+
+priv fn http_kind(event: std.json.Value) -> LambdaEventKind fails { EventError } {
+    let context: std.json.Value = member(event, "requestContext") ?? std.json.Value.Null
+    let method: Option<str> = text_member(event, "httpMethod")
+    if method.is_some() && text_member(context, "httpMethod").is_some() {
+        return LambdaEventKind.ApiGatewayV1
+    }
+    if member(context, "http") is .Some(described) {
+        if text_member(described, "method").is_some() {
+            let domain: str = text_member(context, "domainName") ?? ""
+            let url: bool = domain.contains(".lambda-url.") && domain.ends_with(".on.aws")
+            return if url { LambdaEventKind.FunctionUrl } else { LambdaEventKind.ApiGatewayV2 }
+        }
+    }
+    if method.is_some() && member(context, "elb").is_some() {
+        return LambdaEventKind.Alb
+    }
+    fail EventError { message: "the event is not one of Amazon API Gateway, Elastic Load Balancing, a Function URL, or a direct invocation of an operation" }
+}
+
+/// An HTTP event as the request it carries.
+@derive(std.Eq)
+pub struct HttpEvent {
+    pub kind: LambdaEventKind
+    pub request: crucible.server.ServerRequest
+    pub context: EventContext
+    /// The id its source gave the request. A load balancer gives none.
+    pub request_id: Option<str> = .None
+    /// Whether the source can take the answer as a stream. An HTTP API buffers every answer.
+    pub streams: bool = false
+}
+
+/// An HTTP event read.
+@derive(std.Eq)
+pub enum HttpReading {
+    Request { event: HttpEvent },
+    /// The client's request cannot be read: its body claims base64 but is not, or its host or
+    /// a header is not one HTTP carries. It is answered with a 400.
+    Refused { kind: LambdaEventKind, request_id: Option<str> },
+}
+
+/// What of an event makes a request, before it is checked.
+priv struct RawRequest {
+    method: str
+    /// Encoded for a URI.
+    path: str
+    query: str = ""
+    /// `.None` when one is not a header HTTP carries.
+    headers: Option<crucible.wire.Headers> = .None
+    domain: Option<str> = .None
+    request_id: Option<str> = .None
+    streams: bool = false
+}
+
+/// Reads an HTTP event.
+pub fn read_http_event(event: [u8]) -> HttpReading fails { EventError } {
+    let value: std.json.Value = parse_event(event)?
+    let kind: LambdaEventKind = http_kind(value)?
+    let raw: RawRequest = match kind {
+        .ApiGatewayV1 => read_apigw_v1(value)?,
+        .ApiGatewayV2 => read_apigw_v2(value, true)?,
+        .FunctionUrl => read_apigw_v2(value, false)?,
+        _ => read_alb(value)?,
+    }
+    let request_id: Option<str> = usable_request_id(raw.request_id)
+    let body: Option<Vec<u8>> = read_body(value)?
+    let refused = HttpReading.Refused { kind, request_id: request_id.clone() }
+    let .Some(headers) = raw.headers else { return refused }
+    let .Some(bytes) = body else { return refused }
+    if !method_is_valid(raw.method) || !origin_is_valid(headers, raw.domain) {
+        return refused
+    }
+    let head = crucible.server.RequestHead {
+        method: if raw.method.is_empty() { "GET" } else { raw.method.clone() },
+        path: if raw.path.is_empty() { "/" } else { raw.path.clone() },
+        query: raw.query.clone(),
+        headers,
+    }
+    let context = EventContext {
+        kind,
+        request_context: member(value, "requestContext") ?? std.json.Value.Null,
+        stage_variables: member(value, "stageVariables") ?? std.json.Value.Null,
+    }
+    HttpReading.Request { event: HttpEvent { kind, request: crucible.server.ServerRequest { head, body: bytes }, context, request_id, streams: raw.streams } }
+}
+
+priv fn usable_request_id(id: Option<str>) -> Option<str> {
+    let .Some(text) = id else { return .None }
+    if crucible.server.request_id_is_valid(text) { .Some(text.clone()) } else { .None }
+}
+
+/// The first of two ids there is.
+priv fn either(first: Option<str>, second: Option<str>) -> Option<str> {
+    if first.is_some() { first.clone() } else { second.clone() }
+}
+
+/// An empty method is a GET, as it is for the Rust runtime.
+priv fn method_is_valid(method: str) -> bool {
+    method.is_empty() || crucible.wire.header_name_is_valid(method)
+}
+
+/// A member that must be text when it is there.
+priv fn optional_text(value: std.json.Value, name: str) -> Option<str> fails { EventError } {
+    let .Some(found) = member(value, name) else { return .None }
+    let .Some(text) = crucible.wire.json_as_str(found) else { fail EventError { message: "the event's `$name` is not a string" } }
+    .Some(text)
+}
+
+/// The body's bytes; `.None` when it claims base64 but is not.
+priv fn read_body(event: std.json.Value) -> Option<Vec<u8>> fails { EventError } {
+    let encoded: bool = match member(event, "isBase64Encoded") {
+        .None => false,
+        .Some(flag) => match flag {
+            .Bool { value } => value,
+            _ => fail EventError { message: "the event's `isBase64Encoded` is not a boolean" },
+        }
+    }
+    let .Some(text) = optional_text(event, "body")? else { return .Some([]) }
+    if !encoded {
+        return .Some(bytes_of(text))
+    }
+    try { .Some(std.enc.base64_decode_vec(text, .Standard)?) } catch { std.Malformed { at: _ } => .None }
+}
+
+/// One name of an event's `headers` or query map, with its values.
+@derive(std.Eq)
+priv struct Entry {
+    name: str
+    values: Vec<str>
+}
+
+/// The map `name` holds, whose values are strings or lists of them, in the event's order.
+priv fn read_entries(event: std.json.Value, name: str) -> Vec<Entry> fails { EventError } {
+    let .Some(found) = member(event, name) else { return [] }
+    let .Object { keys, values } = found else { fail EventError { message: "the event's `$name` is not an object" } }
+    let out: Vec<Entry> = []
+    for i in 0u64..std.num.min(keys.len(), values.len()) {
+        let .Some(texts) = entry_values(values.get(i)) else { fail EventError { message: "the event's `$name` holds something other than strings" } }
+        out.push(Entry { name: keys.get(i).clone(), values: texts })
+    }
+    out
+}
+
+priv fn entry_values(value: std.json.Value) -> Option<Vec<str>> {
+    match value {
+        .Str { value: text } => .Some([text.clone()]),
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                let .Some(text) = crucible.wire.json_as_str(items.get(i)) else { return .None }
+                out.push(text)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// The header fields of an event with both maps. A name in `multiValueHeaders` keeps every
+/// value it has there; `headers` holds only its last. `.None` when one is not a header.
+priv fn read_headers(event: std.json.Value) -> Option<crucible.wire.Headers> fails { EventError } {
+    let every: Vec<Entry> = read_entries(event, "multiValueHeaders")?
+    let single: Vec<Entry> = read_entries(event, "headers")?
+    let out: crucible.wire.Headers = crucible.wire.Headers.new()
+    if !push_entries(mut out, every) {
+        return .None
+    }
+    let rest: Vec<Entry> = []
+    for entry in single {
+        if !out.contains(entry.name) {
+            rest.push(entry.clone())
+        }
+    }
+    if push_entries(mut out, rest) { .Some(out) } else { .None }
+}
+
+/// Appends `entries`; false at one that is not a header.
+priv fn push_entries(mut out: crucible.wire.Headers, entries: Vec<Entry>) -> bool {
+    for entry in entries {
+        if !crucible.wire.header_name_is_valid(entry.name) {
+            return false
+        }
+        for value in entry.values {
+            if !crucible.wire.header_value_is_valid(value) {
+                return false
+            }
+            out.push(crucible.wire.ascii_lowercase(entry.name), value)
+        }
+    }
+    true
+}
+
+/// Whether the request came to a host a URI can name. API Gateway and load balancers pass on
+/// what the client wrote.
+priv fn origin_is_valid(headers: crucible.wire.Headers, domain: Option<str>) -> bool {
+    let scheme: str = headers.get("x-forwarded-proto") ?? "https"
+    let from_header: Option<str> = headers.get("host")
+    // The Rust runtime falls back to the event's domain for a host that is not visible ASCII.
+    let named: Option<str> = if crucible.wire.header_value_is_text(from_header ?? "") { from_header } else { .None }
+    let host: str = either(named, domain) ?? "localhost"
+    if crucible.wire.header_value_is_text(scheme) && !scheme_is_valid(scheme) {
+        return false
+    }
+    try {
+        let url: http.Url = http.parse_url("http://$host/")?
+        url.target == "/"
+    } catch { http.BadUrl { .. } => false }
+}
+
+priv fn scheme_is_valid(scheme: str) -> bool {
+    let b: [u8] = scheme
+    for i in 0u64..b.len {
+        let c: u8 = crucible.wire.ascii_lower(b[i])
+        let letter: bool = c >= 'a' && c <= 'z'
+        let other: bool = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !letter && (i == 0u64 || !other) {
+            return false
+        }
+    }
+    b.len > 0u64
+}
+
+/// What a URI path carries as it is, beside letters and digits.
+priv const PATH_BYTES: str = "-._~!$&'()*+,;=:@/"
+priv const QUERY_BYTES: str = "-._~!$&'()*+,;=:@/?%"
+
+/// `path` with every byte a URI path does not carry percent-encoded, `?` and `#` with them. A
+/// `%` is an escape in a path its source passed as the client sent it, and a literal in one it
+/// `decoded`.
+priv fn uri_path(path: str, decoded: bool) -> str {
+    if decoded { percent_encode(path, PATH_BYTES) } else { percent_encode(path, "$PATH_BYTES%") }
+}
+
+/// `query` with every byte a URI query does not carry percent-encoded, its escapes kept: a
+/// malformed one is for the protocol to refuse as the client's.
+priv fn uri_query(query: str) -> str {
+    percent_encode(query, QUERY_BYTES)
+}
+
+/// `text` form-encoded, as one name or value of a query.
+priv fn form_encode(text: str) -> str {
+    percent_encode(text, "*-._ ").replace(" ", "+")
+}
+
+priv fn percent_encode(text: str, keep: str) -> str {
+    let kept: [u8] = keep
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if plain || holds_byte(kept, c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
+        }
+    }
+    text_of(out.view_of())
+}
+
+priv fn holds_byte(bytes: [u8], c: u8) -> bool {
+    for i in 0u64..bytes.len {
+        if bytes[i] == c {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// The query of an event with both maps: every value when `multiValueQueryStringParameters` has
+/// any. `encoded` when the source passes names and values as the client wrote them.
+priv fn read_query(event: std.json.Value, encoded: bool) -> str fails { EventError } {
+    let every: Vec<Entry> = read_entries(event, "multiValueQueryStringParameters")?
+    let entries: Vec<Entry> = if every.is_empty() { read_entries(event, "queryStringParameters")? } else { every }
+    let pairs: Vec<str> = []
+    for entry in entries {
+        for value in entry.values {
+            pairs.push(if encoded { "${uri_query(entry.name)}=${uri_query(value)}" } else { "${form_encode(entry.name)}=${form_encode(value)}" })
+        }
+    }
+    std.text.join(pairs, "&")
+}
+
+/// The most a synchronous invocation returns: 6 MB, in Lambda's MB of 1,048,576 bytes. The
+/// platform refuses a larger answer after the service has served and logged it, and the caller
+/// sees a bare 502.
+priv const RESPONSE_LIMIT: u64 = 6291456
+/// The most a load balancer takes back from a Lambda target: 1 MB.
+priv const ALB_RESPONSE_LIMIT: u64 = 1048576
+
+priv fn response_limit(kind: LambdaEventKind) -> u64 {
+    if kind is .Alb { ALB_RESPONSE_LIMIT } else { RESPONSE_LIMIT }
+}
+
+/// Says why an answer was replaced: the service's log has already recorded it as served.
+priv fn note_too_large(request_id: str, measure: str, size: u64, limit: u64) needs { std.Log } {
+    std.Log.log(.Error, LAMBDA_TARGET, "the response is larger than its event source takes back from Lambda; answered 500 instead", [.Str("request_id", request_id), .Uint(measure, size), .Uint("limit", limit)])
+}
+
+/// An answer to write in its source's shape. `headers` has lowercase names.
+@derive(std.Eq)
+priv struct Answer {
+    status: u16
+    headers: crucible.wire.Headers
+    body: Vec<u8> = []
+}
+
+/// The names of `headers`, each once, in the order they first appear.
+priv fn header_names(headers: crucible.wire.Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in headers.fields {
+        let name: str = crucible.wire.ascii_lowercase(f.name)
+        if !out.contains(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn push_strings(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_str("[")
+    let first: bool = true
+    for item in items {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        crucible.wire.push_json_str(mut out, item)
+    }
+    out.push_str("]")
+}
+
+/// `{"name": ..}` for every name, its value written by `values`.
+priv fn push_header_object(mut out: std.bytes.Bytes, headers: crucible.wire.Headers, form: HeaderForm) {
+    out.push_str("{")
+    let first: bool = true
+    for name in header_names(headers) {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        crucible.wire.push_json_str(mut out, name)
+        out.push_str(":")
+        let values: Vec<str> = headers.get_all(name)
+        match form {
+            .First => crucible.wire.push_json_str(mut out, values.get_cloned(0u64) ?? ""),
+            .Joined => crucible.wire.push_json_str(mut out, std.text.join(values, ",")),
+            .Every => push_strings(mut out, values),
+        }
+    }
+    out.push_str("}")
+}
+
+/// How a map of headers holds a repeated one.
+@derive(Copy)
+priv enum HeaderForm {
+    First,
+    Joined,
+    Every,
+}
+
+priv fn push_joined_headers(mut out: std.bytes.Bytes, headers: crucible.wire.Headers) {
+    push_header_object(mut out, headers, .Joined)
+}
+
+/// `"body":..,"isBase64Encoded":..`: text as it is, other bytes in base64, and no `body` member
+/// for an empty one.
+priv fn push_body(mut out: std.bytes.Bytes, body: Vec<u8>) {
+    if body.is_empty() {
+        out.push_str("\"isBase64Encoded\":false")
+        return
+    }
+    out.push_str("\"body\":")
+    let text: Option<str> = try { .Some(std.text.from_utf8_slice(body.view_of())?) } catch { std.Malformed { at: _ } => .None }
+    match text {
+        .Some(plain) => {
+            crucible.wire.push_json_str(mut out, plain)
+            out.push_str(",\"isBase64Encoded\":false")
+        }
+        .None => {
+            crucible.wire.push_json_str(mut out, std.enc.base64_str(body.view_of(), .Standard))
+            out.push_str(",\"isBase64Encoded\":true")
+        }
+    }
+}
+
+priv fn push_status(mut out: std.bytes.Bytes, status: u16) {
+    out.push_str("{\"statusCode\":")
+    out.push_u64(status.to_u64())
+}
+
+/// `answer` in the shape the event's source takes.
+priv fn render_answer(kind: LambdaEventKind, answer: Answer) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(answer.body.len().saturating_add(256u64))
+    match kind {
+        .ApiGatewayV1 => write_apigw_v1(mut out, answer),
+        .Alb => write_alb(mut out, answer),
+        _ => write_apigw_v2(mut out, answer),
+    }
+    text_of(out.view_of())
+}
+
+/// A JSON answer of the host's own, naming the request it is about.
+priv fn own_answer(status: u16, body: str, request_id: Option<str>) -> Answer {
+    let headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    headers.push("content-type", crucible.wire.JSON_MEDIA_TYPE)
+    if request_id is .Some(id) {
+        headers.push("x-request-id", id)
+    }
+    Answer { status, headers, body: bytes_of(body) }
+}
+
+priv fn message_body(message: str) -> str {
+    let b = std.json.object()
+    b.push("message", crucible.wire.json_str(message))
+    crucible.wire.json_text(b.finish())
+}
+
+/// What a request that cannot be read is answered with.
+priv fn malformed_answer(kind: LambdaEventKind, request_id: Option<str>) -> str needs { std.Log } {
+    std.Log.log(.Warn, LAMBDA_TARGET, "the Lambda event is not a request that can be read; answered 400", [.Str("request_id", request_id ?? "")])
+    render_answer(kind, own_answer(400u16, message_body("the request could not be read"), request_id))
+}
+
+/// The framework's internal failure, in place of an answer the source would refuse.
+priv fn too_large_answer(kind: LambdaEventKind, request_id: Option<str>) -> str {
+    let failure = crucible.wire.FrameworkError.InternalFailure
+    let b = std.json.object()
+    b.push("__type", crucible.wire.json_str(failure.name()))
+    b.push("message", crucible.wire.json_str(failure.message()))
+    render_answer(kind, own_answer(failure.status(), crucible.wire.json_text(b.finish()), request_id))
+}
+
+/// `response` as its event's source takes it back, whole.
+priv fn answer_http(kind: LambdaEventKind, response: crucible.server.ServerResponse, event_id: Option<str>) -> str needs { crucible.server.App, std.sys.Clock, std.Log } {
+    // A middleware that answers by itself skips the pipeline's `x-request-id`; the event's id
+    // still names the request.
+    let request_id: Option<str> = either(response.headers.get("x-request-id"), event_id)
+    let limit: u64 = response_limit(kind)
+    let size: u64 = response.body_len() ?? 0u64
+    if size > limit {
+        note_too_large(request_id ?? "", "body_size", size, limit)
+        return too_large_answer(kind, request_id)
+    }
+    let .Some(body) = whole_response(response, limit) else {
+        note_too_large(request_id ?? "", "body_at_least", limit.saturating_add(1u64), limit)
+        return too_large_answer(kind, request_id)
+    }
+    let answer: str = render_answer(kind, Answer { status: response.status, headers: response.headers.clone(), body })
+    if answer.len() <= limit {
+        return answer
+    }
+    note_too_large(request_id ?? "", "answer_size", answer.len(), limit)
+    too_large_answer(kind, request_id)
+}
+
+/// The response's body, a stream read to its end; `.None` past `limit`.
+priv fn whole_response(response: crucible.server.ServerResponse, limit: u64) -> Option<Vec<u8>> needs { crucible.server.App, std.sys.Clock } {
+    let session: crucible.server.StreamSession = match response.body {
+        .Empty => return .Some([]),
+        .Bytes { bytes } => return .Some(bytes.clone()),
+        .Stream { session: opened } => opened.clone(),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match crucible.server.App.pull(mut session) {
+            .Frame { bytes } => out.push_bytes(bytes.view_of()),
+            .Wait { ms } => pause_ms(ms),
+            .End => return .Some(out.view_of().to_vec()),
+        }
+        if out.len() > limit {
+            crucible.server.App.abandon(mut session)
+            return .None
+        }
+    }
+}
+
+/// The longest a quiet stream is left alone.
+priv const MAX_PAUSE_MS: u64 = 1000
+
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    let bounded: u64 = std.num.clamp(ms, 1u64, MAX_PAUSE_MS)
+    std.sys.Clock.sleep(std.time.Duration { ns: (bounded * 1_000_000u64).to_i64() })
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// `bytes` as text, which they are: everything written into them was.
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
