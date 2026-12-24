@@ -117,9 +117,9 @@ Package {
     entry: "hello.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/wire" } }
-        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "a2eb40f7fe648cb27725456eda99dd33948f81be", path: "runtime/compat_pure" } }
+        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/wire" } }
+        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/compat_pure" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]

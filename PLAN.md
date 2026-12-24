@@ -83,7 +83,7 @@ Pin the toolchain in `workspace.blood`, and move to a new Blood in a pull reques
 
 | Check | Compares |
 |---|---|
-| `tools/parity/run_parity.py` | What both CLIs print and write, over the 201 model packages and golden directories of the Rust repository |
+| `tools/parity/run_parity.py` | What both CLIs print and write, over the 202 model packages and golden directories of the Rust repository |
 | `tools/parity/consumers.py` | Packages the Blood CLI generated, built and used by the Rust repository's own suites for each language |
 | `e2e/run.py` | Both runtimes over HTTP, WebSocket and Lambda events, byte for byte, with Blood, Rust and TypeScript clients |
 
