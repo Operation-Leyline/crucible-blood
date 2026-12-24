@@ -165,6 +165,8 @@ def weather():
     invoke = lambda operation, body: request("POST", f"/service/Weather/operation/{operation}", {}, body)
     bad = lambda body: request("POST", "/cities", {}, body)
     yield "ping", request("GET", "/ping")
+    for body in ("{}", "[]", '{"nope":1}', "null", "{nope"):
+        yield f"ping with the body {body}", request("GET", "/ping", JSON, body)
     yield "status", request("GET", "/status")
     yield "a request id is echoed", request("GET", "/ping", {"x-request-id": "mine-1"})
     yield "a request id too long is replaced", request("GET", "/ping", {"x-request-id": "x" * 200})
@@ -378,6 +380,11 @@ CASES = {"weather": weather, "shop": shop, "runner": runner}
 STORIES = {"mcp-oauth", "idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
 
 
+def both(holds):
+    """`holds`, of a part that both answers have: one that is missing is a difference, not a crash."""
+    return lambda rust, blood: rust is not None and blood is not None and holds(rust, blood)
+
+
 # What differs from Rust on purpose or by the limits of Blood 0.0.20, by `service: case: part`,
 # and why. A reason that explains nothing any more fails the run.
 KNOWN = {
@@ -386,11 +393,11 @@ KNOWN = {
         "`pkg/http` writes a content type on every answer that may have a body, even an empty one",
     ),
     r".*: (body|answer)": (
-        lambda rust, blood: re.sub(r" at line \d+ column \d+", "", rust) == blood,
+        both(lambda rust, blood: re.sub(r" at line \d+ column \d+", "", rust) == blood),
         "`std.json` does not say where in the text a value was, so a message does not either",
     ),
     r".*: body ": (
-        lambda rust, blood: '"cannotParse"' in rust and '"message":"invalid JSON"' in blood,
+        both(lambda rust, blood: '"cannotParse"' in rust and '"message":"invalid JSON"' in blood),
         "`std.json` does not say what is wrong with text that is no JSON",
     ),
     r"weather: a broken escape in a label: .*": (
@@ -414,15 +421,15 @@ KNOWN = {
         "`pkg/http` reads a body it was promised without `100 Continue` when it has arrived already",
     ),
     r"weather: a union (of nothing|of two|that is text): body|clearable-payloads: /union: .*: body": (
-        lambda rust, blood: '"cannotParse"' in rust and "expected a union object with exactly one member" in blood,
+        both(lambda rust, blood: '"cannotParse"' in rust and "expected a union object with exactly one member" in blood),
         "a union that is not one member is refused in the runtime's own words; serde's name its derived reader",
     ),
     r"lambda .*: an event .*: answer|lambda .*: invoke: an operation that is no text: answer": (
-        lambda rust, blood: '"errorMessage"' in rust and '"errorType":"Runtime.UnmarshalError"' in blood,
+        both(lambda rust, blood: '"errorMessage"' in rust and '"errorType":"Runtime.UnmarshalError"' in blood),
         "an event of no known source fails the invocation in both; Rust names `lambda_http`'s own types",
     ),
     r"lambda weather: alb: the query .*%.* as received: body|lambda weather: alb: the query .*'(a b|a\+b|a&b=c)'.* as received: body": (
-        lambda rust, blood: rust.split("?")[0] == blood.split("?")[0],
+        both(lambda rust, blood: rust.split("?")[0] == blood.split("?")[0]),
         "a load balancer passes a query as it was sent; `lambda_http` decodes the whole of it first, and so splits a value at its `%26`",
     ),
     r"lambda weather: alb: the query .*100%.*": (
@@ -454,15 +461,15 @@ KNOWN = {
         "Rust accepts a `Sec-WebSocket-Key` that is not 16 bytes of base64; RFC 6455 does not",
     ),
     r"runner: (a close code .*|a continuation of nothing|text that is not UTF-8|an unmasked frame|a reserved opcode|a ping too long): body": (
-        lambda rust, blood: rust.startswith("\\x88") and blood == "\\x88\x10\x03\\xeaprotocol error",
+        both(lambda rust, blood: rust.startswith("\\x88") and blood == "\\x88\x10\x03\\xeaprotocol error"),
         "`pkg/http` names every breach of the protocol 1002; tungstenite closes most without a code",
     ),
     r"runner: a close with a reason: body": (
-        lambda rust, blood: rust == blood.replace("\x02", "\x06") + "done",
+        both(lambda rust, blood: rust == blood.replace("\x02", "\x06") + "done"),
         "`pkg/http` answers a close with its code, and leaves its reason out",
     ),
     r"runner: a message too large: body": (
-        lambda rust, blood: rust.replace("<ConnectionResetError>", "") == blood,
+        both(lambda rust, blood: rust.replace("<ConnectionResetError>", "") == blood),
         "Rust drops the connection with the rest of the message unread",
     ),
     r"mcp-browser: a (ping|broken body) to '': .*": (
