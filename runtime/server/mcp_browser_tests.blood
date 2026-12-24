@@ -1,0 +1,145 @@
+/// The MCP endpoint and browsers: preflights, hosts, and what a page may read of a refusal.
+namespace crucible.server
+
+priv const PAGE: str = "https://agent.example"
+priv const AGENT_RESOURCE: str = "https://api.example/mcp"
+priv const PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+/// An issuer's introspection, for a few tokens.
+priv layer AgentTokens: crucible.auth.BearerTokenVerifier {
+    fn verify(token: str, _resource: str, _h: crucible.wire.Headers) -> crucible.auth.AuthenticateResult {
+        let person = crucible.auth.Principal.new("person", "https://issuer.example", crucible.auth.TokenKind.Access)
+        match token {
+            "good" => crucible.auth.AuthenticateResult.Authenticated(person.with_scopes(["weather/mcp", "weather/read"])),
+            "limited" => crucible.auth.AuthenticateResult.Authenticated(person.with_scopes(["weather/mcp"])),
+            "offline" => crucible.auth.AuthenticateResult.Unavailable(crucible.wire.Error.new("offline")),
+            _ => crucible.auth.AuthenticateResult.Refused,
+        }
+    }
+}
+
+/// Says who the endpoint let in.
+priv layer Middleware.NamesCaller: Middleware needs { Middleware } {
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        ctx.set_response_header("x-caller", if ctx.is_mcp() { ctx.caller() ?? "nobody" } else { "api" })
+        Middleware.handle(spec, mut ctx, req)
+    }
+
+    ..
+}
+
+priv fn agent_admission() -> crucible.auth.OpaqueMcpAuthenticator fails { crucible.auth.AuthError } {
+    crucible.auth.OpaqueMcpAuthenticator.new(AGENT_RESOURCE, ["https://issuer.example"], ["weather/read", "weather/mcp"])?
+}
+
+priv fn agent_config(admission: crucible.auth.OpaqueMcpAuthenticator) -> AppConfig {
+    serving(McpConfig {
+        allowed_hosts: .Some(["api.example:443"]),
+        allowed_origins: [PAGE],
+        cors: .Some(McpCors {}.allow_header("X-Extra").allow_header("content-type")),
+        authorization: .Some(McpAuthorization.of_opaque(admission)),
+    })
+}
+
+priv fn readable_by_page(r: ServerResponse) -> bool {
+    r.headers.get("access-control-allow-origin") == .Some(PAGE) && r.headers.get("vary") == .Some("Origin") && r.headers.get("access-control-expose-headers") == .Some("WWW-Authenticate, X-Request-Id")
+}
+
+priv fn asking(headers: Vec<(str, str)>) -> ServerRequest {
+    let out: ServerRequest = ServerRequest.new("OPTIONS", "/mcp").with_header("host", "API.example:443")
+    for (name, value) in headers {
+        out.head.headers.push(name, value)
+    }
+    out
+}
+
+test "a preflight is checked in full before anyone authenticates" {
+    let admission = agent_admission()?
+    let config = agent_config(admission)
+    let origin: (str, str) = ("origin", PAGE)
+    let post: (str, str) = ("access-control-request-method", "POST")
+    provide { std.Log.Null, ToolModel, AgentTokens, EndpointGuard.OpaqueTokens(admission), Stages, App.With(config) } {
+        let allowed: ServerResponse = App.handle(asking([origin.clone(), post.clone(), ("access-control-request-headers", "content-type, AUTHORIZATION, MCP-Protocol-Version, X-Extra")]))
+        assert allowed.status == 204u16
+        assert readable_by_page(allowed)
+        assert allowed.headers.get("access-control-allow-methods") == .Some("POST, OPTIONS")
+        assert allowed.headers.get("access-control-allow-headers") == .Some("Content-Type, Authorization, MCP-Protocol-Version, x-extra")
+        assert allowed.headers.get("access-control-max-age") == .Some("600")
+        let refused: Vec<Vec<(str, str)>> = [
+            [post.clone()],
+            [("origin", "https://other.example"), post.clone()],
+            [origin.clone(), ("access-control-request-method", "GET")],
+            [origin.clone()],
+            [origin.clone(), post.clone(), ("access-control-request-headers", "Authorization"), ("access-control-request-headers", "X-Unknown")],
+            [origin.clone(), post.clone(), ("access-control-request-headers", "")],
+            [origin.clone(), post.clone(), ("access-control-request-headers", "content-type,,x-extra")],
+            [origin.clone(), post.clone(), ("host", "api.example:443")],
+            [origin.clone(), post.clone(), origin.clone()],
+            [origin.clone(), post.clone(), ("access-control-request-method", "GET")],
+        ]
+        for headers in refused {
+            let answer: ServerResponse = App.handle(asking(headers))
+            assert answer.status == 403u16
+            assert !answer.headers.contains("access-control-allow-methods")
+        }
+        for host in ["", "api.example", "bad.example:443"] {
+            let request: ServerRequest = rpc_request("invalid").with_header("origin", PAGE)
+            if !host.is_empty() {
+                request.head.headers.push("host", host)
+            }
+            let answer: ServerResponse = App.handle(request)
+            assert answer.status == 403u16
+            assert !answer.headers.contains("access-control-allow-origin")
+        }
+    }
+    provide { ToolHost, App.With(serving(McpConfig { allowed_origins: [PAGE] })) } {
+        let answer: ServerResponse = App.handle(asking([origin, post]))
+        assert answer.status == 405u16
+        assert !answer.headers.contains("access-control-allow-origin")
+    }
+}
+
+test "opaque tokens open the endpoint, and a page reads why one does not" {
+    let admission = agent_admission()?
+    let config = agent_config(admission)
+    provide { std.Log.Null, ToolModel, AgentTokens, EndpointGuard.OpaqueTokens(admission), Stages, Middleware.NamesCaller, App.With(config) } {
+        let cases: Vec<(Vec<str>, u16, str)> = [
+            ([], 401u16, ""),
+            (["Bearer bad"], 401u16, "invalid_token"),
+            (["Bearer good", "Bearer good"], 401u16, "invalid_token"),
+            (["Bearer ${"x".repeat(65537u64)}"], 401u16, "invalid_token"),
+            (["Bearer limited"], 403u16, "insufficient_scope"),
+            (["Bearer offline"], 503u16, ""),
+            (["bEaReR good"], 200u16, ""),
+        ]
+        for (credentials, status, error) in cases {
+            let request: ServerRequest = rpc_request(PING).with_header("host", "API.example:443").with_header("origin", PAGE)
+            for value in credentials {
+                request.head.headers.push("authorization", value)
+            }
+            let answer: ServerResponse = App.handle(request)
+            assert answer.status == status
+            assert readable_by_page(answer)
+            let challenge: str = answer.headers.get("www-authenticate") ?? "none"
+            if status == 401u16 || status == 403u16 {
+                assert challenge.contains("resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\"")
+                assert challenge.contains("scope=\"weather/mcp weather/read\"")
+                assert challenge.contains("error=\"$error\"") == !error.is_empty()
+                assert challenge.contains("error=") == !error.is_empty()
+            } else {
+                assert challenge == "none"
+            }
+            if status == 200u16 {
+                assert answer.headers.get("x-caller") == .Some("person")
+            }
+        }
+        assert get("/status").headers.get("x-caller") == .Some("api")
+        // Clients read the metadata before they hold a token, from any page and by any host's name.
+        let metadata: ServerResponse = App.handle(ServerRequest.new("GET", "/.well-known/oauth-protected-resource/mcp"))
+        assert metadata.body_text() == "{\"authorization_servers\":[\"https://issuer.example\"],\"bearer_methods_supported\":[\"header\"],\"resource\":\"$AGENT_RESOURCE\",\"scopes_supported\":[\"weather/mcp\",\"weather/read\"]}"
+        let length: Option<u64> = metadata.body_len()
+        let head: ServerResponse = App.handle(ServerRequest.new("HEAD", "/.well-known/oauth-protected-resource/mcp"))
+        assert head.status == 200u16 && head.body_text() == ""
+        assert head.headers.get("content-length") == .Some("${length ?? 0u64}")
+    }
+}

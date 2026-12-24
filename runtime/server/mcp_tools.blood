@@ -1,0 +1,372 @@
+/// Which tools an MCP endpoint serves: those of the model its configuration chose, the
+/// service's own beside them, and who may see each.
+namespace crucible.server
+
+/// How one generated operation is shown and what it asks for. What is unset keeps its modelled
+/// value. Naming an operation here also exposes it.
+@derive(std.Eq, std.Show)
+pub struct ToolOverrides {
+    pub operation: str
+    pub name: Option<str> = .None
+    pub title: Option<str> = .None
+    pub destructive: Option<bool> = .None
+    pub open_world: Option<bool> = .None
+    pub required_scope: Option<str> = .None
+}
+
+/// A tool as `ToolAccessPolicy` sees it: its effective name and hints.
+@derive(std.Eq, std.Show)
+pub struct ToolSummary {
+    pub name: str
+    /// The operation it calls; `.None` for a custom tool.
+    pub operation: Option<str>
+    pub read_only: bool
+    pub destructive: bool
+}
+
+/// Decides which tools a caller sees. A tool it hides is unknown to that caller, in the list and
+/// in a call. The operation's own authorization still runs for those it shows.
+///
+/// To give your own, list it with `ExceptionTranslator`, `VersionResolver`, `EndpointGuard`,
+/// `CustomTools` (or their `.None`) and `ToolStages`, in place of `Core`.
+pub service ToolAccessPolicy default ToolAccessPolicy.None {
+    /// Whether it may hide a tool. A service whose endpoint would not ask such a policy, because
+    /// it was provided further in than `Core`, refuses to start.
+    fn restricts() -> bool
+
+    /// Whether each of `tools` is visible, in their order: all of them for a list, one for a
+    /// call. A missing answer hides the tool.
+    fn visible_tools(ctx: RequestContext, tools: Vec<ToolSummary>) -> Vec<bool>
+}
+
+/// Shows every exposed tool.
+pub layer ToolAccessPolicy.None: ToolAccessPolicy {
+    fn restricts() -> bool {
+        false
+    }
+
+    fn visible_tools(_ctx: RequestContext, tools: Vec<ToolSummary>) -> Vec<bool> {
+        let out: Vec<bool> = []
+        for _ in tools {
+            out.push(true)
+        }
+        out
+    }
+}
+
+/// A tool the service wrote itself, with no modelled operation. Its handler owns all
+/// authorization beyond the endpoint's, the visibility policy and `required_scope`.
+@derive(std.Eq, std.Show)
+pub struct CustomTool {
+    pub name: str
+    pub description: str = ""
+    /// JSON Schema 2020-12, of type `object`.
+    pub input_schema: str
+    pub output_schema: Option<str> = .None
+    pub title: Option<str> = .None
+    pub read_only: bool = false
+    pub idempotent: bool = false
+    /// Unset, a tool that is not read-only counts as destructive.
+    pub destructive: Option<bool> = .None
+    pub open_world: Option<bool> = .None
+    pub required_scope: Option<str> = .None
+    /// Unset, `McpConfig.max_output_bytes`.
+    pub max_output_bytes: Option<u64> = .None
+}
+
+/// Why a custom tool did not answer.
+@derive(std.Eq)
+pub enum ToolCallError {
+    /// Both members reach the caller: supply only text it may read.
+    Tool { name: str, message: str },
+    /// The caller learns only that the arguments are invalid.
+    InvalidArguments { detail: str },
+    /// `Unauthenticated` or `Forbidden`, answered as an HTTP refusal.
+    Refusal { error: crucible.wire.FrameworkError },
+    /// The cause goes to the service log only.
+    Internal { error: crucible.wire.Error },
+}
+
+/// The service's own tools. The arguments a call brings have been checked against the tool's
+/// `input_schema`, and its answer is checked against `output_schema`.
+pub service CustomTools default CustomTools.None {
+    /// Asked at start.
+    fn tools() -> Vec<CustomTool>
+
+    fn call(name: str, ctx: RequestContext, arguments: std.json.Value) -> std.json.Value fails { ToolCallError }
+}
+
+pub layer CustomTools.None: CustomTools {
+    fn tools() -> Vec<CustomTool> {
+        []
+    }
+
+    fn call(_name: str, _ctx: RequestContext, _arguments: std.json.Value) -> std.json.Value fails { ToolCallError } {
+        fail ToolCallError.Internal { error: crucible.wire.Error.new("the service has no custom tools") }
+    }
+}
+
+/// The registered tool a request called. It holds nothing the caller sent.
+@derive(std.Eq, std.Show)
+pub struct McpToolCall {
+    pub name: str
+    pub custom: bool
+}
+
+/// Hides, of the generated `tools`, those whose effective description `keep` refuses. It reads
+/// the overrides set so far, so call it last.
+pub fn McpConfig.filter(move c: McpConfig, tools: Vec<crucible.wire.ToolDescriptor>, keep: crucible.wire.ToolDescriptor -> bool) -> McpConfig {
+    let out: McpConfig = c
+    let hidden: Vec<str> = []
+    for tool in tools {
+        let shown: crucible.wire.ToolDescriptor = overridden(out, tool)
+        if !keep(shown) {
+            hidden.push(tool.operation.clone())
+        }
+    }
+    for name in hidden {
+        out.deny_operations.push(name.clone())
+    }
+    out
+}
+
+/// `tool` with the configuration's overrides; the last for an operation wins.
+priv fn overridden(config: McpConfig, tool: crucible.wire.ToolDescriptor) -> crucible.wire.ToolDescriptor {
+    let base: crucible.wire.ToolDescriptor = tool.clone()
+    let out: crucible.wire.ToolDescriptor = tool.clone()
+    for o in config.tools {
+        if o.operation != tool.operation {
+            continue
+        }
+        out.name = o.name.clone() ?? base.name.clone()
+        out.title = if o.title.is_some() { o.title.clone() } else { base.title.clone() }
+        out.destructive = o.destructive ?? base.destructive
+        out.open_world = if o.open_world.is_some() { o.open_world } else { base.open_world }
+        out.required_scope = if o.required_scope.is_some() { o.required_scope.clone() } else { base.required_scope.clone() }
+    }
+    out
+}
+
+/// The generated tools the configuration exposes, as it shows them. A denial wins over every
+/// way of allowing.
+priv fn select_tools(config: McpConfig, tools: Vec<crucible.wire.ToolDescriptor>) -> Vec<crucible.wire.ToolDescriptor> fails { BuildError } {
+    let allowed: Vec<str> = config.allow_operations.clone()
+    for o in config.tools {
+        allowed.push(o.operation.clone())
+    }
+    let missing: Vec<str> = []
+    for name in sorted_unique(allowed) {
+        let found: bool = false
+        for tool in tools {
+            found = found || tool.operation == name
+        }
+        if !found {
+            missing.push("\"$name\"")
+        }
+    }
+    if !missing.is_empty() {
+        fail mcp_refusal("MCP operations [${join_names(missing)}] unavailable in MCP_TOOLS (unknown, internal, @sender or ServerStream)")
+    }
+    let out: Vec<crucible.wire.ToolDescriptor> = []
+    for tool in tools {
+        let exposed: bool = config.allow_all_external || config.allow_annotated && tool.annotated || allowed.contains(tool.operation)
+        if !exposed || config.deny_operations.contains(tool.operation) {
+            continue
+        }
+        let shown: crucible.wire.ToolDescriptor = overridden(config, tool)
+        check_tool_scope(tool.operation, shown.required_scope)?
+        out.push(shown)
+    }
+    out
+}
+
+priv fn check_tool_scope(owner: str, scope: Option<str>) fails { BuildError } {
+    if scope is .Some(text) {
+        if !scope_is_valid(text) {
+            fail mcp_refusal("invalid MCP OAuth scope for $owner")
+        }
+    }
+}
+
+/// The service's own tools as the registry describes them: no operation, and nothing projected.
+priv fn custom_descriptors(custom: Vec<CustomTool>) -> Vec<crucible.wire.ToolDescriptor> fails { BuildError } {
+    let out: Vec<crucible.wire.ToolDescriptor> = []
+    for tool in custom {
+        check_tool_scope(tool.name, tool.required_scope)?
+        out.push(crucible.wire.ToolDescriptor {
+            name: tool.name.clone(),
+            operation: "",
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+            output_schema: tool.output_schema.clone(),
+            read_only: tool.read_only,
+            idempotent: tool.idempotent,
+            destructive: tool.destructive ?? !tool.read_only,
+            title: tool.title.clone(),
+            open_world: tool.open_world,
+            required_scope: tool.required_scope.clone(),
+        })
+    }
+    out
+}
+
+/// What an endpoint knows of a tool beside its schemas.
+@derive(std.Eq)
+priv struct ExposedTool {
+    summary: ToolSummary
+    scope: Option<str>
+    /// A custom tool's own limit.
+    max_output_bytes: Option<u64>
+}
+
+priv fn exposed_tools(registry: crucible.wire.ToolRegistry, custom: Vec<CustomTool>) -> Vec<ExposedTool> {
+    let out: Vec<ExposedTool> = []
+    for d in registry.descriptors() {
+        let summary = ToolSummary { name: d.name.clone(), operation: .Some(d.operation.clone()), read_only: d.read_only, destructive: d.destructive }
+        let max_output_bytes: Option<u64> = .None
+        for own in custom {
+            if own.name == d.name {
+                summary.operation = .None
+                max_output_bytes = own.max_output_bytes
+            }
+        }
+        out.push(ExposedTool { summary, scope: d.required_scope.clone(), max_output_bytes })
+    }
+    out
+}
+
+priv fn exposed_tool(mcp: McpEndpoint, name: str) -> Option<ExposedTool> {
+    for tool in mcp.exposed {
+        if tool.summary.name == name {
+            return .Some(tool.clone())
+        }
+    }
+    .None
+}
+
+/// `tools/list` for this caller: what the policy shows, less the tools whose scope a known caller
+/// lacks. Without a caller they stay listed; calling one still asks for its scope.
+priv fn listed_tools(mcp: McpEndpoint, ctx: RequestContext) -> std.json.Value needs { ToolAccessPolicy } {
+    let summaries: Vec<ToolSummary> = []
+    for tool in mcp.exposed {
+        summaries.push(tool.summary.clone())
+    }
+    let decided: Vec<bool> = ToolAccessPolicy.visible_tools(ctx, summaries)
+    let principal: Option<Principal> = ctx.principal()
+    let shown: Vec<bool> = []
+    let at: u64 = 0
+    for tool in mcp.exposed {
+        let visible: bool = decided.get_cloned(at) == .Some(true)
+        if principal is .Some(caller) {
+            visible = visible && holds_scope(caller, tool.scope)
+        }
+        shown.push(visible)
+        at += 1
+    }
+    mcp.tools.list_only(shown)
+}
+
+priv fn holds_scope(caller: Principal, scope: Option<str>) -> bool {
+    match scope {
+        .Some(name) => caller.scopes.contains(name),
+        .None => true,
+    }
+}
+
+/// Whether the policy shows this one tool to the caller.
+priv fn tool_is_visible(tool: ToolSummary, ctx: RequestContext) -> bool needs { ToolAccessPolicy } {
+    ToolAccessPolicy.visible_tools(ctx, [tool.clone()]).get_cloned(0u64) == .Some(true)
+}
+
+/// The refusal of a call whose tool asks for `scope`, naming every scope to request.
+priv fn insufficient_scope(mcp: McpEndpoint, scope: str) -> ServerResponse {
+    let scopes: str = ""
+    if mcp.discovery is .Some(discovery) {
+        scopes = discovery.scopes.clone()
+    }
+    if !scopes.split(" ").contains(scope) {
+        if !scopes.is_empty() {
+            scopes.push(" ")
+        }
+        scopes.push(scope)
+    }
+    ServerResponse.new(403u16).with_header("www-authenticate", "Bearer error=\"insufficient_scope\", scope=\"$scopes\"")
+}
+
+/// Runs a custom tool. What it answered leaves whole or not at all: over the limit, or against
+/// its schema, the caller learns only that.
+priv fn call_custom(mcp: McpEndpoint, ctx: RequestContext, tool: ExposedTool, id: std.json.Value, sent: std.json.Value) -> Identified needs { CustomTools, std.sys.Clock } {
+    let name: str = tool.summary.name.clone()
+    let arguments: std.json.Value = match mcp.tools.arguments(name, sent) {
+        .Ok(checked) => checked,
+        .Err(message) => return answered(rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, message)),
+    }
+    let limit: u64 = tool.max_output_bytes ?? mcp.config.max_output_bytes
+    let result: Result<std.json.Value, ToolCallError> = if past_deadline(ctx) {
+        return stopped(ctx)
+    } else {
+        try { .Ok(CustomTools.call(name, ctx, arguments)?) } catch { e => .Err(e) }
+    }
+    if past_deadline(ctx) {
+        return stopped(ctx)
+    }
+    match result {
+        .Ok(output) => {
+            // Bounded before it is checked. Nothing is projected, so what was measured is sent.
+            if crucible.wire.canonical_json(output).len() > limit {
+                return Identified.Answered { answer: output_too_large(id, limit) }
+            }
+            match mcp.tools.output(name, output) {
+                .Ok(checked) => Identified.Answered { answer: tool_success(id, checked, crucible.wire.canonical_json(checked)) },
+                .Err(why) => Identified.Answered { answer: invalid_output(id, why) },
+            }
+        }
+        .Err(error) => failed_custom(id, error, limit),
+    }
+}
+
+priv fn failed_custom(id: std.json.Value, error: ToolCallError, limit: u64) -> Identified {
+    match error {
+        .Tool { name, message } => {
+            let text: str = tool_error_text(name, message)
+            if text.len() > limit {
+                return Identified.Answered { answer: output_too_large(id, limit) }
+            }
+            answered(rpc_result(id, tool_content(text, true, .None)))
+        }
+        .InvalidArguments { detail: _ } => answered(rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "Invalid arguments")),
+        .Refusal { error: refusal } => {
+            if refusal == crucible.wire.FrameworkError.Unauthenticated || refusal == crucible.wire.FrameworkError.Forbidden {
+                return Identified.Failed { failure: Failure.Framework { error: refusal.clone() } }
+            }
+            Identified.Answered { answer: internal_rpc_error(id, "Invalid MCP refusal: ${refusal.name()}") }
+        }
+        .Internal { error: cause } => Identified.Answered { answer: internal_rpc_error(id, cause.chain()) },
+    }
+}
+
+priv fn stopped(ctx: RequestContext) -> Identified needs { std.sys.Clock } {
+    Identified.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
+}
+
+priv fn answered(move response: ServerResponse) -> Identified {
+    Identified.Answered { answer: written(response) }
+}
+
+/// Refuses a service whose endpoint would not ask the policy given to it, or not find its tools:
+/// `Middleware.Core` answers MCP, and sees only what is provided beside it or further out.
+priv fn check_tool_services(spec: ServiceSpec, prepare: Prepare) needs { ToolAccessPolicy, CustomTools } fails { BuildError } {
+    if spec.mcp.is_none() {
+        return
+    }
+    if ToolAccessPolicy.restricts() && !prepare.restricts_tools {
+        fail mcp_refusal("the MCP endpoint would not ask the ToolAccessPolicy: list it in the same `provide` as ToolStages")
+    }
+    let names: Vec<str> = []
+    for tool in CustomTools.tools() {
+        names.push(tool.name.clone())
+    }
+    if names != prepare.custom_tools {
+        fail mcp_refusal("the MCP endpoint would not find the CustomTools: list them in the same `provide` as ToolStages")
+    }
+}
