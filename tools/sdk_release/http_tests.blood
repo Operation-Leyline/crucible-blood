@@ -1,0 +1,116 @@
+namespace crucible.sdk.release
+
+priv fn token_credential() -> Credential {
+    Credential.bearer(url_of("https://npm.pkg.github.com/"), SecretText.new("s3cret"))
+}
+
+priv fn credential_sent() -> Vec<bool> needs { FakeWeb } {
+    let out: Vec<bool> = []
+    for request in FakeWeb.seen() { out.push(!request.sent.is_empty()) }
+    out
+}
+
+priv fn fetched(url: str, credential: Credential) -> str needs { HttpTransport } {
+    let result = try download(url_of(url), "*/*", credential, 100)
+    match result {
+        .Ok(response) => utf8(response.body) ?? "bytes"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "the credential stays on its origin across redirects" {
+    provide { Web } {
+        serve_redirect("https://npm.pkg.github.com/download/a.tgz", 302, "/download/b.tgz")
+        serve_redirect("https://npm.pkg.github.com/download/b.tgz", 307, "https://pkg-npm.githubusercontent.com/b.tgz?sig=1")
+        serve_redirect("https://pkg-npm.githubusercontent.com/b.tgz?sig=1", 302, "https://npm.pkg.github.com:443/final.tgz")
+        serve_text("https://npm.pkg.github.com/final.tgz", "ok")
+        assert fetched("https://npm.pkg.github.com/download/a.tgz", token_credential()) == "ok"
+        // Same origin (the explicit :443 is the default port), other host, back home.
+        assert credential_sent() == [true, true, false, true]
+        assert FakeWeb.seen()[0].sent == "Bearer s3cret"
+    }
+}
+
+test "a different port or scheme is another origin" {
+    let credential = token_credential()
+    assert credential.applies_to(url_of("https://npm.pkg.github.com/x"))
+    assert credential.applies_to(url_of("https://NPM.pkg.github.com:443/x"))
+    assert !credential.applies_to(url_of("https://npm.pkg.github.com:8443/x"))
+    assert !credential.applies_to(url_of("http://npm.pkg.github.com/x"))
+    assert !credential.applies_to(url_of("https://evil.example/x"))
+    let plain = Credential.bearer(url_of("http://registry.example/"), SecretText.new("t"))
+    assert plain.is_none()
+    assert !plain.applies_to(url_of("http://registry.example/"))
+}
+
+test "a path-scoped credential stays under its path" {
+    let credential = Credential.bearer(url_of("https://r.example/Internal/"), SecretText.new("t")).under("/Internal/")
+    assert credential.applies_to(url_of("https://r.example/Internal/pkg"))
+    assert credential.applies_to(url_of("https://r.example/Internal/-/pkg-1.0.0.tgz"))
+    assert !credential.applies_to(url_of("https://r.example/internal/pkg"))
+    assert !credential.applies_to(url_of("https://r.example/other/pkg.tgz"))
+    assert !credential.applies_to(url_of("https://r.example/InternalX/pkg"))
+    provide { Web } {
+        serve_redirect("https://r.example/Internal/pkg", 302, "/other/pkg.tgz")
+        serve_text("https://r.example/other/pkg.tgz", "ok")
+        assert fetched("https://r.example/Internal/pkg", credential) == "ok"
+        assert credential_sent() == [true, false]
+    }
+}
+
+test "plain http is refused even after a redirect" {
+    provide { Web } {
+        serve_redirect("https://registry.example/a.tgz", 301, "http://registry.example/a.tgz")
+        assert fetched("https://registry.example/a.tgz", Credential.none()).contains("HTTPS only")
+        assert FakeWeb.seen().len() == 1
+        assert fetched("http://registry.example/a.tgz", Credential.none()).contains("HTTPS only")
+        assert FakeWeb.seen().len() == 1
+    }
+}
+
+test "a URL that carries credentials is refused, also after a redirect" {
+    provide { Web } {
+        assert fetched("https://u:p@r.example/a", Credential.none()) == "refusing https://r.example/a: URL contains credentials"
+        serve_redirect("https://r.example/a", 302, "https://u@r.example/b")
+        assert fetched("https://r.example/a", Credential.none()) == "refusing https://r.example/b: URL contains credentials"
+        assert FakeWeb.seen().len() == 1
+    }
+}
+
+test "redirect loops and missing locations fail" {
+    provide { Web } {
+        for _i in 0..=MAX_REDIRECTS { serve_redirect("https://r.example/a", 302, "https://r.example/a") }
+        assert fetched("https://r.example/a", Credential.none()) == "more than 10 redirects, the last to https://r.example/a"
+        serve_status("https://r.example/b", 302)
+        assert fetched("https://r.example/b", Credential.none()) == "https://r.example/b redirected (302) without a Location"
+    }
+}
+
+test "URLs and credentials are shown without secrets" {
+    assert display(url_of("https://user:pw@cdn.example:8443/a.tgz?X-Amz-Signature=abc#f")) == "https://cdn.example:8443/a.tgz"
+    let shown = "${token_credential()}"
+    assert !shown.contains("s3cret")
+    assert shown.contains("<redacted>")
+    assert token_credential().redact("echo s3cret!") == "echo <redacted>!"
+    let secret = SecretText.new("abc")
+    assert "$secret" == "<redacted>"
+    secret.wipe()
+    assert secret.is_empty()
+}
+
+test "the real transport refuses plain http and a bad exchange without connecting" {
+    provide { std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, http.LiteralLookup, HttpTransport.Live } {
+        let request = HttpRequest { url: url_of("http://127.0.0.1:9/x"), accept: "*/*", authorization: SecretText.new("Bearer t"), limit: 1 }
+        assert said(try HttpTransport.get(request)) == "refusing http://127.0.0.1:9/x: HTTPS only"
+        let refused_exchange = try HttpTransport.exchange(url_of("https://127.0.0.1:9/x"), SecretText.new("b"), SecretText.new("{}"), "")
+        assert said(refused_exchange) == "OIDC JSON exchanges cannot carry bearer authorization"
+    }
+}
+
+test "a certificate file must be readable and hold a certificate" {
+    provide { std.sys.MemFs } {
+        assert said(try read_roots("/ca.pem", "TWINE_CERT")).starts_with("cannot read TWINE_CERT: ")
+        std.sys.Fs.write("/ca.pem", std.bytes.of_str("no certs here"))?
+        assert said(try read_roots("/ca.pem", "TWINE_CERT")) == "TWINE_CERT contains no certificates"
+    }
+}

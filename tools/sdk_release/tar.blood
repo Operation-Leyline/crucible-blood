@@ -1,0 +1,270 @@
+/// The tar format, as far as release archives use it: ustar, GNU long names and pax records.
+namespace crucible.sdk.release
+
+priv const TAR_BLOCK: u64 = 512
+
+/// One entry, whose contents are `from..to` of the archive's bytes.
+priv struct TarEntry {
+    priv path: Vec<u8>
+    priv kind: u8
+    priv mode: u64
+    priv from: u64
+    priv to: u64
+}
+
+priv fn entry_size(e: TarEntry) -> u64 {
+    e.to.saturating_sub(e.from)
+}
+
+/// A regular file, or the contiguous kind POSIX reads as one.
+priv fn entry_is_file(e: TarEntry) -> bool {
+    e.kind == '0' || e.kind == 0 || e.kind == '7'
+}
+
+priv fn entry_contents(e: TarEntry, bytes: [u8]) -> [u8] from { bytes } {
+    span(bytes, e.from, e.to)
+}
+
+/// The kind as the Rust `tar` crate names it.
+priv fn entry_kind_name(e: TarEntry) -> str {
+    match e.kind {
+        '1' => "Link"
+        '2' => "Symlink"
+        '3' => "Char"
+        '4' => "Block"
+        '6' => "Fifo"
+        'g' => "XGlobalHeader"
+        _ => "__Nonexhaustive(${e.kind})"
+    }
+}
+
+/// `bytes[from..to]`, or nothing when that is not inside `bytes`.
+priv fn span(bytes: [u8], from: u64, to: u64) -> [u8] from { bytes } {
+    if from <= to && to <= bytes.len { bytes[from..to] } else { bytes[0..0] }
+}
+
+/// `field` up to its first NUL.
+priv fn until_nul(field: [u8]) -> [u8] from { field } {
+    for i in 0..field.len {
+        if field[i] == 0 { return field[0..i] }
+    }
+    field
+}
+
+priv fn copied(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+/// A numeric header field: octal text, or base-256 when its first bit is set.
+priv fn tar_number(field: [u8], name: str) -> u64 fails { Refused } {
+    if field.len == 0 { fail refused("the $name field is missing") }
+    let value: u64 = 0
+    if field[0] & 128 != 0 {
+        for i in 0..field.len {
+            let digit = if i == 0 { (field[i] & 127).to_u64() } else { field[i].to_u64() }
+            value = try { value.checked_mul(256)?.checked_add(digit)? } catch {
+                std.Overflow { .. } => fail refused("the $name field is too large")
+            }
+        }
+        return value
+    }
+    let text = trimmed(std.text.from_utf8_lossy(until_nul(field)))
+    if text.is_empty() { fail refused("the $name field is not a number") }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '7' { fail refused("the $name field is not a number") }
+        value = try { value.checked_mul(8)?.checked_add((c - '0').to_u64())? } catch {
+            std.Overflow { .. } => fail refused("the $name field is too large")
+        }
+    }
+    value
+}
+
+/// The sum of a header's bytes with its checksum field read as spaces.
+priv fn tar_checksum(header: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..header.len {
+        sum += if i >= 148 && i < 156 { 32 } else { header[i].to_u64() }
+    }
+    sum
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for i in 0..bytes.len {
+        if bytes[i] != 0 { return false }
+    }
+    true
+}
+
+/// The name in a header: `prefix/name` for ustar, `name` for the GNU and old formats.
+priv fn header_path(header: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if std.bytes.eq(span(header, 257, 263), b"ustar\0") {
+        let prefix = until_nul(span(header, 345, 500))
+        if prefix.len > 0 {
+            out.push_bytes(prefix)
+            out.push('/')
+        }
+    }
+    out.push_bytes(until_nul(span(header, 0, 100)))
+    out
+}
+
+/// The value of `key` in pax records (`<length> <key>=<value>\n`), the last one winning.
+priv fn pax_value(records: [u8], key: str) -> Option<Vec<u8>> fails { Refused } {
+    let found: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    while at < records.len {
+        let digits: u64 = 0
+        let length: u64 = 0
+        while at + digits < records.len && is_digit(records[at + digits]) {
+            if digits >= 9 { fail refused("a malformed pax record") }
+            length = length * 10 + (records[at + digits] - '0').to_u64()
+            digits += 1
+        }
+        let start = at + digits
+        let end = at + length
+        if digits == 0 || length < digits + 3 || end > records.len { fail refused("a malformed pax record") }
+        if records[start] != ' ' || records[end - 1] != '\n' { fail refused("a malformed pax record") }
+        let record = span(records, start + 1, end - 1)
+        let name = std.bytes.of_str("$key=")
+        if record.len >= name.len() && std.bytes.eq(span(record, 0, name.len()), name) {
+            found = .Some(copied(span(record, name.len(), record.len)))
+        }
+        at = end
+    }
+    found
+}
+
+/// Every entry of an uncompressed tar, with GNU long names and pax `path` and `size` applied.
+priv fn tar_entries(bytes: [u8]) -> Vec<TarEntry> fails { Refused } {
+    let out: Vec<TarEntry> = []
+    let at: u64 = 0
+    let long_name: Option<Vec<u8>> = .None
+    let pax_path: Option<Vec<u8>> = .None
+    let pax_size: Option<u64> = .None
+    while at < bytes.len {
+        if bytes.len - at < TAR_BLOCK { fail refused("failed to read entire block") }
+        let header = bytes[at..at + TAR_BLOCK]
+        if all_zero(header) { break }
+        if tar_number(span(header, 148, 156), "checksum")? != tar_checksum(header) {
+            fail refused("archive header checksum mismatch")
+        }
+        let kind = header[156]
+        let extension = kind == 'L' || kind == 'K' || kind == 'x'
+        let written = tar_number(span(header, 124, 136), "size")?
+        let size = if extension { written } else { pax_size ?? written }
+        let from = at + TAR_BLOCK
+        if size > bytes.len - from { fail refused("unexpected end of file") }
+        let to = from + size
+        let body = span(bytes, from, to)
+        // The padding after the last entry may be cut off.
+        at = to.saturating_add((TAR_BLOCK - size % TAR_BLOCK) % TAR_BLOCK)
+        if kind == 'L' {
+            long_name = .Some(copied(until_nul(body)))
+        } else if kind == 'x' {
+            pax_path = pax_value(body, "path")?
+            pax_size = match pax_value(body, "size")? {
+                .Some(digits) => {
+                    let text = utf8(digits) ?? fail refused("a malformed pax record")
+                    .Some(std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail refused("a malformed pax record") })
+                }
+                .None => .None
+            }
+        } else if kind == 'S' {
+            fail refused("sparse files are not supported")
+        } else if kind != 'K' {
+            let path = match (pax_path, long_name) {
+                (.Some(name), _) => name.clone()
+                (.None, .Some(name)) => name.clone()
+                (.None, .None) => header_path(header)
+            }
+            out.push(TarEntry { path, kind, mode: tar_number(span(header, 100, 108), "mode")?, from, to })
+            long_name = .None
+            pax_path = .None
+            pax_size = .None
+        }
+    }
+    out
+}
+
+priv fn push_zeros(mut out: Vec<u8>, count: u64) {
+    for _i in 0..count { out.push(0) }
+}
+
+/// `value` in octal, zero-filled, over the `width` bytes at `at` of `header`, the last one a NUL.
+priv fn put_octal(mut header: [u8; 512], at: u64, width: u64, value: u64) {
+    let rest = value
+    let i = at + width - 1
+    header[i] = 0
+    while i > at {
+        i -= 1
+        header[i] = '0' + (rest % 8).to_u8()
+        rest = rest / 8
+    }
+}
+
+priv fn put_bytes(mut header: [u8; 512], at: u64, bytes: [u8]) {
+    for i in 0..bytes.len { header[at + i] = bytes[i] }
+}
+
+/// A header without its name or checksum, with the fields that would name this host left zero.
+priv fn blank_header(kind: u8, size: u64, mode: u32, magic: [u8]) -> [u8; 512] {
+    let header: [u8; 512] = [0u8; 512]
+    put_octal(mut header, 100, 8, mode.to_u64())
+    put_octal(mut header, 108, 8, 0)
+    put_octal(mut header, 116, 8, 0)
+    put_octal(mut header, 124, 12, size)
+    put_octal(mut header, 136, 12, 0)
+    header[156] = kind
+    put_bytes(mut header, 257, magic)
+    header
+}
+
+priv fn push_header(mut out: Vec<u8>, mut header: [u8; 512]) {
+    let sum = tar_checksum(header)
+    put_octal(mut header, 148, 8, sum)
+    out.push_bytes(header)
+}
+
+priv fn push_padded(mut out: Vec<u8>, contents: [u8]) {
+    out.push_bytes(contents)
+    push_zeros(mut out, (TAR_BLOCK - contents.len % TAR_BLOCK) % TAR_BLOCK)
+}
+
+/// Where to split a path over 100 bytes into a ustar prefix (at most 155 bytes) and name (at most
+/// 100): the last `/` that leaves a prefix short enough. `.None` when the name stays too long.
+priv fn ustar_split(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if i <= 155 && path.byte(i) == '/' { return if path.len() - i - 1 <= 100 { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+/// Appends one file to a tar, its name over a ustar header's limits in a GNU long-name entry.
+priv fn push_tar_file(mut out: Vec<u8>, path: str, contents: [u8], mode: u32) fails { Refused } {
+    if contents.len > TREE_FILE_LIMIT { fail refused("$path is over the size limit") }
+    let header = blank_header('0', contents.len, mode, b"ustar\x0000")
+    let name = std.bytes.of_str(path)
+    if name.len() <= 100 {
+        put_bytes(mut header, 0, name)
+    } else if ustar_split(path) is .Some(split) {
+        put_bytes(mut header, 345, span(name, 0, split))
+        put_bytes(mut header, 0, span(name, split + 1, name.len()))
+    } else {
+        let long = blank_header('L', name.len() + 1, MODE_PLAIN, b"ustar  \0")
+        put_bytes(mut long, 0, b"././@LongLink")
+        push_header(mut out, mut long)
+        let cut: u64 = 100
+        while !path.is_char_boundary(cut) { cut -= 1 }
+        put_bytes(mut header, 0, span(name, 0, cut))
+        name.push(0)
+        push_padded(mut out, name)
+    }
+    push_header(mut out, mut header)
+    push_padded(mut out, contents)
+}

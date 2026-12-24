@@ -1,0 +1,514 @@
+/// The git-tag channel against real local bare repositories, with Git isolated from the user's
+/// configuration.
+namespace crucible.sdk.release
+
+/// Runs Git with `global` as its global configuration and no system one, so a developer's
+/// `commit.gpgsign` or identity cannot leak into the tests. `inherited` is in its environment
+/// before the command's own changes apply, as a hook's child would have it.
+priv layer IsolatedGit(move global: str, move inherited: Vec<(str, str)>): CommandRunner needs { std.sys.Process, std.sys.Env } {
+    fn run(command: CommandLine) -> CommandOutput fails { Refused } {
+        let isolated = command.clone().with_env("GIT_CONFIG_GLOBAL", global).with_env("GIT_CONFIG_NOSYSTEM", "1")
+        for (name, value) in inherited {
+            if !holds(command.env_remove, name) { isolated = isolated.with_env(name, value) }
+        }
+        run_on_system(isolated)?
+    }
+}
+
+/// Runs the seeding Git in `dir`; a failure shows as its message.
+priv fn seed_git(root: str, dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+    let command = CommandLine.new("git")
+        .with_args(["-c", "user.name=Seed", "-c", "user.email=seed@example.invalid", "-c", "core.autocrlf=false"])
+        .with_args(args)
+        .with_env("GIT_CONFIG_GLOBAL", "$root/seedconfig")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
+        .in_dir(dir)
+    try {
+        let output = run_on_system(command)?
+        if output.success { output.stdout_text() } else { "failed: ${output.stderr_text()}" }
+    } catch { Refused { message } => "failed: $message" }
+}
+
+/// A scratch area holding a bare remote.
+priv fn git_fixture() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let root = test_dir()
+    put("$root/gitconfig", "")
+    put("$root/seedconfig", "")
+    let _ = seed_git(root, root, ["init", "-q", "--bare", "-b", "main", "remote.git"])
+    root
+}
+
+priv fn remote_url(root: str) -> str {
+    "file://$root/remote.git"
+}
+
+/// Asks the remote.
+priv fn at_remote(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } {
+    seed_git(root, "$root/remote.git", args)
+}
+
+/// Commits `files` onto the remote's `main` (on top of what is there) and tags it.
+priv fn seed(root: str, files: Vec<(str, str)>, tag: str, annotated: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random }
+{
+    let dir = test_dir()
+    defer remove_quietly(dir)
+    let _ = seed_git(root, dir, ["init", "-q", "-b", "main"])
+    let remote = remote_url(root)
+    if !seed_git(root, dir, ["ls-remote", "--heads", remote.clone()]).is_empty() {
+        let _ = seed_git(root, dir, ["fetch", "-q", remote.clone(), "main"])
+        let _ = seed_git(root, dir, ["reset", "-q", "--hard", "FETCH_HEAD"])
+    }
+    for (path, contents) in files { put(under(dir, path), contents) }
+    let _ = seed_git(root, dir, ["add", "-A", "-f"])
+    let _ = seed_git(root, dir, ["commit", "-q", "--allow-empty", "-m", "seed"])
+    let _ = if annotated { seed_git(root, dir, ["tag", "-a", "-m", "seed", tag.clone()]) } else { seed_git(root, dir, ["tag", tag.clone()]) }
+    let _ = seed_git(root, dir, ["push", "-q", remote, "HEAD:refs/heads/main", "refs/tags/$tag"])
+}
+
+/// The paths at `rev` in the remote, one per line.
+priv fn remote_paths(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Env } {
+    at_remote(root, ["ls-tree", "-r", "--name-only", rev.clone()])
+}
+
+/// A package directory holding `files`, with the `.crucible` a generator writes.
+priv fn git_package(root: str, name: str, files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let dir = "$root/$name"
+    let owned: Vec<str> = []
+    for (path, contents) in files {
+        put(under(dir, path), contents)
+        owned.push(path.clone())
+    }
+    owned.sort_by(|a, b| std.bytes.cmp(a, b))
+    put("$dir/.crucible", crucible.ir.json_compact(crucible.codegen.common.json_strings(owned)))
+    dir
+}
+
+priv fn provenance_text(version: str, digest: str) -> str {
+    "{\"schemaVersion\":2,\"language\":\"rust\",\"package\":\"pigeon-sdk\",\"packageVersion\":\"$version\",\"serviceVersion\":\"2026-10-01\",\"contentDigest\":\"$digest\",\"source\":{\"commit\":\"20ccb55\"}}"
+}
+
+priv fn git_request(version: Version, artifact: str) -> PublishRequest {
+    PublishRequest { sdk: "rust", version: version.clone(), artifact: artifact.clone(), source_commit: .Some("20ccb55"), package: .Some("pigeon-sdk") }
+}
+
+priv fn git_channel(root: str) -> Channel fails { ChannelError } {
+    Channel.git(GitTagChannel.new(GitChannelConfig { url: remote_url(root) })?)
+}
+
+test "tag templates" {
+    let plain = TagTemplate.parse("v{version}")?
+    let v = Version.new(0, 2, 1)
+    assert plain.render(v) == "v0.2.1"
+    assert plain.version_of("v0.2.1") == .Some(v.clone())
+    assert plain.version_of("go/v0.2.1") == .None
+    assert plain.version_of("v0.2") == .None
+    assert plain.version_of("v01.2.3") == .None
+    assert plain.version_of("v1.0.0-rc.1") == .Some(Version.parse("1.0.0-rc.1")?)
+    let go = TagTemplate.parse("go/v{version}")?
+    assert go.render(v) == "go/v0.2.1"
+    assert go.version_of("go/v0.2.1") == .Some(v.clone())
+    assert go.version_of("v0.2.1") == .None
+    assert TagTemplate.parse("sdk-{version}-rust")?.version_of("sdk-1.2.3-rust") == .Some(Version.new(1, 2, 3))
+    assert said(try TagTemplate.parse("v")) == "\"v\" has no {version}"
+    assert said(try TagTemplate.parse("{version}{version}")) == "\"{version}{version}\" has {version} twice"
+    assert said(try TagTemplate.parse("{name}-{version}")) == "\"{name}-{version}\": only {version} is substituted"
+    assert said(try TagTemplate.parse("v{version")) == "\"v{version\" has no {version}"
+}
+
+test "a refused url never shows its secret" {
+    for url in [
+        "https://x-access-token:ghp_secret@github.com/o/r.git",
+        "https://ghp_secret@github.com/o/r.git",
+        "ssh://git:ghp_secret@github.com/o/r.git",
+        "git:ghp_secret@github.com:o/r.git",
+        // A single slash still names user information to a URL parser.
+        "https:/x-access-token:ghp_secret@github.com/o/r.git",
+    ] {
+        let shown = channel_said(try GitTagChannel.new(GitChannelConfig { url: url.clone() }))
+        assert shown.contains("the URL carries a password or token")
+        assert !shown.contains("ghp_secret")
+        assert shown.contains("github.com")
+    }
+    for url in [
+        "git@github.com:Operation-Pigeon/mailpigeon-rs.git",
+        "ssh://git@github.com/o/r.git",
+        "https://github.com/o/r.git",
+        "file:///C:/repos/r.git",
+        "C:/repos/r.git",
+    ] {
+        assert channel_said(try GitTagChannel.new(GitChannelConfig { url: url.clone() })) == "ok"
+    }
+}
+
+test "git configurations are checked" {
+    let ok = GitChannelConfig { url: "git@github.com:o/r.git" }
+    assert channel_said(try GitTagChannel.new(ok)) == "ok"
+    assert GitChannelConfig.from_json(ok.to_json())? == ok
+    let named = "git git@github.com:o/r.git: "
+    let bad = ok.clone()
+    bad.url = "--upload-pack=evil"
+    assert channel_said(try GitTagChannel.new(bad)) == "git --upload-pack=evil: not a repository URL"
+    for branch in ["-x", "a b", "", "a\tb"] {
+        bad = ok.clone()
+        bad.branch = branch.clone()
+        assert channel_said(try GitTagChannel.new(bad)) == "$named${quoted(branch)} is not a branch name"
+    }
+    for path in ["../x", "/abs"] {
+        bad = ok.clone()
+        bad.path = path.clone()
+        assert channel_said(try GitTagChannel.new(bad)) == "${named}path \"$path\" is not a relative, /-separated path"
+    }
+    bad = ok.clone()
+    bad.tag = "release"
+    assert channel_said(try GitTagChannel.new(bad)) == "$named\"release\" has no {version}"
+    bad = ok.clone()
+    bad.adopt = ["../outside"]
+    assert channel_said(try GitTagChannel.new(bad)) == "${named}adopt \"../outside\" is not a relative, /-separated path"
+}
+
+test "an empty repository is empty and an unreachable one unreadable" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            assert git_channel(root)?.read_last()? == .Empty
+            let missing = Channel.git(GitTagChannel.new(GitChannelConfig { url: "file://$root/missing.git" })?)
+            let shown = channel_said(try missing.read_last())
+            assert shown.starts_with("git file://$root/missing.git (main, v{version}) cannot be read: `git ls-remote --tags file://$root/missing.git` failed: ")
+        }
+    }
+}
+
+test "git releases and reads back with ownership" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let first = git_package(root, "first", [
+                ("Cargo.toml", "[package]\nversion = \"0.1.0\"\n"),
+                ("src/lib.rs", "pub mod old;\n"),
+                ("src/old.rs", "// removed in 0.1.1\n"),
+                ("crucible.json", provenance_text("0.1.0", "crucible-content-1:sha256:aa")),
+                ("crucible-model.json", "{\"format\":5}"),
+            ])
+            let v010 = Version.new(0, 1, 0)
+            assert channel.check_published(v010, first)? == .Absent
+            let detail = channel.publish(git_request(v010, first))?
+            assert detail.starts_with("pushed v0.1.0 at ")
+            assert detail.ends_with(" to main; no previous .crucible; nothing to adopt")
+            assert channel.check_published(v010, first)? == .SameBytes
+            let last = channel.read_last()?.last() ?? LastRelease { version: Version.new(0, 0, 0), artifact: "" }
+            assert last.version == v010
+            assert last.content_digest() == .Some("crucible-content-1:sha256:aa")
+            assert last.model == .Some("{\"format\":5}")
+            assert last.artifact == "git:${at_remote(root, ["rev-parse", "v0.1.0^{commit}"])}"
+            assert at_remote(root, ["log", "-1", "--format=%B|%an|%ae", "v0.1.0"]) == "Release pigeon-sdk v0.1.0 from 20ccb55\n\nBuilt from 20ccb55.\n|Crucible|crucible@noreply.invalid"
+
+            // Someone adds a file the package does not own.
+            seed(root, [("NOTICE", "keep me\n")], "unrelated", false)
+            let second = git_package(root, "second", [
+                ("Cargo.toml", "[package]\nversion = \"0.1.1\"\n"),
+                ("src/lib.rs", "pub mod new;\n"),
+                ("src/new.rs", "// new\n"),
+                ("crucible.json", provenance_text("0.1.1", "crucible-content-1:sha256:bb")),
+            ])
+            let v011 = Version.new(0, 1, 1)
+            // A changed package under an existing version is different bytes.
+            assert channel.check_published(v010, second)? == .DifferentBytes {
+                detail: ".crucible differs; Cargo.toml differs; crucible.json differs; src/lib.rs differs; src/new.rs is not in the tree"
+            }
+            assert channel.publish(git_request(v011, second))?.ends_with("; replaced the 5 paths the previous .crucible lists")
+            assert remote_paths(root, "v0.1.1") == ".crucible\nCargo.toml\nNOTICE\ncrucible.json\nsrc/lib.rs\nsrc/new.rs"
+            // 0.1.0's tag is untouched.
+            assert remote_paths(root, "v0.1.0").contains("src/old.rs")
+            let latest: Option<Version> = match channel.latest()? {
+                .Some(release) => .Some(release.version.clone())
+                .None => .None
+            }
+            assert latest == .Some(v011)
+        }
+    }
+}
+
+test "git never re-tags" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let version = Version.new(0, 1, 0)
+            let _ = channel.publish(git_request(version, git_package(root, "p", [("a.txt", "one\n")])))?
+            let shown = channel_said(try channel.publish(git_request(version, git_package(root, "q", [("a.txt", "two\n")]))))
+            assert shown.starts_with("publishing to git file://$root/remote.git (main, v{version}) failed: `git -C ")
+            // Atomic: the branch did not move either.
+            assert at_remote(root, ["rev-parse", "main"]) == at_remote(root, ["rev-parse", "v0.1.0^{commit}"])
+        }
+    }
+}
+
+/// Pigeon's mailpigeon-rs, as tools/publish_rust_sdk.py left it: no `.crucible`, an
+/// `sdk-release.json`, tests and a lockfile in the tree.
+test "imports and adopts pigeon's rust distribution" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        seed(root, [("Cargo.toml", "version = \"0.1.3\"\n"), ("src/lib.rs", "// 0.1.3\n"), ("sdk-release.json", "{\"contractHash\": \"a03f504b\", \"sourceCommit\": \"20ccb55bd9a902de2bc30912dbe97e8d94474a2f\"}")], "v0.1.3", false)
+        seed(root, [
+            ("Cargo.toml", "version = \"0.2.0\"\n"),
+            ("Cargo.lock", "# lock\n"),
+            ("README.md", "old readme\n"),
+            (".gitignore", "/target/\n"),
+            (".rustfmt.toml", "edition = \"2024\"\n"),
+            ("src/lib.rs", "// 0.2.0\n"),
+            ("src/legacy_only.rs", "// src is the package's\n"),
+            ("tests/wire.rs", "#[test] fn wire() {}\n"),
+            ("docs/guide.md", "guide\n"),
+            ("NOTICE", "notice\n"),
+            (".github/workflows/ci.yml", "on: push\n"),
+        ], "v0.2.0", true)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = Channel.git(GitTagChannel.new(GitChannelConfig {
+                url: remote_url(root)
+                adopt: ["tests", "docs", "Cargo.lock", "sdk-release.json", ".gitignore"]
+            })?)
+            let read = channel.read_last()?
+            let last = read.last() ?? LastRelease { version: Version.new(0, 0, 0), artifact: "" }
+            // Annotated tags are peeled to their commit.
+            assert last.artifact == "git:${at_remote(root, ["rev-parse", "v0.2.0^{commit}"])}"
+            assert last.version == Version.new(0, 2, 0)
+            assert last.provenance == .None
+            let summary = LastSummary.of(read) ?? LastSummary { version: Version.new(0, 0, 0), artifact: "" }
+            assert summary.source_commit == .Some("20ccb55bd9a902de2bc30912dbe97e8d94474a2f")
+            assert summary.legacy_contract_hash == .Some("a03f504b")
+            // No schema-2 digest: changed once, the next patch over the floor 0.2.0.
+            let decision = choose(Inputs { sdk: "rust", read, floor: .Some(Version.new(0, 2, 0)) })?
+            assert decision.version == .Some(Version.new(0, 2, 1))
+            let package = git_package(root, "package", [
+                ("Cargo.toml", "version = \"0.2.1\"\npublish = false\n"),
+                ("README.md", "new readme\n"),
+                (".rustfmt.toml", "edition = \"2024\"\n"),
+                ("src/lib.rs", "// 0.2.1\n"),
+                ("crucible.json", provenance_text("0.2.1", "crucible-content-1:sha256:cc")),
+            ])
+            let item = PublishItem { sdk: "rust", version: Version.new(0, 2, 1), baseline: decision.baseline.clone(), artifact: package }
+            let release_dir = "$root/release"
+            make_dirs(release_dir)?
+            let journal = Journal {}
+            let step = publish(channel, item, release_dir, mut journal, .Execute)?
+            let detail = match step {
+                .Published { detail } => detail.clone()
+                _ => ""
+            }
+            assert detail.ends_with("no previous .crucible; adopted the tree, removing tests, docs, Cargo.lock, sdk-release.json, .gitignore")
+            // Adopted paths are gone; the package's paths are written; what the old publisher did
+            // not own (NOTICE, workflows) stays. `src` is not in `adopt`, so a stray file there
+            // survives too: adoption removes only what it is told.
+            assert remote_paths(root, "v0.2.1") == ".crucible\n.github/workflows/ci.yml\n.rustfmt.toml\nCargo.toml\nNOTICE\nREADME.md\ncrucible.json\nsrc/legacy_only.rs\nsrc/lib.rs"
+            assert at_remote(root, ["show", "v0.2.1:README.md"]) == "new readme"
+            // From now on the tree has a .crucible, and the next release reads it.
+            let next = channel.read_last()?.last() ?? last.clone()
+            assert next.content_digest() == .Some("crucible-content-1:sha256:cc")
+            assert next.legacy == .None
+        }
+    }
+}
+
+test "a module in a subdirectory with a tag prefix" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        seed(root, [("README.md", "repo\n"), ("go/.gitignore", "*.json\n")], "v9.9.9", false)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = Channel.git(GitTagChannel.new(GitChannelConfig { url: remote_url(root), path: "go", tag: "go/v{version}" })?)
+            assert channel.describe() == "git file://$root/remote.git (main, go, go/v{version})"
+            // v9.9.9 is another line's tag.
+            assert channel.read_last()? == .Empty
+            let package = git_package(root, "module", [
+                ("go.mod", "module example.com/sdk\n"),
+                ("client.go", "package sdk\n"),
+                ("crucible.json", provenance_text("0.1.0", "crucible-content-1:sha256:dd")),
+            ])
+            // Published from its tree archive, as `build` leaves it.
+            let archive = "$root/module.tar"
+            write_tree_archive(package, archive)?
+            let version = Version.new(0, 1, 0)
+            let _ = channel.publish(git_request(version, archive))?
+            assert remote_paths(root, "go/v0.1.0") == "README.md\ngo/.crucible\ngo/.gitignore\ngo/client.go\ngo/crucible.json\ngo/go.mod"
+            assert channel.check_published(version, archive)? == .SameBytes
+            let last = channel.read_last()?.last() ?? LastRelease { version: Version.new(0, 0, 0), artifact: "" }
+            assert last.version == version
+            assert last.content_digest() == .Some("crucible-content-1:sha256:dd")
+        }
+    }
+}
+
+test "a git publish resumes, and stops on a moved channel" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let _ = channel.publish(git_request(Version.new(0, 1, 0), git_package(root, "first", [("a.txt", "1\n")])))?
+            let baseline: Option<Baseline> = match channel.latest()? {
+                .Some(release) => .Some(release.baseline())
+                .None => .None
+            }
+            let item = PublishItem { sdk: "rust", version: Version.new(0, 1, 1), baseline, artifact: git_package(root, "next", [("a.txt", "2\n")]) }
+            let release_dir = "$root/release"
+            make_dirs(release_dir)?
+            let journal = Journal.load(release_dir)?
+            let url = remote_url(root)
+            assert publish(channel, item, release_dir, mut journal, .DryRun)? == .WouldPublish([
+                "git fetch --depth 1 $url refs/heads/main",
+                "unstage what ./.crucible lists, then stage the package's 2 files as raw blobs (no attributes or filters) and check the tree",
+                "git commit-tree -m 'Release rust v0.1.1'",
+                "git tag v0.1.1",
+                "git push --atomic $url <commit>:refs/heads/main refs/tags/v0.1.1",
+            ])
+            assert !remote_paths(root, "main").is_empty()
+            assert at_remote(root, ["tag"]) == "v0.1.0"
+            let done = publish(channel, item, release_dir, mut journal, .Execute)?
+            assert done is .Published { .. }
+            let reloaded = Journal.load(release_dir)?
+            assert reloaded == journal
+            assert publish(channel, item, release_dir, mut reloaded, .Execute)? is .Journaled(_)
+            // Lost journal: the tag's tree matches the package, so it is done.
+            let lost = Journal {}
+            assert publish(channel, item, release_dir, mut lost, .Execute)? == .AlreadyPublished { notes: [] }
+            // A plan made against 0.1.0 for 0.1.2 after 0.1.1 went out.
+            let stale = item.clone()
+            stale.version = Version.new(0, 1, 2)
+            assert publish_said(try publish(channel, stale, release_dir, mut lost, .Execute)).contains("make a new plan")
+            // A release someone else tagged at the same version with other bytes.
+            seed(root, [("a.txt", "rogue\n")], "v0.1.3", false)
+            let rogue = item.clone()
+            rogue.version = Version.new(0, 1, 3)
+            assert publish_said(try publish(channel, rogue, release_dir, mut lost, .Execute)).contains("already has 0.1.3 with other bytes (a.txt differs)")
+        }
+    }
+}
+
+test "damaged and missing ownership manifests stop a git release" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        seed(root, [(".crucible", "[\"../escape\"]")], "v0.1.0", false)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let package = git_package(root, "p", [("a.txt", "1\n")])
+            assert channel_said(try channel.publish(git_request(Version.new(0, 1, 1), package))).ends_with(".crucible in the repository lists \"../escape\", which is not a relative path")
+            put("$package/.crucible", "")
+            remove_quietly("$package/.crucible")
+            assert channel_said(try channel.publish(git_request(Version.new(0, 1, 1), package))).ends_with("the package has no .crucible, so its files' ownership is unknown")
+            assert channel_said(try channel.publish(git_request(Version.new(0, 1, 1), "$root/nothing"))).ends_with("it does not exist")
+            assert at_remote(root, ["tag"]) == "v0.1.0"
+        }
+    }
+}
+
+/// The distribution repository's attributes never touch the release: `ident` would rewrite `$Id$`
+/// and `text` would turn CRLF into LF, so the tree would hold bytes nobody tested.
+test "publishes the tested bytes whatever the repository's attributes say" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        seed(root, [(".gitattributes", "* text eol=lf\nREADME.md ident\n")], "seed", false)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let package = git_package(root, "p", [("README.md", "$$Id: reviewed $$\r\nCRLF stays\r\n"), ("src/lib.rs", "pub fn f() {}\r\n")])
+            let version = Version.new(0, 1, 0)
+            let _ = channel.publish(git_request(version, package))?
+            for path in ["README.md", "src/lib.rs"] {
+                assert seed_git(root, root, ["hash-object", "--no-filters", "$package/$path"]) == at_remote(root, ["rev-parse", "v0.1.0:$path"])
+            }
+            assert channel.check_published(version, package)? == .SameBytes
+            // The repository's own file stays.
+            assert remote_paths(root, "v0.1.0").contains(".gitattributes")
+        }
+    }
+}
+
+/// A file's mode is part of what was published: the same bytes under another mode are not the same
+/// release.
+test "git modes are compared" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        let dir = "$root/work"
+        put("$dir/a.txt", "1\n")
+        put("$dir/.crucible", "[\"a.txt\"]")
+        let _ = seed_git(root, dir, ["init", "-q", "-b", "main"])
+        let _ = seed_git(root, dir, ["add", "-A"])
+        let _ = seed_git(root, dir, ["update-index", "--chmod=+x", "a.txt"])
+        let _ = seed_git(root, dir, ["commit", "-q", "-m", "executable"])
+        let _ = seed_git(root, dir, ["tag", "v0.1.0"])
+        let _ = seed_git(root, dir, ["push", "-q", remote_url(root), "HEAD:refs/heads/main", "refs/tags/v0.1.0"])
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let package = git_package(root, "p", [("a.txt", "1\n")])
+            assert channel.check_published(Version.new(0, 1, 0), package)? == .DifferentBytes { detail: "a.txt is mode 100755 in the tree, not 100644" }
+            // Publishing writes the package's mode, whatever the parent had.
+            let _ = channel.publish(git_request(Version.new(0, 1, 1), package))?
+            assert at_remote(root, ["ls-tree", "v0.1.1", "a.txt"]).starts_with("100644 ")
+            set_mode("$package/a.txt", MODE_EXECUTABLE)?
+            let _ = channel.publish(git_request(Version.new(0, 1, 2), package))?
+            assert at_remote(root, ["ls-tree", "v0.1.2", "a.txt"]).starts_with("100755 ")
+        }
+    }
+}
+
+/// From a Git hook, GIT_DIR and GIT_INDEX_FILE name the user's repository; a channel's commands
+/// must still act only on their own scratch ones.
+test "a hook's git environment never reaches the user's repository" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        let user = "$root/user"
+        put("$user/mine.txt", "mine\n")
+        let _ = seed_git(root, user, ["init", "-q", "-b", "main"])
+        let _ = seed_git(root, user, ["add", "-A"])
+        let _ = seed_git(root, user, ["commit", "-q", "-m", "mine"])
+        let index = read_file("$user/.git/index")?
+        let refs = seed_git(root, user, ["for-each-ref"])
+        assert refs.contains("refs/heads/main")
+        let inherited: Vec<(str, str)> = [("GIT_DIR", "$user/.git"), ("GIT_INDEX_FILE", "$user/.git/index"), ("GIT_WORK_TREE", user.clone())]
+        provide { IsolatedGit("$root/gitconfig", inherited), Web } {
+            let channel = git_channel(root)?
+            let package = git_package(root, "p", [("a.txt", "1\n")])
+            let version = Version.new(0, 1, 0)
+            let _ = channel.publish(git_request(version, package))?
+            assert channel.check_published(version, package)? == .SameBytes
+            let _ = channel.read_last()?
+        }
+        assert read_file("$user/.git/index")? == index
+        assert seed_git(root, user, ["for-each-ref"]) == refs
+        assert remote_paths(root, "v0.1.0") == ".crucible\na.txt"
+    }
+}
+
+/// The user's Git configuration cannot make publishing wait or run their hooks: tag.gpgSign would
+/// want a message, core.hooksPath and init.templateDir would run hooks on the push.
+test "publishing ignores tag signing and user hooks" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        for path in ["hooks/pre-push", "hooks/reference-transaction", "hooks/post-index-change", "template/hooks/pre-push"] {
+            put("$root/$path", "#!/bin/sh\necho ran > '$root/hook-ran'\nexit 1\n")
+            set_mode("$root/$path", MODE_EXECUTABLE)?
+        }
+        // The remote stands in for a server, whose own hooks are its business: it must not pick up
+        // this user's global hooks.
+        make_dirs("$root/server-hooks")?
+        let _ = at_remote(root, ["config", "core.hooksPath", "$root/server-hooks"])
+        put("$root/gitconfig", "[tag]\n\tgpgSign = true\n[core]\n\thooksPath = $root/hooks\n[init]\n\ttemplateDir = $root/template\n")
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let channel = git_channel(root)?
+            let _ = channel.publish(git_request(Version.new(0, 1, 0), git_package(root, "p", [("a.txt", "1\n")])))?
+            assert !is_file("$root/hook-ran")
+            // A lightweight tag, as ever: nothing signed or annotated.
+            assert at_remote(root, ["cat-file", "-t", "v0.1.0"]) == "commit"
+        }
+    }
+}

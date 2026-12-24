@@ -1,0 +1,110 @@
+namespace crucible.sdk.release
+
+test "journal records survive a reload" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let journal = Journal.load(dir)?
+        assert journal == Journal {}
+        journal.record(dir, Upload { sdk: "rust", version: Version.new(0, 2, 1), channel: "git x", artifact_sha256: .Some("ab"), outcome: .Published, detail: "pushed v0.2.1", completed_at: 1 })?
+        journal.record(dir, Upload { sdk: "go", version: Version.new(0, 1, 0), channel: "git y", outcome: .AlreadyPublished, detail: "", completed_at: 2 })?
+        let reloaded = Journal.load(dir)?
+        assert reloaded == journal
+        assert reloaded.find("rust", Version.new(0, 2, 1)).is_some()
+        assert reloaded.find("rust", Version.new(0, 2, 2)).is_none()
+        assert reloaded.find("ts", Version.new(0, 2, 1)).is_none()
+        // The bytes the Rust journal writes.
+        assert read_text_at(Journal.path(dir)) == "{\n  \"schemaVersion\": 1,\n  \"uploads\": [\n    {\n      \"sdk\": \"rust\",\n      \"version\": \"0.2.1\",\n      \"channel\": \"git x\",\n      \"artifactSha256\": \"ab\",\n      \"outcome\": \"published\",\n      \"detail\": \"pushed v0.2.1\",\n      \"completedAt\": 1\n    },\n    {\n      \"sdk\": \"go\",\n      \"version\": \"0.1.0\",\n      \"channel\": \"git y\",\n      \"outcome\": \"already-published\",\n      \"detail\": \"\",\n      \"completedAt\": 2\n    }\n  ]\n}\n"
+        assert epoch_seconds() > 1700000000
+    }
+}
+
+test "a damaged or newer journal is an error" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        put(Journal.path(dir), "{")
+        assert said(try Journal.load(dir)).starts_with("publication.json is damaged: ")
+        put(Journal.path(dir), "{\"schemaVersion\":2,\"uploads\":[]}")
+        assert said(try Journal.load(dir)) == "publication.json is schema 2; this Crucible reads up to 1"
+    }
+}
+
+priv fn plan_of(language: str, channel: Option<ChannelConfig>, artifact: ArtifactRecord) -> SdkPlan {
+    SdkPlan {
+        language: language.clone()
+        package: .Some("@example/weather")
+        config: crucible.codegen.common.json_strings(["x"])
+        config_sha256: "c"
+        channel: channel.clone()
+        version: .Some("0.1.0")
+        tools: crucible.ir.StrMap.new<str>()
+        artifact: .Some(artifact.clone())
+    }
+}
+
+test "plans round trip with their channels" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let artifact = "$dir/ts/sdk-0.1.0.tgz"
+        put(artifact, "bytes")
+        let record = ArtifactRecord.of(dir, artifact)?
+        assert record.path == "ts/sdk-0.1.0.tgz"
+        assert record.size == 5
+        record.verify(dir)?
+        assert said(try ArtifactRecord.of("$dir/ts/", "$dir/other")) == "$dir/other is outside the release"
+        let sdks = crucible.ir.StrMap.new<SdkPlan>()
+        let full = plan_of("ts", .Some(ChannelConfig.Npm(npm_config(.Some(NpmAccess.Restricted)))), record)
+        full.last = .Some(LastSummary { version: Version.new(0, 0, 9), artifact: "sha512-x", provenance_schema: .Some(2), generator_changes: .Some(3) })
+        full.decision = .Some(choose(Inputs { sdk: "ts", read: .Released(LastRelease { version: Version.new(0, 0, 9), artifact: "sha512-x" }) })?)
+        full.source_dirty = true
+        full.source_tree = .Some(record.clone())
+        full.distributions = [record.clone()]
+        let _ = full.tools.insert("npm", "11.0.0")
+        assert full.releases()
+        let _ = sdks.insert("ts", full)
+        let _ = sdks.insert("rust", plan_of("rust", .Some(ChannelConfig.Git(GitChannelConfig { url: "git@github.com:o/r.git" })), record))
+        let _ = sdks.insert("py", plan_of("python", .Some(ChannelConfig.Pypi(PypiChannelConfig { repository: "https://upload.pypi.org/legacy/", package: "w" })), record))
+        let _ = sdks.insert("crate", plan_of("rust", .Some(ChannelConfig.Cargo(company())), record))
+        let _ = sdks.insert("none", plan_of("go", .None, record))
+        let plan = PlanRecord { sdk_file: "crucible-sdk.toml", generator: GeneratorRecord { version: "0.7.0", changes: 0 }, sdks }
+        let path = "$dir/plan.json"
+        plan.write(path)?
+        let text = read_text_at(path)
+        assert text.starts_with("{\n  \"schemaVersion\": 1,\n  \"sdkFile\": \"crucible-sdk.toml\",\n")
+        assert text.contains("\"npm\": {")
+        assert text.contains("\"access\": \"restricted\"")
+        assert text.ends_with("}\n")
+        assert PlanRecord.read(path)? == plan
+        // No decision: not released.
+        let unreleased = planned_sdk(plan, "rust") ?? plan_of("", .None, record)
+        assert !unreleased.releases()
+
+        put(artifact, "other")
+        assert said(try record.verify(dir)).starts_with("ts/sdk-0.1.0.tgz is not the artifact that was tested (SHA-256 ")
+        let escaping = record.clone()
+        escaping.path = "../x"
+        assert said(try escaping.verify(dir)) == "../x: \"../x\" is not a path inside the release"
+    }
+}
+
+test "durable writes replace the file and leave nothing behind" {
+    provide { std.sys.Host } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        write_durably("$dir/release.json", std.bytes.of_str("old"))?
+        write_durably("$dir/release.json", std.bytes.of_str("new"))?
+        assert read_text_at("$dir/release.json") == "new"
+        assert [file.path.clone() for file in package_files(dir)?] == ["release.json"]
+    }
+    assert directory_of("plan.json") == "."
+    assert directory_of("out/plan.json") == "out"
+}
+
+test "newer or unversioned records are refused" {
+    assert said(try PlanRecord.parse(b"{\"schemaVersion\": 2}", "plan.json")) == "plan.json is schema 2; this Crucible reads schema 1"
+    assert said(try PlanRecord.parse(b"{}", "plan.json")) == "plan.json is schema 0; this Crucible reads schema 1"
+    assert said(try ReleaseRecord.parse(b"{", "release.json")).starts_with("release.json is not JSON: ")
+    assert said(try ReleaseRecord.parse(b"{\"schemaVersion\": 1}", "release.json")) == "release.json: missing field `sdks`"
+}

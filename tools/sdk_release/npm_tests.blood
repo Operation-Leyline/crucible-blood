@@ -1,0 +1,644 @@
+/// The npm channel against an in-memory registry: a fake HTTPS transport that answers like GitHub
+/// Packages (a private package reads as 404 without credentials; tarballs redirect to a CDN) and a
+/// fake `npm` that publishes into it. No network.
+namespace crucible.sdk.release
+
+priv const NPM_REGISTRY: str = "https://npm.pkg.github.com"
+priv const NPM_PACKAGE: str = "@operation-pigeon/sdk"
+priv const SCOPE_PIN: str = "--@operation-pigeon:registry=https://npm.pkg.github.com/"
+
+@derive(Eq, Show)
+priv struct NpmWorldState {
+    /// version → tarball bytes.
+    priv versions: Vec<(str, Vec<u8>)> = []
+    /// What `latest` points at; empty for nothing.
+    priv latest: str = ""
+    /// The last other dist-tag set, as `tag@version`.
+    priv other_tag: str = ""
+    /// A private package: anonymous reads answer 404.
+    priv private: bool = false
+    /// Answers every package-document read with this status instead, when not zero.
+    priv status: u16 = 0
+    /// Serves this tarball instead of the real one, when not empty.
+    priv tamper: Vec<u8> = []
+    /// Each URL, with `+` in front when it carried a credential.
+    priv requests: Vec<str> = []
+    priv commands: Vec<str> = []
+    priv directories: Vec<str> = []
+    /// Makes `npm publish` fail.
+    priv refuse_publish: bool = false
+    /// An `.npmrc` sends the scope elsewhere, as npm honours over `--registry` unless the command
+    /// pins the scope itself.
+    priv scope_elsewhere: bool = false
+    /// An inherited `dry-run=true`, unless the command says otherwise.
+    priv inherited_dry_run: bool = false
+    /// npm reports success and does nothing, whatever it is told.
+    priv swallow: bool = false
+    /// What `npm --version` prints.
+    priv npm_version: str = "10.9.2"
+}
+
+priv service NpmControl {
+    fn state() -> NpmWorldState;
+    fn put_state(state: NpmWorldState);
+}
+
+priv fn npm_tarball_of(w: NpmWorldState, version: str) -> Vec<u8> {
+    for (listed, tgz) in w.versions {
+        if listed == version { return tgz.clone() }
+    }
+    []
+}
+
+priv fn npm_document(w: NpmWorldState) -> str {
+    let versions = crucible.codegen.common.JsonObject.new()
+    for (version, tgz) in w.versions {
+        let dist = crucible.codegen.common.JsonObject.new()
+        dist.text("tarball", "$NPM_REGISTRY/download/@operation-pigeon/sdk/$version/sdk-$version.tgz")
+        dist.text("integrity", sri_sha512(tgz))
+        dist.text("shasum", "0000")
+        let entry = crucible.codegen.common.JsonObject.new()
+        entry.set("dist", dist.build())
+        versions.set(version, entry.build())
+    }
+    let tags = crucible.codegen.common.JsonObject.new()
+    if !w.latest.is_empty() { tags.text("latest", w.latest) }
+    let document = crucible.codegen.common.JsonObject.new()
+    document.text("name", NPM_PACKAGE)
+    document.set("dist-tags", tags.build())
+    document.set("versions", versions.build())
+    crucible.ir.json_compact(document.build())
+}
+
+priv fn npm_answer(mut w: NpmWorldState, url: std.url.Url, authorization: str) -> HttpResponse {
+    w.requests.push("${if authorization.is_empty() { "" } else { "+" }}${url.href()}")
+    let hidden = w.private && authorization != "Bearer ghp_token"
+    if url.host == "npm.pkg.github.com" && url.path == "/@operation-pigeon%2fsdk" {
+        if w.status != 0 { return HttpResponse { status: w.status } }
+        if hidden || w.versions.is_empty() { return HttpResponse { status: 404, body: std.bytes.of_str("{}") } }
+        return HttpResponse { status: 200, body: std.bytes.of_str(npm_document(w)) }
+    }
+    if url.host == "npm.pkg.github.com" && url.path.starts_with("/download/") {
+        if hidden { return HttpResponse { status: 404 } }
+        let name = leaf(url.path)
+        return HttpResponse { status: 302, location: .Some("https://pkg-npm.githubusercontent.com/$name?X-Signature=abc") }
+    }
+    if url.host == "pkg-npm.githubusercontent.com" {
+        let version = without_suffix(without_prefix(url.path, "/sdk-") ?? "", ".tgz") ?? ""
+        let body = if w.tamper.is_empty() { npm_tarball_of(w, version) } else { w.tamper.clone() }
+        return if body.is_empty() { HttpResponse { status: 404 } } else { HttpResponse { status: 200, body } }
+    }
+    HttpResponse { status: 404 }
+}
+
+/// The argument after `name`.
+priv fn flag_of(args: Vec<str>, name: str) -> str {
+    for i in 1..args.len() {
+        if args[i - 1] == name { return args[i].clone() }
+    }
+    ""
+}
+
+/// Runs a fake `npm` command. `tgz` is the file it publishes.
+priv fn npm_acts(mut w: NpmWorldState, command: CommandLine, tgz: Vec<u8>) -> CommandOutput {
+    let ok = CommandOutput { success: true, code: .Some(0) }
+    let action = command.args.get_cloned(0) ?? ""
+    if action == "--version" {
+        ok.stdout = std.bytes.of_str(w.npm_version)
+        return ok
+    }
+    w.commands.push(command.text())
+    w.directories.push(command.cwd.clone())
+    if action == "publish" && w.refuse_publish { return failing("npm ERR! 403 Forbidden ghp_token") }
+    let lands = !w.swallow
+        && (!w.scope_elsewhere || holds(command.args, SCOPE_PIN))
+        && (!w.inherited_dry_run || holds(command.args, "--dry-run=false"))
+    if !lands { return ok }
+    let (tag, version) = if action == "publish" {
+        let files = read_tarball_files(tgz, ["package.json"], 1048576) catch { Refused { .. } => return failing("unreadable tarball") }
+        let package = read_value(archived(files, "package.json") ?? []) catch { Refused { .. } => return failing("unreadable package.json") }
+        let version = json_text_at(package, "version") ?? ""
+        if !npm_tarball_of(w, version).is_empty() { return failing("npm refuses a re-publish") }
+        w.versions.push((version.clone(), tgz.clone()))
+        (flag_of(command.args, "--tag"), version)
+    } else {
+        let spec = command.args.get_cloned(2) ?? ""
+        let version = match cut_last(spec, "@") {
+            .Some(sides) => sides.1
+            .None => ""
+        }
+        (command.args.get_cloned(3) ?? "", version)
+    }
+    if tag == "latest" { w.latest = version } else { w.other_tag = "$tag@$version" }
+    ok
+}
+
+priv layer NpmWorld: HttpTransport, CommandRunner, NpmControl needs { std.sys.Fs } {
+    let world: std.sync.Shared<std.sync.Mutex<NpmWorldState>> = std.sync.Shared.new_mutex<NpmWorldState>(NpmWorldState {})
+
+    fn state() -> NpmWorldState {
+        std.sync.Shared.with_mutex<NpmWorldState, NpmWorldState>(world, |mut w: NpmWorldState| -> NpmWorldState { w.clone() })
+    }
+    fn put_state(state: NpmWorldState) {
+        std.sync.Shared.with_mutex<NpmWorldState, ()>(world, |mut w: NpmWorldState| { w = state.clone() })
+    }
+    fn get(request: HttpRequest) -> HttpResponse fails { Refused } {
+        let authorization = request.authorization.reveal()
+        std.sync.Shared.with_mutex<NpmWorldState, HttpResponse>(world, |mut w: NpmWorldState| -> HttpResponse { npm_answer(mut w, request.url, authorization) })
+    }
+    fn revoke(_url: std.url.Url, _token: SecretText, _roots: str) fails { Refused } {
+        fail refused("npm revokes nothing")
+    }
+    fn exchange(_url: std.url.Url, _bearer: SecretText, _json: SecretText, _roots: str) -> Vec<u8> fails { Refused } {
+        fail refused("npm exchanges nothing here")
+    }
+    fn run(command: CommandLine) -> CommandOutput fails { Refused } {
+        let tgz: Vec<u8> = if command.args.get_cloned(0) == Option.Some("publish") { read_file(command.args.get_cloned(1) ?? "")? } else { [] }
+        std.sync.Shared.with_mutex<NpmWorldState, CommandOutput>(world, |mut w: NpmWorldState| -> CommandOutput { npm_acts(mut w, command, tgz) })
+    }
+}
+
+/// A tarball npm would pack for this package at `version`; `digest` is its content digest.
+priv fn npm_release(version: str, digest: str) -> Vec<u8> {
+    let content = if digest.contains(":") { digest.clone() } else { "crucible-content-1:sha256:${std.enc.hex_str(std.bytes.of_str(digest))}" }
+    tarball([
+        ("package/package.json", "{\"name\":\"$NPM_PACKAGE\",\"version\":\"$version\",\"publishConfig\":{\"registry\":\"https://npm.pkg.github.com/\",\"access\":\"restricted\"}}"),
+        ("package/crucible.json", "{\"schemaVersion\":2,\"generator\":\"crucible\",\"language\":\"ts\",\"packageVersion\":\"$version\",\"serviceVersion\":\"2026-10-01\",\"contentDigest\":\"$content\"}"),
+        ("package/crucible-model.json", "{\"format\":5}"),
+        ("package/dist/index.js", "export {};\n"),
+    ])
+}
+
+priv fn npm_token() -> Credential {
+    Credential.bearer(url_of(NPM_REGISTRY), SecretText.new("ghp_token"))
+}
+
+priv fn npm_config(access: Option<NpmAccess>) -> NpmChannelConfig {
+    NpmChannelConfig { registry: NPM_REGISTRY, package: NPM_PACKAGE, access }
+}
+
+priv fn npm_route(access: Option<NpmAccess>) -> NpmChannel fails { ChannelError } {
+    NpmChannel.new(npm_config(access))?.with_confirmation(2, 0)
+}
+
+priv fn npm_channel(access: Option<NpmAccess>) -> Channel fails { ChannelError } {
+    Channel.npm(npm_route(access)?, npm_token())
+}
+
+/// The registry holds `versions`, the last of them `latest`.
+priv fn stock(versions: Vec<(str, Vec<u8>)>, latest: str) needs { NpmControl } {
+    NpmControl.put_state(NpmWorldState { versions: versions.clone(), latest: latest.clone() })
+}
+
+priv fn npm_request(version: Version, artifact: str) -> PublishRequest {
+    PublishRequest { sdk: "ts", version: version.clone(), artifact: artifact.clone() }
+}
+
+priv fn put_bytes_at(path: str, bytes: [u8]) -> str needs { std.sys.Fs } {
+    let _ = try write_file(path, bytes)
+    path.clone()
+}
+
+priv fn no_release() -> LastRelease {
+    LastRelease { version: Version.new(0, 0, 0), artifact: "" }
+}
+
+test "reads the last release from inside its tarball" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        // A dist-tag pointing back does not decide the baseline.
+        stock([
+            ("0.1.0", npm_release("0.1.0", "c:sha256:01")),
+            ("0.10.0", npm_release("0.10.0", "crucible-content-1:sha256:10")),
+            ("0.9.0", npm_release("0.9.0", "c:sha256:09")),
+            ("1.0.0-rc.1", npm_release("1.0.0-rc.1", "c:sha256:cc")),
+        ], "0.9.0")
+        let world = NpmControl.state()
+        world.private = true
+        NpmControl.put_state(world)
+        let last = npm_channel(.Some(NpmAccess.Restricted))?.read_last()?.last() ?? no_release()
+        assert last.version == Version.new(0, 10, 0)
+        assert last.content_digest() == .Some("crucible-content-1:sha256:10")
+        assert last.service_version() == .Some("2026-10-01")
+        assert last.model == .Some("{\"format\":5}")
+        assert last.artifact.starts_with("sha512-")
+        assert last.legacy == .None
+        // The token went to the registry, never to the CDN the tarball redirects to.
+        assert NpmControl.state().requests == [
+            "+https://npm.pkg.github.com/@operation-pigeon%2fsdk",
+            "+https://npm.pkg.github.com/download/@operation-pigeon/sdk/0.10.0/sdk-0.10.0.tgz",
+            "https://pkg-npm.githubusercontent.com/sdk-0.10.0.tgz?X-Signature=abc",
+        ]
+    } }
+}
+
+/// What package_sdks.py published: a contractHash in package.json and the schema-1 crucible.json
+/// the generator wrote.
+test "imports pigeon's legacy typescript release" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        stock([("0.1.7", tarball([
+            ("package/package.json", "{\"name\":\"$NPM_PACKAGE\",\"version\":\"0.1.7\",\"contractHash\":\"a03f504b\"}"),
+            ("package/crucible.json", "{\"generatorVersion\":\"0.5.0\",\"service\":\"vip.mailpigeon#Pigeon\",\"serviceVersion\":\"2026-01-01\",\"schemaSha256\":\"ab\"}"),
+        ]))], "0.1.7")
+        let read = npm_channel(.None)?.read_last()?
+        let last = read.last() ?? no_release()
+        let summary = LastSummary.of(read) ?? LastSummary { version: Version.new(0, 0, 0), artifact: "" }
+        assert summary.provenance_schema == .Some(1)
+        assert last.content_digest() == .None
+        assert last.legacy == .Some(LegacyRecord.ContractHash("a03f504b"))
+        // So the first crucible sdk release counts as changed and takes a patch.
+        assert choose(Inputs { sdk: "ts", read })?.version == .Some(Version.new(0, 1, 8))
+    } }
+}
+
+test "a 404 is empty only when it can be trusted" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        // With credentials, 404 is "no such package".
+        assert npm_channel(.None)?.read_last()? == .Empty
+        // Without, a restricted (or unspecified) package could be private.
+        let hidden: Vec<Option<NpmAccess>> = [.None, .Some(NpmAccess.Restricted)]
+        for access in hidden {
+            let shown = channel_said(try Channel.npm(npm_route(access)?, Credential.none()).read_last())
+            assert shown.starts_with("npm @operation-pigeon/sdk on https://npm.pkg.github.com/ cannot be read: the registry answered 404 to a read without credentials")
+            assert shown.contains("`//npm.pkg.github.com/:_authToken=$${NODE_AUTH_TOKEN}`")
+        }
+        // A public package's anonymous 404 is trustworthy.
+        assert Channel.npm(npm_route(.Some(NpmAccess.Public))?, Credential.none()).read_last()? == .Empty
+        // A credential skipped for an unset variable is named when the channel cannot be read
+        // without it.
+        let noted = npm_route(.Some(NpmAccess.Restricted))?.with_credential_note("the .npmrc _authToken names $${NODE_AUTH_TOKEN}, which is not set")
+        assert channel_said(try Channel.npm(noted, Credential.none()).read_last()).ends_with("(the .npmrc _authToken names $${NODE_AUTH_TOKEN}, which is not set)")
+    } }
+}
+
+test "refusals and server errors are unreadable, not empty" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        for (status, words) in [
+            (401u16, "the registry refused the credential from .npmrc (401)"),
+            (403u16, "the registry refused the credential from .npmrc (403)"),
+            (500u16, "the registry answered 500"),
+            (502u16, "the registry answered 502"),
+        ] {
+            NpmControl.put_state(NpmWorldState { status })
+            assert channel_said(try npm_channel(.None)?.read_last()) == "npm @operation-pigeon/sdk on https://npm.pkg.github.com/ cannot be read: $words"
+        }
+    } }
+}
+
+test "a tarball that is not what the registry lists is refused" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        NpmControl.put_state(NpmWorldState { versions: [("0.1.0", npm_release("0.1.0", "d"))], tamper: npm_release("0.1.0", "other") })
+        assert channel_said(try npm_channel(.None)?.read_last()).ends_with("the tarball of 0.1.0 does not match its dist.integrity")
+        stock([("0.1.0", npm_release("0.0.9", "d"))], "0.1.0")
+        assert channel_said(try npm_channel(.None)?.read_last()).ends_with("the tarball listed as 0.1.0 is @operation-pigeon/sdk 0.0.9")
+    } }
+}
+
+test "compares a published npm version by its bytes" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let tested = npm_release("0.2.0", "d2")
+        stock([("0.2.0", tested.clone())], "0.2.0")
+        let same = put_bytes_at("$dir/same.tgz", tested)
+        let other = put_bytes_at("$dir/other.tgz", npm_release("0.2.0", "d3"))
+        let npm = npm_channel(.None)?
+        assert npm.check_published(Version.new(0, 2, 0), same)? == .SameBytes
+        assert npm.check_published(Version.new(0, 2, 0), other)? == .DifferentBytes { detail: "the registry's dist.integrity for 0.2.0 is not the tested tarball's" }
+        assert npm.check_published(Version.new(0, 2, 1), same)? == .Absent
+    } }
+}
+
+test "publishes the tested tarball with the channel's settings" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        stock([("0.2.0", npm_release("0.2.0", "d2"))], "0.2.0")
+        let artifact = put_bytes_at("$dir/sdk-0.2.1.tgz", npm_release("0.2.1", "d3"))
+        let version = Version.new(0, 2, 1)
+        // npm runs in its project directory, the one whose .npmrc was read.
+        let npm = Channel.npm(npm_route(.Some(NpmAccess.Restricted))?.with_project(dir), npm_token())
+        let preview = npm.describe_publish(npm_request(version, artifact))?
+        assert npm.publish(npm_request(version, artifact))? == "published @operation-pigeon/sdk@0.2.1 with dist-tag latest"
+        let world = NpmControl.state()
+        assert world.commands == ["npm publish $artifact --ignore-scripts --tag latest --registry https://npm.pkg.github.com/ $SCOPE_PIN --dry-run=false --access restricted"]
+        assert preview == world.commands
+        assert world.directories == [dir.clone()]
+        assert npm.check_published(version, artifact)? == .SameBytes
+    } }
+}
+
+test "refuses a tarball bound elsewhere" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let npm = npm_channel(.Some(NpmAccess.Restricted))?
+        let own = "\"name\":\"$NPM_PACKAGE\",\"version\":\"0.2.1\""
+        for (package, expected) in [
+            ("{\"name\":\"other\",\"version\":\"0.2.1\"}", "it is \"other\", not @operation-pigeon/sdk"),
+            ("{\"name\":\"$NPM_PACKAGE\",\"version\":\"0.2.2\"}", "it is version \"0.2.2\", not 0.2.1"),
+            ("{$own,\"private\":true}", "its package.json says \"private\": true"),
+            ("{$own,\"publishConfig\":{\"registry\":\"https://registry.npmjs.org/\"}}", "its publishConfig.registry is https://registry.npmjs.org/, not this channel's"),
+            ("{$own,\"publishConfig\":{\"access\":\"public\"}}", "its publishConfig.access is public, not restricted"),
+            // Only the publishConfig keys the generator writes are accepted: any other could
+            // redirect or change the upload.
+            ("{$own,\"publishConfig\":{\"@operation-pigeon:registry\":\"x\"}}", "its publishConfig sets \"@operation-pigeon:registry\"; only registry and access are allowed"),
+            ("{$own,\"publishConfig\":{\"tag\":\"x\"}}", "its publishConfig sets \"tag\"; only registry and access are allowed"),
+            ("{$own,\"publishConfig\":{\"dry-run\":\"x\"}}", "its publishConfig sets \"dry-run\"; only registry and access are allowed"),
+            ("{$own,\"publishConfig\":{\"provenance\":\"x\"}}", "its publishConfig sets \"provenance\"; only registry and access are allowed"),
+        ] {
+            let artifact = put_bytes_at("$dir/a.tgz", tarball([("package/package.json", package.clone())]))
+            assert channel_said(try npm.publish(npm_request(Version.new(0, 2, 1), artifact))) == "$artifact cannot be published to ${npm.describe()}: $expected"
+        }
+        assert NpmControl.state().commands.is_empty()
+    } }
+}
+
+test "a failed npm publish never shows the token" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        NpmControl.put_state(NpmWorldState { versions: [("0.2.0", npm_release("0.2.0", "d2"))], latest: "0.2.0", refuse_publish: true })
+        let artifact = put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3"))
+        assert channel_said(try npm_channel(.None)?.publish(npm_request(Version.new(0, 2, 1), artifact))).ends_with("failed: npm ERR! 403 Forbidden <redacted>")
+    } }
+}
+
+test "the dist-tag never moves backwards" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        // latest already points past the version being published (a manual tag, or a later line):
+        // it stays, and the release gets its own tag.
+        stock([("0.2.0", npm_release("0.2.0", "d")), ("0.5.0", npm_release("0.5.0", "d"))], "0.5.0")
+        let npm = npm_channel(.None)?
+        let version = Version.new(0, 2, 1)
+        let request = npm_request(version, put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3")))
+        assert npm.describe_publish(request)?.get_cloned(1) == .Some("(dist-tag latest already points past 0.2.1, so it stays)")
+        let _ = npm.publish(request)?
+        let world = NpmControl.state()
+        assert world.other_tag == "latest-0.2@0.2.1"
+        assert world.latest == "0.5.0"
+        // settle points the tag forward, never back.
+        assert npm.settle(version)? == []
+        world.latest = "0.2.0"
+        NpmControl.put_state(world)
+        assert npm.settle(version)? == ["pointed dist-tag latest at 0.2.1"]
+        assert NpmControl.state().latest == "0.2.1"
+        assert (NpmControl.state().commands.get_cloned(1) ?? "").starts_with("npm dist-tag add @operation-pigeon/sdk@0.2.1 latest --registry")
+    } }
+}
+
+/// npm sends a scoped package wherever an `.npmrc` scope says, and an inherited `dry-run` makes it
+/// upload nothing: the commands pin both, so the release lands on the channel's registry.
+test "the scope registry and dry run are pinned on every command" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        NpmControl.put_state(NpmWorldState { versions: [("0.2.0", npm_release("0.2.0", "d2"))], latest: "0.2.0", scope_elsewhere: true, inherited_dry_run: true })
+        let npm = npm_channel(.None)?
+        let version = Version.new(0, 2, 1)
+        let _ = npm.publish(npm_request(version, put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3"))))?
+        let world = NpmControl.state()
+        assert world.latest == "0.2.1"
+        world.latest = "0.2.0"
+        NpmControl.put_state(world)
+        assert npm.settle(version)?.len() == 1
+        assert NpmControl.state().latest == "0.2.1"
+    } }
+}
+
+/// The resumable publish, end to end on the npm channel.
+test "publish resumes and stops on a moved channel" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        NpmControl.put_state(NpmWorldState { versions: [("0.2.0", npm_release("0.2.0", "d2"))], latest: "0.2.0", private: true })
+        let npm = npm_channel(.Some(NpmAccess.Restricted))?
+        let baseline: Option<Baseline> = match npm.latest()? {
+            .Some(release) => .Some(release.baseline())
+            .None => .None
+        }
+        let artifact = put_bytes_at("$dir/sdk-0.2.1.tgz", npm_release("0.2.1", "d3"))
+        let item = PublishItem { sdk: "ts", version: Version.new(0, 2, 1), baseline, artifact: artifact.clone(), artifact_sha256: .Some(sha256_file(artifact)?) }
+        let journal = Journal.load(dir)?
+
+        // Without --execute: says what it would do, uploads and journals nothing.
+        let planned: str = match publish(npm, item, dir, mut journal, .DryRun)? {
+            .WouldPublish(lines) => lines.get_cloned(0) ?? ""
+            _ => ""
+        }
+        assert planned.starts_with("npm publish")
+        assert NpmControl.state().commands.is_empty()
+        assert !is_file(Journal.path(dir))
+        assert publish(npm, item, dir, mut journal, .Execute)? is .Published { .. }
+        assert NpmControl.state().commands.len() == 1
+
+        // A rerun with the journal skips it without asking the registry.
+        let before = NpmControl.state().requests.len()
+        let reloaded = Journal.load(dir)?
+        assert publish(npm, item, dir, mut reloaded, .Execute)? is .Journaled(_)
+        assert NpmControl.state().requests.len() == before
+
+        // A rerun that lost publication.json finds the same bytes and is done.
+        remove_quietly(Journal.path(dir))
+        let fresh = Journal.load(dir)?
+        assert fresh.uploads.is_empty()
+        assert publish(npm, item, dir, mut fresh, .Execute)? == .AlreadyPublished { notes: [] }
+        let outcome: Option<UploadOutcome> = match fresh.find("ts", Version.new(0, 2, 1)) {
+            .Some(upload) => .Some(upload.outcome)
+            .None => .None
+        }
+        assert outcome == .Some(UploadOutcome.AlreadyPublished)
+        assert NpmControl.state().commands.len() == 1
+
+        // A plan made against 0.2.0 for 0.2.2, after 0.2.1 went out: moved.
+        let stale = item.clone()
+        stale.version = Version.new(0, 2, 2)
+        stale.artifact = put_bytes_at("$dir/sdk-0.2.2.tgz", npm_release("0.2.2", "d4"))
+        stale.artifact_sha256 = .None
+        let moved = publish_said(try publish(npm, stale, dir, mut fresh, .Execute))
+        assert moved.starts_with("ts: ${npm.describe()} moved since the plan: the plan was made against 0.2.0 (sha512-")
+        assert moved.ends_with("; make a new plan")
+
+        // Other bytes under the plan's version: a conflict, never a replace.
+        let other = item.clone()
+        other.artifact = put_bytes_at("$dir/other.tgz", npm_release("0.2.1", "zz"))
+        other.artifact_sha256 = .None
+        let empty = Journal {}
+        assert publish_said(try publish(npm, other, dir, mut empty, .Execute)).ends_with("a published version is never replaced, so make a new plan")
+
+        // The artifact changed since release.json recorded it.
+        let _ = put_bytes_at(artifact, npm_release("0.2.1", "tampered"))
+        assert publish_said(try publish(npm, item, dir, mut empty, .Execute)).starts_with("ts: $artifact is not the tested artifact (SHA-256 ")
+    } }
+}
+
+test "a first release publishes to an empty channel" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let npm = npm_channel(.None)?
+        let item = PublishItem { sdk: "ts", version: Version.new(0, 1, 0), artifact: put_bytes_at("$dir/a.tgz", npm_release("0.1.0", "d")) }
+        let first = Journal {}
+        assert publish(npm, item, dir, mut first, .Execute)? is .Published { .. }
+        // The same plan again (a rerun) is recognised, not re-published.
+        let again = Journal {}
+        assert publish(npm, item, dir, mut again, .Execute)? is .AlreadyPublished { .. }
+    } }
+}
+
+/// An npm that reports success without uploading is caught, and nothing is journalled: the next run
+/// publishes for real.
+test "a success the registry does not show is not recorded" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        NpmControl.put_state(NpmWorldState { swallow: true })
+        let npm = npm_channel(.None)?
+        let item = PublishItem { sdk: "ts", version: Version.new(0, 1, 0), artifact: put_bytes_at("$dir/a.tgz", npm_release("0.1.0", "d")) }
+        let journal = Journal {}
+        assert publish_said(try publish(npm, item, dir, mut journal, .Execute)).ends_with("npm reported success, but the registry does not show 0.1.0 with the tested bytes; nothing is recorded as published")
+        assert journal.uploads.is_empty()
+        assert !is_file(Journal.path(dir))
+        NpmControl.put_state(NpmWorldState {})
+        assert publish(npm, item, dir, mut journal, .Execute)? is .Published { .. }
+    } }
+}
+
+/// The registry can take a while to show an upload: it is asked again, `confirm_delay_ms` apart.
+test "a slow registry is asked again until it gives up" {
+    provide { std.sys.Host } { provide { NpmWorld, std.sys.Clock.Test } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        NpmControl.put_state(NpmWorldState { swallow: true })
+        let slow = Channel.npm(NpmChannel.new(npm_config(.None))?, npm_token())
+        let artifact = put_bytes_at("$dir/a.tgz", npm_release("0.1.0", "d"))
+        assert channel_said(try slow.publish(npm_request(Version.new(0, 1, 0), artifact))).contains("does not show")
+        // One read to choose the tag, then twelve, five seconds apart.
+        assert NpmControl.state().requests.len() == 13
+        assert std.sys.Clock.TestControl.reading() == 55000000000
+    } }
+}
+
+/// A journal entry skips an upload only for the same channel and bytes: a restored or stale journal
+/// must not hide a different release.
+test "a journal entry for other bytes or another channel is refused" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let npm = npm_channel(.None)?
+        let artifact = put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3"))
+        let actual = sha256_file(artifact)?
+        let item = PublishItem { sdk: "ts", version: Version.new(0, 2, 1), artifact }
+        let elsewhere = "npm @operation-pigeon/sdk on https://registry.npmjs.org/"
+        for (channel, sha) in [(npm.describe(), "0000"), (elsewhere, actual.clone())] {
+            let journal = Journal { uploads: [Upload { sdk: "ts", version: Version.new(0, 2, 1), channel: channel.clone(), artifact_sha256: .Some(sha.clone()), outcome: .Published, detail: "", completed_at: 0 }] }
+            let shown = publish_said(try publish(npm, item, dir, mut journal, .Execute))
+            assert shown == "ts: publication.json already lists 0.2.1, but not this upload: it records $channel with artifact $sha, and this upload is ${npm.describe()} with $actual; remove the entry only if that upload really happened elsewhere"
+        }
+        assert NpmControl.state().commands.is_empty()
+    } }
+}
+
+/// npm publishes only with the credential at the registry's exact key: a gap is reported before
+/// anything runs, in the dry run too.
+test "a publish npm would refuse for its credential stops first" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        stock([("0.2.0", npm_release("0.2.0", "d2"))], "0.2.0")
+        let npm = Channel.npm(npm_route(.None)?.with_publish_problem("npm publish reads only `//npm.pkg.github.com/:_authToken`"), npm_token())
+        let version = Version.new(0, 2, 1)
+        let request = npm_request(version, put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3")))
+        assert channel_said(try npm.publish(request)).contains("reads only")
+        assert channel_said(try npm.describe_publish(request)).contains("reads only")
+        assert channel_said(try npm.settle(version)).contains("repairing a dist-tag needs a registry token: npm publish reads only")
+        assert NpmControl.state().commands.is_empty()
+    } }
+}
+
+test "publishing needs npm 9" {
+    provide { std.sys.Host } { provide { NpmWorld } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let request = npm_request(Version.new(0, 2, 1), put_bytes_at("$dir/a.tgz", npm_release("0.2.1", "d3")))
+        NpmControl.put_state(NpmWorldState { npm_version: "8.19.4" })
+        assert channel_said(try npm_channel(.None)?.publish(request)).ends_with("npm 8.19.4 is too old: publishing needs npm 9 or later")
+        NpmControl.put_state(NpmWorldState { npm_version: "hello" })
+        assert channel_said(try npm_channel(.None)?.publish(request)).ends_with("`npm --version` printed \"hello\", not a version")
+        assert NpmControl.state().versions.is_empty()
+    } }
+}
+
+test "trusted publishing requires public npm and both oidc variables" {
+    provide { std.sys.Host } { provide { NpmWorld, std.sys.Env.Test } {
+        NpmControl.put_state(NpmWorldState { npm_version: "11.5.1" })
+        std.sys.Env.TestControl.set("ACTIONS_ID_TOKEN_REQUEST_URL", "https://actions.example/oidc")
+        for (url, oidc, configured, ready, provenance) in [
+            ("https://registry.npmjs.org/", true, "", true, true),
+            ("https://registry.npmjs.org/", true, "$${NODE_AUTH_TOKEN}", true, true),
+            ("https://registry.npmjs.org/", false, "", false, false),
+            ("https://npm.pkg.github.com/", true, "", false, false),
+            ("https://registry.npmjs.org/", true, "explicit", true, false),
+        ] {
+            if oidc { std.sys.Env.TestControl.set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture") } else { std.sys.Env.TestControl.unset("ACTIONS_ID_TOKEN_REQUEST_TOKEN") }
+            let registry = registry_url(url)?
+            let text = if configured.is_empty() { "" } else { "${npm_registry_key(registry)}:_authToken=$configured" }
+            let lookup = npm_credential_in(registry, text)
+            let route = NpmChannel.new(NpmChannelConfig { registry: url.clone(), package: "weather" })?
+            route.trusted_publishing = npm_trusted_publishing(registry, lookup)
+            route.publish_problem = lookup.publish_problem.clone()
+            assert (channel_said(try npm_ready(route)) == "ok") == ready
+            let command = npm_publish_command(route, "sdk.tgz", "latest")?.text()
+            for flag in ["--provenance", "--userconfig", "--globalconfig"] { assert command.contains(flag) == provenance }
+        }
+    } }
+}
+
+test "npm configurations are checked" {
+    let named = "npm $NPM_PACKAGE: "
+    for (registry, words) in [
+        ("http://npm.pkg.github.com", "http://npm.pkg.github.com/: an npm channel is read over HTTPS only"),
+        ("https://t:x@npm.pkg.github.com", "https://***@npm.pkg.github.com/: credentials come from .npmrc, never the channel URL"),
+        ("https://r.example/?q=1", "https://r.example/: has a query or fragment"),
+        ("not a url", "\"not a url\": not a registry URL"),
+    ] {
+        assert channel_said(try NpmChannel.new(NpmChannelConfig { registry: registry.clone(), package: NPM_PACKAGE })) == "$named$words"
+    }
+    assert channel_said(try NpmChannel.new(NpmChannelConfig { registry: NPM_REGISTRY, package: "Not/Valid" })) == "npm Not/Valid: \"Not/Valid\" is not an npm package name"
+    assert channel_said(try NpmChannel.new(NpmChannelConfig { registry: NPM_REGISTRY, package: NPM_PACKAGE, dist_tag: "1.2.3" })).contains("cannot be a dist-tag")
+    let config = NpmChannelConfig { registry: NPM_REGISTRY, package: NPM_PACKAGE, access: .Some(NpmAccess.Restricted), dist_tag: "next" }
+    assert NpmChannelConfig.from_json(config.to_json())? == config
+}
+
+test "dist-tags follow npm's rules" {
+    for good in ["latest", "next", "latest-0.2", "beta_1", "rc.1"] { assert dist_tag_problem(good) == .None }
+    for bad in ["", "1.x", "^1", "1", "*", "v1.2.3", "1.2.3", ">=1", "a b", "a/b", "1 - 2"] { assert dist_tag_problem(bad).is_some() }
+}
+
+/// A registry URL with user information is refused without showing it.
+test "registry errors never show user information" {
+    for text in [
+        "http://_:npm_SECRET@r.example/",
+        "https://npm_SECRET@r.example/",
+        "https://_:npm_SECRET@r.example:99999/",
+        "https:/_:npm_SECRET@r.example/",
+        "https:npm_SECRET@r.example/",
+    ] {
+        let shown = said(try registry_url(text))
+        assert shown != "ok"
+        assert !shown.contains("npm_SECRET")
+    }
+}
+
+test "registry urls are https without credentials" {
+    assert registry_url("https://npm.pkg.github.com")?.href() == "https://npm.pkg.github.com/"
+    assert registry_url("https://r.example/npm/repo")?.href() == "https://r.example/npm/repo/"
+    assert registry_url("https://NPM.pkg.github.com./")?.href() == "https://npm.pkg.github.com/"
+    assert registry_url("https://r.example:8443")?.href() == "https://r.example:8443/"
+}
+
+test "npm package names" {
+    for good in ["@operation-pigeon/sdk", "pigeon-sdk", "a.b_c~d"] { assert valid_npm_package(good) }
+    for bad in ["", "@scope", "@/x", "Upper", ".hidden", "a b", "@s/../x", "a/b"] { assert !valid_npm_package(bad) }
+}

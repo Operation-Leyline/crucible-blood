@@ -1,0 +1,390 @@
+/// Choosing an SDK's next version against its last release.
+///
+/// 1. Unchanged, and the floor is not above the last version: no release.
+/// 2. Otherwise the highest of the last version raised by the change's kind, the floor, and
+///    anything `--bump` asks for.
+///
+/// The planner passes the generator change kind as `Inputs.change`. A break in the model the SDK
+/// exposes, found by comparing the last release's `crucible-model.json` with the current one
+/// (`Inputs.model_breaks`), is a breaking change. On an SDK line of an older release the
+/// service's `version` never changes, so that comparison is what makes a break which reaches the
+/// line, excepted in the model or not, a major of that line.
+namespace crucible.sdk.release
+
+/// How much a change moves an SDK. A stronger kind wins.
+@derive(Copy, Eq, Ord, Show)
+pub enum ChangeKind {
+    Patch
+    Additive
+    Breaking
+}
+
+/// `--bump` spellings: `patch`; `minor` or `additive`; `major` or `breaking`.
+pub fn ChangeKind.parse(text: str) -> Option<ChangeKind> {
+    match text {
+        "patch" => .Some(ChangeKind.Patch)
+        "minor" | "additive" => .Some(ChangeKind.Additive)
+        "major" | "breaking" => .Some(ChangeKind.Breaking)
+        _ => .None
+    }
+}
+
+/// How records spell it: `patch`, `additive`, `breaking`.
+pub fn ChangeKind.text(k: ChangeKind) -> str {
+    match k {
+        .Patch => "patch"
+        .Additive => "additive"
+        .Breaking => "breaking"
+    }
+}
+
+/// The kind the generator's own change log gives (`crucible.codegen.generator_change_kind`).
+pub fn ChangeKind.of_generator(kind: crucible.codegen.ChangeKind) -> ChangeKind {
+    match kind {
+        .Patch => .Patch
+        .Additive => .Additive
+        .Breaking => .Breaking
+    }
+}
+
+/// `last` raised by `kind`, by Cargo's and npm's caret rules: below 1.0 a break moves the minor
+/// and anything else the patch. 1.0 is never computed; a floor of `1.0.0` makes it. Pre-release
+/// and build metadata are dropped. A number already at its limit stays there, so the result is
+/// not above `last` and publishing refuses it.
+pub fn raise(last: Version, kind: ChangeKind) -> Version {
+    match (last.major == 0, kind) {
+        (true, .Breaking) => Version.new(0, last.minor.saturating_add(1), 0)
+        (true, _) => Version.new(0, last.minor, last.patch.saturating_add(1))
+        (false, .Breaking) => Version.new(last.major.saturating_add(1), 0, 0)
+        (false, .Additive) => Version.new(last.major, last.minor.saturating_add(1), 0)
+        (false, .Patch) => Version.new(last.major, last.minor, last.patch.saturating_add(1))
+    }
+}
+
+/// One `--bump <name>=<kind>`.
+@derive(Eq, Show)
+pub struct Bump {
+    pub sdk: str
+    pub kind: ChangeKind
+}
+
+pub fn Bump.parse(text: str) -> Bump fails { Refused } {
+    let shown = quoted(text)
+    let .Some(sides) = cut_first(text, "=") else {
+        fail refused("--bump $shown: expected <sdk>=<patch|minor|major>")
+    }
+    let (sdk, word) = sides
+    if sdk.is_empty() { fail refused("--bump $shown: no SDK name") }
+    let .Some(kind) = ChangeKind.parse(word) else {
+        fail refused("--bump $shown: ${quoted(word)} is not patch, minor (additive) or major (breaking)")
+    }
+    Bump { sdk: sdk.clone(), kind }
+}
+
+/// Why a version was chosen. Recorded in `plan.json` and printed by `plan`.
+@derive(Eq, Show)
+pub enum Reason {
+    /// `--first-release` on an empty channel.
+    FirstRelease
+    /// The content digest differs from the last release's.
+    ContentChanged { last: str, current: str }
+    /// The model the SDK exposes breaks since the last release: the compatibility comparison of
+    /// the two, both families at error and no exception applied, found these.
+    ModelBreak(Vec<str>)
+    /// The last release has no schema-2 content digest (it predates SDK packaging), so it counts
+    /// as changed, once.
+    NoContentDigest
+    /// Content unchanged, but the floor is above the last version.
+    FloorAboveLast(Version)
+    /// The last version raised by the change's kind decided the version.
+    Change(ChangeKind)
+    /// The floor decided the version.
+    Floor(Version)
+    /// `--bump` decided the version.
+    Bumped(ChangeKind)
+}
+
+/// The reason as `plan` prints it.
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        .FirstRelease => "first release (--first-release)"
+        .ContentChanged { last, current } => "content changed (${short_digest(last)} -> ${short_digest(current)})"
+        .NoContentDigest => "the last release has no content digest (it predates crucible.json schema 2), so it counts as changed once"
+        .ModelBreak(findings) => {
+            let first = findings.get_cloned(0) ?? ""
+            let said = "the model breaks since the last release: $first"
+            if findings.len() > 1 { "$said (and ${findings.len() - 1} more)" } else { said }
+        }
+        .FloorAboveLast(floor) => "content unchanged, but the floor $floor is above the last release"
+        .Change(kind) => "a ${kind.text()} change"
+        .Floor(floor) => "the floor is $floor"
+        .Bumped(kind) => "--bump ${kind.text()}"
+    }
+}
+
+priv fn short_digest(digest: str) -> str {
+    let hex = match cut_last(digest, ":") {
+        .Some(sides) => {
+            let (_, last) = sides
+            last.clone()
+        }
+        .None => digest.clone()
+    }
+    first_chars(hex, 12)
+}
+
+/// What the rule decided for one SDK.
+@derive(Eq, Show)
+pub struct Decision {
+    /// The last release's version, `.None` on an empty channel.
+    pub last: Option<Version>
+    /// The release the plan is made against; `publish` stops if the channel's latest release is
+    /// no longer this.
+    pub baseline: Option<Baseline>
+    /// The version to release, or `.None`: unchanged, no release.
+    pub version: Option<Version>
+    pub reasons: Vec<Reason>
+    /// Advice that does not change the decision, such as a `.cru` service's changed `version`
+    /// without `--bump major`.
+    pub warnings: Vec<str>
+}
+
+/// Everything the rule reads for one SDK. A new value defaults to a patch, with no floor, bump
+/// or first release.
+@derive(Eq, Show)
+pub struct Inputs {
+    pub sdk: str
+    /// The channel, read. Reading must have succeeded: an unreadable channel fails the plan
+    /// before the rule runs.
+    pub read: ChannelRead
+    /// The current package's content digest, generated from the current inputs *at the last
+    /// release's version*. Unused on an empty channel.
+    pub current_digest: Option<str> = .None
+    /// The SDK's `version` floor.
+    pub floor: Option<Version> = .None
+    /// The strongest applicable generator change.
+    pub change: ChangeKind = .Patch
+    /// `--bump <sdk>=<kind>`.
+    pub bump: Option<ChangeKind> = .None
+    /// `--first-release <sdk>`.
+    pub first_release: bool = false
+    /// For a `.cru` service only: the release the SDK is generated for (its line's, or the
+    /// current `version`), compared with the last release's `serviceVersion`. A line's never
+    /// changes, so this never warns on one.
+    pub cru_service_version: Option<str> = .None
+    /// The findings of comparing the last release's `crucible-model.json` with the model the
+    /// current package exposes, with the guard's comparison at error for both families and no
+    /// exception: an excepted finding is still a break. Empty when nothing breaks, or when the
+    /// last release carries no model to compare.
+    pub model_breaks: Vec<str> = []
+    /// Why the change could not be classified. For example, an SDK line has no readable model
+    /// snapshot, or the baseline was built with a newer generator change log. A release then
+    /// needs an explicit bump.
+    pub unjudged: Option<str> = .None
+}
+
+/// Why no version can be chosen.
+@derive(Eq, Show)
+pub enum VersionError {
+    NeedsFirstRelease { sdk: str }
+    NotFirstRelease { sdk: str, last: Version }
+    MissingDigest { sdk: str, last: Version }
+    InvalidFloor { sdk: str, floor: Version }
+    NeedsBump { sdk: str, reason: str }
+}
+
+pub fn VersionError.text(e: VersionError) -> str {
+    match e {
+        .NeedsFirstRelease { sdk } => "$sdk: the channel lists no release. An empty channel looks the same as a private one read without credentials, so a first release must be asked for: --first-release $sdk"
+        .NotFirstRelease { sdk, last } => "$sdk: --first-release, but the channel already has $last"
+        .MissingDigest { sdk, last } => "$sdk: no current content digest to compare with $last's; generate the package at $last first"
+        .InvalidFloor { sdk, floor } => "$sdk: the floor $floor is a pre-release or carries build metadata; floors are x.y.z"
+        .NeedsBump { sdk, reason } => "$sdk: $reason, so whether this release breaks it cannot be judged; say how much it moves: --bump $sdk=patch|minor|major"
+    }
+}
+
+/// The first release takes the floor, or this.
+pub fn first_version() -> Version {
+    Version.new(0, 1, 0)
+}
+
+priv fn is_breaking(kind: Option<ChangeKind>) -> bool {
+    kind == .Some(ChangeKind.Breaking)
+}
+
+/// Applies the rule.
+pub fn choose(inputs: Inputs) -> Decision fails { VersionError } {
+    let sdk = inputs.sdk.clone()
+    if inputs.floor is .Some(floor) {
+        if !floor.pre.is_empty() || !floor.build.is_empty() { fail VersionError.InvalidFloor { sdk, floor: floor.clone() } }
+    }
+    let .Some(last) = inputs.read.last() else {
+        if !inputs.first_release { fail VersionError.NeedsFirstRelease { sdk } }
+        let reasons: Vec<Reason> = [Reason.FirstRelease]
+        if inputs.floor is .Some(floor) { reasons.push(Reason.Floor(floor.clone())) }
+        return Decision { last: .None, baseline: .None, version: .Some(inputs.floor.clone() ?? first_version()), reasons, warnings: [] }
+    }
+    if inputs.first_release { fail VersionError.NotFirstRelease { sdk, last: last.version.clone() } }
+    // A break in the model is breaking whatever else is said.
+    let change = if inputs.model_breaks.is_empty() { inputs.change } else { ChangeKind.Breaking }
+    let warnings: Vec<str> = []
+    if inputs.cru_service_version is .Some(current) {
+        if last.service_version() is .Some(previous) {
+            if current != previous && !is_breaking(inputs.bump) && change != ChangeKind.Breaking {
+                warnings.push("$sdk: the service version changed from $previous to $current since ${last.version}; a .cru service's version change is breaking, so consider --bump $sdk=major")
+            }
+        }
+    }
+    let reasons: Vec<Reason> = []
+    match last.content_digest() {
+        .None => reasons.push(Reason.NoContentDigest)
+        .Some(previous) => match inputs.current_digest {
+            .None => fail VersionError.MissingDigest { sdk, last: last.version.clone() }
+            .Some(current) => if previous != current { reasons.push(Reason.ContentChanged { last: previous, current: current.clone() }) }
+        }
+    }
+    if reasons.is_empty() {
+        if inputs.floor is .Some(floor) {
+            if floor > last.version { reasons.push(Reason.FloorAboveLast(floor.clone())) }
+        }
+    }
+    if reasons.is_empty() {
+        if inputs.bump is .Some(kind) {
+            warnings.push("$sdk: --bump ${kind.text()} ignored: the content is unchanged since ${last.version}, so there is no release")
+        }
+        return Decision { last: .Some(last.version.clone()), baseline: .Some(last.baseline()), version: .None, reasons, warnings }
+    }
+    // The publisher judges a release when planning lacks enough evidence.
+    if inputs.unjudged is .Some(reason) {
+        if inputs.bump.is_none() { fail VersionError.NeedsBump { sdk, reason: reason.clone() } }
+    }
+    if !inputs.model_breaks.is_empty() { reasons.push(Reason.ModelBreak(inputs.model_breaks.clone())) }
+    let by_change = raise(last.version, change)
+    let version = by_change.clone()
+    if inputs.floor is .Some(floor) {
+        if floor > version { version = floor.clone() }
+    }
+    if inputs.bump is .Some(kind) {
+        let bumped = raise(last.version, kind)
+        if bumped > version { version = bumped }
+    }
+    // Everything that asked for the version chosen is a reason for it.
+    if by_change == version { reasons.push(Reason.Change(change)) }
+    if inputs.floor is .Some(floor) {
+        if floor == version { reasons.push(Reason.Floor(floor.clone())) }
+    }
+    if inputs.bump is .Some(kind) {
+        if raise(last.version, kind) == version { reasons.push(Reason.Bumped(kind)) }
+    }
+    Decision { last: .Some(last.version.clone()), baseline: .Some(last.baseline()), version: .Some(version), reasons, warnings }
+}
+
+/// The version of an SDK with no channel: it is built but not versioned against anything, so it
+/// takes its floor or the development version.
+pub fn without_channel(floor: Option<Version>, development: str) -> str {
+    match floor {
+        .Some(version) => "$version"
+        .None => development.clone()
+    }
+}
+
+/// The decision as `plan.json` records it.
+pub fn Decision.to_json(d: Decision) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.set("last", opt_version_json(d.last))
+    o.set("baseline", match d.baseline {
+        .Some(baseline) => baseline.to_json()
+        .None => .Null
+    })
+    o.set("version", opt_version_json(d.version))
+    o.set("reasons", crucible.codegen.common.json_array([r.to_json() for r in d.reasons]))
+    o.set("warnings", crucible.codegen.common.json_strings(d.warnings))
+    o.build()
+}
+
+pub fn Baseline.to_json(b: Baseline) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.set("version", version_json(b.version))
+    o.text("artifact", b.artifact)
+    o.build()
+}
+
+pub fn Reason.to_json(r: Reason) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    match r {
+        .FirstRelease => o.text("reason", "first-release")
+        .ContentChanged { last, current } => {
+            o.text("reason", "content-changed")
+            o.text("last", last)
+            o.text("current", current)
+        }
+        .ModelBreak(findings) => {
+            o.text("reason", "model-break")
+            o.set("findings", crucible.codegen.common.json_strings(findings))
+        }
+        .NoContentDigest => o.text("reason", "no-content-digest")
+        .FloorAboveLast(floor) => {
+            o.text("reason", "floor-above-last")
+            o.set("floor", version_json(floor))
+        }
+        .Change(kind) => {
+            o.text("reason", "change")
+            o.text("kind", kind.text())
+        }
+        .Floor(floor) => {
+            o.text("reason", "floor")
+            o.set("floor", version_json(floor))
+        }
+        .Bumped(kind) => {
+            o.text("reason", "bump")
+            o.text("kind", kind.text())
+        }
+    }
+    o.build()
+}
+
+pub fn Decision.from_json(v: std.json.Value) -> Decision fails { Refused } {
+    need_object(v, "struct Decision")?
+    let baseline: Option<Baseline> = .None
+    if json_member(v, "baseline") is .Some(found) { baseline = .Some(Baseline.from_json(found)?) }
+    let reasons: Vec<Reason> = []
+    for item in as_items(need_field(v, "reasons")?)? { reasons.push(Reason.from_json(item)?) }
+    Decision {
+        last: opt_version(v, "last")?,
+        baseline,
+        version: opt_version(v, "version")?,
+        reasons,
+        warnings: as_texts(need_field(v, "warnings")?)?,
+    }
+}
+
+pub fn Baseline.from_json(v: std.json.Value) -> Baseline fails { Refused } {
+    need_object(v, "struct Baseline")?
+    Baseline { version: as_version(need_field(v, "version")?)?, artifact: need_text(v, "artifact")? }
+}
+
+priv fn need_kind(v: std.json.Value) -> ChangeKind fails { Refused } {
+    let word = need_text(v, "kind")?
+    match word {
+        "patch" => .Patch
+        "additive" => .Additive
+        "breaking" => .Breaking
+        _ => fail refused("unknown variant `$word`, expected one of `patch`, `additive`, `breaking`")
+    }
+}
+
+pub fn Reason.from_json(v: std.json.Value) -> Reason fails { Refused } {
+    need_object(v, "internally tagged enum Reason")?
+    let tag = need_text(v, "reason")?
+    match tag {
+        "first-release" => .FirstRelease
+        "content-changed" => .ContentChanged { last: need_text(v, "last")?, current: need_text(v, "current")? }
+        "model-break" => .ModelBreak(as_texts(need_field(v, "findings")?)?)
+        "no-content-digest" => .NoContentDigest
+        "floor-above-last" => .FloorAboveLast(as_version(need_field(v, "floor")?)?)
+        "change" => .Change(need_kind(v)?)
+        "floor" => .Floor(as_version(need_field(v, "floor")?)?)
+        "bump" => .Bumped(need_kind(v)?)
+        _ => fail refused("unknown variant `$tag`, expected one of `first-release`, `content-changed`, `model-break`, `no-content-digest`, `floor-above-last`, `change`, `floor`, `bump`")
+    }
+}

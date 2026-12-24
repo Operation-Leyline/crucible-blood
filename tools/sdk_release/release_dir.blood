@@ -1,0 +1,355 @@
+/// `crucible sdk verify` and `crucible sdk publish`: they read only the release directory, so the
+/// publish job needs Crucible and each channel's uploader, not the service checkout or a build
+/// toolchain. Each returns what the command prints.
+namespace crucible.sdk.release
+
+/// `language` of the `[docs]` release in `plan.json`: the API reference.
+priv const DOCS_LANGUAGE: str = "docs"
+
+/// A release directory's records, checked against each other.
+@derive(Eq)
+pub struct ReleaseRecords {
+    pub plan: PlanRecord
+    pub release: ReleaseRecord
+}
+
+/// Reads the records of `release_dir`: `release.json` holds `plan.json`'s digest, since `publish`
+/// takes each channel and baseline from the plan.
+pub fn ReleaseRecords.read(release_dir: str) -> ReleaseRecords needs { std.sys.Fs } fails { Refused } {
+    let release_path = under(release_dir, RELEASE_FILE)
+    if !is_file(release_path) { fail refused("$release_dir has no $RELEASE_FILE: its build did not finish or a test failed") }
+    let release = ReleaseRecord.read(release_path)?
+    let plan_path = under(release_dir, PLAN_FILE)
+    // Hashed and parsed from the same bytes, so what is checked is what is used.
+    let plan_bytes = read_file(plan_path) catch { Refused { message } => fail refused("cannot read $plan_path: $message") }
+    match release.plan_sha256 {
+        .Some(expected) => if expected != sha256_bytes(plan_bytes) {
+            fail refused("$PLAN_FILE changed after $RELEASE_FILE recorded it; it names each channel and baseline, so the release cannot be trusted")
+        }
+        .None => fail refused("$RELEASE_FILE records no digest of $PLAN_FILE; rebuild the release with this Crucible")
+    }
+    let plan = PlanRecord.parse(plan_bytes, plan_path)?
+    for entry in release.sdks.entries {
+        let (name, built) = (entry.key.clone(), entry.value.clone())
+        let planned = planned_sdk(plan, name) ?? fail refused("$RELEASE_FILE lists sdk.$name, which $PLAN_FILE does not")
+        let same = planned.artifact == Option.Some(built.artifact.clone())
+            && planned.version == built.version
+            && planned.source_tree == built.source_tree
+            && planned.distributions == built.distributions
+        if !same { fail refused("$PLAN_FILE and $RELEASE_FILE disagree about sdk.$name") }
+    }
+    ReleaseRecords { plan, release }
+}
+
+priv fn planned_sdk(plan: PlanRecord, name: str) -> Option<SdkPlan> {
+    match plan.sdks.get(name) {
+        .Some(found) => .Some(found.to_owned())
+        .None => .None
+    }
+}
+
+priv fn is_docs(plan: PlanRecord, name: str) -> bool {
+    match planned_sdk(plan, name) {
+        .Some(sdk) => sdk.language == DOCS_LANGUAGE
+        .None => false
+    }
+}
+
+/// How messages name a released unit: `sdk.<name>`, or `docs` for the reference.
+priv fn unit_label(plan: PlanRecord, name: str) -> str {
+    if is_docs(plan, name) { name.clone() } else { "sdk.$name" }
+}
+
+/// `crucible sdk verify`: checks `plan.json` and re-hashes every artifact against `release.json`.
+pub fn verify_release(release_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let records = ReleaseRecords.read(release_dir)?
+    let problems: Vec<str> = []
+    let lines: Vec<str> = []
+    let count: u64 = 0
+    for entry in records.release.sdks.entries {
+        let (name, built) = (entry.key.clone(), entry.value.clone())
+        let unit = unit_label(records.plan, name)
+        let before = problems.len()
+        for artifact in built.artifacts() {
+            artifact.verify(release_dir) catch { Refused { message } => { problems.push("$unit: $message") } }
+            lines.push("$unit ${built.version ?? "unversioned"}: ${artifact.path} (${artifact.size} bytes, sha256 ${artifact.sha256})")
+            count += 1
+        }
+        if problems.len() != before { continue }
+        if cargo_package(records.plan, name) is .Some(package) {
+            verify_cargo_artifacts(built, release_dir, package) catch { Refused { message } => { problems.push("$unit: $message") } }
+        }
+    }
+    if !problems.is_empty() { fail refused(joined(problems, "\n")) }
+    lines.push("verified $PLAN_FILE and $count artifact(s)")
+    lines
+}
+
+/// The crate an SDK goes to a Cargo registry as.
+priv fn cargo_package(plan: PlanRecord, name: str) -> Option<str> {
+    let sdk = planned_sdk(plan, name)?
+    match sdk.channel {
+        .Some(.Cargo(config)) => .Some(config.package.clone())
+        _ => .None
+    }
+}
+
+priv fn verify_cargo_artifacts(built: SdkRelease, release_dir: str, package: str) needs { std.sys.Fs } fails { Refused } {
+    let artifact = built.artifact.locate(release_dir)?
+    let found = match built.source_tree {
+        .Some(record) => {
+            let tree = record.locate(release_dir) ?? ""
+            tree == cargo_tree_path(artifact)
+        }
+        .None => false
+    }
+    if !found { fail refused("the release is missing the Cargo source tree archive") }
+    let bytes = read_file(artifact)?
+    let version = built.version ?? fail refused("Cargo release is missing its version")
+    let _ = verify_crate(bytes, package, version)?
+}
+
+/// The order a release is published in: each SDK by name, then the reference, whose install steps
+/// name the SDK versions before it.
+priv fn publish_order(records: ReleaseRecords) -> Vec<str> {
+    let sdks: Vec<str> = []
+    let docs: Vec<str> = []
+    for entry in records.release.sdks.entries {
+        if is_docs(records.plan, entry.key) { docs.push(entry.key.clone()) } else { sdks.push(entry.key.clone()) }
+    }
+    for name in docs { sdks.push(name.clone()) }
+    sdks
+}
+
+/// The SDKs of this release that the reference describes and that go to a channel: the releases
+/// its install steps name. An SDK the release does not hold is unchanged, so the reference names
+/// its last release, which is on its channel already.
+priv fn described_sdks(records: ReleaseRecords, docs: SdkPlan) -> Vec<str> {
+    // `[docs]`'s effective configuration lists the SDKs its audience sees.
+    let limited = json_member(docs.config, "sdks") is .Some(.Object { .. })
+    let visible: Vec<str> = [member.0.clone() for member in object_members(docs.config, "sdks")]
+    let out: Vec<str> = []
+    for entry in records.release.sdks.entries {
+        let .Some(sdk) = planned_sdk(records.plan, entry.key) else { continue }
+        if sdk.language == DOCS_LANGUAGE || !sdk.releases() { continue }
+        if limited && !holds(visible, entry.key) { continue }
+        out.push(entry.key.clone())
+    }
+    out
+}
+
+/// What became of the uploads this run tried.
+priv struct Attempts {
+    priv done: Vec<str>
+    priv failed: Vec<str>
+}
+
+/// The SDK releases among `described` that this run did not try. Each is asked of its channel, so
+/// leaving the SDKs out with `--sdk`, or retrying the reference alone after a failed run, cannot
+/// publish it ahead of them.
+priv fn untried(described: Vec<str>, attempts: Attempts) -> Vec<str> {
+    [name.clone() for name in described if !holds(attempts.done, name) && !holds(attempts.failed, name)]
+}
+
+/// The SDK releases among `described` that are not confirmed on their channels, each with why. One
+/// this run published (or, in a dry run, would publish before the reference) is confirmed; one
+/// that failed is not. `asked` is what the channels said of the untried ones they could
+/// not confirm.
+priv fn unpublished(described: Vec<str>, attempts: Attempts, asked: crucible.ir.StrMap<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in described {
+        if holds(attempts.failed, name) { out.push("sdk.$name: its upload failed") }
+        if asked.get(name) is .Some(why) { out.push("sdk.$name: $why") }
+    }
+    out
+}
+
+/// Whether this release's upload of an SDK is done: journalled, or on its channel with the tested
+/// bytes. Reads the channel; uploads nothing.
+priv fn on_channel(records: ReleaseRecords, name: str, release_dir: str, project: str, mut journal: Journal) -> bool
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Refused }
+{
+    let planned = planned_sdk(records.plan, name) ?? return true
+    let .Some(config) = planned.channel else { return true }
+    let item = publish_item(records, name, release_dir)?
+    let channel = Channel.open(config, project) catch { e => fail refused(e.text()) }
+    defer channel.wipe()
+    let step = publish(channel, item, release_dir, mut journal, .DryRun) catch { e => fail refused(e.text()) }
+    match step {
+        .Journaled(_) => true
+        .AlreadyPublished { .. } => true
+        _ => false
+    }
+}
+
+/// Whether an SDK must not go to a public registry.
+priv fn is_internal(config: std.json.Value) -> bool {
+    let private = json_member(config, "private") is .Some(.Bool(true))
+    private || json_text_at(config, "audience") == Option.Some("internal")
+}
+
+/// What `publish` uploads for one unit of the release.
+priv fn publish_item(records: ReleaseRecords, name: str, release_dir: str) -> PublishItem needs { std.sys.Fs } fails { Refused } {
+    let unit = unit_label(records.plan, name)
+    try { read_publish_item(records, name, release_dir)? } catch { Refused { message } => fail refused("$unit: $message") }
+}
+
+priv fn read_publish_item(records: ReleaseRecords, name: str, release_dir: str) -> PublishItem needs { std.sys.Fs } fails { Refused } {
+    let planned = planned_sdk(records.plan, name) ?? fail refused("$PLAN_FILE does not list it")
+    let built = match records.release.sdks.get(name) {
+        .Some(found) => found.to_owned()
+        .None => fail refused("$RELEASE_FILE does not list it")
+    }
+    match planned.channel {
+        .Some(.Pypi(config)) => if config.is_public() && is_internal(planned.config) {
+            fail refused("a private or internal SDK cannot be published to public PyPI")
+        }
+        .Some(.Cargo(config)) => {
+            if config.is_public() && is_internal(planned.config) { fail refused("a private or internal SDK cannot be published to crates.io") }
+            built.artifact.verify(release_dir)?
+            verify_cargo_artifacts(built, release_dir, config.package)?
+        }
+        _ => {}
+    }
+    for artifact in built.extra_artifacts() { artifact.verify(release_dir)? }
+    let text = built.version ?? fail refused("a released SDK has no version")
+    let version = Version.parse(text) catch { Refused { message } => fail refused("${quoted(text)}: $message") }
+    let baseline: Option<Baseline> = match planned.decision {
+        .Some(decision) => decision.baseline.clone()
+        .None => .None
+    }
+    PublishItem {
+        sdk: name.clone()
+        version
+        baseline
+        artifact: built.artifact.locate(release_dir)?
+        artifact_sha256: .Some(built.artifact.sha256.clone())
+        source_commit: if json_text_at(planned.config, "provenance") == Option.Some("minimal") { .None } else { planned.source_commit.clone() }
+        package: planned.package.clone()
+    }
+}
+
+/// What `publish_release` did.
+@derive(Eq, Show)
+pub struct PublishReport {
+    /// What the command prints, in order. A failure's line starts with `error: `.
+    pub lines: Vec<str> = []
+    /// How many SDKs this run uploaded.
+    pub uploaded: u64 = 0
+    /// Each SDK that failed, and why.
+    pub errors: Vec<str> = []
+}
+
+/// The command's error when an SDK failed to publish.
+pub fn PublishReport.problem(r: PublishReport) -> Option<str> {
+    if r.errors.is_empty() { return .None }
+    .Some("${r.errors.len()} SDK(s) failed to publish:\n${joined(r.errors, "\n")}")
+}
+
+/// `crucible sdk publish`: for each released SDK (`names`, or all of them), checks the channel,
+/// uploads (with `.Execute`) and journals the upload. Every SDK is attempted; the errors are
+/// reported together. `release_dir` must be absolute; `project` is where the command runs.
+pub fn publish_release(release_dir: str, names: Vec<str>, project: str, mode: Mode) -> PublishReport
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Refused }
+{
+    let records = ReleaseRecords.read(release_dir)?
+    for name in names {
+        if !records.release.sdks.contains(name) {
+            fail refused("$RELEASE_FILE releases no sdk.$name; it has ${joined(records.release.sdks.keys(), ", ")}")
+        }
+    }
+    let journal = Journal.load(release_dir)?
+    let report = PublishReport {}
+    let attempts = Attempts { done: [], failed: [] }
+    // The reference (`[docs]`) goes last: its install steps name the SDK versions this release
+    // publishes, so it must not be on its channel before they are.
+    for name in publish_order(records) {
+        if !names.is_empty() && !holds(names, name) { continue }
+        let blockers = reference_blockers(records, name, release_dir, project, attempts, mut journal)
+        if !blockers.is_empty() {
+            let error = "$name: not published: its install steps name SDK releases that are not on their channels:\n  ${joined(blockers, "\n  ")}\npublish them first, or the whole release, then publish again"
+            report.lines.push("error: $error")
+            report.errors.push(error)
+            continue
+        }
+        let result = try publish_sdk(records, name, release_dir, project, mut journal, mode)
+        match result {
+            .Ok(done) => {
+                for line in done.lines { report.lines.push(line.clone()) }
+                if done.uploaded { report.uploaded += 1 }
+                attempts.done.push(name.clone())
+            }
+            .Err(e) => {
+                report.lines.push("error: ${e.message}")
+                report.errors.push(e.message.clone())
+                attempts.failed.push(name.clone())
+            }
+        }
+    }
+    report.lines.push(if mode == .Execute { "published ${report.uploaded} SDK(s)" } else { "dry run: nothing was published; --execute publishes" })
+    report
+}
+
+/// Why the reference `name` cannot be published yet; empty when it can, or for an SDK. Every SDK
+/// release it names counts, selected by `--sdk` or not: one this run left out, or an earlier run
+/// failed to upload, is looked up on its channel.
+priv fn reference_blockers(records: ReleaseRecords, name: str, release_dir: str, project: str, attempts: Attempts, mut journal: Journal) -> Vec<str>
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock }
+{
+    let .Some(planned) = planned_sdk(records.plan, name) else { return [] }
+    if planned.language != DOCS_LANGUAGE || !planned.releases() { return [] }
+    let described = described_sdks(records, planned)
+    let asked = crucible.ir.StrMap.new<str>()
+    for sdk in untried(described, attempts) {
+        let why = try {
+            if on_channel(records, sdk, release_dir, project, mut journal)? { "" } else { "not published yet" }
+        } catch { Refused { message } => "cannot be confirmed: $message" }
+        if !why.is_empty() { let _ = asked.insert(sdk.clone(), why) }
+    }
+    unpublished(described, attempts, asked)
+}
+
+priv struct SdkOutcome {
+    priv lines: Vec<str>
+    /// This run uploaded it.
+    priv uploaded: bool
+}
+
+priv fn publish_sdk(records: ReleaseRecords, name: str, release_dir: str, project: str, mut journal: Journal, mode: Mode) -> SdkOutcome
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Refused }
+{
+    // What messages call it; the journal and records keep its name.
+    let unit = unit_label(records.plan, name)
+    let untouched = SdkOutcome { lines: ["$unit: no channel; built and tested only"], uploaded: false }
+    let planned = planned_sdk(records.plan, name) ?? return untouched
+    let .Some(config) = planned.channel else { return untouched }
+    if !planned.releases() { return untouched }
+    let item = publish_item(records, name, release_dir)?
+    let channel = Channel.open(config, project) catch { e => fail refused("$unit: ${e.text()}") }
+    defer channel.wipe()
+    let step = publish(channel, item, release_dir, mut journal, mode) catch {
+        e => match e {
+            // The other errors name their SDK already.
+            .Channel(error) => fail refused("$unit: ${error.text()}")
+            _ => fail refused(e.text())
+        }
+    }
+    let lines: Vec<str> = []
+    let uploaded = false
+    match step {
+        .Journaled(upload) => lines.push("$unit ${upload.version}: already done (${upload.detail})")
+        .AlreadyPublished { notes } => {
+            lines.push("$unit ${item.version}: already on ${channel.describe()} with the same bytes")
+            for note in notes { lines.push("  $note") }
+        }
+        .Published { detail } => {
+            lines.push("$unit ${item.version}: $detail")
+            uploaded = true
+        }
+        .WouldPublish(steps) => {
+            lines.push("$unit ${item.version} to ${channel.describe()}:")
+            for line in steps { lines.push("  $line") }
+        }
+    }
+    SdkOutcome { lines, uploaded }
+}

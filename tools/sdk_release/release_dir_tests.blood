@@ -1,0 +1,165 @@
+/// `verify` and `publish` over whole release directories, on local Git repositories.
+namespace crucible.sdk.release
+
+/// A release of `a` and `rust`, each to a git channel, an internal SDK, an unversioned SDK without
+/// a channel, and the reference, which describes `a`, `rust` and `go`. Returns the records.
+priv fn write_release(root: str, version: str) -> ReleaseRecords needs { std.sys.Fs } fails { Refused } {
+    let dir = "$root/release"
+    let plans = crucible.ir.StrMap.new<SdkPlan>()
+    let built = crucible.ir.StrMap.new<SdkRelease>()
+    for (name, language) in [("docs", "docs"), ("a", "ts"), ("rust", "rust"), ("internal", "ts"), ("go", "go")] {
+        let package = git_package(root, "src-$name", [("$name.txt", "$name $version\n")])
+        let artifact = "$dir/$name.tar"
+        make_dirs(dir)?
+        write_tree_archive(package, artifact)?
+        let record = ArtifactRecord.of(dir, artifact)?
+        let plan = plan_of(language, .None, record)
+        plan.package = .Some(name.clone())
+        plan.version = .Some(version.clone())
+        plan.config = read_value(std.bytes.of_str(if name == "docs" { "{\"sdks\":{\"a\":\"\",\"rust\":\"\",\"go\":\"\"}}" } else { "{}" }))?
+        if name != "go" {
+            plan.channel = .Some(ChannelConfig.Git(GitChannelConfig { url: remote_url(root), branch: name.clone(), tag: "$name-v{version}" }))
+            plan.decision = .Some(Decision { last: .None, baseline: .None, version: .Some(Version.parse(version)?), reasons: [], warnings: [] })
+        }
+        let _ = plans.insert(name.clone(), plan)
+        let _ = built.insert(name.clone(), SdkRelease { version: .Some(version.clone()), channel: name != "go", reasons: [], config_sha256: "c", artifact: record })
+    }
+    let plan = PlanRecord { sdk_file: "crucible-sdk.toml", generator: GeneratorRecord { version: "0", changes: 0 }, sdks: plans }
+    plan.write("$dir/plan.json")?
+    let release = ReleaseRecord { plan_sha256: .Some(sha256_file("$dir/plan.json")?), sdks: built }
+    release.write("$dir/release.json")?
+    ReleaseRecords { plan, release }
+}
+
+priv fn no_attempts() -> Attempts {
+    Attempts { done: [], failed: [] }
+}
+
+/// The reference names the SDK versions a release publishes, so it is uploaded after every SDK,
+/// wherever its name sorts, and only the releases of the SDKs it describes hold it up: not an SDK
+/// its audience does not see, nor one that goes to no channel.
+test "the reference waits for the sdk releases it names" {
+    provide { std.sys.Host } {
+        let root = test_dir()
+        defer remove_quietly(root)
+        let records = write_release(root, "1.0.0")?
+        assert publish_order(records) == ["a", "go", "internal", "rust", "docs"]
+        let docs = planned_sdk(records.plan, "docs") ?? fail refused("no docs")
+        let named = described_sdks(records, docs)
+        assert named == ["a", "rust"]
+        // Published by this run: nothing to ask of a channel.
+        assert untried(named, Attempts { done: ["a", "rust"], failed: [] }) == []
+        let nothing = crucible.ir.StrMap.new<str>()
+        assert unpublished(named, Attempts { done: ["a", "rust"], failed: [] }, nothing) == []
+        // One failed in this run.
+        assert unpublished(named, Attempts { done: ["a"], failed: ["rust"] }, nothing) == ["sdk.rust: its upload failed"]
+        // This run tried no SDK, so each is looked up on its channel.
+        assert untried(named, no_attempts()) == ["a", "rust"]
+    }
+}
+
+test "a release directory is verified and published in order" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let records = write_release(root, "1.0.0")?
+            let dir = "$root/release"
+            let lines = verify_release(dir)?
+            assert lines.len() == 6
+            assert (lines.get_cloned(0) ?? "").starts_with("sdk.a 1.0.0: a.tar (")
+            assert (lines.get_cloned(1) ?? "").starts_with("docs 1.0.0: docs.tar (")
+            assert lines.get_cloned(5) == .Some("verified plan.json and 5 artifact(s)")
+            assert said(try publish_release(dir, ["nope"], root, .DryRun)) == "release.json releases no sdk.nope; it has a, docs, go, internal, rust"
+
+            // The reference alone: its SDKs are not on their channels yet.
+            let alone = publish_release(dir, ["docs"], root, .Execute)?
+            assert alone.uploaded == 0
+            assert alone.problem() == .Some("1 SDK(s) failed to publish:\ndocs: not published: its install steps name SDK releases that are not on their channels:\n  sdk.a: not published yet\n  sdk.rust: not published yet\npublish them first, or the whole release, then publish again")
+
+            // In a dry run the whole release goes through, and nothing is uploaded.
+            let dry = publish_release(dir, [], root, .DryRun)?
+            assert dry.problem() == .None
+            assert dry.lines.get_cloned(0) == .Some("sdk.a 1.0.0 to git file://$root/remote.git (a, a-v{version}):")
+            assert holds(dry.lines, "sdk.go: no channel; built and tested only")
+            assert dry.lines.get_cloned(dry.lines.len() - 1) == .Some("dry run: nothing was published; --execute publishes")
+            assert at_remote(root, ["tag"]) == ""
+
+            let some = publish_release(dir, ["a"], root, .Execute)?
+            assert some.uploaded == 1
+            // A lost journal: `a` is found on its channel.
+            remove_quietly(Journal.path(dir))
+            let all = publish_release(dir, [], root, .Execute)?
+            assert all.problem() == .None
+            assert all.uploaded == 3
+            assert all.lines.get_cloned(0) == .Some("sdk.a 1.0.0: already on git file://$root/remote.git (a, a-v{version}) with the same bytes")
+            assert all.lines.get_cloned(all.lines.len() - 1) == .Some("published 3 SDK(s)")
+            assert at_remote(root, ["tag"]) == "a-v1.0.0\ndocs-v1.0.0\ninternal-v1.0.0\nrust-v1.0.0"
+            // Everything is journalled now.
+            let again = publish_release(dir, [], root, .Execute)?
+            assert again.uploaded == 0
+            assert (again.lines.get_cloned(4) ?? "").starts_with("docs 1.0.0: already done (pushed docs-v1.0.0 at ")
+
+            // Records that disagree are refused before anything else.
+            put("$dir/a.tar", "other")
+            assert said(try verify_release(dir)).starts_with("sdk.a: a.tar is not the artifact that was tested")
+            let release = records.release.clone()
+            release.plan_sha256 = .None
+            release.write("$dir/release.json")?
+            assert said(try verify_release(dir)) == "release.json records no digest of plan.json; rebuild the release with this Crucible"
+            release.plan_sha256 = .Some("00")
+            release.write("$dir/release.json")?
+            assert said(try verify_release(dir)) == "plan.json changed after release.json recorded it; it names each channel and baseline, so the release cannot be trusted"
+            remove_quietly("$dir/release.json")
+            assert said(try verify_release(dir)) == "$dir has no release.json: its build did not finish or a test failed"
+        }
+    }
+}
+
+/// One SDK's failure does not stop the others, and holds back only the reference.
+test "every sdk is attempted and the errors are reported together" {
+    provide { std.sys.Host } {
+        let root = git_fixture()
+        defer remove_quietly(root)
+        provide { IsolatedGit("$root/gitconfig", []), Web } {
+            let _ = write_release(root, "1.0.0")?
+            put("$root/release/a.tar", "other")
+            let report = publish_release("$root/release", [], root, .Execute)?
+            assert report.uploaded == 2
+            assert report.errors.len() == 2
+            assert (report.errors.get_cloned(0) ?? "").starts_with("a: $root/release/a.tar is not the tested artifact")
+            assert (report.errors.get_cloned(1) ?? "").contains("\n  sdk.a: its upload failed\n")
+            assert at_remote(root, ["tag"]) == "internal-v1.0.0\nrust-v1.0.0"
+        }
+    }
+}
+
+/// `verify` and `publish` open a crate, and keep a private SDK off the public registries.
+test "cargo releases and private sdks are checked before any upload" {
+    provide { std.sys.Host } { provide { Web, Tools } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let artifact = ArtifactRecord.of(dir, cargo_release(dir, crate_archive("weather-1.2.0")))?
+        let tree = ArtifactRecord.of(dir, "$dir/package.tar")?
+        for (config, channel, with_tree, words) in [
+            ("{}", ChannelConfig.Cargo(crates_io()), false, "sdk.x: the release is missing the Cargo source tree archive"),
+            ("{\"private\":true}", ChannelConfig.Cargo(crates_io()), true, "sdk.x: a private or internal SDK cannot be published to crates.io"),
+            ("{\"audience\":\"internal\"}", ChannelConfig.Pypi(PypiChannelConfig { repository: "https://upload.pypi.org/legacy/", package: "x" }), true, "sdk.x: a private or internal SDK cannot be published to public PyPI"),
+        ] {
+            let plan = plan_of("rust", .Some(channel.clone()), artifact)
+            plan.version = .Some("1.2.0")
+            plan.config = read_value(std.bytes.of_str(config))?
+            plan.decision = .Some(Decision { last: .None, baseline: .None, version: .Some(Version.new(1, 2, 0)), reasons: [], warnings: [] })
+            if with_tree { plan.source_tree = .Some(tree.clone()) }
+            let release = SdkRelease { version: .Some("1.2.0"), channel: true, reasons: [], config_sha256: "c", artifact: artifact.clone(), source_tree: plan.source_tree.clone() }
+            let plans = crucible.ir.StrMap.new<SdkPlan>()
+            let _ = plans.insert("x", plan)
+            let built = crucible.ir.StrMap.new<SdkRelease>()
+            let _ = built.insert("x", release)
+            PlanRecord { sdk_file: "f", generator: GeneratorRecord { version: "0", changes: 0 }, sdks: plans }.write("$dir/plan.json")?
+            ReleaseRecord { plan_sha256: .Some(sha256_file("$dir/plan.json")?), sdks: built }.write("$dir/release.json")?
+            assert publish_release(dir, [], dir, .DryRun)?.errors == [words.clone()]
+            if with_tree { assert verify_release(dir)?.len() == 3 } else { assert said(try verify_release(dir)) == words }
+        }
+    } }
+}

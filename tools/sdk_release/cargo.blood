@@ -1,0 +1,432 @@
+/// Cargo sparse registry releases. The index checksum identifies the archive.
+namespace crucible.sdk.release
+
+priv const CARGO_DOWNLOAD_LIMIT: u64 = 67108864
+priv const CRATE_FILE_LIMIT: u64 = 33554432
+priv const CRATES_IO_INDEX: str = "https://index.crates.io/"
+priv const CRATES_IO_TOKENS: str = "https://crates.io/api/v1/trusted_publishing/tokens"
+
+/// How often, and how far apart, a published version is looked for in the index.
+priv const CARGO_CONFIRM_ATTEMPTS: u64 = 12
+priv const CARGO_CONFIRM_DELAY_S: i64 = 5
+
+/// One crate on one Cargo registry.
+@derive(Eq, Show)
+pub struct CargoChannelConfig {
+    /// The registry's name in Cargo's configuration; `crates-io` for the public one.
+    pub registry: str
+    pub package: str
+    /// The alternative registry's index, frozen when the plan is written.
+    pub index: Option<str> = .None
+}
+
+pub fn CargoChannelConfig.is_public(c: CargoChannelConfig) -> bool {
+    crucible.codegen.common.is_public_cargo_registry(c.registry)
+}
+
+/// The variable that names an alternative registry's index.
+pub fn CargoChannelConfig.index_variable(c: CargoChannelConfig) -> str {
+    "CARGO_REGISTRIES_${std.text.replace(upper(c.registry), "-", "_")}_INDEX"
+}
+
+/// The variable that holds the registry's token.
+pub fn CargoChannelConfig.token_variable(c: CargoChannelConfig) -> str {
+    if c.is_public() { "CARGO_REGISTRY_TOKEN" } else { "CARGO_REGISTRIES_${std.text.replace(upper(c.registry), "-", "_")}_TOKEN" }
+}
+
+pub fn CargoChannelConfig.to_json(c: CargoChannelConfig) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("registry", c.registry)
+    o.text("package", c.package)
+    set_some_text(mut o, "index", c.index)
+    o.build()
+}
+
+pub fn CargoChannelConfig.from_json(v: std.json.Value) -> CargoChannelConfig fails { Refused } {
+    need_object(v, "struct CargoChannelConfig")?
+    CargoChannelConfig { registry: need_text(v, "registry")?, package: need_text(v, "package")?, index: opt_field_text(v, "index")? }
+}
+
+/// A Cargo registry channel, its configuration checked.
+@derive(Show)
+pub struct CargoChannel {
+    priv config: CargoChannelConfig
+    priv index: std.url.Url
+    /// PEM certificates to trust instead of the system's (`CARGO_HTTP_CAINFO`).
+    priv roots: str = ""
+}
+
+/// A URL that is HTTPS and carries no credentials or fragment.
+priv fn https_url(text: str) -> Option<std.url.Url> {
+    let url = parsed_url(text)?
+    if url.scheme != "https" || !url.userinfo.is_empty() || url.fragment.is_some() { return .None }
+    .Some(url)
+}
+
+priv fn crates_io_host(host: str) -> bool {
+    let bare = crucible.codegen.common.trim_end_byte(host, '.')
+    bare == "crates.io" || bare.ends_with(".crates.io")
+}
+
+priv fn valid_crate_name(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+/// Where a sparse index keeps a crate, by its name's length.
+priv fn index_prefix(name: str) -> str {
+    match name.len() {
+        1 => "1"
+        2 => "2"
+        3 => "3/${part(name, 0, 1)}"
+        _ => "${part(name, 0, 2)}/${part(name, 2, 4)}"
+    }
+}
+
+pub fn CargoChannel.new(config: CargoChannelConfig) -> CargoChannel fails { ChannelError } {
+    let named = "Cargo registry"
+    if crucible.codegen.common.cargo_registry_name_problem(config.registry) is .Some(problem) { fail invalid_channel(named, problem) }
+    if !valid_crate_name(config.package) { fail invalid_channel(named, "invalid crate name") }
+    if config.is_public() != config.index.is_none() {
+        fail invalid_channel(named, "configure an HTTPS sparse index for an alternative registry")
+    }
+    let written = config.index ?? CRATES_IO_INDEX
+    let bare = without_prefix(written, "sparse+") ?? written
+    let index = https_url("${crucible.codegen.common.trim_end_byte(bare, '/')}/") ?? fail invalid_channel(named, "the sparse index must be a credential-free HTTPS URL")
+    if index.query.is_some() { fail invalid_channel(named, "the sparse index must be a credential-free HTTPS URL") }
+    if !config.is_public() && crates_io_host(index.host) {
+        fail invalid_channel(named, "use the crates-io registry name for the public index")
+    }
+    CargoChannel { config: config.clone(), index }
+}
+
+/// The real channel, with the token and certificates Cargo's own variables name.
+priv fn open_cargo(config: CargoChannelConfig) -> Channel needs { std.sys.Env, std.sys.Fs } fails { ChannelError } {
+    let channel = CargoChannel.new(config)?
+    if std.sys.Env.var("CARGO_HTTP_CAINFO") is .Some(path) {
+        channel.roots = read_roots(path, "CARGO_HTTP_CAINFO") catch { Refused { message } => fail invalid_channel("Cargo registry", message) }
+    }
+    let token = SecretText.new(worded(std.sys.Env.var(config.token_variable())) ?? "")
+    Channel.cargo(channel, token)
+}
+
+/// The public index is read without credentials; an alternative one with the publishing token.
+priv fn cargo_read_credential(c: CargoChannel, token: SecretText) -> Credential {
+    if c.config.is_public() || token.is_empty() { Credential.none() } else { Credential.raw(c.index, token) }
+}
+
+priv fn cargo_describe(c: CargoChannel) -> str {
+    "Cargo ${c.config.package} on ${c.config.registry}"
+}
+
+priv fn cargo_get(c: CargoChannel, credential: Credential, url: std.url.Url, accept: str) -> HttpResponse needs { HttpTransport } fails { ChannelError } {
+    download(url, accept, credential, CARGO_DOWNLOAD_LIMIT, c.roots) catch { Refused { message } => fail unreadable(cargo_describe(c), message) }
+}
+
+/// `path` under the index.
+priv fn cargo_index_url(c: CargoChannel, path: str) -> std.url.Url fails { ChannelError } {
+    try { c.index.resolve(path)? } catch { std.Malformed { .. } => fail unreadable(cargo_describe(c), "invalid sparse index URL") }
+}
+
+/// One line of the index: a version and the SHA-256 of its `.crate`.
+priv struct IndexEntry {
+    priv name: str
+    priv version: Version
+    priv checksum: str
+}
+
+priv fn read_index_entry(line: str) -> IndexEntry fails { Refused } {
+    let v = read_value(std.bytes.of_str(line))?
+    IndexEntry { name: need_text(v, "name")?, version: as_version(need_field(v, "vers")?)?, checksum: need_text(v, "cksum")? }
+}
+
+priv fn cargo_entries(c: CargoChannel, credential: Credential) -> Vec<IndexEntry> needs { HttpTransport } fails { ChannelError } {
+    let shown = cargo_describe(c)
+    let name = lower(c.config.package)
+    let response = cargo_get(c, credential, cargo_index_url(c, "${index_prefix(name)}/$name")?, "text/plain")?
+    if response.status == 404 { return [] }
+    if response.status != 200 { fail unreadable(shown, "sparse index returned HTTP ${response.status}") }
+    let body = utf8(response.body) ?? fail unreadable(shown, "sparse index entry is not UTF-8")
+    let seen = crucible.ir.StrMap.new<bool>()
+    let out: Vec<IndexEntry> = []
+    for line in std.text.lines(body) {
+        if trimmed(line).is_empty() { continue }
+        let entry = read_index_entry(line) catch { Refused { .. } => fail unreadable(shown, "invalid sparse index entry") }
+        let ours = same_ignoring_case(entry.name, c.config.package) && entry.checksum.len() == 64 && all_hex(entry.checksum)
+        if !ours || !seen.insert("${entry.version}", true) { fail unreadable(shown, "invalid or duplicate sparse index entry") }
+        out.push(entry)
+    }
+    out
+}
+
+/// The index's `config.json`: where crates are downloaded and, when it accepts uploads, its API.
+priv struct IndexConfig {
+    priv dl: str
+    priv api: Option<str>
+}
+
+priv fn cargo_index_config(c: CargoChannel, credential: Credential) -> IndexConfig needs { HttpTransport } fails { ChannelError } {
+    let response = cargo_get(c, credential, cargo_index_url(c, "config.json")?, "application/json")?
+    if response.status != 200 { fail unreadable(cargo_describe(c), "index config returned HTTP ${response.status}") }
+    try {
+        let v = read_value(response.body)?
+        IndexConfig { dl: need_text(v, "dl")?, api: opt_field_text(v, "api")? }
+    } catch {
+        Refused { .. } => fail unreadable(cargo_describe(c), "invalid index config")
+    }
+}
+
+priv fn crate_url(c: CargoChannel, credential: Credential, entry: IndexEntry) -> std.url.Url needs { HttpTransport } fails { ChannelError } {
+    let dl = cargo_index_config(c, credential)?.dl
+    let templated = false
+    for marker in ["{crate}", "{version}", "{prefix}", "{lowerprefix}", "{sha256-checksum}"] {
+        if dl.contains(marker) { templated = true }
+    }
+    let url = if templated {
+        let named = std.text.replace(std.text.replace(dl, "{crate}", entry.name), "{version}", "${entry.version}")
+        let placed = std.text.replace(std.text.replace(named, "{prefix}", index_prefix(entry.name)), "{lowerprefix}", index_prefix(lower(entry.name)))
+        std.text.replace(placed, "{sha256-checksum}", entry.checksum)
+    } else {
+        "${crucible.codegen.common.trim_end_byte(dl, '/')}/${entry.name}/${entry.version}/download"
+    }
+    https_url(url) ?? fail unreadable(cargo_describe(c), "crate download must use HTTPS")
+}
+
+priv fn cargo_command(c: CargoChannel, action: str) -> CommandLine {
+    let registry = c.config.registry
+    let index = crucible.ir.json_compact(crucible.codegen.common.json_text("sparse+${c.index.href()}"))
+    CommandLine.new("cargo")
+        // Cargo can discover an underscore alias from the environment for a hyphenated name. The
+        // command already pins the selected index.
+        .without_env(c.config.index_variable())
+        .without_env("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .without_env("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .with_args([action.clone(), "--no-verify", "--allow-dirty", "--registry", registry.clone()])
+        .with_args(["--config", "registries.$registry.index=$index"])
+        .with_args(["--config", "registries.$registry.credential-provider=\"cargo:token\""])
+}
+
+priv fn cargo_package_command(c: CargoChannel, locked: bool) -> CommandLine {
+    let command = cargo_command(c, "package").with_args(["--target-dir", "../target"])
+    if locked { command.arg("--locked") } else { command }
+}
+
+/// Packages the release tree outside its Git checkout, validates the archive and writes it to
+/// `dest`. Returns `cargo --version`.
+pub fn Channel.package_crate(c: Channel, tree: str, version: str, dest: str) -> str
+    needs { CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ChannelError }
+{
+    let .Cargo(cargo) = c.route else { fail bad_artifact(c.describe(), tree, "only a Cargo channel packages a crate") }
+    let shown = cargo_describe(cargo)
+    let dir = scratch_dir() catch { Refused { message } => fail bad_artifact(shown, tree, message) }
+    defer remove_quietly(dir)
+    let (used, bytes) = try {
+        let source = cargo_stage(tree, dir)?
+        let output = CommandRunner.run(CommandLine.new("cargo").arg("--version").in_dir(source))?
+        if !output.success { fail refused("cargo --version failed") }
+        (output.stdout_text(), cargo_package_bytes(cargo, c.token, dir, version, false)?)
+    } catch {
+        Refused { message } => fail bad_artifact(shown, tree, message)
+    }
+    try {
+        let _ = verify_crate(bytes, cargo.config.package, version)?
+        write_file(dest, bytes)?
+    } catch {
+        Refused { message } => fail bad_artifact(shown, dest, message)
+    }
+    used
+}
+
+/// Unpacks the release tree into `dir`, and returns where.
+priv fn cargo_stage(tree: str, dir: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let source = under(dir, "source")
+    extract_tree_archive(tree, source)?
+    source
+}
+
+/// Runs `cargo package` on the tree staged in `dir`, and returns the `.crate`.
+priv fn cargo_package_bytes(c: CargoChannel, token: SecretText, dir: str, version: str, locked: bool) -> Vec<u8>
+    needs { CommandRunner, std.sys.Fs } fails { Refused }
+{
+    let output = CommandRunner.run(cargo_package_command(c, locked).in_dir(under(dir, "source")))?
+    if !output.success { fail refused("cargo package failed: ${token.redact(output.stderr_text())}") }
+    read_file(under(dir, "target/package/${c.config.package}-$version.crate"))?
+}
+
+/// The tested source tree beside a `.crate`.
+pub fn cargo_tree_path(artifact: str) -> str {
+    under(std.path.parent(artifact) ?? "", "package.tar")
+}
+
+priv fn crate_files(bytes: [u8], package: str, version: str, wanted: [str]) -> Vec<ArchivedFile> fails { Refused } {
+    read_tarball(bytes, CRATE_FILE_LIMIT, "$package-$version", |path| if holds(wanted, path) { Option.Some(path.clone()) } else { Option.None })?
+}
+
+/// Checks the provenance files Cargo included in a release archive, and returns them.
+pub fn verify_crate(bytes: [u8], package: str, version: str) -> (Provenance, str) fails { Refused } {
+    let files = crate_files(bytes, package, version, [PROVENANCE_FILE, MODEL_FILE])?
+    let provenance = archived(files, PROVENANCE_FILE) ?? fail refused("crate is missing crucible.json")
+    let model = archived(files, MODEL_FILE) ?? fail refused("crate is missing crucible-model.json")
+    (Provenance.parse(provenance)?, utf8(model) ?? fail refused("crucible-model.json is not UTF-8"))
+}
+
+priv fn cargo_latest(c: CargoChannel, credential: Credential) -> Option<ReleaseRef> needs { HttpTransport } fails { ChannelError } {
+    // A yanked release still reserves its version.
+    let entries = cargo_entries(c, credential)?
+    let .Some(highest) = highest_stable([entry.version.clone() for entry in entries]) else { return .None }
+    for entry in entries {
+        if entry.version == highest {
+            let locator = crate_url(c, credential, entry)?.href()
+            return .Some(ReleaseRef { version: highest, artifact: entry.checksum.clone(), locator })
+        }
+    }
+    .None
+}
+
+priv fn cargo_read_release(c: CargoChannel, credential: Credential, release: ReleaseRef) -> LastRelease needs { HttpTransport } fails { ChannelError } {
+    let shown = cargo_describe(c)
+    let url = https_url(release.locator) ?? fail unreadable(shown, "invalid crate download URL")
+    let response = cargo_get(c, credential, url, "application/octet-stream")?
+    if response.status != 200 || !same_ignoring_case(sha256_bytes(response.body), release.artifact) {
+        fail unreadable(shown, "${release.version} download failed or differs from the sparse index checksum (HTTP ${response.status})")
+    }
+    let (provenance, model) = verify_crate(response.body, c.config.package, "${release.version}") catch {
+        Refused { message } => fail unreadable(shown, message)
+    }
+    LastRelease { version: release.version.clone(), artifact: release.artifact.clone(), provenance: .Some(provenance), model: .Some(model) }
+}
+
+priv fn cargo_check_published(c: CargoChannel, credential: Credential, version: Version, artifact: str) -> Published
+    needs { HttpTransport, std.sys.Fs } fails { ChannelError }
+{
+    for entry in cargo_entries(c, credential)? {
+        if entry.version != version { continue }
+        let checksum = sha256_file(artifact) catch { Refused { message } => fail bad_artifact(cargo_describe(c), artifact, message) }
+        if same_ignoring_case(entry.checksum, checksum) { return .SameBytes }
+        return .DifferentBytes { detail: "sparse index checksum for $version differs from the tested .crate" }
+    }
+    .Absent
+}
+
+priv fn cargo_describe_publish(c: CargoChannel, request: PublishRequest) -> Vec<str> {
+    [
+        "extract ${cargo_tree_path(request.artifact)} into a temporary directory and copy Cargo.lock from the tested crate",
+        cargo_package_command(c, true).text(),
+        cargo_command(c, "publish").arg("--locked").text(),
+    ]
+}
+
+priv fn cargo_publish(c: CargoChannel, credential: Credential, token: SecretText, request: PublishRequest) -> str
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { ChannelError }
+{
+    let shown = cargo_describe(c)
+    if !c.config.is_public() {
+        let api = https_url(cargo_index_config(c, credential)?.api ?? "")
+        let private = match api {
+            .Some(url) => !crates_io_host(url.host)
+            .None => false
+        }
+        if !private { fail upload_failed(shown, "the index must advertise an alternative HTTPS publishing API") }
+    }
+    let dir = scratch_dir() catch { Refused { message } => fail bad_artifact(shown, request.artifact, message) }
+    defer remove_quietly(dir)
+    let tree = cargo_tree_path(request.artifact)
+    let source = cargo_stage(tree, dir) catch { Refused { message } => fail bad_artifact(shown, tree, message) }
+    let version = "${request.version}"
+    let (bytes, lock) = try {
+        let bytes = read_file(request.artifact)?
+        let files = crate_files(bytes, c.config.package, version, ["Cargo.lock"])?
+        (bytes, archived(files, "Cargo.lock") ?? fail refused("crate is missing Cargo.lock"))
+    } catch {
+        Refused { message } => fail bad_artifact(shown, request.artifact, message)
+    }
+    let candidate = try {
+        write_file(under(source, "Cargo.lock"), lock)?
+        cargo_package_bytes(c, token, dir, version, true)?
+    } catch {
+        Refused { message } => fail bad_artifact(shown, tree, message)
+    }
+    if sha256_bytes(candidate) != sha256_bytes(bytes) {
+        fail upload_failed(shown, "the repackaged crate does not match the tested checksum; use the same Cargo version as the build job")
+    }
+    cargo_upload(c, token, source) catch { Refused { message } => fail upload_failed(shown, message) }
+    for attempt in 0..CARGO_CONFIRM_ATTEMPTS {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(CARGO_CONFIRM_DELAY_S)) }
+        match cargo_check_published(c, credential, request.version, request.artifact)? {
+            .SameBytes => return "published ${c.config.package} $version with the tested checksum"
+            .DifferentBytes { detail } => fail upload_failed(shown, detail)
+            _ => {}
+        }
+    }
+    fail upload_failed(shown, "cargo publish completed but the version is missing from the sparse index")
+}
+
+/// A short-lived crates.io token for this GitHub Actions workflow, or an empty one outside Trusted
+/// Publishing.
+priv fn cargo_minted_token(c: CargoChannel, token: SecretText) -> SecretText needs { HttpTransport, std.sys.Env } fails { Refused } {
+    if !c.config.is_public() || !token.is_empty() { return SecretText.none() }
+    let .Some(url) = worded(std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_URL")) else { return SecretText.none() }
+    let .Some(bearer) = worded(std.sys.Env.var("ACTIONS_ID_TOKEN_REQUEST_TOKEN")) else { return SecretText.none() }
+    let request_token = SecretText.new(bearer)
+    defer request_token.wipe()
+    cargo_trusted_token(c, url, request_token)?
+}
+
+priv fn cargo_trusted_token(c: CargoChannel, request_url: str, request_token: SecretText) -> SecretText needs { HttpTransport } fails { Refused } {
+    let base = https_url(request_url) ?? fail refused("invalid GitHub Actions OIDC URL")
+    let asked = ""
+    std.url.push_with_query(mut asked, base.href(), "audience", "crates.io")
+    let identity = cargo_exchange(c, asked, request_token, SecretText.none(), "value")?
+    defer identity.wipe()
+    let body = crucible.codegen.common.JsonObject.new()
+    body.text("jwt", identity.reveal())
+    let json = SecretText.new(crucible.ir.json_compact(body.build()))
+    defer json.wipe()
+    cargo_exchange(c, CRATES_IO_TOKENS, SecretText.none(), json, "token")?
+}
+
+priv fn cargo_exchange(c: CargoChannel, url: str, bearer: SecretText, json: SecretText, field: str) -> SecretText needs { HttpTransport } fails { Refused } {
+    let at = parsed_url(url) ?? fail refused("invalid GitHub Actions OIDC URL")
+    let answer = HttpTransport.exchange(at, bearer, json, c.roots)?
+    let value = read_value(answer) catch { Refused { .. } => fail refused("OIDC response did not contain a token") }
+    SecretText.new(worded(json_text_at(value, field)) ?? fail refused("OIDC response did not contain a token"))
+}
+
+/// Ends a minted token's life. One that cannot be revoked expires on the registry.
+priv fn revoke_minted(c: CargoChannel, minted: SecretText) needs { HttpTransport } {
+    let .Some(tokens) = parsed_url(CRATES_IO_TOKENS) else { return }
+    let revoked = try HttpTransport.revoke(tokens, minted, c.roots)
+    if revoked is .Err(_) { return }
+}
+
+/// Runs `cargo publish` in `directory`, with the given token or one minted for this run, which is
+/// revoked whatever happened.
+priv fn cargo_upload(c: CargoChannel, given: SecretText, directory: str) needs { HttpTransport, CommandRunner, std.sys.Env } fails { Refused } {
+    let minted = cargo_minted_token(c, given)?
+    defer minted.wipe()
+    let token = if minted.is_empty() { given.clone() } else { minted.clone() }
+    defer token.wipe()
+    let command = cargo_command(c, "publish").arg("--locked").in_dir(directory)
+    if !token.is_empty() { command = command.with_secret(c.config.token_variable(), token) }
+    defer command.wipe()
+    let result = try CommandRunner.run(command)
+    if !minted.is_empty() {
+        revoke_minted(c, minted)
+    }
+    let output = result?
+    if output.success { return }
+    // Cargo can load its own credentials. Crucible cannot redact those, so it shows nothing then.
+    let detail = if token.is_empty() { "" } else { token.redact(output.stderr_text()) }
+    if detail.is_empty() {
+        let status = match output.code {
+            .Some(code) => "with exit code $code"
+            .None => "without an exit code"
+        }
+        fail refused("cargo publish failed $status; check the registry configuration and ${c.config.token_variable()}")
+    }
+    fail refused("cargo publish failed: $detail")
+}

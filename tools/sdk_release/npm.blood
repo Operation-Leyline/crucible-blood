@@ -1,0 +1,541 @@
+/// An npm registry channel, GitHub Packages included
+/// (`{ npm = "<registry url>", access = "restricted", dist_tag = "latest" }`).
+///
+/// The registry's package document lists the versions and each tarball's `dist.integrity`; the
+/// provenance is read from inside the tarball, never from the document, since GitHub Packages
+/// drops `package.json` fields it does not know. Publishing runs `npm publish <tgz>
+/// --ignore-scripts` on the tested tarball, and `npm` finds its credential in the same `.npmrc`
+/// this channel reads.
+namespace crucible.sdk.release
+
+/// The most a package document may weigh.
+pub const PACKUMENT_LIMIT: u64 = 67108864
+/// The most a tarball may weigh.
+pub const TARBALL_LIMIT: u64 = 536870912
+
+/// `npm publish --access`.
+@derive(Copy, Eq, Show)
+pub enum NpmAccess {
+    Public
+    Restricted
+}
+
+pub fn NpmAccess.parse(text: str) -> Option<NpmAccess> {
+    match text {
+        "public" => .Some(NpmAccess.Public)
+        "restricted" => .Some(NpmAccess.Restricted)
+        _ => .None
+    }
+}
+
+pub fn NpmAccess.text(a: NpmAccess) -> str {
+    match a {
+        .Public => "public"
+        .Restricted => "restricted"
+    }
+}
+
+/// One package on one npm registry.
+@derive(Eq, Show)
+pub struct NpmChannelConfig {
+    /// The registry URL: the channel's `npm`, which the generated `package.json` also names as
+    /// `publishConfig.registry`.
+    pub registry: str
+    /// The npm package name, `@scope/name` or `name`.
+    pub package: str
+    pub access: Option<NpmAccess> = .None
+    /// The dist-tag a release moves, never backwards.
+    pub dist_tag: str = "latest"
+}
+
+pub fn NpmChannelConfig.to_json(c: NpmChannelConfig) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("registry", c.registry)
+    o.text("package", c.package)
+    if c.access is .Some(access) { o.text("access", access.text()) }
+    o.text("distTag", c.dist_tag)
+    o.build()
+}
+
+pub fn NpmChannelConfig.from_json(v: std.json.Value) -> NpmChannelConfig fails { Refused } {
+    need_object(v, "struct NpmChannelConfig")?
+    let access: Option<NpmAccess> = .None
+    if opt_field_text(v, "access")? is .Some(text) {
+        access = .Some(NpmAccess.parse(text) ?? fail refused("unknown variant `$text`, expected `public` or `restricted`"))
+    }
+    NpmChannelConfig { registry: need_text(v, "registry")?, package: need_text(v, "package")?, access, dist_tag: need_text(v, "distTag")? }
+}
+
+/// An npm channel, its configuration checked.
+@derive(Show)
+pub struct NpmChannel {
+    priv config: NpmChannelConfig
+    priv registry: std.url.Url
+    /// The program to run.
+    priv npm: str = "npm"
+    /// How often, and how far apart, an upload is looked for on the registry before it counts as
+    /// done.
+    priv confirm_attempts: u64 = 12
+    priv confirm_delay_ms: u64 = 5000
+    /// Why a configured credential was skipped, for an unreadable channel's message.
+    priv credential_note: Option<str> = .None
+    /// Why `npm publish` would find no credential; checked before any upload.
+    priv publish_problem: Option<str> = .None
+    priv trusted_publishing: bool = false
+    /// npm's project directory: where it runs and reads the project `.npmrc` this channel read.
+    /// Empty runs it in the working directory.
+    priv project: str = ""
+}
+
+pub fn NpmChannel.new(config: NpmChannelConfig) -> NpmChannel fails { ChannelError } {
+    let named = "npm ${config.package}"
+    let registry = registry_url(config.registry) catch { Refused { message } => fail invalid_channel(named, message) }
+    if !valid_npm_package(config.package) {
+        fail invalid_channel(named, "${quoted(config.package)} is not an npm package name")
+    }
+    if dist_tag_problem(config.dist_tag) is .Some(problem) { fail invalid_channel(named, problem) }
+    NpmChannel { config: config.clone(), registry }
+}
+
+/// Looks for an upload `attempts` times, `delay_ms` apart, before failing.
+pub fn NpmChannel.with_confirmation(move c: NpmChannel, attempts: u64, delay_ms: u64) -> NpmChannel {
+    c.confirm_attempts = std.num.max<u64>(attempts, 1)
+    c.confirm_delay_ms = delay_ms
+    c
+}
+
+/// Refuses to upload, for this reason: npm would find no credential.
+pub fn NpmChannel.with_publish_problem(move c: NpmChannel, problem: str) -> NpmChannel {
+    c.publish_problem = .Some(problem.clone())
+    c
+}
+
+/// Says why a configured credential was skipped, in the messages of a channel that could not be
+/// read without it.
+pub fn NpmChannel.with_credential_note(move c: NpmChannel, note: str) -> NpmChannel {
+    c.credential_note = .Some(note.clone())
+    c
+}
+
+/// Runs npm in this directory.
+pub fn NpmChannel.with_project(move c: NpmChannel, project: str) -> NpmChannel {
+    c.project = project.clone()
+    c
+}
+
+/// Runs this program instead of `npm`.
+pub fn NpmChannel.with_npm(move c: NpmChannel, program: str) -> NpmChannel {
+    c.npm = program.clone()
+    c
+}
+
+/// The real channel, with the credential npm would use from the project's `.npmrc` or the user
+/// config. `start` is where the command runs; npm's project is the nearest of it and its parents
+/// holding `package.json` or `node_modules`, and both the credential lookup and npm itself use
+/// that directory.
+priv fn open_npm(config: NpmChannelConfig, start: str) -> Channel needs { std.sys.Env, std.sys.Fs } fails { ChannelError } {
+    let channel = NpmChannel.new(config)?
+    let project = npm_project_dir(start)
+    let lookup = npm_credential(channel.registry, project) catch { Refused { message } => fail unreadable(npm_describe(channel), message) }
+    npm_with_lookup(channel.with_project(project), move lookup)
+}
+
+/// A channel that publishes as `lookup` allows.
+priv fn npm_with_lookup(move channel: NpmChannel, move lookup: NpmLookup) -> Channel needs { std.sys.Env } {
+    channel.trusted_publishing = npm_trusted_publishing(channel.registry, lookup)
+    channel.credential_note = lookup.note.clone()
+    channel.publish_problem = lookup.publish_problem.clone()
+    let credential = lookup.credential.clone()
+    lookup.credential.wipe()
+    Channel.npm(channel, credential)
+}
+
+priv fn npm_describe(c: NpmChannel) -> str {
+    "npm ${c.config.package} on ${display(c.registry)}"
+}
+
+/// One published version as the package document lists it.
+priv struct NpmDist {
+    priv version: Version
+    priv tarball: str
+    priv integrity: Option<str>
+}
+
+/// What the registry's package document says.
+priv struct Packument {
+    priv versions: Vec<NpmDist>
+    priv dist_tags: Vec<(str, str)>
+}
+
+priv fn Packument.dist(p: Packument, version: Version) -> Option<NpmDist> {
+    for dist in p.versions {
+        if dist.version == version { return .Some(dist.clone()) }
+    }
+    .None
+}
+
+priv fn Packument.tag(p: Packument, tag: str) -> Option<Version> {
+    for (name, version) in p.dist_tags {
+        if name == tag { return try { .Some(Version.parse(version)?) } catch { Refused { .. } => .None } }
+    }
+    .None
+}
+
+/// Token publishing needs npm 9 to pin the command's registry. GitHub Actions Trusted Publishing
+/// needs npm 11.5.1 and can exchange a workflow identity when the registry has no usable token.
+priv fn npm_ready(c: NpmChannel) needs { CommandRunner } fails { ChannelError } {
+    let name = npm_describe(c)
+    if c.publish_problem is .Some(problem) {
+        if !c.trusted_publishing { fail upload_failed(name, problem) }
+    }
+    let command = CommandLine.new(c.npm).arg("--version").in_dir(c.project)
+    let output = CommandRunner.run(command) catch { Refused { message } => fail upload_failed(name, message) }
+    let text = output.stdout_text()
+    let version = Version.parse(text) catch {
+        Refused { .. } => fail upload_failed(name, "`${c.npm} --version` printed ${quoted(text)}, not a version")
+    }
+    let (minimum, requirement) = if c.trusted_publishing { (Version.new(11, 5, 1), "11.5.1") } else { (Version.new(9, 0, 0), "9") }
+    if !output.success || version < minimum {
+        fail upload_failed(name, "npm $version is too old: publishing needs npm $requirement or later")
+    }
+}
+
+/// An unreadable channel, with why a configured credential was skipped.
+priv fn npm_unreadable_anonymously(c: NpmChannel, reason: str) -> ChannelError {
+    match c.credential_note {
+        .Some(note) => unreadable(npm_describe(c), "$reason ($note)")
+        .None => unreadable(npm_describe(c), reason)
+    }
+}
+
+/// The package document, or `.None` when the registry has no such package. An anonymous 404 counts
+/// as "none" only for a public package: npm answers 404 for a private package read without
+/// credentials too.
+priv fn npm_packument(c: NpmChannel, credential: Credential) -> Option<Packument> needs { HttpTransport } fails { ChannelError } {
+    let name = npm_describe(c)
+    let url = try { c.registry.resolve(std.text.replace(c.config.package, "/", "%2f"))? } catch {
+        std.Malformed { .. } => fail unreadable(name, "the package has no URL on the registry")
+    }
+    let response = download(url, "application/json", credential, PACKUMENT_LIMIT) catch { Refused { message } => fail unreadable(name, message) }
+    let anonymous = credential.is_none()
+    match response.status {
+        200 => .Some(npm_parse_packument(c, response.body)?)
+        404 => {
+            if !anonymous || c.config.access == Option.Some(NpmAccess.Public) { return .None }
+            let key = npm_registry_key(c.registry)
+            fail npm_unreadable_anonymously(c, "the registry answered 404 to a read without credentials, which a private package and a missing one both answer. Give npm a token for it in .npmrc (`$key:_authToken=$${NODE_AUTH_TOKEN}`, as actions/setup-node writes), or declare access = \"public\"")
+        }
+        401 | 403 => {
+            let what = if anonymous { "a read without credentials" } else { "the credential from .npmrc" }
+            fail npm_unreadable_anonymously(c, "the registry refused $what (${response.status})")
+        }
+        status => fail unreadable(name, "the registry answered $status")
+    }
+}
+
+priv fn npm_parse_packument(c: NpmChannel, body: [u8]) -> Packument fails { ChannelError } {
+    let name = npm_describe(c)
+    let value = read_value(body) catch { Refused { message } => fail unreadable(name, "the package document is not JSON: $message") }
+    if json_text_at(value, "name") is .Some(answered) {
+        if answered != c.config.package { fail unreadable(name, "the registry answered for $answered") }
+    }
+    let packument = Packument { versions: [], dist_tags: [] }
+    for (text, manifest) in object_members(value, "versions") {
+        let version = Version.parse(text) catch { Refused { .. } => continue }
+        let dist = json_member(manifest, "dist") ?? std.json.Value.Null
+        let tarball = json_text_at(dist, "tarball") ?? fail unreadable(name, "$version has no dist.tarball")
+        packument.versions.push(NpmDist { version, tarball, integrity: json_text_at(dist, "integrity") })
+    }
+    for (tag, version) in object_members(value, "dist-tags") {
+        if crucible.ir.json_str(version) is .Some(text) { packument.dist_tags.push((tag.clone(), text)) }
+    }
+    packument
+}
+
+/// Checks the tested tarball is this package at this version, bound for this registry, before
+/// anything is uploaded.
+priv fn npm_check_artifact(c: NpmChannel, request: PublishRequest) needs { std.sys.Fs } fails { ChannelError } {
+    try { npm_check_tarball(c, request)? } catch {
+        Refused { message } => fail bad_artifact(npm_describe(c), request.artifact, message)
+    }
+}
+
+priv fn npm_check_tarball(c: NpmChannel, request: PublishRequest) needs { std.sys.Fs } fails { Refused } {
+    let files = read_tarball_files(read_file(request.artifact)?, ["package.json"], PACKUMENT_LIMIT)?
+    let text = archived(files, "package.json") ?? fail refused("the tarball has no package.json")
+    let package = read_value(text) catch { Refused { message } => fail refused("its package.json: $message") }
+    let name = json_text_at(package, "name") ?? ""
+    if name != c.config.package { fail refused("it is ${quoted(name)}, not ${c.config.package}") }
+    let version = json_text_at(package, "version") ?? ""
+    if version != "${request.version}" { fail refused("it is version ${quoted(version)}, not ${request.version}") }
+    if json_member(package, "private") is .Some(.Bool { value: true }) { fail refused("its package.json says \"private\": true") }
+    // Only the keys the generator writes: any other could send the upload elsewhere or change how
+    // npm publishes it (a scope's registry, a tag, a dry run).
+    for (key, _value) in object_members(package, "publishConfig") {
+        if key != "registry" && key != "access" {
+            fail refused("its publishConfig sets ${quoted(key)}; only registry and access are allowed")
+        }
+    }
+    let config = json_member(package, "publishConfig") ?? std.json.Value.Null
+    if json_text_at(config, "registry") is .Some(registry) {
+        let same = try { registry_url(registry)?.href() == c.registry.href() } catch { Refused { .. } => false }
+        if !same { fail refused("its publishConfig.registry is $registry, not this channel's") }
+    }
+    if json_text_at(config, "access") is .Some(access) {
+        if c.config.access is .Some(expected) {
+            if access != expected.text() { fail refused("its publishConfig.access is $access, not ${expected.text()}") }
+        }
+    }
+}
+
+/// The dist-tag to publish under: the configured one, unless it already points at a higher
+/// version, which a release must never move backwards; then `<tag>-<major>.<minor>`.
+priv fn npm_publish_tag(c: NpmChannel, packument: Option<Packument>, version: Version) -> str {
+    let tag = c.config.dist_tag
+    let current: Option<Version> = match packument {
+        .Some(found) => found.tag(tag)
+        .None => .None
+    }
+    match current {
+        .Some(at) => if at > version { "$tag-${version.major}.${version.minor}" } else { tag.clone() }
+        .None => tag.clone()
+    }
+}
+
+/// `npm <args>`, bound to this channel's registry whatever the environment says: a scoped
+/// package's `@scope:registry` in any `.npmrc` beats `--registry` and `publishConfig`, so the
+/// scope is pinned too; and an inherited `dry-run` would make an upload a no-op.
+priv fn npm_command(c: NpmChannel, args: [str]) -> CommandLine {
+    let registry = c.registry.href()
+    let command = CommandLine.new(c.npm).with_args(args).with_args(["--registry", registry.clone()]).in_dir(c.project)
+    if cut_first(c.config.package, "/") is .Some(sides) { command = command.arg("--${sides.0}:registry=$registry") }
+    command.arg("--dry-run=false")
+}
+
+priv fn npm_publish_command(c: NpmChannel, artifact: str, tag: str) -> CommandLine needs { std.sys.Fs } fails { ChannelError } {
+    let path = artifact.clone()
+    if c.trusted_publishing && !artifact.starts_with("/") {
+        path = std.sys.Fs.resolve(artifact) catch { e => fail bad_artifact(npm_describe(c), artifact, io_words(e)) }
+    }
+    let command = npm_command(c, ["publish", path, "--ignore-scripts", "--tag", tag.clone()])
+    if c.trusted_publishing {
+        command = command.with_args(["--provenance", "--userconfig", "./user.npmrc", "--globalconfig", "./global.npmrc"])
+    }
+    if c.config.access is .Some(access) { command = command.with_args(["--access", access.text()]) }
+    command
+}
+
+/// Waits until the registry shows what an `npm` command claimed to do. A success npm reported is
+/// not trusted alone: a dry-run setting or a redirected scope makes npm succeed without touching
+/// this registry.
+priv fn npm_confirm(c: NpmChannel, credential: Credential, what: str, done: |Packument| -> bool)
+    needs { HttpTransport, std.sys.Clock } fails { ChannelError }
+{
+    for attempt in 0..c.confirm_attempts {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(c.confirm_delay_ms, 3600000).to_i64())) }
+        if npm_packument(c, credential)? is .Some(packument) {
+            if done(packument) { return }
+        }
+    }
+    fail upload_failed(npm_describe(c), "npm reported success, but the registry does not show $what; nothing is recorded as published")
+}
+
+priv fn npm_run(c: NpmChannel, credential: Credential, command: CommandLine) needs { CommandRunner } fails { ChannelError } {
+    let output = CommandRunner.run(command) catch { Refused { message } => fail upload_failed(npm_describe(c), credential.redact(message)) }
+    if !output.success {
+        fail upload_failed(npm_describe(c), credential.redact("`${command.text()}` failed: ${output.stderr_text()}"))
+    }
+}
+
+priv fn npm_latest(c: NpmChannel, credential: Credential) -> Option<ReleaseRef> needs { HttpTransport } fails { ChannelError } {
+    let .Some(packument) = npm_packument(c, credential)? else { return .None }
+    let .Some(version) = highest_stable([dist.version.clone() for dist in packument.versions]) else { return .None }
+    let .Some(dist) = packument.dist(version) else { return .None }
+    let artifact = dist.integrity ?? fail unreadable(npm_describe(c), "$version has no dist.integrity, so its bytes cannot be checked")
+    .Some(ReleaseRef { version, artifact, locator: dist.tarball })
+}
+
+priv fn npm_read_release(c: NpmChannel, credential: Credential, release: ReleaseRef) -> LastRelease needs { HttpTransport } fails { ChannelError } {
+    try { npm_read_tarball(c, credential, release)? } catch {
+        Refused { message } => fail unreadable(npm_describe(c), message)
+    }
+}
+
+priv fn npm_read_tarball(c: NpmChannel, credential: Credential, release: ReleaseRef) -> LastRelease needs { HttpTransport } fails { Refused } {
+    let version = release.version.clone()
+    let url = try { c.registry.resolve(release.locator)? } catch { std.Malformed { .. } => fail refused("its tarball URL: not a URL") }
+    let response = download(url, "application/octet-stream", credential, TARBALL_LIMIT)?
+    if response.status != 200 { fail refused("the tarball of $version answered ${response.status}") }
+    match sri_matches(release.artifact, response.body) {
+        .Matches => {}
+        .Differs => fail refused("the tarball of $version does not match its dist.integrity")
+        .Unknown => fail refused("$version's dist.integrity has no sha512 to check its tarball against")
+    }
+    let files = read_tarball_files(response.body, ["package.json", PROVENANCE_FILE, MODEL_FILE], PACKUMENT_LIMIT) catch {
+        Refused { message } => fail refused("the tarball of $version: $message")
+    }
+    let package = read_value(archived(files, "package.json") ?? []) catch {
+        Refused { .. } => fail refused("the tarball of $version has no readable package.json")
+    }
+    let named = json_text_at(package, "name") ?? "(no name)"
+    let versioned = json_text_at(package, "version") ?? "(no version)"
+    if named != c.config.package || versioned != "$version" {
+        fail refused("the tarball listed as $version is $named $versioned")
+    }
+    let (provenance, model) = release_records(files, "$version")?
+    LastRelease { version, artifact: release.artifact.clone(), provenance, model, legacy: LegacyRecord.from_package_json(package) }
+}
+
+/// The provenance and model among an artifact's files, `label` naming it in a refusal.
+priv fn release_records(files: Vec<ArchivedFile>, label: str) -> (Option<Provenance>, Option<str>) fails { Refused } {
+    let provenance: Option<Provenance> = .None
+    if archived(files, PROVENANCE_FILE) is .Some(bytes) {
+        provenance = .Some(Provenance.parse(bytes) catch { Refused { message } => fail refused("$label: $message") })
+    }
+    let model: Option<str> = .None
+    if archived(files, MODEL_FILE) is .Some(bytes) {
+        model = .Some(utf8(bytes) ?? fail refused("$label: $MODEL_FILE is not UTF-8"))
+    }
+    (provenance, model)
+}
+
+priv fn npm_check_published(c: NpmChannel, credential: Credential, version: Version, artifact: str) -> Published
+    needs { HttpTransport, std.sys.Fs } fails { ChannelError }
+{
+    let bytes = read_file(artifact) catch { Refused { message } => fail bad_artifact(npm_describe(c), artifact, message) }
+    let .Some(packument) = npm_packument(c, credential)? else { return .Absent }
+    let .Some(dist) = packument.dist(version) else { return .Absent }
+    match sri_matches(dist.integrity ?? "", bytes) {
+        .Matches => .SameBytes
+        .Differs => .DifferentBytes { detail: "the registry's dist.integrity for $version is not the tested tarball's" }
+        .Unknown => fail unreadable(npm_describe(c), "$version is published without a sha512 dist.integrity, so it cannot be compared")
+    }
+}
+
+priv fn npm_describe_publish(c: NpmChannel, credential: Credential, request: PublishRequest) -> Vec<str>
+    needs { HttpTransport, CommandRunner, std.sys.Fs } fails { ChannelError }
+{
+    npm_check_artifact(c, request)?
+    npm_ready(c)?
+    let tag = npm_publish_tag(c, npm_packument(c, credential)?, request.version)
+    let lines: Vec<str> = []
+    if c.trusted_publishing { lines.push("run npm in an empty temporary directory for Trusted Publishing") }
+    lines.push(npm_publish_command(c, request.artifact, tag)?.text())
+    if tag != c.config.dist_tag {
+        lines.push("(dist-tag ${c.config.dist_tag} already points past ${request.version}, so it stays)")
+    }
+    lines
+}
+
+priv fn npm_publish(c: NpmChannel, credential: Credential, request: PublishRequest) -> str
+    needs { HttpTransport, CommandRunner, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { ChannelError }
+{
+    npm_check_artifact(c, request)?
+    npm_ready(c)?
+    let tag = npm_publish_tag(c, npm_packument(c, credential)?, request.version)
+    let command = npm_publish_command(c, request.artifact, tag)?
+    if c.trusted_publishing {
+        // npm can preserve an unresolved setup-node token from the project config over the OIDC
+        // token in its user config. Restrict this one command to an empty project and empty
+        // configuration for the other layers.
+        let empty = scratch_dir() catch { Refused { message } => fail upload_failed(npm_describe(c), message) }
+        defer remove_quietly(empty)
+        write_file(under(empty, "package.json"), b"{}\n") catch { Refused { message } => fail upload_failed(npm_describe(c), message) }
+        npm_run(c, credential, command.in_dir(empty))?
+    } else {
+        npm_run(c, credential, command)?
+    }
+    let bytes = read_file(request.artifact) catch { Refused { message } => fail bad_artifact(npm_describe(c), request.artifact, message) }
+    npm_confirm(c, credential, "${request.version} with the tested bytes", |packument| npm_shows(packument, request.version, bytes))?
+    "published ${c.config.package}@${request.version} with dist-tag $tag"
+}
+
+priv fn npm_shows(packument: Packument, version: Version, bytes: [u8]) -> bool {
+    match packument.dist(version) {
+        .Some(dist) => sri_matches(dist.integrity ?? "", bytes) == .Matches
+        .None => false
+    }
+}
+
+priv fn npm_tag_reached(packument: Packument, tag: str, version: Version) -> bool {
+    match packument.tag(tag) {
+        .Some(current) => current >= version
+        .None => false
+    }
+}
+
+priv fn npm_settle(c: NpmChannel, credential: Credential, version: Version) -> Vec<str>
+    needs { HttpTransport, CommandRunner, std.sys.Clock } fails { ChannelError }
+{
+    let packument = npm_packument(c, credential)? ?? fail unreadable(npm_describe(c), "the package disappeared")
+    let tag = c.config.dist_tag
+    if npm_tag_reached(packument, tag, version) { return [] }
+    if c.publish_problem is .Some(problem) {
+        fail upload_failed(npm_describe(c), "repairing a dist-tag needs a registry token: $problem")
+    }
+    npm_ready(c)?
+    npm_run(c, credential, npm_command(c, ["dist-tag", "add", "${c.config.package}@$version", tag.clone()]))?
+    npm_confirm(c, credential, "dist-tag $tag at $version", |shown| npm_tag_reached(shown, tag, version))?
+    ["pointed dist-tag $tag at $version"]
+}
+
+/// A registry URL as npm compares them: HTTPS, no credentials, query or fragment, with a trailing
+/// slash.
+priv fn registry_url(text: str) -> std.url.Url fails { Refused } {
+    let shown = crucible.codegen.common.redact_url(text)
+    // The SDK file's own rule first, so every spelling it refuses is refused here too, and never
+    // shown.
+    if crucible.codegen.common.credential_problem(text).is_some() {
+        fail refused("$shown: credentials come from .npmrc, never the channel URL")
+    }
+    let url = parsed_url(text) ?? fail refused("${quoted(shown)}: not a registry URL")
+    // Before anything else names the URL: user information is a secret.
+    if !url.userinfo.is_empty() { fail refused("${display(url)}: credentials come from .npmrc, never the channel URL") }
+    if url.scheme != "https" { fail refused("${display(url)}: an npm channel is read over HTTPS only") }
+    if url.query.is_some() || url.fragment.is_some() { fail refused("${display(url)}: has a query or fragment") }
+    // One spelling per registry, as the SDK file's resolver compares hosts.
+    let host = crucible.codegen.common.canonical_host(text) ?? url.host
+    let canonical = "https://$host"
+    if url.port is .Some(port) { canonical.push(":$port") }
+    canonical.push(url.path)
+    if !canonical.ends_with("/") { canonical.push("/") }
+    parsed_url(canonical) ?? fail refused("${display(url)}: not a registry URL")
+}
+
+/// Why npm would refuse `tag` as a dist-tag, or route it as a version: empty, not URL-safe, or
+/// anything npm reads as a SemVer range (`1.x`, `^1`, `v1.2.3`).
+priv fn dist_tag_problem(tag: str) -> Option<str> {
+    let range = is_requirement(tag)
+    for prefix in ["v", "V", "="] {
+        if without_prefix(tag, prefix) is .Some(rest) {
+            if !rest.is_empty() && is_digit(rest.byte(0)) { range = true }
+        }
+    }
+    let safe = !tag.is_empty()
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { safe = false }
+    }
+    if safe && !range { return .None }
+    .Some("${quoted(tag)} cannot be a dist-tag: npm refuses empty tags and tags that read as versions or ranges; use letters, digits, `-`, `_` and `.`")
+}
+
+priv fn valid_npm_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.starts_with("_") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z') && !is_digit(c) && c != '-' && c != '.' && c != '_' && c != '~' { return false }
+    }
+    true
+}
+
+priv fn valid_npm_package(name: str) -> bool {
+    if name.len() > 214 { return false }
+    match without_prefix(name, "@") {
+        .Some(scoped) => match cut_first(scoped, "/") {
+            .Some(sides) => valid_npm_name(sides.0) && valid_npm_name(sides.1)
+            .None => false
+        }
+        .None => valid_npm_name(name)
+    }
+}

@@ -1,0 +1,249 @@
+/// The Cargo channel against a scripted index and a scripted `cargo`.
+namespace crucible.sdk.release
+
+priv const CARGO_ENTRY: str = "https://registry.example/index/we/at/weather"
+priv const CARGO_CONFIG: str = "https://registry.example/index/config.json"
+priv const CARGO_INDEX: str = "{\"dl\":\"https://download.example/{crate}/{version}.crate\",\"api\":\"https://registry.example\"}"
+
+priv fn company() -> CargoChannelConfig {
+    CargoChannelConfig { registry: "company", package: "weather", index: .Some("sparse+https://registry.example/index/") }
+}
+
+priv fn crates_io() -> CargoChannelConfig {
+    CargoChannelConfig { registry: "crates-io", package: "weather" }
+}
+
+priv fn company_channel() -> Channel fails { ChannelError } {
+    Channel.cargo(CargoChannel.new(company())?, SecretText.new("explicit"))
+}
+
+priv fn crate_archive(root: str) -> Vec<u8> {
+    tarball([
+        ("$root/crucible.json", "{\"schemaVersion\":2,\"contentDigest\":\"sdk:sha256:1234\",\"generatorChanges\":31}"),
+        ("$root/crucible-model.json", "{}"),
+        ("$root/Cargo.lock", "version = 4\n"),
+    ])
+}
+
+priv fn index_line(version: str, checksum: str) -> str {
+    "{\"name\":\"weather\",\"vers\":\"$version\",\"cksum\":\"$checksum\",\"yanked\":true}"
+}
+
+/// A release directory with the tested tree and `crate`. Returns the crate's path.
+priv fn cargo_release(dir: str, crate: [u8]) -> str needs { std.sys.Fs } {
+    put("$dir/input/Cargo.toml", "")
+    let _ = try write_tree_archive("$dir/input", "$dir/package.tar")
+    put_bytes_at("$dir/weather-1.2.0.crate", crate)
+}
+
+priv fn cargo_request(artifact: str) -> PublishRequest {
+    PublishRequest { sdk: "rust", version: Version.new(1, 2, 0), artifact: artifact.clone(), package: .Some("weather") }
+}
+
+/// `cargo package` leaves the crate, and every command succeeds.
+priv fn working_cargo() needs { FakeTools } {
+    FakeTools.script(Scripted { matches: "cargo publish" })
+    FakeTools.script(Scripted { matches: "cargo package", writes: "../target/package/weather-1.2.0.crate", contents: crate_archive("weather-1.2.0") })
+}
+
+test "sparse baselines are read from the checksummed archive" {
+    assert ["${index_prefix("a")} ${index_prefix("ab")} ${index_prefix("abc")} ${index_prefix("weather")}"] == ["1 2 3/a we/at"]
+    provide { std.sys.Host } { provide { Web, Tools } {
+        serve_status(CARGO_ENTRY, 404)
+        assert company_channel()?.latest()? == .None
+    } }
+    provide { std.sys.Host } { provide { Web, Tools } {
+        let bytes = crate_archive("weather-1.2.0")
+        let checksum = sha256_bytes(bytes)
+        serve_text(CARGO_ENTRY, "${index_line("1.2.0", checksum)}\n${index_line("1.1.0", checksum)}\n\n${index_line("2.0.0-rc.1", checksum)}\n")
+        serve_text(CARGO_CONFIG, CARGO_INDEX)
+        serve_bytes("https://download.example/weather/1.2.0.crate", bytes)
+        let last = company_channel()?.read_last()?.last() ?? no_release()
+        assert last.version == Version.new(1, 2, 0)
+        assert last.content_digest() == .Some("sdk:sha256:1234")
+        assert last.model == .Some("{}")
+        let changes: Option<u64> = match last.provenance {
+            .Some(provenance) => provenance.generator_changes
+            .None => .None
+        }
+        assert changes == .Some(31)
+        // The token goes to the index, never to the download host.
+        assert ["${seen.sent} ${seen.url}" for seen in FakeWeb.seen()] == [
+            "explicit $CARGO_ENTRY",
+            "explicit $CARGO_CONFIG",
+            " https://download.example/weather/1.2.0.crate",
+        ]
+        assert said(try verify_crate(bytes, "other", "1.2.0")) == "the tarball top directory is weather-1.2.0, expected other-1.2.0"
+    } }
+}
+
+test "a damaged index or crate is unreadable" {
+    let good = index_line("1.2.0", std.text.repeat("ab", 32))
+    for (body, words) in [
+        ("not json", "invalid sparse index entry"),
+        (index_line("1.2.0", "ab"), "invalid or duplicate sparse index entry"),
+        ("$good\n$good", "invalid or duplicate sparse index entry"),
+        (std.text.replace(good, "weather", "whether"), "invalid or duplicate sparse index entry"),
+    ] {
+        provide { std.sys.Host } { provide { Web, Tools } {
+            serve_text(CARGO_ENTRY, body)
+            assert channel_said(try company_channel()?.latest()) == "Cargo weather on company cannot be read: $words"
+        } }
+    }
+    provide { std.sys.Host } { provide { Web, Tools } {
+        serve_status(CARGO_ENTRY, 500)
+        assert channel_said(try company_channel()?.latest()).ends_with("sparse index returned HTTP 500")
+    } }
+    provide { std.sys.Host } { provide { Web, Tools } {
+        serve_text(CARGO_ENTRY, good)
+        serve_text(CARGO_CONFIG, "{\"dl\":\"https://download.example/api/v1/crates\"}")
+        // A plain `dl` takes the default path.
+        serve_text("https://download.example/api/v1/crates/weather/1.2.0/download", "other bytes")
+        assert channel_said(try company_channel()?.read_last()).ends_with("1.2.0 download failed or differs from the sparse index checksum (HTTP 200)")
+    } }
+    provide { std.sys.Host } { provide { Web, Tools } {
+        serve_text(CARGO_ENTRY, good)
+        serve_text(CARGO_CONFIG, "{\"dl\":\"http://download.example/\"}")
+        assert channel_said(try company_channel()?.latest()).ends_with("crate download must use HTTPS")
+    } }
+}
+
+test "token auth and the post-publish checksum use the tested crate" {
+    let bytes = crate_archive("weather-1.2.0")
+    let checksum = sha256_bytes(bytes)
+    for (remote, same) in [(checksum, true), (std.text.repeat("00", 32), false)] {
+        provide { std.sys.Host } { provide { Web, Tools } {
+            let dir = test_dir()
+            defer remove_quietly(dir)
+            let request = cargo_request(cargo_release(dir, bytes))
+            working_cargo()
+            serve_text(CARGO_CONFIG, CARGO_INDEX)
+            serve_text(CARGO_ENTRY, index_line("1.2.0", remote))
+            let channel = company_channel()?
+            let lines = channel.describe_publish(request)?
+            assert lines.len() == 3
+            assert lines.get_cloned(0) == .Some("extract $dir/package.tar into a temporary directory and copy Cargo.lock from the tested crate")
+            assert (lines.get_cloned(2) ?? "").starts_with("cargo publish --no-verify --allow-dirty --registry company --config ")
+            let published = channel_said(try channel.publish(request))
+            let checked = channel.check_published(request.version, request.artifact)?
+            if same {
+                assert published == "ok"
+                assert checked == .SameBytes
+            } else {
+                assert published == "publishing to Cargo weather on company failed: sparse index checksum for 1.2.0 differs from the tested .crate"
+                assert checked is .DifferentBytes { .. }
+            }
+            let ran = FakeTools.ran()
+            assert ran.len() == 2
+            for command in ran {
+                assert command.text.contains("--locked")
+                assert command.lock == "version = 4\n"
+                assert holds(command.removed, "CARGO_REGISTRIES_COMPANY_INDEX")
+                assert holds(command.removed, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            }
+            assert ran[0].env == []
+            assert ran[1].env == ["CARGO_REGISTRIES_COMPANY_TOKEN=explicit"]
+        } }
+    }
+}
+
+test "an upload missing from the index is looked for a minute, then fails" {
+    provide { std.sys.Host } { provide { Web, Tools, std.sys.Clock.Test } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let request = cargo_request(cargo_release(dir, crate_archive("weather-1.2.0")))
+        working_cargo()
+        serve_text(CARGO_CONFIG, CARGO_INDEX)
+        serve_status(CARGO_ENTRY, 404)
+        assert channel_said(try company_channel()?.publish(request)).ends_with("cargo publish completed but the version is missing from the sparse index")
+        assert std.sys.Clock.TestControl.reading() == 55000000000
+    } }
+}
+
+test "an alternative registry requires a private https index and publish api" {
+    for api in ["null", "\"http://registry.example\"", "\"https://crates.io\"", "\"https://www.crates.io.\""] {
+        provide { std.sys.Host } { provide { Web, Tools } {
+            serve_text(CARGO_CONFIG, "{\"dl\":\"https://registry.example/download\",\"api\":$api}")
+            assert channel_said(try company_channel()?.publish(cargo_request("not-staged.crate"))).ends_with("the index must advertise an alternative HTTPS publishing API")
+        } }
+    }
+    let bad = company()
+    bad.index = .None
+    assert channel_said(try CargoChannel.new(bad)) == "Cargo registry: configure an HTTPS sparse index for an alternative registry"
+    bad.index = .Some("http://registry.example")
+    assert channel_said(try CargoChannel.new(bad)) == "Cargo registry: the sparse index must be a credential-free HTTPS URL"
+    bad.index = .Some("https://index.crates.io.")
+    assert channel_said(try CargoChannel.new(bad)) == "Cargo registry: use the crates-io registry name for the public index"
+    bad = company()
+    bad.package = "../x"
+    assert channel_said(try CargoChannel.new(bad)) == "Cargo registry: invalid crate name"
+    assert CargoChannelConfig.from_json(company().to_json())? == company()
+    assert CargoChannelConfig.from_json(crates_io().to_json())? == crates_io()
+}
+
+test "bytes that cannot be repackaged fail before the upload" {
+    provide { std.sys.Host } { provide { Web, Tools } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let bytes = crate_archive("weather-1.2.0")
+        // Another gzip modification time, over the same tar.
+        bytes.set(4, 42)?
+        let artifact = cargo_release(dir, bytes)
+        working_cargo()
+        serve_text(CARGO_CONFIG, CARGO_INDEX)
+        assert channel_said(try company_channel()?.publish(cargo_request(artifact))).ends_with("the repackaged crate does not match the tested checksum; use the same Cargo version as the build job")
+        assert FakeTools.ran().len() == 1
+    } }
+}
+
+test "packages a release tree and records the cargo version" {
+    provide { std.sys.Host } { provide { Web, Tools } {
+        let dir = test_dir()
+        defer remove_quietly(dir)
+        let _ = cargo_release(dir, [])
+        working_cargo()
+        FakeTools.script(Scripted { matches: "cargo --version", output: CommandOutput { success: true, code: .Some(0), stdout: std.bytes.of_str("cargo 1.90.0\n") } })
+        let channel = company_channel()?
+        assert channel.package_crate("$dir/package.tar", "1.2.0", "$dir/out.crate")? == "cargo 1.90.0"
+        assert read_file("$dir/out.crate")? == crate_archive("weather-1.2.0")
+        FakeTools.script(Scripted { matches: "cargo package", output: failing("error: explicit is bad") })
+        assert channel_said(try channel.package_crate("$dir/package.tar", "1.2.0", "$dir/out.crate")) == "$dir/package.tar cannot be published to Cargo weather on company: cargo package failed: error: <redacted> is bad"
+    } }
+}
+
+priv fn serve_crates_io_oidc() needs { FakeWeb } {
+    serve_text("https://actions.example/identity?job=test&audience=crates.io", "{\"value\":\"identity\"}")
+    serve_text(CRATES_IO_TOKENS, "{\"token\":\"short-lived\"}")
+}
+
+test "crates.io trusted publishing uses the registry audience and jwt exchange" {
+    provide { std.sys.Host } { provide { Web } {
+        serve_crates_io_oidc()
+        let channel = CargoChannel.new(crates_io())?
+        let bearer = SecretText.new("actions-token")
+        assert cargo_trusted_token(channel, "https://actions.example/identity?job=test", bearer)?.reveal() == "short-lived"
+        assert ["${seen.method} ${seen.url} ${seen.sent}" for seen in FakeWeb.seen()] == [
+            "GET https://actions.example/identity?job=test&audience=crates.io actions-token",
+            "POST $CRATES_IO_TOKENS {\"jwt\":\"identity\"}",
+        ]
+        assert said(try cargo_trusted_token(channel, "http://actions.example/identity", bearer)) == "invalid GitHub Actions OIDC URL"
+    } }
+}
+
+test "minted tokens are revoked after a failed cargo command" {
+    provide { std.sys.Host } { provide { Web, Tools, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("ACTIONS_ID_TOKEN_REQUEST_URL", "https://actions.example/identity?job=test")
+        std.sys.Env.TestControl.set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "actions-token")
+        serve_crates_io_oidc()
+        FakeTools.script(Scripted { matches: "cargo publish", output: failing("bad token short-lived") })
+        let channel = CargoChannel.new(crates_io())?
+        assert said(try cargo_upload(channel, SecretText.none(), ".")) == "cargo publish failed: bad token <redacted>"
+        let ran = FakeTools.ran()
+        assert ran[0].env == ["CARGO_REGISTRY_TOKEN=short-lived"]
+        let revoked = ["${seen.method} ${seen.url} ${seen.sent}" for seen in FakeWeb.seen() if seen.method == "DELETE"]
+        assert revoked == ["DELETE $CRATES_IO_TOKENS short-lived"]
+        // Without a workflow identity Cargo's own credentials publish, and nothing it says shows.
+        std.sys.Env.TestControl.unset("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        assert said(try cargo_upload(channel, SecretText.none(), ".")) == "cargo publish failed with exit code 1; check the registry configuration and CARGO_REGISTRY_TOKEN"
+    } }
+}

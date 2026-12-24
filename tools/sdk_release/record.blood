@@ -1,0 +1,451 @@
+/// The release directory's records:
+///
+/// - `plan.json`, written by `crucible sdk build` once the packages are built and immutable
+///   after: each SDK's baseline, chosen version and why, effective configuration and digest,
+///   channel, generator, tools and artifact. It holds everything `publish` needs, so the publish
+///   job needs only the directory, not the service checkout.
+/// - `release.json`, written only after every consumer test passed: each released SDK's version,
+///   reasons, digests, and its artifact's SHA-256 and size, which `verify` re-hashes.
+/// - `publication.json`, the publish journal (`Journal`).
+namespace crucible.sdk.release
+
+pub const PLAN_FILE: str = "plan.json"
+pub const RELEASE_FILE: str = "release.json"
+/// The record format this package writes and reads.
+pub const RECORD_SCHEMA: u64 = 1
+
+/// `plan.json`.
+@derive(Eq)
+pub struct PlanRecord {
+    pub schema_version: u64 = RECORD_SCHEMA
+    /// The SDK file, as the command was given it.
+    pub sdk_file: str
+    pub generator: GeneratorRecord
+    pub sdks: crucible.ir.StrMap<SdkPlan>
+}
+
+/// The Crucible that planned and built the release.
+@derive(Eq, Show)
+pub struct GeneratorRecord {
+    pub version: str
+    pub revision: Option<str> = .None
+    /// The change log's highest `id`.
+    pub changes: u64
+}
+
+/// One SDK's plan.
+@derive(Eq)
+pub struct SdkPlan {
+    pub language: str
+    pub package: Option<str> = .None
+    /// The effective configuration (`crucible sdk config --json`).
+    pub config: std.json.Value
+    pub config_sha256: str
+    /// Where it is released; `.None`: built but not versioned.
+    pub channel: Option<ChannelConfig> = .None
+    /// The channel as messages show it.
+    pub channel_description: Option<str> = .None
+    /// What the last release recorded.
+    pub last: Option<LastSummary> = .None
+    /// The content digest of the current inputs generated at the last release's version: what
+    /// "unchanged" compared.
+    pub compared_digest: Option<str> = .None
+    /// The version rule's decision; `.None` without a channel.
+    pub decision: Option<Decision> = .None
+    /// The version built: the decision's, or without a channel the floor or development version.
+    /// `.None`: unchanged, nothing to build.
+    pub version: Option<str> = .None
+    /// The service commit the release was built from.
+    pub source_commit: Option<str> = .None
+    /// The service remote, without credentials.
+    pub source_repository: Option<str> = .None
+    /// The build accepted untracked or modified inputs.
+    pub source_dirty: bool = false
+    /// The built package's content digest.
+    pub content_digest: Option<str> = .None
+    /// Packaging tools and their versions.
+    pub tools: crucible.ir.StrMap<str>
+    pub artifact: Option<ArtifactRecord> = .None
+    /// The tested source tree needed to repackage a Cargo archive for upload.
+    pub source_tree: Option<ArtifactRecord> = .None
+    /// The installable distributions inside a multi-file publication bundle.
+    pub distributions: Vec<ArtifactRecord> = []
+}
+
+/// Whether this plan releases the SDK to a channel.
+pub fn SdkPlan.releases(p: SdkPlan) -> bool {
+    if p.channel.is_none() { return false }
+    match p.decision {
+        .Some(decision) => decision.version.is_some()
+        .None => false
+    }
+}
+
+/// A built artifact.
+@derive(Eq, Show)
+pub struct ArtifactRecord {
+    /// Relative to the release directory, `/`-separated.
+    pub path: str
+    pub sha256: str
+    pub size: u64
+}
+
+/// Hashes `path`, which is inside `release_dir`.
+pub fn ArtifactRecord.of(release_dir: str, path: str) -> ArtifactRecord needs { std.sys.Fs } fails { Refused } {
+    let root = "${crucible.codegen.common.trim_end_byte(release_dir, '/')}/"
+    let relative = if release_dir.is_empty() || release_dir == "." { path.clone() } else {
+        without_prefix(path, root) ?? fail refused("$path is outside the release")
+    }
+    let bytes = read_file(path)?
+    ArtifactRecord { path: relative, sha256: sha256_bytes(bytes), size: bytes.len() }
+}
+
+/// The artifact's path in `release_dir`, refusing one that leaves it.
+pub fn ArtifactRecord.locate(a: ArtifactRecord, release_dir: str) -> str fails { Refused } {
+    if !is_relative_path(a.path) { fail refused("${quoted(a.path)} is not a path inside the release") }
+    under(release_dir, a.path)
+}
+
+/// Re-hashes the artifact against this record.
+pub fn ArtifactRecord.verify(a: ArtifactRecord, release_dir: str) needs { std.sys.Fs } fails { Refused } {
+    let bytes = read_file(a.locate(release_dir)?) catch { Refused { message } => fail refused("${a.path}: $message") }
+    let sha256 = sha256_bytes(bytes)
+    if bytes.len() != a.size || sha256 != a.sha256 {
+        fail refused("${a.path} is not the artifact that was tested (SHA-256 $sha256, ${bytes.len()} bytes; recorded ${a.sha256}, ${a.size} bytes)")
+    }
+}
+
+/// `release.json`: written only when every test passed.
+@derive(Eq, Show)
+pub struct ReleaseRecord {
+    pub schema_version: u64 = RECORD_SCHEMA
+    /// The SHA-256 of `plan.json`, which names each channel and baseline `publish` uses: `verify`
+    /// and `publish` check it.
+    pub plan_sha256: Option<str> = .None
+    pub sdks: crucible.ir.StrMap<SdkRelease>
+}
+
+/// One built and tested SDK.
+@derive(Eq, Show)
+pub struct SdkRelease {
+    /// The version built, as in the plan; `.None` for an SDK with no channel, floor or development
+    /// version (Go).
+    pub version: Option<str> = .None
+    /// Whether a channel releases it (`false`: built and tested only).
+    pub channel: bool
+    pub reasons: Vec<str>
+    pub config_sha256: str
+    pub content_digest: Option<str> = .None
+    pub artifact: ArtifactRecord
+    pub source_tree: Option<ArtifactRecord> = .None
+    pub distributions: Vec<ArtifactRecord> = []
+}
+
+/// The artifact, the source tree and the distributions.
+pub fn SdkRelease.artifacts(r: SdkRelease) -> Vec<ArtifactRecord> {
+    let out = [r.artifact.clone()]
+    for record in r.extra_artifacts() { out.push(record.clone()) }
+    out
+}
+
+/// The source tree and the distributions.
+pub fn SdkRelease.extra_artifacts(r: SdkRelease) -> Vec<ArtifactRecord> {
+    let out: Vec<ArtifactRecord> = []
+    if r.source_tree is .Some(tree) { out.push(tree.clone()) }
+    for record in r.distributions { out.push(record.clone()) }
+    out
+}
+
+/// The parts of the last release a plan shows.
+@derive(Eq, Show)
+pub struct LastSummary {
+    pub version: Version
+    pub artifact: str
+    /// `crucible.json`'s schema; `.None` with no `crucible.json`.
+    pub provenance_schema: Option<u64> = .None
+    pub content_digest: Option<str> = .None
+    pub service_version: Option<str> = .None
+    /// The generator change log counter recorded by the last release.
+    pub generator_changes: Option<u64> = .None
+    /// A pre-schema-2 release's `contractHash`.
+    pub legacy_contract_hash: Option<str> = .None
+    pub source_commit: Option<str> = .None
+}
+
+pub fn LastSummary.of(read: ChannelRead) -> Option<LastSummary> {
+    let last = read.last()?
+    let summary = LastSummary {
+        version: last.version.clone()
+        artifact: last.artifact.clone()
+        content_digest: last.content_digest()
+        service_version: last.service_version()
+    }
+    if last.legacy is .Some(legacy) {
+        summary.legacy_contract_hash = .Some(legacy.contract_hash())
+        summary.source_commit = legacy.source_commit()
+    }
+    if last.provenance is .Some(provenance) {
+        summary.provenance_schema = .Some(provenance.schema_version)
+        summary.generator_changes = provenance.generator_changes
+        if provenance.source is .Some(source) { summary.source_commit = .Some(source.commit.clone()) }
+    }
+    .Some(summary)
+}
+
+priv fn set_some_uint(mut o: crucible.codegen.common.JsonObject, key: str, value: Option<u64>) {
+    if value is .Some(number) { o.uint(key, number) }
+}
+
+priv fn set_artifacts(mut o: crucible.codegen.common.JsonObject, tree: Option<ArtifactRecord>, distributions: Vec<ArtifactRecord>) {
+    if tree is .Some(record) { o.set("sourceTree", record.to_json()) }
+    if !distributions.is_empty() { o.set("distributions", crucible.codegen.common.json_array([d.to_json() for d in distributions])) }
+}
+
+pub fn PlanRecord.to_json(p: PlanRecord) -> std.json.Value {
+    let sdks = crucible.codegen.common.JsonObject.new()
+    for entry in p.sdks.entries { sdks.set(entry.key, entry.value.to_json()) }
+    let o = crucible.codegen.common.JsonObject.new()
+    o.uint("schemaVersion", p.schema_version)
+    o.text("sdkFile", p.sdk_file)
+    o.set("generator", p.generator.to_json())
+    o.set("sdks", sdks.build())
+    o.build()
+}
+
+pub fn GeneratorRecord.to_json(g: GeneratorRecord) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("version", g.version)
+    set_some_text(mut o, "revision", g.revision)
+    o.uint("changes", g.changes)
+    o.build()
+}
+
+pub fn SdkPlan.to_json(p: SdkPlan) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("language", p.language)
+    set_some_text(mut o, "package", p.package)
+    o.set("config", p.config.clone())
+    o.text("configSha256", p.config_sha256)
+    if p.channel is .Some(channel) { o.set("channel", channel.to_json()) }
+    set_some_text(mut o, "channelDescription", p.channel_description)
+    if p.last is .Some(last) { o.set("last", last.to_json()) }
+    set_some_text(mut o, "comparedDigest", p.compared_digest)
+    if p.decision is .Some(decision) { o.set("decision", decision.to_json()) }
+    set_some_text(mut o, "version", p.version)
+    set_some_text(mut o, "sourceCommit", p.source_commit)
+    set_some_text(mut o, "sourceRepository", p.source_repository)
+    if p.source_dirty { o.flag("sourceDirty", true) }
+    set_some_text(mut o, "contentDigest", p.content_digest)
+    if !p.tools.is_empty() {
+        let tools = crucible.codegen.common.JsonObject.new()
+        for entry in p.tools.entries { tools.text(entry.key, entry.value) }
+        o.set("tools", tools.build())
+    }
+    if p.artifact is .Some(artifact) { o.set("artifact", artifact.to_json()) }
+    set_artifacts(mut o, p.source_tree, p.distributions)
+    o.build()
+}
+
+pub fn ArtifactRecord.to_json(a: ArtifactRecord) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.text("path", a.path)
+    o.text("sha256", a.sha256)
+    o.uint("size", a.size)
+    o.build()
+}
+
+pub fn ReleaseRecord.to_json(r: ReleaseRecord) -> std.json.Value {
+    let sdks = crucible.codegen.common.JsonObject.new()
+    for entry in r.sdks.entries { sdks.set(entry.key, entry.value.to_json()) }
+    let o = crucible.codegen.common.JsonObject.new()
+    o.uint("schemaVersion", r.schema_version)
+    set_some_text(mut o, "planSha256", r.plan_sha256)
+    o.set("sdks", sdks.build())
+    o.build()
+}
+
+pub fn SdkRelease.to_json(r: SdkRelease) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    set_some_text(mut o, "version", r.version)
+    o.flag("channel", r.channel)
+    o.set("reasons", crucible.codegen.common.json_strings(r.reasons))
+    o.text("configSha256", r.config_sha256)
+    set_some_text(mut o, "contentDigest", r.content_digest)
+    o.set("artifact", r.artifact.to_json())
+    set_artifacts(mut o, r.source_tree, r.distributions)
+    o.build()
+}
+
+pub fn LastSummary.to_json(l: LastSummary) -> std.json.Value {
+    let o = crucible.codegen.common.JsonObject.new()
+    o.set("version", version_json(l.version))
+    o.text("artifact", l.artifact)
+    set_some_uint(mut o, "provenanceSchema", l.provenance_schema)
+    set_some_text(mut o, "contentDigest", l.content_digest)
+    set_some_text(mut o, "serviceVersion", l.service_version)
+    set_some_uint(mut o, "generatorChanges", l.generator_changes)
+    set_some_text(mut o, "legacyContractHash", l.legacy_contract_hash)
+    set_some_text(mut o, "sourceCommit", l.source_commit)
+    o.build()
+}
+
+priv fn opt_artifact(v: std.json.Value, name: str) -> Option<ArtifactRecord> fails { Refused } {
+    match json_member(v, name) {
+        .Some(found) => .Some(ArtifactRecord.from_json(found)?)
+        .None => .None
+    }
+}
+
+priv fn distributions_of(v: std.json.Value) -> Vec<ArtifactRecord> fails { Refused } {
+    let out: Vec<ArtifactRecord> = []
+    if json_member(v, "distributions") is .Some(found) {
+        for item in as_items(found)? { out.push(ArtifactRecord.from_json(item)?) }
+    }
+    out
+}
+
+pub fn PlanRecord.from_json(v: std.json.Value) -> PlanRecord fails { Refused } {
+    need_object(v, "struct PlanRecord")?
+    need_object(need_field(v, "sdks")?, "a map")?
+    let sdks = crucible.ir.StrMap.new<SdkPlan>()
+    for (name, plan) in object_members(v, "sdks") { let _ = sdks.insert(name.clone(), SdkPlan.from_json(plan)?) }
+    PlanRecord {
+        schema_version: need_u32(v, "schemaVersion")?
+        sdk_file: need_text(v, "sdkFile")?
+        generator: GeneratorRecord.from_json(need_field(v, "generator")?)?
+        sdks
+    }
+}
+
+pub fn GeneratorRecord.from_json(v: std.json.Value) -> GeneratorRecord fails { Refused } {
+    need_object(v, "struct GeneratorRecord")?
+    GeneratorRecord { version: need_text(v, "version")?, revision: opt_field_text(v, "revision")?, changes: need_u64(v, "changes")? }
+}
+
+pub fn SdkPlan.from_json(v: std.json.Value) -> SdkPlan fails { Refused } {
+    need_object(v, "struct SdkPlan")?
+    let tools = crucible.ir.StrMap.new<str>()
+    for (name, tool) in object_members(v, "tools") { let _ = tools.insert(name.clone(), as_text(tool)?) }
+    SdkPlan {
+        language: need_text(v, "language")?
+        package: opt_field_text(v, "package")?
+        config: need_field(v, "config")?
+        config_sha256: need_text(v, "configSha256")?
+        channel: match json_member(v, "channel") {
+            .Some(found) => .Some(ChannelConfig.from_json(found)?)
+            .None => .None
+        }
+        channel_description: opt_field_text(v, "channelDescription")?
+        last: match json_member(v, "last") {
+            .Some(found) => .Some(LastSummary.from_json(found)?)
+            .None => .None
+        }
+        compared_digest: opt_field_text(v, "comparedDigest")?
+        decision: match json_member(v, "decision") {
+            .Some(found) => .Some(Decision.from_json(found)?)
+            .None => .None
+        }
+        version: opt_field_text(v, "version")?
+        source_commit: opt_field_text(v, "sourceCommit")?
+        source_repository: opt_field_text(v, "sourceRepository")?
+        source_dirty: field_flag(v, "sourceDirty")?
+        content_digest: opt_field_text(v, "contentDigest")?
+        tools
+        artifact: opt_artifact(v, "artifact")?
+        source_tree: opt_artifact(v, "sourceTree")?
+        distributions: distributions_of(v)?
+    }
+}
+
+pub fn ArtifactRecord.from_json(v: std.json.Value) -> ArtifactRecord fails { Refused } {
+    need_object(v, "struct ArtifactRecord")?
+    ArtifactRecord { path: need_text(v, "path")?, sha256: need_text(v, "sha256")?, size: need_u64(v, "size")? }
+}
+
+pub fn ReleaseRecord.from_json(v: std.json.Value) -> ReleaseRecord fails { Refused } {
+    need_object(v, "struct ReleaseRecord")?
+    need_object(need_field(v, "sdks")?, "a map")?
+    let sdks = crucible.ir.StrMap.new<SdkRelease>()
+    for (name, release) in object_members(v, "sdks") { let _ = sdks.insert(name.clone(), SdkRelease.from_json(release)?) }
+    ReleaseRecord { schema_version: need_u32(v, "schemaVersion")?, plan_sha256: opt_field_text(v, "planSha256")?, sdks }
+}
+
+pub fn SdkRelease.from_json(v: std.json.Value) -> SdkRelease fails { Refused } {
+    need_object(v, "struct SdkRelease")?
+    SdkRelease {
+        version: opt_field_text(v, "version")?
+        channel: as_flag(need_field(v, "channel")?)?
+        reasons: as_texts(need_field(v, "reasons")?)?
+        config_sha256: need_text(v, "configSha256")?
+        content_digest: opt_field_text(v, "contentDigest")?
+        artifact: ArtifactRecord.from_json(need_field(v, "artifact")?)?
+        source_tree: opt_artifact(v, "sourceTree")?
+        distributions: distributions_of(v)?
+    }
+}
+
+pub fn LastSummary.from_json(v: std.json.Value) -> LastSummary fails { Refused } {
+    need_object(v, "struct LastSummary")?
+    LastSummary {
+        version: as_version(need_field(v, "version")?)?
+        artifact: need_text(v, "artifact")?
+        provenance_schema: opt_field_u64(v, "provenanceSchema")?
+        content_digest: opt_field_text(v, "contentDigest")?
+        service_version: opt_field_text(v, "serviceVersion")?
+        generator_changes: opt_field_u64(v, "generatorChanges")?
+        legacy_contract_hash: opt_field_text(v, "legacyContractHash")?
+        source_commit: opt_field_text(v, "sourceCommit")?
+    }
+}
+
+/// Writes `value` as pretty JSON with a final newline, so that a crash or power loss leaves the
+/// old file or the new one, never an empty or partial one: a synced temporary file in the same
+/// directory, renamed over `path`, and the directory synced so the rename itself survives.
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Refused } {
+    write_durably(path, std.bytes.of_str("${crucible.ir.json_pretty(value)}\n"))?
+}
+
+/// Replaces `path` with `bytes`, durably (see `write_json`).
+pub fn write_durably(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.write_durable(path, bytes.clone(), std.os.SyncMode.Stable)? } catch { e => fail refused(io_words(e)) }
+}
+
+/// The JSON of a record, refusing a schema newer than this package's. `path` names it in errors.
+priv fn record_value(bytes: [u8], path: str) -> std.json.Value fails { Refused } {
+    let v = read_value(bytes) catch { Refused { message } => fail refused("$path is not JSON: $message") }
+    let schema = match json_member(v, "schemaVersion") {
+        .Some(found) => as_uint(found, u64.MAX, "u64") catch { Refused { .. } => 0 }
+        .None => 0
+    }
+    if schema == 0 || schema > RECORD_SCHEMA { fail refused("$path is schema $schema; this Crucible reads schema $RECORD_SCHEMA") }
+    v
+}
+
+/// A `plan.json` from bytes already read, so a caller can hash and parse the same bytes.
+pub fn PlanRecord.parse(bytes: [u8], path: str) -> PlanRecord fails { Refused } {
+    let v = record_value(bytes, path)?
+    PlanRecord.from_json(v) catch { Refused { message } => fail refused("$path: $message") }
+}
+
+pub fn PlanRecord.read(path: str) -> PlanRecord needs { std.sys.Fs } fails { Refused } {
+    let bytes = read_file(path) catch { Refused { message } => fail refused("cannot read $path: $message") }
+    PlanRecord.parse(bytes, path)?
+}
+
+pub fn PlanRecord.write(p: PlanRecord, path: str) needs { std.sys.Fs } fails { Refused } {
+    write_json(path, p.to_json())?
+}
+
+pub fn ReleaseRecord.parse(bytes: [u8], path: str) -> ReleaseRecord fails { Refused } {
+    let v = record_value(bytes, path)?
+    ReleaseRecord.from_json(v) catch { Refused { message } => fail refused("$path: $message") }
+}
+
+pub fn ReleaseRecord.read(path: str) -> ReleaseRecord needs { std.sys.Fs } fails { Refused } {
+    let bytes = read_file(path) catch { Refused { message } => fail refused("cannot read $path: $message") }
+    ReleaseRecord.parse(bytes, path)?
+}
+
+pub fn ReleaseRecord.write(r: ReleaseRecord, path: str) needs { std.sys.Fs } fails { Refused } {
+    write_json(path, r.to_json())?
+}
