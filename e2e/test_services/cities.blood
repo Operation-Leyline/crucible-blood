@@ -1,0 +1,117 @@
+/// The weather service with sealed page tokens (Rust `page_tokens.rs`) and with idempotent
+/// creates (Rust `idempotency.rs`). The caller is `x-caller`, in the tenant `x-tenant`.
+namespace test_services
+
+/// The weather service's own operations, for a service that replaces one of them.
+pub bundle Cities = { weather_service.CityStore.Memory, weather_service.Weather }
+
+/// What is beneath the interceptors of a service over `Cities`.
+pub bundle Beneath = {
+    weather.Dispatcher, weather_service.Translator, crucible.server.VersionResolver.None, crucible.server.EndpointGuard.None,
+    crucible.server.Stages,
+}
+
+/// The caller as `crucible.auth` binds one, so a token of one tenant is of no use in another.
+pub layer Tenants: crucible.server.CallerBinding {
+    fn name(ctx: crucible.server.RequestContext) -> Option<str> {
+        let .Some(subject) = ctx.header("x-caller") else { return .None }
+        let principal = crucible.auth.Principal.new(subject, "https://issuer.example", .ApiKey)
+        principal.tenant = ctx.header("x-tenant")
+        .Some(principal.caller_binding())
+    }
+}
+
+/// The caller, and `default` for the requests that name none.
+pub layer SomeCaller: crucible.server.CallerBinding {
+    fn name(ctx: crucible.server.RequestContext) -> Option<str> {
+        .Some(ctx.header("x-caller") ?? "default")
+    }
+}
+
+/// `ListCities` with the last city's id as a sealed cursor.
+pub layer SealedCities: weather.ListCitiesOp needs { weather_service.CityStore, crucible.server.PageSealer } {
+    fn list_cities(ctx: crucible.server.RequestContext, input: weather.ListCitiesInput) -> weather.ListCitiesOutput fails { crucible.server.OpError } {
+        let size: u64 = (input.max_results ?? 100).to_u64()
+        let after: Option<str> = match crucible.server.resume_page(ctx)? {
+            .Some(cursor) => .Some(std.text.from_utf8_slice(cursor) ?? "")
+            .None => .None
+        }
+        let cities: Vec<weather.CitySummary> = weather_service.CityStore.list(after, size + 1, input.tags ?? [])
+        let next_token: Option<str> = .None
+        if cities.len() > size {
+            cities.truncate(size)
+            if cities.get_view(size - 1) is .Some(last) { next_token = .Some(crucible.server.issue_page_token(ctx, std.bytes.of_str(last.id))?) }
+        }
+        weather.ListCitiesOutput { cities, next_token }
+    }
+}
+
+/// Answers a refused page token with an error of the model's own, and a client token that is
+/// taken with another.
+pub layer OwnWords: crucible.server.Refusals {
+    fn page_token(_rejection: crucible.wire.Rejection) -> crucible.server.Failure {
+        weather.ValidationError.failure(weather.ValidationError { message: "Start the listing again.", reason: .Other })
+    }
+
+    fn idempotency(refusal: crucible.server.IdempotencyRefusal) -> crucible.server.Failure {
+        match refusal {
+            .Mismatch => conflict(refusal)
+            .InFlight => conflict(refusal)
+            _ => refusal.default_failure()
+        }
+    }
+}
+
+priv fn conflict(refusal: crucible.server.IdempotencyRefusal) -> crucible.server.Failure {
+    weather.ConflictError.failure(weather.ConflictError { message: "client token: ${refusal.message()}" })
+}
+
+/// `CreateCity` as its input's name says: `fail-before` fails before the point of no return,
+/// `fail-after` past it, and so on. The city's name ends with the number of the run.
+pub layer Scripted: weather.CreateCityOp needs { weather_service.CityStore, crucible.server.IdempotencyStore, std.sys.Clock } {
+    let runs: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn create_city(ctx: crucible.server.RequestContext, input: weather.CreateCityInput) -> weather.CreateCityOutput fails { crucible.server.OpError } {
+        let run: u64 = runs.with { mut n =>
+            n += 1
+            n
+        }
+        match input.name {
+            "fail-before" => fail hosting.internal("the database is down")
+            "name-taken" => fail crucible.server.OpError { failure: weather.ConflictError.failure(weather.ConflictError { message: "a city named name-taken exists" }) }
+            "fail-after" => {
+                crucible.server.commit_claim(ctx)?
+                fail hosting.internal("recorded nothing after the side effect")
+            }
+            "abandon" => {
+                crucible.server.commit_claim(ctx)?
+                crucible.server.abandon_commit(ctx)?
+                fail hosting.internal("the provider refused; nothing was sent")
+            }
+            "abandon-uncommitted" => {
+                crucible.server.abandon_commit(ctx)?
+                fail hosting.internal("failed before the point of no return")
+            }
+            "abandon-and-succeed" => {
+                crucible.server.commit_claim(ctx)?
+                crucible.server.abandon_commit(ctx)?
+            }
+            "recommit" => {
+                crucible.server.commit_claim(ctx)?
+                crucible.server.abandon_commit(ctx)?
+                crucible.server.commit_claim(ctx)?
+                fail hosting.internal("recorded nothing after the side effect")
+            }
+            "abandon-the-second" => {
+                crucible.server.commit_claim(ctx)?
+                crucible.server.commit_claim(ctx)?
+                crucible.server.abandon_commit(ctx)?
+                fail hosting.internal("the second provider refused")
+            }
+            _ => {}
+        }
+        let city = weather_service.NewCity { name: "${input.name}-$run", population: input.expected_revision ?? 0 }
+        let made: weather.CitySummary = weather_service.CityStore.create(city, .None) catch { weather_service.NameTaken { name } => fail hosting.internal(name) }
+        weather.CreateCityOutput { city: made }
+    }
+}

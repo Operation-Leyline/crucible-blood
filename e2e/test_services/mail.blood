@@ -1,0 +1,207 @@
+/// Mail in workspaces, where every operation says who may do it (Rust `permissions.rs`).
+namespace test_services
+
+@derive(Copy)
+priv struct Done {
+    sends: u64 = 0
+    deletes: u64 = 0
+}
+
+priv fn number(n: u64) -> std.json.Value {
+    crucible.wire.json_number("$n")
+}
+
+priv fn texts(items: Vec<str>) -> std.json.Value {
+    crucible.wire.list_from([crucible.wire.json_str(item) for item in items])
+}
+
+/// The inboxes of `workspace` that the caller may see.
+priv fn shown(ctx: crucible.server.RequestContext, workspace: str) -> std.json.Value fails { crucible.server.OpError } {
+    let visible = crucible.server.listing_visibility(ctx)?
+    texts([inbox.clone() for inbox in inboxes(workspace) if visible.shows(inbox)])
+}
+
+priv fn inboxes(workspace: str) -> Vec<str> {
+    if workspace == "w1" { ["i1", "i2", "i3"] } else { [] }
+}
+
+pub layer Mail:
+    mail.ArchiveInboxesOp, mail.CreateInboxOp, mail.DelegateOp, mail.DeleteGrantOp, mail.GetGraphOp, mail.GetInboxOp, mail.GetMeOp, mail.GetUsageOp,
+    mail.HealthOp, mail.ListInboxesOp, mail.RenameInboxOp, mail.SearchInboxesOp, mail.SendMessageOp
+    needs { crucible.server.Authorizer, crucible.server.IdempotencyStore, std.sys.Clock }
+{
+    let done: std.sync.Shared<std.sync.Mutex<Done>> = std.sync.Shared.new_mutex<Done>(Done {})
+
+    fn get_inbox(_ctx: crucible.server.RequestContext, input: mail.GetInboxInput) -> mail.GetInboxOutput fails { crucible.server.OpError } {
+        // A missing inbox is answered as a hidden one is.
+        if !inboxes(input.workspace_id).contains(input.inbox_id) { fail mail.permissions.InboxRef.one(input.workspace_id, input.inbox_id).not_found() }
+        mail.GetInboxOutput { value: crucible.wire.json_str(input.inbox_id) }
+    }
+
+    fn send_message(ctx: crucible.server.RequestContext, _input: mail.SendMessageInput) -> mail.SendMessageOutput fails { crucible.server.OpError } {
+        crucible.server.commit_claim(ctx)?
+        let sent = std.sync.Shared.with_mutex(done, { mut d =>
+            d.sends += 1
+            d.sends
+        })
+        mail.SendMessageOutput { value: number(sent) }
+    }
+
+    fn create_inbox(_ctx: crucible.server.RequestContext, _input: mail.CreateInboxInput) -> mail.CreateInboxOutput {
+        mail.CreateInboxOutput { value: crucible.wire.json_str("created") }
+    }
+
+    fn list_inboxes(ctx: crucible.server.RequestContext, input: mail.ListInboxesInput) -> mail.ListInboxesOutput fails { crucible.server.OpError } {
+        mail.ListInboxesOutput { value: shown(ctx, input.workspace_id)? }
+    }
+
+    fn search_inboxes(ctx: crucible.server.RequestContext, input: mail.SearchInboxesInput) -> mail.SearchInboxesOutput fails { crucible.server.OpError } {
+        mail.SearchInboxesOutput { value: shown(ctx, input.workspace_id)? }
+    }
+
+    fn archive_inboxes(ctx: crucible.server.RequestContext, input: mail.ArchiveInboxesInput) -> mail.ArchiveInboxesOutput fails { crucible.server.OpError } {
+        // `unread` never asks what the caller may see.
+        mail.ArchiveInboxesOutput { value: if input.mode == .Some("unread") { texts(inboxes(input.workspace_id)) } else { shown(ctx, input.workspace_id)? } }
+    }
+
+    fn rename_inbox(ctx: crucible.server.RequestContext, input: mail.RenameInboxInput) -> mail.RenameInboxOutput fails { crucible.server.OpError } {
+        let inbox = mail.permissions.InboxRef.one(input.workspace_id, input.inbox_id).to_ref()
+        crucible.server.require_permission(ctx, mail.permissions.inbox__manage(), inbox)?
+        mail.RenameInboxOutput { value: crucible.wire.json_str("renamed") }
+    }
+
+    fn get_usage(_ctx: crucible.server.RequestContext, _input: mail.GetUsageInput) -> mail.GetUsageOutput {
+        mail.GetUsageOutput { value: number(42) }
+    }
+
+    fn delete_grant(ctx: crucible.server.RequestContext, input: mail.DeleteGrantInput) -> mail.DeleteGrantOutput fails { crucible.server.OpError } {
+        let admin = mail.delete_grant_admin_on_workspace()
+        let workspace = mail.permissions.WorkspaceRef.one(input.workspace_id).to_ref()
+        let swallowed = input.mode == "swallow" || input.mode == "swallow-quietly" || input.mode == "overwrite"
+        if swallowed {
+            try { crucible.server.discharge(ctx, admin, workspace)? } catch { crucible.server.OpError { failure: _ } => {} }
+        }
+        match input.mode {
+            "admin" => crucible.server.discharge(ctx, admin, workspace)?
+            "plain" => crucible.server.not_applicable(ctx, admin, "the grant is not admin")?
+            "overwrite" => crucible.server.not_applicable(ctx, admin, "never mind")?
+            "commit-first" => {
+                crucible.server.commit_claim(ctx)?
+                crucible.server.discharge(ctx, admin, workspace)?
+            }
+            _ => {}
+        }
+        if input.mode != "forget" && input.mode != "swallow-quietly" { crucible.server.commit_claim(ctx)? }
+        let deleted = std.sync.Shared.with_mutex(done, { mut d =>
+            d.deletes += 1
+            d.deletes
+        })
+        mail.DeleteGrantOutput { value: number(deleted) }
+    }
+
+    fn delegate(ctx: crucible.server.RequestContext, input: mail.DelegateInput) -> mail.DelegateOutput fails { crucible.server.OpError } {
+        let every = mail.permissions.InboxRef.all(input.workspace_id).to_ref()
+        let checks: Vec<crucible.wire.Check> = []
+        for value in input.permissions {
+            let .Some(permission) = mail.permissions.InboxPermission.parse(value) else { fail hosting.internal("an unknown permission") }
+            checks.push(crucible.wire.Check.handler(permission.info(), every))
+        }
+        mail.DelegateOutput { value: texts([verdict_name(verdict) for verdict in crucible.server.decide_permissions(ctx, checks)?]) }
+    }
+
+    fn get_graph(_ctx: crucible.server.RequestContext, input: mail.GetGraphInput) -> mail.GetGraphOutput {
+        mail.GetGraphOutput { value: crucible.wire.json_str(input.graph_id) }
+    }
+
+    fn get_me(_ctx: crucible.server.RequestContext) -> mail.GetMeOutput {
+        mail.GetMeOutput { value: crucible.wire.json_str("me") }
+    }
+
+    fn health(_ctx: crucible.server.RequestContext) -> mail.HealthOutput {
+        mail.HealthOutput { value: crucible.wire.json_str("ok") }
+    }
+}
+
+priv fn verdict_name(verdict: crucible.server.Verdict) -> str {
+    match verdict {
+        .Allowed => "Allowed"
+        .Denied => "Denied"
+        .Hidden => "Hidden"
+    }
+}
+
+priv fn members() -> Vec<str> {
+    ["admin", "reader", "every", "sender", "writer", "manager", "granter", "searcher", "plain", "suspended", "quiet"]
+}
+
+/// Who holds what, as `caller permission resource identifiers`.
+priv fn grants() -> Vec<str> {
+    [
+        "admin workspace:admin workspace w1", "admin grant:manage workspace w1", "reader inbox:read inbox w1/i1", "reader inbox:read inbox w1/i2",
+        "reader inbox:read inbox w1/i9", "every inbox:read inbox w1/*", "sender mail:send inbox w1/i1", "writer mail:send inbox w1/i1",
+        "writer template:read template w1/t1", "manager inbox:manage inbox w1/*", "manager inbox:read inbox w1/i3", "granter grant:manage workspace w1",
+        "searcher grant:manage workspace w1", "searcher inbox:read inbox w1/i3", "grapher graph:read graph g1",
+    ]
+}
+
+priv fn verdict(caller: str, check: crucible.wire.Check) -> crucible.server.Verdict {
+    let ids: Vec<str> = [if id is .One { id: one } { one.clone() } else { "*" } for id in check.resource.identifiers]
+    let path: str = ""
+    for id in ids {
+        if !path.is_empty() { path.push("/") }
+        path.push(id)
+    }
+    let resource: str = check.resource.resource.name.clone()
+    let held: str = "$caller ${check.permission.value} $resource"
+    let exact: bool = grants().contains("$held $path")
+    // Graphs belong to no workspace, so membership says nothing about them.
+    if resource == "graph" { return if exact { .Allowed } else { .Denied } }
+    let workspace: str = ids.get_cloned(0) ?? ""
+    if workspace != "w1" || !members().contains(caller) { return .Hidden }
+    let every: bool = ids.len() > 1 && grants().contains("$held $workspace/*")
+    if exact || every || grants().contains("$caller workspace:admin workspace $workspace") { .Allowed } else { .Denied }
+}
+
+/// The caller is `x-caller`. `down` finds the store unreachable, and `short` one verdict too few.
+pub layer Memberships: crucible.server.Authorizer {
+    fn decide(ctx: crucible.server.RequestContext, _operation: crucible.server.OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<crucible.server.Ruling> fails { crucible.server.AuthorizerUnavailable } {
+        let caller: str = ctx.header("x-caller") ?? ""
+        if caller == "down" { fail crucible.server.AuthorizerUnavailable { message: "the grants table is unreachable" } }
+        let rulings = [crucible.server.Ruling.of(verdict(caller, check)) for check in checks]
+        if caller == "short" { rulings.pop() ?? crucible.server.Ruling.of(.Hidden) }
+        rulings
+    }
+
+    fn visible(ctx: crucible.server.RequestContext, _operation: crucible.server.OperationFacts, listing: crucible.server.Listing) -> crucible.server.Visibility fails { crucible.server.AuthorizerUnavailable } {
+        let caller: str = ctx.header("x-caller") ?? ""
+        if caller == "down" { fail crucible.server.AuthorizerUnavailable { message: "the grants table is unreachable" } }
+        if caller == "suspended" { return .Denied }
+        let .Some(.One { id: workspace }) = listing.resource.identifiers.get_cloned(0) else { return .Hidden }
+        if caller == "quiet" || workspace != "w1" || !members().contains(caller) { return .Hidden }
+        let held: str = "$caller ${listing.permission.value} inbox $workspace/"
+        if grants().contains("$held*") { return .All }
+        let ids: Vec<str> = []
+        for grant in grants() {
+            if grant.starts_with(held) { ids.push(grant.replace(held, "")) }
+        }
+        .Only { ids }
+    }
+}
+
+/// Whom a client token is bound to: `x-keyed-by`, so that a replay can come with other grants.
+pub layer KeyedBy: crucible.server.CallerBinding {
+    fn name(ctx: crucible.server.RequestContext) -> Option<str> {
+        if ctx.header("x-keyed-by") is .Some(name) { .Some(name.clone()) } else { ctx.header("x-caller") }
+    }
+}
+
+/// Answers a denied caller with an error of the model's own.
+pub layer Conflicts: crucible.server.Refusals {
+    fn denied(refusal: crucible.server.PermissionRefusal) -> crucible.server.Failure {
+        let message: str = match refusal.public_permission() {
+            .Some(permission) => "missing ${permission.value} on ${refusal.check.resource.text()}"
+            .None => "missing a permission"
+        }
+        mail.ConflictError.failure(mail.ConflictError { message })
+    }
+}

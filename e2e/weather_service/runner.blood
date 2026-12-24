@@ -1,0 +1,212 @@
+/// A runner service (Rust `runner/`): one WebSocket channel. A runner connects with a bearer
+/// token and `runner:connect`, says hello, keeps alive, and is pushed offers from outside its
+/// connection.
+namespace weather_service
+
+/// The service's own record of its connections, as a real one keeps in a table.
+pub service Hub {
+    fn note(line: str)
+    fn opened(id: str, subject: str)
+    fn closed(id: str)
+    /// What happened, in order.
+    fn log() -> Vec<str>
+    fn open_ids() -> Vec<str>
+}
+
+priv struct Connections {
+    open: std.BTreeMap<str, str> = std.BTreeMap.new()
+    log: Vec<str> = []
+}
+
+pub layer Hub.Memory: Hub {
+    let state: std.sync.Mutex<Connections> = std.sync.Mutex.new(Connections {})
+
+    fn note(line: str) {
+        state.with { mut s => s.log.push(line.clone()) }
+    }
+
+    fn opened(id: str, subject: str) {
+        state.with { mut s => s.open.insert(id.clone(), subject.clone()) }
+    }
+
+    fn closed(id: str) {
+        state.with { mut s => forget(mut s, id) }
+    }
+
+    fn log() -> Vec<str> {
+        state.with { mut s => s.log.clone() }
+    }
+
+    fn open_ids() -> Vec<str> {
+        state.with { mut s => ids_of(s) }
+    }
+}
+
+priv fn forget(mut s: Connections, id: str) {
+    let _ = s.open.remove(id)
+}
+
+priv fn ids_of(s: Connections) -> Vec<str> {
+    let out: Vec<str> = []
+    for (id, _) in s.open.entries_cloned() { out.push(id.clone()) }
+    out
+}
+
+pub layer Runners: runner_service.PingOp, runner_service.RunnerChannelChannel needs { Hub, crucible.server.Pusher, std.sys.Clock } {
+    fn ping(_ctx: crucible.server.RequestContext) {}
+
+    fn connect(ctx: crucible.server.RequestContext, connection: crucible.server.Connection) fails { crucible.server.OpError } {
+        let subject: str = ctx.caller() ?? ""
+        // The service refuses a connect after authentication accepted it.
+        if subject == "runner-banned" {
+            Hub.note("refused $subject")
+            fail crucible.server.OpError { failure: .Framework { error: crucible.wire.FrameworkError.Forbidden } }
+        }
+        Hub.note("connect $subject")
+        Hub.opened(connection.id, subject)
+        // A push from `connect` runs before the socket opens: it waits for it rather than
+        // reading the connection as gone.
+        if subject == "runner-welcome" {
+            let welcome: runner_service.RunnerEvent = .Notice(runner_service.Notice { text: "welcome" })
+            let sent: str = try {
+                runner_service.send_runner_channel(connection.id, welcome)?
+                "welcome sent"
+            } catch { e => "welcome failed ${e.text()}" }
+            Hub.note(sent)
+        }
+    }
+
+    fn message(connection: crucible.server.Connection, message: runner_service.RunnerRequest) fails { crucible.server.OpError } {
+        let reply: runner_service.RunnerEvent = match message {
+            .Hello(hello) => .Notice(runner_service.Notice { text: "hello ${hello.name}" })
+            .Keepalive(text) => {
+                if text == "boom" { fail hosting.internal("the handler failed") }
+                // The service closes the connection itself, then finishes its own bookkeeping.
+                if text == "close-me" {
+                    crucible.server.Pusher.close(connection.id) catch { e => fail hosting.internal(e.text()) }
+                    // The host must not cut the handler off meanwhile.
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    Hub.note("after close")
+                    return
+                }
+                // An outgoing message that breaks the model is refused before it is sent.
+                if text == "invalid-reply" { .Offer("") } else { .Offer(text.clone()) }
+            }
+        }
+        Hub.note("message")
+        runner_service.send_runner_channel(connection.id, reply) catch { e => fail hosting.internal(e.text()) }
+    }
+
+    fn disconnect(connection: crucible.server.Connection) {
+        Hub.closed(connection.id)
+        Hub.note("disconnect")
+    }
+}
+
+/// `runner-token` is runner-7, `welcome-token` is greeted, `banned-token` is a runner the
+/// service refuses, and `stranger-token` is a caller without `runner:connect`.
+pub layer RunnerTokens: crucible.auth.ExternalAuthenticator {
+    fn has_credentials(_id: str, h: crucible.wire.Headers) -> bool {
+        bearer_token(h).is_some()
+    }
+
+    fn authenticate(_id: str, h: crucible.wire.Headers, _scheme: crucible.wire.AuthScheme) -> crucible.auth.AuthenticateResult {
+        let subject: str = match bearer_token(h) ?? "" {
+            "runner-token" => "runner-7"
+            "welcome-token" => "runner-welcome"
+            "banned-token" => "runner-banned"
+            "stranger-token" => "stranger"
+            _ => return .Refused
+        }
+        .Authenticated { principal: crucible.auth.Principal.new(subject, "https://issuer.example", .Access) }
+    }
+}
+
+priv fn bearer_token(h: crucible.wire.Headers) -> Option<str> {
+    let .Some(value) = h.get("authorization") else { return .None }
+    if value.starts_with("Bearer ") { .Some(value[7..value.len()].clone()) } else { .None }
+}
+
+/// Holds `runner:connect` for every runner; a stranger is denied at the handshake.
+pub layer RunnersMayConnect: crucible.server.Authorizer {
+    fn decide(ctx: crucible.server.RequestContext, _operation: crucible.server.OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<crucible.server.Ruling> {
+        let runner: bool = (ctx.caller() ?? "").starts_with("runner-")
+        [crucible.server.Ruling.of(if runner { .Allowed } else { .Denied }) for _ in checks]
+    }
+}
+
+priv fn runner_chain() -> crucible.auth.AuthenticatorChain {
+    let chain = crucible.auth.AuthenticatorChain.new()
+    chain.add_external("runners", [.Bearer])
+    move chain
+}
+
+/// What the tests of another process ask of the hub: its log, its open connections, how many
+/// sockets the host holds, and a push from outside any handler.
+pub layer HubReport: crucible.server.Middleware needs { crucible.server.Middleware, Hub, crucible.server.Pusher, crucible.server.ChannelHub } {
+    fn prepare(spec: crucible.server.ServiceSpec, mut p: crucible.server.Prepare) fails { crucible.server.BuildError } {
+        crucible.server.Middleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: crucible.server.ServiceSpec, mut ctx: crucible.server.RequestContext, req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+        let path: str = req.head.path.clone()
+        if path == "/hub/log" { return lines(Hub.log()) }
+        if path == "/hub/open" { return lines(Hub.open_ids()) }
+        if path == "/hub/connections" { return lines(["${crucible.server.ChannelHub.len()}"]) }
+        if path.starts_with("/hub/offer/") {
+            let offer: runner_service.RunnerEvent = .Offer(std.text.from_utf8_slice(req.body) ?? "")
+            return lines([try {
+                runner_service.send_runner_channel(path[11..path.len()], offer)?
+                "sent"
+            } catch {
+                crucible.server.SendError.Closed => "closed"
+                e => e.text()
+            }])
+        }
+        // The same for the TypeScript tests, as Rust's `examples/runner_channels.rs` answers them.
+        if path == "/test/log" { return texts(Hub.log()) }
+        if path == "/test/connections" { return texts(Hub.open_ids()) }
+        if path.starts_with("/test/push/") {
+            let offer: runner_service.RunnerEvent = .Offer("outside")
+            return crucible.server.ServerResponse.new(try {
+                runner_service.send_runner_channel(path[11..path.len()], offer)?
+                204
+            } catch {
+                crucible.server.SendError.Closed => 410
+                _ => 500
+            })
+        }
+        crucible.server.Middleware.handle(spec, mut ctx, req)
+    }
+
+    ..
+}
+
+priv fn texts(all: Vec<str>) -> crucible.server.ServerResponse {
+    let list = crucible.wire.list_from([crucible.wire.json_str(text) for text in all])
+    crucible.server.ServerResponse.json(200, crucible.wire.json_text(list))
+}
+
+priv fn lines(all: Vec<str>) -> crucible.server.ServerResponse {
+    crucible.server.ServerResponse.text(200, "text/plain; charset=utf-8", std.text.join(all, "\n"))
+}
+
+/// API Gateway's Management API, which notes in the hub's log what it was asked. A connection
+/// whose id starts with `gone` has closed.
+pub layer Management: crucible.server.ManagementApi needs { Hub } {
+    fn post_to_connection(connection_id: str, data: [u8]) fails { crucible.server.PushError } {
+        if connection_id.starts_with("gone") { fail crucible.server.PushError.Gone }
+        Hub.note("posted $connection_id ${std.text.from_utf8_slice(data) ?? ""}")
+    }
+
+    fn delete_connection(connection_id: str) fails { crucible.server.PushError } {
+        Hub.note("deleted $connection_id")
+    }
+}
+
+/// The runner service beneath its stages. Bearer authentication and `Permissions` run once, at
+/// connect.
+pub bundle RunnerParts = {
+    Runners, runner_service.Dispatcher, RunnerTokens, RunnersMayConnect, NoKeys,
+    crucible.server.ExceptionTranslator.None, crucible.server.VersionResolver.None, crucible.server.EndpointGuard.None,
+}

@@ -1,0 +1,176 @@
+/// Who may grant and revoke a role, over Leyline's catalogue (Rust `roles_assigns.rs`).
+namespace test_services
+
+/// Every role someone holds: the store the handlers write and the authorizer reads.
+priv service Bindings {
+    fn of(principal: str) -> Vec<crucible.server.RoleBinding>
+    /// Replaces what `principal` holds at `at` with `role`, or removes it.
+    fn set(principal: str, at: crucible.server.ScopeRef, role: Option<str>)
+}
+
+priv struct Held {
+    principal: str
+    binding: crucible.server.RoleBinding
+}
+
+priv fn held(principal: str, role: str, scope: str, ids: Vec<str>) -> Held {
+    Held { principal: principal.clone(), binding: crucible.server.RoleBinding { role: role.clone(), scope: scope.clone(), identifiers: ids.clone() } }
+}
+
+pub layer Leyline: Bindings {
+    let bindings: std.sync.Shared<std.sync.Mutex<Vec<Held>>> = std.sync.Shared.new_mutex<Vec<Held>>([
+        held("ada", "accessAdmin", "organization", ["o-1"]), held("olga", "owner", "organization", ["o-1"]), held("olga", "accessAdmin", "organization", ["o-2"]),
+        held("key-1", "owner", "organization", ["o-1"]), held("key-1", "graphGroupAdmin", "organization", ["o-1"]), held("bob", "owner", "organization", ["o-1"]),
+        held("carol", "graphCreator", "organization", ["o-1"]), held("gina", "graphAdmin", "graph", ["o-1", "g-1"]), held("hank", "historyReader", "history", ["o-1", "h-2"]),
+        held("uma", "usageViewer", "organization", ["o-1"]),
+    ])
+
+    fn of(principal: str) -> Vec<crucible.server.RoleBinding> {
+        std.sync.Shared.with_mutex(bindings, { mut all => [h.binding.clone() for h in all if h.principal == principal] })
+    }
+
+    fn set(principal: str, at: crucible.server.ScopeRef, role: Option<str>) {
+        std.sync.Shared.with_mutex(bindings, { mut all =>
+            let kept: Vec<Held> = [held(h.principal, h.binding.role, h.binding.scope, h.binding.identifiers) for h in all if h.principal != principal || h.binding.at() != at]
+            if role is .Some(new) { kept.push(held(principal, new, at.scope, at.identifiers)) }
+            all = kept
+        })
+    }
+}
+
+pub layer Principals: crucible.server.BindingSource needs { Bindings } {
+    fn bindings(principal: crucible.server.Principal, _root: crucible.server.Root, _fresh: bool) -> Vec<crucible.server.RoleBinding> {
+        Bindings.of(principal.id)
+    }
+
+    /// The caller, from a header: authentication is not under test.
+    fn principal(ctx: crucible.server.RequestContext) -> Option<crucible.server.Principal> {
+        let .Some(id) = ctx.header("x-caller") else { return .None }
+        .Some(crucible.server.Principal { id: id.clone() })
+    }
+
+    fn kind(principal: crucible.server.Principal) -> Option<str> {
+        .Some(if principal.id.starts_with("key-") { "apiKey" } else { "user" })
+    }
+}
+
+/// A graph's administrator reads its history, `history-of-<graph>`.
+pub layer GraphHistories: crucible.server.ServiceGrants {
+    fn decide(_principal: crucible.server.Principal, grant: crucible.server.ByService) -> bool {
+        let .Some(graph) = grant.binding.identifiers.get_view(1) else { return false }
+        grant.target.identifier("historyId") == .Some(.One { id: "history-of-$graph" })
+    }
+
+    fn visible(_principal: crucible.server.Principal, grant: crucible.server.ByService) -> crucible.server.Visibility {
+        let .Some(graph) = grant.binding.identifiers.get_view(1) else { return .All }
+        .Only { ids: ["history-of-$graph"] }
+    }
+}
+
+/// The scope instance a request names: the organization, and what in it.
+priv fn instance(scope: str, organization: str, scope_id: Option<str>) -> crucible.server.ScopeRef {
+    let identifiers: Vec<str> = [organization.clone()]
+    if scope == "graph" || scope == "history" { identifiers.push(scope_id.clone() ?? "") }
+    crucible.server.ScopeRef { scope: scope.clone(), identifiers }
+}
+
+priv fn roles_at(principal: str, at: crucible.server.ScopeRef) -> Vec<str> needs { Bindings } {
+    [binding.role.clone() for binding in Bindings.of(principal) if binding.at() == at]
+}
+
+priv fn untested() -> crucible.server.OpError {
+    hosting.internal("not under test")
+}
+
+pub layer Organizations:
+    roles_leyline.CreateBackupOp, roles_leyline.CreateGraphOp, roles_leyline.DeleteGraphOp, roles_leyline.GetGraphOp, roles_leyline.GetGraphHistoryOp,
+    roles_leyline.GetOrganizationOp, roles_leyline.GetUsageOp, roles_leyline.ListAuditEventsOp, roles_leyline.ListGraphHistoriesOp, roles_leyline.ListRolesOp,
+    roles_leyline.PutRoleBindingOp, roles_leyline.RestoreGraphHistoryOp, roles_leyline.RevokeRoleBindingOp, roles_leyline.WriteGraphOp
+    needs { crucible.server.Authorizer, Bindings }
+{
+    fn put_role_binding(ctx: crucible.server.RequestContext, input: roles_leyline.PutRoleBindingInput) fails { crucible.server.OpError } {
+        let at = instance(input.scope.text(), input.organization_id, input.scope_id)
+        // A handler that forgets the check: its success must fail.
+        if input.principal != "forget" {
+            // The role granted and the one it replaces must each be one the caller may assign.
+            let roles = crucible.server.replaced_roles(roles_at(input.principal, at), [input.role.text()])
+            crucible.server.assign_roles(ctx, roles_leyline.put_role_binding_assignment(), roles, at)?
+        }
+        Bindings.set(input.principal, at, .Some(input.role.text()))
+    }
+
+    fn revoke_role_binding(ctx: crucible.server.RequestContext, input: roles_leyline.RevokeRoleBindingInput) fails { crucible.server.OpError } {
+        let at = instance(input.scope.text(), input.organization_id, input.scope_id)
+        crucible.server.assign_roles(ctx, roles_leyline.revoke_role_binding_assignment(), roles_at(input.principal, at), at)?
+        Bindings.set(input.principal, at, .None)
+    }
+
+    fn list_graph_histories(ctx: crucible.server.RequestContext, _input: roles_leyline.ListGraphHistoriesInput) -> roles_leyline.ListGraphHistoriesOutput fails { crucible.server.OpError } {
+        let visible = crucible.server.listing_visibility(ctx)?
+        roles_leyline.ListGraphHistoriesOutput { history_ids: [id.clone() for id in ["h-1", "h-2", "history-of-g-1", "history-of-g-2"] if visible.shows(id)] }
+    }
+
+    fn create_backup(_ctx: crucible.server.RequestContext, _input: roles_leyline.CreateBackupInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn create_graph(_ctx: crucible.server.RequestContext, _input: roles_leyline.CreateGraphInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn delete_graph(_ctx: crucible.server.RequestContext, _input: roles_leyline.DeleteGraphInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn get_graph(_ctx: crucible.server.RequestContext, _input: roles_leyline.GetGraphInput) -> roles_leyline.GetGraphOutput fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn get_graph_history(_ctx: crucible.server.RequestContext, _input: roles_leyline.GetGraphHistoryInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn get_organization(_ctx: crucible.server.RequestContext, _input: roles_leyline.GetOrganizationInput) -> roles_leyline.GetOrganizationOutput fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn get_usage(_ctx: crucible.server.RequestContext, _input: roles_leyline.GetUsageInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn list_audit_events(_ctx: crucible.server.RequestContext, _input: roles_leyline.ListAuditEventsInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn list_roles(_ctx: crucible.server.RequestContext) -> roles_leyline.ListRolesOutput fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn restore_graph_history(_ctx: crucible.server.RequestContext, _input: roles_leyline.RestoreGraphHistoryInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+
+    fn write_graph(_ctx: crucible.server.RequestContext, _input: roles_leyline.WriteGraphInput) fails { crucible.server.OpError } {
+        fail untested()
+    }
+}
+
+pub layer LeylineRefusals: crucible.server.Refusals {
+    fn not_found(_resource: crucible.wire.ResourceRef, _request_id: str) -> Option<crucible.wire.ModelledErrorValue> {
+        gone("No such resource.")
+    }
+}
+
+priv fn gone(message: str) -> Option<crucible.wire.ModelledErrorValue> {
+    let .Modelled { error } = roles_leyline.ResourceNotFound.failure(roles_leyline.ResourceNotFound { message: message.clone() }) else { return .None }
+    .Some(error)
+}
+
+/// The generated dispatcher, with rejections answered as the service's own error.
+pub layer LeylineFaults: crucible.server.Dispatcher needs { crucible.server.Dispatcher } {
+    fn reject(_rejection: crucible.wire.Rejection, _request_id: str) -> Option<crucible.wire.ModelledErrorValue> {
+        gone("invalid")
+    }
+
+    ..
+}
