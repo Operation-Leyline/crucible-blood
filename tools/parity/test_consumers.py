@@ -72,6 +72,16 @@ class Run(unittest.TestCase):
         self.assertEqual(self.outcome("exit 0"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; exit 137"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; kill -9 $$"), UNUSED)
+        # A build inside the suite was killed, and the suite itself only failed.
+        for line in [
+            "bin/cargo: line 164: 1864207 Killed   ( exec cargo )",
+            "subprocess.CalledProcessError: Command '['cargo']' returned non-zero exit status 137.",
+            "subprocess.CalledProcessError: Command '['cargo']' died with <Signals.SIGKILL: 9>.",
+            "process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)",
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(self.outcome(f"$CRUCIBLE_BIN check m; cat <<'END'\n{line}\nEND\nexit 1"), UNUSED)
+                self.assertEqual(self.outcome(f"$CRUCIBLE_BIN check m; cat <<'END'\n{line}\nEND\nexit 0"), PASS)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; mkdir -p target/debug/.fingerprint/crucible-cli-1"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; sleep 60", timeout=1), SLOW)
 
