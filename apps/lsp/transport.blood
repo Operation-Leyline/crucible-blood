@@ -1,0 +1,273 @@
+/// JSON-RPC messages over a byte stream: `Content-Length` framing and the envelope inside.
+///
+/// Nothing here reads or writes: `FrameReader` takes the bytes as they arrive, in any pieces, and
+/// answers whole message bodies, so a test drives it from memory. Header and body sizes are
+/// bounded before anything is kept for them, and no input can trap.
+namespace crucible.lsp
+
+/// The largest message body read: 64 MiB, enough for any model file an editor holds open.
+priv const MAX_BODY_BYTES: u64 = 67_108_864
+
+/// The largest header block read, its blank line left out.
+priv const MAX_HEADER_BYTES: u64 = 8_192
+
+/// What the reader has for the server.
+@derive(Eq, std.Show)
+pub enum Frame {
+    /// No whole message has arrived yet.
+    Pending
+    /// One message body.
+    Body(str)
+    /// A message whose bytes are not UTF-8. The next one can still be read.
+    NotText
+    /// The stream is no longer a sequence of messages: nothing after this can be read.
+    Broken(str)
+}
+
+/// Splits a byte stream into message bodies.
+pub struct FrameReader {
+    pub buffer: std.bytes.Bytes
+    /// How far the header block's end was looked for, so arriving bytes are scanned once.
+    pub scanned: u64
+    pub max_body: u64
+}
+
+/// A reader with the default limits.
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader.with_limit(MAX_BODY_BYTES)
+}
+
+/// A reader that refuses bodies above `max_body` bytes.
+pub fn FrameReader.with_limit(max_body: u64) -> FrameReader {
+    FrameReader { buffer: std.bytes.Bytes.new(), scanned: 0, max_body }
+}
+
+/// Takes bytes as they arrived.
+pub fn FrameReader.push(mut r: FrameReader, bytes: [u8]) {
+    r.buffer.push_bytes(bytes)
+}
+
+/// Whether bytes of an unfinished message are held.
+pub fn FrameReader.is_partial(r: FrameReader) -> bool {
+    r.buffer.len() > 0
+}
+
+/// Where the header block ends (its first byte after the content) and the body starts, looking
+/// from `from`. A bare line feed ends a line as `\r\n` does.
+priv fn header_end(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < b.len {
+        if b[i] == '\n' {
+            if i + 1 < b.len && b[i + 1] == '\n' {
+                return .Some((i, i + 2))
+            }
+            if i + 2 < b.len && b[i + 1] == '\r' && b[i + 2] == '\n' {
+                return .Some((i, i + 3))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The number `digits` spells, if it is one that fits.
+priv fn decimal(digits: str) -> Option<u64> {
+    if digits.is_empty() {
+        return .None
+    }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// The `Content-Length` of a header block, or what is wrong with it.
+priv fn content_length(header: str) -> Result<u64, str> {
+    let found: Option<u64> = .None
+    for line in header.split("\n") {
+        let field = line.trim()
+        if field.is_empty() {
+            continue
+        }
+        let colon = field.find(":") ?? field.len()
+        if colon == 0 || colon >= field.len() {
+            return .Err("malformed header ${crucible.lang.rust_debug(shortened(field))}")
+        }
+        let name = crucible.ir.ascii_lower(crucible.lang.slice_text(field, 0, colon))
+        if name != "content-length" {
+            continue
+        }
+        let written = crucible.lang.slice_text(field, colon + 1, field.len()).trim()
+        let .Some(length) = decimal(written) else {
+            return .Err("invalid Content-Length ${crucible.lang.rust_debug(shortened(written))}")
+        }
+        if found is .Some(first) && first != length {
+            return .Err("two Content-Length headers disagree")
+        }
+        found = .Some(length)
+    }
+    match found {
+        .Some(length) => .Ok(length),
+        .None => .Err("no Content-Length header"),
+    }
+}
+
+/// `text`, cut for a message.
+priv fn shortened(text: str) -> str {
+    if text.len() <= 80 { text.clone() } else { "${crucible.lang.slice_text(text, 0, text.floor_char_boundary(80))}.." }
+}
+
+/// The next message, when all of it has arrived.
+pub fn FrameReader.next(mut r: FrameReader) -> Frame {
+    let found = header_end(r.buffer.view_of(), r.scanned)
+    let .Some(ends) = found else {
+        let held = r.buffer.len()
+        if held > MAX_HEADER_BYTES {
+            return .Broken("a header block longer than ${MAX_HEADER_BYTES} bytes")
+        }
+        // The blank line may straddle this chunk and the next.
+        r.scanned = if held > 3 { held - 3 } else { 0 }
+        return .Pending
+    }
+    let (header_stop, body_start) = ends
+    if header_stop > MAX_HEADER_BYTES {
+        return .Broken("a header block longer than ${MAX_HEADER_BYTES} bytes")
+    }
+    let header = std.text.from_utf8_lossy(r.buffer.view_range(0, header_stop))
+    let length = match content_length(header) {
+        .Ok(n) => n,
+        .Err(why) => return .Broken(why),
+    }
+    if length > r.max_body {
+        return .Broken("a message of ${length} bytes; the most is ${r.max_body}")
+    }
+    if r.buffer.len() - body_start < length {
+        return .Pending
+    }
+    let body: Option<str> = (try r.buffer.to_str_range(body_start, body_start + length)).ok()
+    r.buffer.consume(body_start + length)
+    r.scanned = 0
+    match body {
+        .Some(text) => .Body(text),
+        .None => .NotText,
+    }
+}
+
+/// `body` framed for the wire.
+priv fn framed(body: str) -> str {
+    "Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+// ---- envelopes -------------------------------------------------------------
+
+/// One message from the editor. `params` is its JSON, `null` when it has none.
+@derive(Eq, std.Show)
+pub enum Incoming {
+    Request { id: jsonrpc.Id, method: str, params: str }
+    Notification { method: str, params: str }
+    /// An answer to a request of the server's.
+    Response
+    /// Not a message; the error to answer, to `id` when one could be read.
+    Invalid { id: jsonrpc.Id, code: i32, message: str }
+}
+
+/// The LSP and JSON-RPC error codes the server answers.
+priv const INVALID_PARAMS: i32 = -32602
+priv const SERVER_NOT_INITIALIZED: i32 = -32002
+priv const REQUEST_FAILED: i32 = -32803
+
+priv fn invalid_message(id: jsonrpc.Id, message: str) -> Incoming {
+    .Invalid { id: id.clone(), code: jsonrpc.ERR_INVALID_REQUEST, message: message.clone() }
+}
+
+/// The raw JSON of the members an envelope is read by; empty when absent.
+pub struct Members {
+    pub id: str
+    pub method: str
+    pub params: str
+    pub answer: bool
+    pub is_object: bool
+}
+
+priv fn envelope_members(body: str) -> Members fails { std.json.Bad } {
+    let out = Members { id: "", method: "", params: "", answer: false, is_object: false }
+    let cursor = std.json.Cursor.new(body)
+    if cursor.kind()? != std.json.Kind.Object {
+        return out
+    }
+    out.is_object = true
+    while cursor.next_field()? is .Some(field) {
+        let raw = std.text.from_utf8_lossy(field.value.raw()?)
+        if field.key_eq("id") {
+            out.id = raw
+        } else if field.key_eq("method") {
+            out.method = raw
+        } else if field.key_eq("params") {
+            out.params = raw
+        } else if field.key_eq("result") || field.key_eq("error") {
+            out.answer = true
+        }
+    }
+    out
+}
+
+/// Reads one message body. `params: null` counts as no parameters, as clients send for `shutdown`.
+priv fn read_message(body: str) -> Incoming {
+    let whole = try {
+        jsonrpc.validate_json_value_bytes(body)?
+        true
+    } catch {
+        jsonrpc.Error { .. } => false
+    }
+    if !whole {
+        return .Invalid { id: .Null, code: jsonrpc.ERR_PARSE_ERROR, message: "the message is not JSON" }
+    }
+    let members = envelope_members(body) catch {
+        std.json.Bad { .. } => return .Invalid { id: .Null, code: jsonrpc.ERR_PARSE_ERROR, message: "the message is not JSON" }
+    }
+    if !members.is_object {
+        return invalid_message(.Null, "a message is a JSON object")
+    }
+    let id: Option<jsonrpc.Id> = if members.id.is_empty() { .None } else {
+        let read = (try jsonrpc.parse_id(members.id)).ok()
+        if read.is_none() {
+            return invalid_message(.Null, "a request id is a string or an integer")
+        }
+        read
+    }
+    if members.method.is_empty() {
+        return if members.answer { .Response } else { invalid_message(id ?? .Null, "the message has no method") }
+    }
+    let method = std.json.decode<str>(members.method) catch {
+        std.json.Bad { .. } => return invalid_message(id ?? .Null, "a method is a string")
+    }
+    let params: str = if members.params.is_empty() { "null" } else { members.params.clone() }
+    match id {
+        .Some(id) => .Request { id: id.clone(), method, params },
+        .None => .Notification { method, params },
+    }
+}
+
+/// The answer `result`, JSON already, to the request `id`.
+priv fn result_message(id: jsonrpc.Id, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"result\":${result}}"
+}
+
+/// The error answer to the request `id`.
+priv fn error_message(id: jsonrpc.Id, code: i32, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(code, message.clone()), mut out)
+    out.to_str() ?? ""
+}
+
+/// The notification `method` with `params`, JSON already.
+priv fn notification_message(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":${params}}"
+}
+
+/// The server's own request `method` with `params`, JSON already.
+priv fn request_message(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"method\":${std.json.encode(method)},\"params\":${params}}"
+}

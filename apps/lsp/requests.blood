@@ -1,0 +1,713 @@
+/// The editor's requests, each answered from the documents as they are and the packages as last
+/// compiled (Rust `crucible-lsp/src/server.rs`, `dispatch` on).
+///
+/// A request about a document that is not open, or about a place with nothing to say, is
+/// answered `null`. Positions come from the client and are clamped, never trusted.
+namespace crucible.lsp
+
+/// Answers the request `method`; fails when `params` do not read as its parameters.
+priv fn answer(s: Server, method: str, params: str) -> Reply fails { std.json.Bad } {
+    if method == "textDocument/semanticTokens/full" {
+        let p = std.json.decode<DocumentParams>(params)?
+        return .Answer(semantic_tokens(s, p.text_document.uri))
+    }
+    if method == "textDocument/completion" {
+        let p = std.json.decode<CompletionParams>(params)?
+        let trigger = ""
+        if p.context is .Some(context) {
+            trigger = context.trigger_character ?? ""
+        }
+        return .Answer(completion(s, p.text_document.uri, p.position, trigger))
+    }
+    if method == "textDocument/definition" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(std.json.encode(definition(s, p.text_document.uri, p.position)))
+    }
+    if method == "textDocument/typeDefinition" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(std.json.encode(type_definition(s, p.text_document.uri, p.position)))
+    }
+    if method == "textDocument/references" {
+        let p = std.json.decode<ReferenceParams>(params)?
+        return .Answer(references(s, p.text_document.uri, p.position, p.context.include_declaration))
+    }
+    if method == "textDocument/prepareRename" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(prepare_rename(s, p.text_document.uri, p.position))
+    }
+    if method == "textDocument/rename" {
+        let p = std.json.decode<RenameParams>(params)?
+        return match rename(s, p.text_document.uri, p.position, p.new_name) {
+            .Ok(.Some(edit)) => .Answer(edit.json()),
+            .Ok(.None) => .Answer("null"),
+            .Err(message) => .Refused { code: REQUEST_FAILED, message },
+        }
+    }
+    if method == "textDocument/documentHighlight" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(document_highlights(s, p.text_document.uri, p.position))
+    }
+    if method == "textDocument/hover" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(hover_answer(s, p.text_document.uri, p.position))
+    }
+    if method == "textDocument/documentSymbol" {
+        let p = std.json.decode<DocumentParams>(params)?
+        return .Answer(document_symbols(s, p.text_document.uri))
+    }
+    if method == "workspace/symbol" {
+        let p = std.json.decode<WorkspaceSymbolParams>(params)?
+        return .Answer(workspace_symbols(s, p.query))
+    }
+    if method == "textDocument/foldingRange" {
+        let p = std.json.decode<DocumentParams>(params)?
+        let .Some(document) = model_document(s, p.text_document.uri) else { return .Answer("null") }
+        return .Answer(std.json.encode(folding_ranges(crucible.lang.parse(document.text), Lines.new(document.text))))
+    }
+    if method == "textDocument/formatting" {
+        let p = std.json.decode<FormattingParams>(params)?
+        return .Answer(formatting(s, p.text_document.uri, p.options, .None))
+    }
+    if method == "textDocument/rangeFormatting" {
+        let p = std.json.decode<RangeFormattingParams>(params)?
+        return .Answer(formatting(s, p.text_document.uri, p.options, .Some(p.range)))
+    }
+    if method == "textDocument/inlayHint" {
+        let p = std.json.decode<RangeParams>(params)?
+        return .Answer(hints(s, p.text_document.uri, p.range))
+    }
+    if method == "textDocument/documentLink" {
+        let p = std.json.decode<DocumentParams>(params)?
+        return .Answer(document_links(s, p.text_document.uri))
+    }
+    if method == "textDocument/codeLens" {
+        let p = std.json.decode<DocumentParams>(params)?
+        return .Answer(code_lenses(s, p.text_document.uri))
+    }
+    if method == "textDocument/signatureHelp" {
+        let p = std.json.decode<PositionParams>(params)?
+        return .Answer(signature_help(s, p.text_document.uri, p.position))
+    }
+    if method == "textDocument/codeAction" {
+        let p = std.json.decode<CodeActionParams>(params)?
+        return .Answer(code_actions(s, p.text_document.uri, p.context.diagnostics)?)
+    }
+    .Refused { code: jsonrpc.ERR_METHOD_NOT_FOUND, message: "unsupported request ${method}" }
+}
+
+/// The open model document `uri`; none for a manifest.
+priv fn model_document(s: Server, uri: str) -> Option<view Document> {
+    let .Some(document) = s.documents.get(uri) else { return .None }
+    if document.kind == .Model { .Some(document) } else { .None }
+}
+
+/// The open manifest `uri`; none for a model document.
+priv fn manifest_document(s: Server, uri: str) -> Option<view Document> {
+    let .Some(document) = s.documents.get(uri) else { return .None }
+    if document.kind == .Manifest { .Some(document) } else { .None }
+}
+
+// ---- highlighting ------------------------------------------------------------
+
+priv fn semantic_tokens(s: Server, uri: str) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let text = document.text.clone()
+    let b: [u8] = text
+    let lines = Lines.new(text)
+    let data: Vec<u32> = []
+    let last_line: u32 = 0
+    let last_start: u32 = 0
+    for h in highlights(crucible.lang.parse(text), s.unit_of_document(uri).index) {
+        // A token may not span lines in LSP; split it at each line end.
+        let start = h.start
+        while start <= h.end && start < b.len {
+            let stop = start
+            while stop < h.end && stop < b.len && b[stop] != '\n' {
+                stop += 1
+            }
+            let end = stop
+            while end > start && b[end - 1] == '\r' {
+                end -= 1
+            }
+            let at = lines.position(start)
+            // The encoding only goes forwards.
+            let is_after = at.line > last_line || (at.line == last_line && at.character >= last_start)
+            if end > start && is_after {
+                data.push(at.line - last_line)
+                data.push(if at.line == last_line { at.character - last_start } else { at.character })
+                data.push(utf16_len(b, start, end).to_u32())
+                data.push(h.role.index())
+                data.push(h.modifiers)
+                last_line = at.line
+                last_start = at.character
+            }
+            start = stop + 1
+        }
+    }
+    std.json.encode(SemanticTokensResult { data })
+}
+
+priv fn completion(s: Server, uri: str, position: Position, trigger: str) -> str {
+    if manifest_document(s, uri) is .Some(manifest) {
+        return std.json.encode(complete_manifest(manifest.text, Lines.new(manifest.text).offset(position)))
+    }
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let unit = s.unit_of_document(uri)
+    let parsed = crucible.lang.parse(document.text)
+    let lines = Lines.new(document.text)
+    let offset = lines.offset(position)
+    let context = context_at(parsed, document.text, offset)
+    if context == .Binding {
+        // Before the package compiles, the open file's own resources.
+        return std.json.encode(bindings(parsed, unit.compiled.parsed, document.text, offset, lines))
+    }
+    // `$` opens the list only where it binds: a `$` in prose or a value would otherwise pop
+    // keywords up.
+    if trigger == "$$" {
+        return "null"
+    }
+    std.json.encode(complete(context, unit.index, s.snippets))
+}
+
+// ---- navigation ------------------------------------------------------------
+
+/// The name under the caret, when it refers to a declaration of the document's compiled unit.
+priv fn name_at(s: Server, uri: str, position: Position) -> Option<Word> {
+    let .Some(document) = model_document(s, uri) else { return .None }
+    let unit = s.unit_of_document(uri)
+    let parsed = crucible.lang.parse(document.text)
+    let offset = Lines.new(document.text).offset(position)
+    let word = ident_at(parsed, document.text, offset)
+    if word.is_none() {
+        // A doc link's name (`[Name]`, the `Name` of `[Name.member]`) refers to the declaration
+        // as a reference does.
+        if doc_link_at(parsed, document.text, offset) is .Some(link) && offset <= link.name_end() {
+            word = .Some(Word { start: link.start, end: link.name_end(), name: link.name.clone() })
+        }
+    }
+    let .Some(found) = word else { return .None }
+    if !unit.index.declarations.contains(found.name) {
+        return .None
+    }
+    // Only a name used as a reference or declaration counts: `id` the keyword does not refer to
+    // a type that happens to be called `id`.
+    for o in occurrences(parsed, document.text, unit.index, found.name) {
+        if o.start == found.start {
+            return .Some(found.clone())
+        }
+    }
+    .None
+}
+
+/// The URI of the unit's file `file`: the open document's own when it is open, so the editor
+/// recognises it.
+priv fn uri_of_file(s: Server, unit: PackageUnit, file: u64, fallback: str) -> Option<str> {
+    let .Some(source) = unit.compiled.sources.files.get_view(file) else { return .None }
+    if open_uri(s, source.path) is .Some(uri) {
+        return .Some(uri)
+    }
+    if unit.standalone && file == 0 {
+        return .Some(fallback.clone())
+    }
+    uri_of_path(source.path)
+}
+
+/// The bytes `start..end` of the unit's file `file`, if the editor can open it: a bundled
+/// import has no file to open; hover shows its text.
+priv fn location_in(s: Server, unit: PackageUnit, file: u64, start: u64, end: u64, fallback: str) -> Option<Location> {
+    if file >= unit.own {
+        return .None
+    }
+    let .Some(source) = unit.compiled.sources.files.get_view(file) else { return .None }
+    let .Some(uri) = uri_of_file(s, unit, file, fallback) else { return .None }
+    .Some(Location { uri, range: Lines.new(source.text).range(start, end) })
+}
+
+/// Where the name of the declaration `name` is written.
+priv fn declaration_location(s: Server, unit: PackageUnit, name: str, fallback: str) -> Option<Location> {
+    let .Some(d) = unit.index.declarations.get(name) else { return .None }
+    location_in(s, unit, d.file, d.name_start, d.name_end, fallback)
+}
+
+priv fn definition(s: Server, uri: str, position: Position) -> Option<Location> {
+    let member = linked_member(s, uri, position)
+    if member.is_some() {
+        return member
+    }
+    let .Some(word) = name_at(s, uri, position) else { return .None }
+    declaration_location(s, s.unit_of_document(uri), word.name, uri)
+}
+
+/// From the member of a `[Name.member]` doc link, the member or enum value it names; the
+/// declaration when the member is not written in a file the editor can open, or not found (the
+/// compiler reports that).
+priv fn linked_member(s: Server, uri: str, position: Position) -> Option<Location> {
+    let .Some(document) = model_document(s, uri) else { return .None }
+    let offset = Lines.new(document.text).offset(position)
+    let .Some(link) = doc_link_at(crucible.lang.parse(document.text), document.text, offset) else { return .None }
+    let .Some(member) = link.member else { return .None }
+    let unit = s.unit_of_document(uri)
+    if offset < member.start || !unit.index.declarations.contains(link.name) {
+        return .None
+    }
+    if member_location(unit.compiled.parsed, link.name, member.name) is .Some(place) && place.file < unit.own {
+        return location_in(s, unit, place.file, place.start, place.end, uri)
+    }
+    declaration_location(s, unit, link.name, uri)
+}
+
+/// From a member's name, its type; from a type's name, the type itself.
+priv fn type_definition(s: Server, uri: str, position: Position) -> Option<Location> {
+    let .Some(document) = model_document(s, uri) else { return .None }
+    let unit = s.unit_of_document(uri)
+    let offset = Lines.new(document.text).offset(position)
+    if type_name_at(crucible.lang.parse(document.text), unit.compiled.parsed, offset) is .Some(name) {
+        return declaration_location(s, unit, name, uri)
+    }
+    definition(s, uri, position)
+}
+
+/// One place a declaration is named, in a document.
+pub struct Usage {
+    pub uri: str
+    pub range: Range
+    pub declares: bool
+}
+
+/// Every occurrence of `name` across the unit's own files.
+priv fn usages_of(s: Server, unit: PackageUnit, name: str, fallback: str) -> Vec<Usage> {
+    let out: Vec<Usage> = []
+    for file in 0..unit.own {
+        let .Some(source) = unit.compiled.sources.files.get_view(file) else { continue }
+        let .Some(parsed) = unit.compiled.parsed.get_view(file) else { continue }
+        let found = occurrences(parsed, source.text, unit.index, name)
+        if found.is_empty() {
+            continue
+        }
+        let .Some(uri) = uri_of_file(s, unit, file, fallback) else { continue }
+        let lines = Lines.new(source.text)
+        for o in found {
+            out.push(Usage { uri: uri.clone(), range: lines.range(o.start, o.end), declares: o.declares })
+        }
+    }
+    out
+}
+
+priv fn references(s: Server, uri: str, position: Position, declarations: bool) -> str {
+    let .Some(word) = name_at(s, uri, position) else { return "null" }
+    let out: Vec<Location> = []
+    for u in usages_of(s, s.unit_of_document(uri), word.name, uri) {
+        if declarations || !u.declares {
+            out.push(Location { uri: u.uri.clone(), range: u.range })
+        }
+    }
+    std.json.encode(out)
+}
+
+priv fn document_highlights(s: Server, uri: str, position: Position) -> str {
+    let .Some(word) = name_at(s, uri, position) else { return "null" }
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let lines = Lines.new(document.text)
+    let found = occurrences(crucible.lang.parse(document.text), document.text, s.unit_of_document(uri).index, word.name)
+    let out: Vec<DocumentHighlight> = [DocumentHighlight {
+        range: lines.range(o.start, o.end),
+        kind: if o.declares { HIGHLIGHT_WRITE } else { HIGHLIGHT_READ },
+    } for o in found]
+    std.json.encode(out)
+}
+
+// ---- renaming --------------------------------------------------------------
+
+priv fn prepare_rename(s: Server, uri: str, position: Position) -> str {
+    let .Some(word) = name_at(s, uri, position) else { return "null" }
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let unit = s.unit_of_document(uri)
+    // Imported and built-in declarations are not the package's to rename.
+    if !is_own(unit, word.name) {
+        return "null"
+    }
+    std.json.encode(PrepareRenameResult {
+        range: Lines.new(document.text).range(word.start, word.end),
+        placeholder: word.name,
+    })
+}
+
+priv fn is_own(unit: PackageUnit, name: str) -> bool {
+    if unit.index.declarations.get(name) is .Some(d) { d.file < unit.own } else { false }
+}
+
+/// Whether `name` can name a declaration or member.
+priv fn is_valid_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0 || std.text.is_ascii_digit(b[0]) {
+        return false
+    }
+    for i in 0..b.len {
+        if !is_name_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// The edits that rename what is at `position` everywhere in its package; none when nothing
+/// there can be renamed, and why when it may not get `new_name`.
+priv fn rename(s: Server, uri: str, position: Position, new_name: str) -> Result<Option<WorkspaceEdit>, str> {
+    let .Some(word) = name_at(s, uri, position) else { return .Ok(.None) }
+    let name = word.name.clone()
+    let unit = s.unit_of_document(uri)
+    if !is_own(unit, name) {
+        return .Err("`${name}` is declared in an imported package")
+    }
+    if !is_valid_name(new_name) {
+        return .Err("`${new_name}` is not a valid name")
+    }
+    if among(BUILTIN_TYPES, new_name) {
+        return .Err("`${new_name}` is a built-in type and cannot be declared")
+    }
+    if new_name != name && unit.index.declarations.contains(new_name) {
+        return .Err("`${new_name}` is already declared")
+    }
+    // A doc link's label starts with an uppercase letter: under a lowercase name, every `[Old]`
+    // would silently become prose.
+    let first = new_name.byte(0)
+    if !(first >= 'A' && first <= 'Z') && is_doc_linked(unit, name) {
+        return .Err("doc links name `${name}`, and a doc link names a declaration that starts with an uppercase letter: `[${new_name}]` would be prose")
+    }
+    let edit = WorkspaceEdit { files: [] }
+    for u in usages_of(s, unit, name, uri) {
+        let change = TextEdit { range: u.range, new_text: new_name.clone() }
+        let last = edit.files.len()
+        if last > 0 && edit.files[last - 1].uri == u.uri {
+            edit.files[last - 1].edits.push(change)
+        } else {
+            edit.files.push(FileEdits { uri: u.uri.clone(), edits: [change] })
+        }
+    }
+    .Ok(.Some(edit))
+}
+
+/// Whether a doc comment in the package links `name`.
+priv fn is_doc_linked(unit: PackageUnit, name: str) -> bool {
+    for file in 0..unit.own {
+        let .Some(source) = unit.compiled.sources.files.get_view(file) else { continue }
+        let .Some(parsed) = unit.compiled.parsed.get_view(file) else { continue }
+        for link in doc_links(parsed, source.text) {
+            if link.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---- reading a document ----------------------------------------------------
+
+priv fn hover_answer(s: Server, uri: str, position: Position) -> str {
+    if manifest_document(s, uri) is .Some(manifest) {
+        return match hover_manifest(manifest.text, Lines.new(manifest.text).offset(position)) {
+            .Some(text) => std.json.encode(HoverResult { contents: markdown(text) }),
+            .None => "null",
+        }
+    }
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let lines = Lines.new(document.text)
+    let offset = lines.offset(position)
+    let parsed = crucible.lang.parse(document.text)
+    let unit = s.unit_of_document(uri)
+    let found = if unit.own > 0 {
+        hover(parsed, document.text, unit.index, unit.compiled.parsed, offset)
+    } else {
+        // Before the package first compiles, the open file still explains its own keywords and
+        // declarations.
+        hover(parsed, document.text, Index.new([parsed.clone()]), [], offset)
+    }
+    match found {
+        .Some(h) => std.json.encode(HoverResult { contents: markdown(h.markdown), range: .Some(lines.range(h.start, h.end)) }),
+        .None => "null",
+    }
+}
+
+priv fn document_symbol(symbol: Symbol, lines: Lines) -> DocumentSymbol {
+    DocumentSymbol {
+        name: symbol.name.clone(),
+        detail: some_text(symbol.detail),
+        kind: symbol.kind,
+        range: lines.range(symbol.start, symbol.end),
+        selection_range: lines.range(symbol.name_start, symbol.name_end),
+        children: [document_symbol(child, lines) for child in symbol.children],
+    }
+}
+
+priv fn document_symbols(s: Server, uri: str) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let lines = Lines.new(document.text)
+    let out: Vec<DocumentSymbol> = [document_symbol(symbol, lines) for symbol in outline(crucible.lang.parse(document.text))]
+    std.json.encode(out)
+}
+
+/// Whether the letters of `query`, lowercase, are in `name` in order, whatever their case.
+priv fn matches_query(name: str, query: str) -> bool {
+    let wanted: [u8] = query
+    let letters = crucible.ir.ascii_lower(name)
+    let b: [u8] = letters
+    let next: u64 = 0
+    for i in 0..b.len {
+        if next < wanted.len && b[i] == wanted[next] {
+            next += 1
+        }
+    }
+    next == wanted.len
+}
+
+priv fn workspace_symbols(s: Server, query: str) -> str {
+    let wanted = crucible.ir.ascii_lower(query)
+    let out: Vec<SymbolInformation> = []
+    for entry in s.units.entries {
+        let unit = entry.value
+        // A lone file's URI is its document's; a package's files have their own paths.
+        let fallback: Option<str> = .None
+        for d in s.documents.entries {
+            if fallback.is_none() && d.value.unit is .Some(key) && key == entry.key {
+                fallback = .Some(d.key.clone())
+            }
+        }
+        for file in 0..unit.own {
+            let .Some(source) = unit.compiled.sources.files.get_view(file) else { continue }
+            let .Some(parsed) = unit.compiled.parsed.get_view(file) else { continue }
+            let .Some(uri) = uri_of_file(s, unit, file, fallback ?? entry.key) else { continue }
+            let lines = Lines.new(source.text)
+            for symbol in outline(parsed) {
+                if matches_query(symbol.name, wanted) {
+                    out.push(SymbolInformation {
+                        name: symbol.name.clone(),
+                        kind: symbol.kind,
+                        location: Location { uri: uri.clone(), range: lines.range(symbol.name_start, symbol.name_end) },
+                        container_name: unit.compiled.r#namespace.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(b.name))
+    std.json.encode(out)
+}
+
+priv fn hints(s: Server, uri: str, range: Range) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let lines = Lines.new(document.text)
+    let found = inlay_hints(
+        crucible.lang.parse(document.text),
+        s.unit_of_document(uri).compiled.parsed,
+        lines.offset(range.start),
+        lines.offset(range.end),
+    )
+    let out: Vec<InlayHint> = [InlayHint {
+        position: lines.position(h.offset),
+        label: h.label.clone(),
+        kind: h.kind,
+        padding_left: h.kind == HINT_PARAMETER,
+    } for h in found]
+    std.json.encode(out)
+}
+
+priv fn document_links(s: Server, uri: str) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let lines = Lines.new(document.text)
+    let out: Vec<DocumentLink> = []
+    for link in links(crucible.lang.parse(document.text), document.text) {
+        if web_url(link.url) is .Some(target) {
+            out.push(DocumentLink { range: lines.range(link.start, link.end), target })
+        }
+    }
+    std.json.encode(out)
+}
+
+/// A usage count above each declaration in the file. Its command, `crucible.showReferences`,
+/// runs in the editor, which knows how to show usages; the server only counts them.
+priv fn code_lenses(s: Server, uri: str) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let unit = s.unit_of_document(uri)
+    if unit.own == 0 {
+        return "null"
+    }
+    let lines = Lines.new(document.text)
+    let out: Vec<CodeLens> = []
+    for symbol in outline(crucible.lang.parse(document.text)) {
+        let count: u64 = if unit.usages.get(symbol.name) is .Some(n) { n.to_owned() } else { 0 }
+        let title = if count == 0 { "no usages" } else if count == 1 { "1 usage" } else { "${count} usages" }
+        let range = lines.range(symbol.name_start, symbol.name_end)
+        out.push(CodeLens {
+            range,
+            command: LensCommand {
+                title,
+                command: "crucible.showReferences",
+                arguments: "[${std.json.encode(uri)},${std.json.encode(range.start)}]",
+            },
+        })
+    }
+    std.json.encode(out)
+}
+
+priv fn signature_help(s: Server, uri: str, position: Position) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let offset = Lines.new(document.text).offset(position)
+    let parsed = crucible.lang.parse(document.text)
+    let .Some(signature) = signature_at(parsed, s.unit_of_document(uri).compiled.parsed, document.text, offset) else {
+        return "null"
+    }
+    std.json.encode(SignatureHelp {
+        signatures: [SignatureInformation {
+            label: signature.label.clone(),
+            documentation: some_text(signature.documentation),
+            parameters: [ParameterInformation { label: p.clone() } for p in signature.parameters],
+            active_parameter: signature.active,
+        }],
+        active_signature: 0,
+        active_parameter: signature.active,
+    })
+}
+
+// ---- formatting ------------------------------------------------------------
+
+/// The most columns a tab stands for: a client may ask for any number.
+priv const MAX_TAB: u32 = 16
+
+/// The whole document formatted, or with `range` only the lines it touches.
+priv fn formatting(s: Server, uri: str, options: FormattingOptions, range: Option<Range>) -> str {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let text = document.text.clone()
+    let width = if options.tab_size > MAX_TAB { MAX_TAB } else if options.tab_size == 0 { 1 } else { options.tab_size }
+    let style = crucible.lang.FormatOptions { indent: if options.insert_spaces { " ".repeat(width.to_u64()) } else { "\t" } }
+    let lines = Lines.new(text)
+    let start: u64 = 0
+    let end = text.len()
+    let formatted = ""
+    match range {
+        .None => formatted = crucible.lang.format(text, style),
+        .Some(asked) => {
+            let written = crucible.lang.format_lines(text, style)
+            if written.is_empty() {
+                return "[]"
+            }
+            let final_line = written.len() - 1
+            let first = least(asked.start.line.to_u64(), final_line)
+            // A selection ending at a line's start does not touch it.
+            let last = asked.end.line.to_u64()
+            if asked.end.character == 0 && asked.end.line > asked.start.line {
+                last -= 1
+            }
+            last = least(if last < first { first } else { last }, final_line)
+            start = lines.starts.get_cloned(first) ?? text.len()
+            end = lines.starts.get_cloned(last + 1) ?? text.len()
+            formatted = std.text.join([written[i].clone() for i in first..last + 1], "")
+        }
+    }
+    if formatted == crucible.lang.slice_text(text, start, end) {
+        return "[]"
+    }
+    let edits: Vec<TextEdit> = [TextEdit { range: lines.range(start, end), new_text: formatted }]
+    std.json.encode(edits)
+}
+
+priv fn least(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// ---- quick fixes -----------------------------------------------------------
+
+/// The edit that replaces `range` of the document `uri`.
+priv fn single_edit(uri: str, range: Range, text: str) -> WorkspaceEdit {
+    WorkspaceEdit { files: [FileEdits { uri: uri.clone(), edits: [TextEdit { range, new_text: text.clone() }] }] }
+}
+
+/// A fix for `diagnostic`, the client's own JSON.
+priv fn quick_fix(title: str, diagnostic: str, edit: WorkspaceEdit, preferred: Option<bool>) -> CodeAction {
+    CodeAction { title: title.clone(), kind: "quickfix", diagnostics: "[${diagnostic}]", edit: edit.json(), is_preferred: preferred }
+}
+
+/// The name a naming finding's `data` asks for.
+priv fn wanted_name(data: str) -> Option<str> {
+    if data.is_empty() {
+        return .None
+    }
+    try { std.json.Cursor.new(data).opt_str("rename")? } catch { std.json.Bad { .. } => .None }
+}
+
+/// The fixes for the diagnostics the editor shows at its caret.
+priv fn code_actions(s: Server, uri: str, diagnostics: str) -> str fails { std.json.Bad } {
+    let .Some(document) = model_document(s, uri) else { return "null" }
+    let text = document.text.clone()
+    let unit = s.unit_of_document(uri)
+    let lines = Lines.new(text)
+    let out: Vec<CodeAction> = []
+    let shown = std.json.Cursor.new(diagnostics)
+    while shown.next_elem()? is .Some(element) {
+        let raw = std.text.from_utf8_lossy(element.raw()?)
+        let d = std.json.decode<ClientDiagnostic>(raw)?
+        // A client may send any range: `old` is empty for one that is no text of the document.
+        let old = crucible.lang.slice_text(text, lines.offset(d.range.start), lines.offset(d.range.end))
+        // A naming finding renames the declaration everywhere, or a member or enum value where
+        // it is declared.
+        if wanted_name(d.data) is .Some(new_name) {
+            let edit = match rename(s, uri, d.range.start, new_name) {
+                .Ok(.Some(everywhere)) => everywhere,
+                // A member or enum value is not a declaration rename knows. Edit it in place
+                // only when nothing else in the package spells its name (a URI label,
+                // `paginated(..)`, an example), and never into a name the language cannot hold,
+                // such as kebab-case.
+                .Ok(.None) => {
+                    if !is_valid_name(new_name) || times_written(unit, old) != 1 {
+                        continue
+                    }
+                    single_edit(uri, d.range, new_name)
+                }
+                // A rename the server refused (a clash, an import) never becomes a single-site
+                // edit.
+                .Err(_) => continue,
+            }
+            out.push(quick_fix("Rename to `${new_name}`", raw, edit, .Some(true)))
+            continue
+        }
+        // The deprecated `public`: rewrite only the word itself.
+        if is_deprecated_public(d.message) {
+            if old == "public" {
+                out.push(quick_fix("Replace `public` with `anonymous`", raw, single_edit(uri, d.range, "anonymous"), .Some(true)))
+            }
+            continue
+        }
+        let .Some(name) = unknown_type(d.message) else { continue }
+        let is_first = true
+        for candidate in similar_types(name, unit.index) {
+            out.push(quick_fix("Change to `${candidate}`", raw, single_edit(uri, d.range, candidate), .Some(is_first)))
+            is_first = false
+        }
+        let end = lines.position(text.len())
+        let separator = if text.ends_with("\n") { "\n" } else { "\n\n" }
+        let declared = single_edit(uri, Range { start: end, end }, "${separator}structure ${name} {\n}\n")
+        out.push(quick_fix("Declare structure `${name}`", raw, declared, .None))
+    }
+    std.json.encode(out)
+}
+
+/// How often `name` is written as a whole word in the unit's own files, strings and comments
+/// included.
+priv fn times_written(unit: PackageUnit, name: str) -> u64 {
+    if name.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    for file in 0..unit.own {
+        let .Some(source) = unit.compiled.sources.files.get_view(file) else { continue }
+        let b: [u8] = source.text
+        let from: u64 = 0
+        while (try std.text.find_from(source.text, name, from)).ok() is .Some(at) {
+            let after = at + name.len()
+            if !(at > 0 && is_name_byte(b[at - 1])) && !(after < b.len && is_name_byte(b[after])) {
+                count += 1
+            }
+            from = after
+        }
+    }
+    count
+}

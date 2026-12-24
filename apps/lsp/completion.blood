@@ -1,0 +1,445 @@
+/// Completion that knows where the caret is: declaration keywords at the top level, clauses
+/// inside a service or operation, types after `:`, errors in an `errors [...]` list, annotations
+/// after `@`, constraint names inside a type's braces, and the closed sets the compiler accepts
+/// (roles, HTTP methods, timestamp formats, mutability) (Rust `crucible-lsp/src/completion.rs`).
+namespace crucible.lsp
+
+/// Where completion happens.
+@derive(Copy, Eq, std.Show)
+pub enum Context {
+    TopLevel
+    Service
+    Operation
+    Template
+    Members
+    /// The members of a `structure .. for` view, where `$*` applies.
+    ViewMembers
+    ErrorEntries
+    ResourceEntries
+    /// After `readonly`, `immutable` or `writeonly` in a resource: only a property takes them,
+    /// and `immutable` combines with `writeonly`.
+    EntryAfterKeyword { immutable: bool }
+    Constraints
+    RuleClauses
+    MigrationSteps
+    Example
+    Types
+    Errors
+    Resources
+    Operations
+    Structures
+    StreamItems
+    Annotation
+    Roles
+    HttpMethods
+    Protocols
+    Unversioned
+    AuthSchemes
+    TimestampFormats
+    Mutability
+    Retention
+    /// After `$` in a member list: what it binds depends on the operation or view around it,
+    /// which `bindings` reads from the syntax tree.
+    Binding
+    /// The entries of a `role` body.
+    RoleEntries
+    /// A list of roles: the service's `roles`, `includes`, `assignedBy`.
+    RoleNames
+    /// A list of scopes: the service's `scopes`, a role's `at`.
+    ScopeNames
+    /// After a scope's `on`: a resource, or `service`.
+    ScopeTarget
+    /// The service's `principals`: an enum.
+    Enums
+    Nothing
+}
+
+/// Whether `c` belongs to a word being typed; every byte beyond ASCII ends one.
+priv fn is_name_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '-'
+}
+
+/// Where the word that ends at `offset` starts.
+priv fn word_start(text: str, offset: u64) -> u64 {
+    let b: [u8] = text
+    let start = if offset > b.len { b.len } else { offset }
+    while start > 0 && is_name_byte(b[start - 1]) {
+        start -= 1
+    }
+    start
+}
+
+/// Where the word that covers `offset` ends.
+priv fn word_end(text: str, offset: u64) -> u64 {
+    let b: [u8] = text
+    let end = offset
+    while end < b.len && is_name_byte(b[end]) {
+        end += 1
+    }
+    end
+}
+
+/// Whether `offset` is in a comment or a string, which are prose: nothing completes there.
+priv fn in_prose(parsed: crucible.lang.Parsed, text: str, offset: u64) -> bool {
+    for token in parsed.tokens {
+        let start = token.span.start
+        let end = token.span.end
+        if start >= offset {
+            break
+        }
+        match token.kind {
+            .LineComment | .DocComment => {
+                if offset <= end {
+                    return true
+                }
+            }
+            .String => {
+                let closed = end - start >= 2 && std.text.matches_at(text, end - 1, "\"")
+                if offset < end || (offset == end && !closed) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The tokens before the caret that are not blank or comments, with their text at hand.
+pub struct Before {
+    pub text: str
+    pub tokens: Vec<crucible.lang.Token>
+}
+
+/// The tokens of `parsed` that end at or before `end`.
+priv fn tokens_before(parsed: crucible.lang.Parsed, text: str, end: u64) -> Before {
+    let tokens: Vec<crucible.lang.Token> = []
+    for token in parsed.tokens {
+        if token.span.start >= end {
+            break
+        }
+        if !token.kind.is_trivia() && token.span.end <= end {
+            tokens.push(token)
+        }
+    }
+    Before { text: text.clone(), tokens }
+}
+
+/// The kind of token `i`; a `Whitespace` stands for one that is not there.
+pub fn Before.kind(b: Before, i: u64) -> crucible.lang.TokenKind {
+    if b.tokens.get_view(i) is .Some(t) { t.kind } else { .Whitespace }
+}
+
+/// Whether token `i` is written `word`.
+pub fn Before.reads(b: Before, i: u64, word: str) -> bool {
+    if b.tokens.get_view(i) is .Some(t) { span_is(b.text, t.span.start, t.span.end, word) } else { false }
+}
+
+/// The text of token `i`.
+pub fn Before.word(b: Before, i: u64) -> str {
+    if b.tokens.get_view(i) is .Some(t) { t.span.text(b.text) } else { "" }
+}
+
+/// Whether token `i` ends right at `offset`.
+pub fn Before.touches(b: Before, i: u64, offset: u64) -> bool {
+    if b.tokens.get_view(i) is .Some(t) { t.span.end == offset } else { false }
+}
+
+/// The brackets still open after the last token, outermost first, by index.
+pub fn Before.open(b: Before) -> Vec<u64> {
+    let open: Vec<u64> = []
+    for i in 0..b.tokens.len() {
+        let kind = b.kind(i)
+        if kind is .LBrace | .LParen | .LBracket {
+            open.push(i)
+        } else if kind is .RBrace | .RParen | .RBracket {
+            if !open.is_empty() {
+                open.truncate(open.len() - 1)
+            }
+        }
+    }
+    open
+}
+
+/// Whether a line ends between `from` and `to`.
+priv fn breaks_line(text: str, from: u64, to: u64) -> bool {
+    let b: [u8] = text
+    let i = from
+    while i < to && i < b.len {
+        if b[i] == '\n' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The index of the first token on the line of token `index`.
+pub fn Before.first_on_line(b: Before, index: u64) -> u64 {
+    let start = index
+    while start > 0 {
+        let end = if b.tokens.get_view(start - 1) is .Some(t) { t.span.end } else { 0 }
+        let next = if b.tokens.get_view(start) is .Some(t) { t.span.start } else { 0 }
+        if breaks_line(b.text, end, next) {
+            break
+        }
+        start -= 1
+    }
+    start
+}
+
+/// The declaring word of the statement holding token `index`, skipping annotations and
+/// modifiers: `operation` for `@since("1") readonly operation X {`. Empty when there is none.
+pub fn Before.statement_head(b: Before, index: u64) -> str {
+    let i = b.first_on_line(index)
+    while i <= index {
+        match b.kind(i) {
+            // Skip the annotation's name and any arguments.
+            .At => i += 1,
+            .Ident => {
+                let word = b.word(i)
+                // `public` is the deprecated spelling of `anonymous`: never offered, but still
+                // skipped.
+                if !among(MODIFIERS, word) && word != "public" {
+                    return word
+                }
+            }
+            .LParen | .RParen | .String | .Comma | .Number => {}
+            _ => return "",
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Whether token `kind` or `name` is on the line of `index`, before it.
+priv fn earlier_on_line(b: Before, index: u64, kind: crucible.lang.TokenKind, name: str) -> bool {
+    for i in b.first_on_line(index)..index {
+        if b.kind(i) == kind && (name.is_empty() || b.reads(i, name)) {
+            return true
+        }
+    }
+    false
+}
+
+/// What goes inside the `{` at `index`, from the words before it on its line.
+priv fn block_context(b: Before, index: u64) -> Context {
+    if earlier_on_line(b, index, .Colon, "") {
+        return .Constraints
+    }
+    let head = b.statement_head(index)
+    if head == "service" {
+        .Service
+    } else if head == "operation" {
+        .Operation
+    } else if head == "template" {
+        .Template
+    } else if head == "structure" && earlier_on_line(b, index, .Ident, "for") {
+        // `structure Name for Resource {`: a view.
+        .ViewMembers
+    } else if among(["input", "output", "structure", "union"], head) {
+        .Members
+    } else if head == "error" {
+        .ErrorEntries
+    } else if head == "resource" {
+        .ResourceEntries
+    } else if head == "rule" {
+        .RuleClauses
+    } else if head == "role" {
+        .RoleEntries
+    } else if head == "migration" {
+        .MigrationSteps
+    } else if head == "example" {
+        .Example
+    } else if among(BUILTIN_TYPES, head) || head == "list" || head == "map" {
+        .Constraints
+    } else {
+        .Nothing
+    }
+}
+
+/// Whether the cursor follows a comma in the `for` list of a structure head, not yet inside its
+/// body. The list may continue over several lines.
+priv fn in_view_resources(b: Before) -> bool {
+    let saw_for = false
+    let i = b.tokens.len()
+    while i > 0 {
+        i -= 1
+        match b.kind(i) {
+            .Comma => {}
+            .Ident => {
+                if b.reads(i, "for") {
+                    saw_for = true
+                } else if b.reads(i, "structure") {
+                    return saw_for
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// What the `(` or `[` at `index` holds.
+priv fn list_context(b: Before, index: u64) -> Context {
+    if b.kind(index) == .LParen {
+        return if index > 0 && b.reads(index - 1, "mutability") { .Mutability } else { .Nothing }
+    }
+    if index == 0 {
+        return .Types
+    }
+    // `grants Graph [..]` names the resource's permissions, which completion does not read.
+    if index > 1 && b.reads(index - 2, "grants") {
+        return .Nothing
+    }
+    let callee = b.word(index - 1)
+    if callee == "errors" {
+        .Errors
+    } else if callee == "resources" {
+        .Resources
+    } else if callee == "operations" {
+        .Operations
+    } else if among(["roles", "includes", "assignedBy"], callee) {
+        .RoleNames
+    } else if among(["scopes", "at"], callee) {
+        .ScopeNames
+    } else if among(["holders", "except"], callee) {
+        .Nothing
+    } else {
+        .Types
+    }
+}
+
+/// Whether the innermost bracket opens a service's body.
+priv fn in_service(b: Before, open: Vec<u64>) -> bool {
+    let .Some(index) = open.get_cloned(last_index(open.len())) else { return false }
+    b.kind(index) == .LBrace && block_context(b, index) == .Service
+}
+
+/// The last index of a list of `len`; one past its end when it is empty.
+priv fn last_index(len: u64) -> u64 {
+    if len == 0 { 0 } else { len - 1 }
+}
+
+/// What the last token, `last`, calls for on its own, whatever is around it.
+priv fn after_word(b: Before, last: u64, open: Vec<u64>) -> Option<Context> {
+    let kind = b.kind(last)
+    if kind is .Colon | .Arrow {
+        return .Some(.Types)
+    }
+    if kind == .Comma {
+        if b.statement_head(last) == "map" {
+            return .Some(.Types)
+        }
+        // `structure V for A, B`: more resources, before the body opens.
+        return if in_view_resources(b) { .Some(.Resources) } else { .None }
+    }
+    if kind != .Ident {
+        return .None
+    }
+    let word = b.word(last)
+    if word == "stream" && last > 0 && b.reads(last - 1, "output") {
+        return .Some(.StreamItems)
+    }
+    if word == "http" {
+        return .Some(.HttpMethods)
+    }
+    if word == "protocol" {
+        return .Some(.Protocols)
+    }
+    if word == "unversioned" && in_service(b, open) {
+        return .Some(.Unversioned)
+    }
+    if word == "auth" {
+        return .Some(.AuthSchemes)
+    }
+    // `notFound X` in a service names one of its errors.
+    if word == "notFound" && in_service(b, open) {
+        return .Some(.Errors)
+    }
+    if word == "format" {
+        return .Some(.TimestampFormats)
+    }
+    if word == "retention" {
+        return .Some(.Retention)
+    }
+    if word == "include" {
+        return .Some(.Structures)
+    }
+    if among(["in", "for", "grants"], word) {
+        return .Some(.Resources)
+    }
+    if word == "principals" {
+        return .Some(.Enums)
+    }
+    if word == "on" && b.statement_head(last) == "scope" {
+        return .Some(.ScopeTarget)
+    }
+    // `operation Op reads Item`: the resource after a role.
+    if among(ATTACHMENT_ROLES, word) && last > 1 && b.reads(last - 2, "operation") {
+        return .Some(.Resources)
+    }
+    .None
+}
+
+/// The innermost `{` still open.
+priv fn open_brace(b: Before, open: Vec<u64>) -> Option<u64> {
+    let i = open.len()
+    while i > 0 {
+        i -= 1
+        let index = open.get_cloned(i) ?? 0
+        if b.kind(index) == .LBrace {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// Where completion at `offset` happens.
+priv fn context_at(parsed: crucible.lang.Parsed, text: str, offset: u64) -> Context {
+    if in_prose(parsed, text, offset) {
+        return .Nothing
+    }
+    // The word being typed is replaced by the client; look before it.
+    let start = word_start(text, offset)
+    let b = tokens_before(parsed, text, start)
+    let open = b.open()
+    if b.tokens.is_empty() {
+        return .TopLevel
+    }
+    let last = b.tokens.len() - 1
+    if b.kind(last) == .At && b.touches(last, start) {
+        return .Annotation
+    }
+    let innermost = open.get_cloned(last_index(open.len()))
+    if b.kind(last) == .Dollar && b.touches(last, start) {
+        return if innermost is .Some(index) && b.kind(index) == .LBrace { .Binding } else { .Nothing }
+    }
+    if innermost is .Some(index) {
+        if b.kind(index) != .LBrace {
+            return list_context(b, index)
+        }
+    }
+    if after_word(b, last, open) is .Some(context) {
+        return context
+    }
+    let brace = open_brace(b, open)
+    if b.kind(last) == .Ident {
+        if last > 0 && b.reads(last - 1, "operation") {
+            return .Roles
+        }
+        if among(["readonly", "immutable", "writeonly"], b.word(last)) && brace is .Some(index) {
+            if block_context(b, index) == .ResourceEntries {
+                return .EntryAfterKeyword { immutable: b.reads(last, "immutable") }
+            }
+        }
+    }
+    let end = if b.tokens.get_view(last) is .Some(t) { t.span.end } else { 0 }
+    if !(b.kind(last) is .LBrace | .RBrace) && !breaks_line(text, end, start) {
+        return .Nothing
+    }
+    match brace {
+        .Some(index) => block_context(b, index),
+        .None => .TopLevel,
+    }
+}

@@ -1,0 +1,507 @@
+/// Editor sessions, end to end but for the wire: an editor's messages in, the server's out
+/// (Rust `tests/protocol.rs`).
+namespace crucible.lsp
+
+priv const SERVICE: str = r#"service Shop {
+    version "1"
+    protocol json
+    operations [GetItem]
+    errors [ValidationException, InternalServerException]
+}
+
+/// Reads one item.
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: ItemId }
+    output { name: string }
+}
+"#
+
+priv const TYPES: str = "/// An item's identifier.\nstring ItemId { length 1..10 }\n"
+
+priv const MANIFEST: str = "[model]\nnamespace = \"example.shop\"\nimports = [\"crucible.errors\"]\n"
+
+priv const SERVICE_URI: str = "file:///w/service.cru"
+
+/// The package every session starts from, in `/w`.
+priv fn write_package() needs { std.sys.Fs } {
+    write_file("/w/crucible.toml", MANIFEST)
+    write_file("/w/service.cru", SERVICE)
+    write_file("/w/types.cru", TYPES)
+}
+
+test "session: unsaved package sources have diagnostics and symbols" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+        e.open("file:///w/new.cru", "string NewId { length 1..10 }\nstructure NewThing { value: DefinitelyMissing }\n")
+        assert mentions(e.diagnostics("file:///w/new.cru"), "DefinitelyMissing") == 1
+        assert e.symbols("NewThing") == ["NewThing"]
+        e.change(SERVICE_URI, SERVICE.replace("ItemId", "NewId"))
+        assert mentions(e.diagnostics(SERVICE_URI), "unknown type `NewId`") == 0
+        assert e.stop() == 0
+    }
+}
+
+test "session: unsaved sources in new directories belong to their package" {
+    provide { std.sys.MemFs } {
+        for missing in ["model", "new/subdirectory"] {
+            write_package()
+            if missing == "model" {
+                write_file("/w/crucible.toml", "[model]\nnamespace = \"example.shop\"\nsources = [\".\", \"model\"]\nimports = [\"crucible.errors\"]\n")
+            }
+            let uri = "file:///w/${missing}/new.cru"
+            let e = Editor.start()
+            e.open(uri, "string NewId\nstructure NewThing { value: DefinitelyMissing }\n")
+            let shown = e.diagnostics(uri)
+            assert mentions(shown, "DefinitelyMissing") == 1
+            assert mentions(shown, "declares no service") == 0
+            assert e.containers("NewThing") == ["example.shop"]
+            if missing == "model" {
+                // An open buffer in the source directory is enough for the manifest.
+                let manifest = "file:///w/crucible.toml"
+                e.open(manifest, read_file("/w/crucible.toml").ok() ?? "")
+                assert mentions(e.diagnostics(manifest), "not a directory") == 0
+                e.notify("textDocument/didClose", about(uri))
+                assert mentions(e.diagnostics(manifest), "not a directory") == 1
+            }
+            assert e.stop() == 0
+        }
+    }
+}
+
+test "session: unsaved files outside package sources stay excluded" {
+    provide { std.sys.MemFs } {
+        write_package()
+        write_file("/w/model/service.cru", SERVICE)
+        write_file("/w/model/types.cru", TYPES)
+        write_file("/w/crucible.toml", "[model]\nnamespace = \"example.shop\"\nsources = [\"model\"]\nimports = [\"crucible.errors\"]\n")
+        let e = Editor.start()
+        e.open("file:///w/excluded.cru", "structure Excluded { value: DefinitelyMissing }\n")
+        assert std.json.encode(e.diagnostics("file:///w/excluded.cru")) == "[]"
+        assert e.symbols("Excluded").is_empty()
+    }
+}
+
+test "session: renaming a declaration to a built-in type is refused" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        for name in ["string", "integer", "document", "timestamp"] {
+            let reply = e.respond("textDocument/rename", place_params(SERVICE_URI, position_json(SERVICE, "ItemId", 0, 0), ",\"newName\":\"${name}\""))
+            assert text_at(reply, "error.code") == "-32803"
+            assert text_at(reply, "error.message") == "`${name}` is a built-in type and cannot be declared"
+        }
+    }
+}
+
+/// The markdown shown at a place in the service, checked to have every fence tagged and closed.
+priv fn shown_at(mut e: Editor, word: str) -> str needs { std.sys.Fs } {
+    let shown = e.request("textDocument/hover", place_params(SERVICE_URI, position_json(SERVICE, word, 0, 0), ""))
+    assert text_at(shown, "contents.kind") == "markdown"
+    let text = text_at(shown, "contents.value")
+    let is_open = false
+    for line in text.split("\n") {
+        if line.starts_with("```") {
+            assert line == (if is_open { "```" } else { "```crucible" })
+            is_open = !is_open
+        }
+    }
+    assert !is_open
+    text
+}
+
+test "session: an editor gets diagnostics, highlighting and navigation" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+
+        // A typo is reported at the misspelled name, and the package's other files and imports
+        // take part in the check.
+        let broken = SERVICE.replace("id: ItemId", "id: ItemIdd")
+        e.change(SERVICE_URI, broken)
+        let shown = e.diagnostics(SERVICE_URI)
+        assert items_of(shown).len() == 1
+        assert mentions(shown, "ItemIdd") == 1
+        assert std.json.encode(pick(shown, "0.range.start")) == position_json(broken, "ItemIdd", 0, 0)
+        e.change(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+
+        let tokens = items_of(pick(e.request("textDocument/semanticTokens/full", about(SERVICE_URI)), "data"))
+        assert tokens.len() > 20 && tokens.len() % 5 == 0
+
+        // `ItemId` is declared in the other file.
+        let on_type = place_params(SERVICE_URI, position_json(SERVICE, "ItemId", 0, 0), "")
+        let definition = e.request("textDocument/definition", on_type)
+        assert text_at(definition, "uri") == "file:///w/types.cru"
+        assert std.json.encode(pick(definition, "range.start")) == position_json(TYPES, "ItemId", 0, 0)
+
+        let hover = e.request("textDocument/hover", on_type)
+        assert std.json.encode(pick(hover, "range.start")) == position_json(SERVICE, "ItemId", 0, 0)
+        let type_text = shown_at(mut e, "ItemId")
+        assert type_text.starts_with("```crucible\nstring ItemId { length 1..10 }\n```")
+        assert type_text.contains("An item's identifier.")
+        assert type_text.contains("Constraints: 1 to 10 characters.")
+        let member = shown_at(mut e, "id: ItemId")
+        assert member.starts_with("```crucible\nid: ItemId\n```")
+        assert member.contains("A required member of the input of `GetItem`.")
+        assert member.contains("Constraints from `ItemId`: 1 to 10 characters.")
+        // Keywords explain themselves, by where they are.
+        let keyword = shown_at(mut e, "readonly")
+        assert keyword.starts_with("**`readonly`**") && keyword.contains("only reads")
+        assert shown_at(mut e, "protocol").contains("wire protocol")
+        assert shown_at(mut e, "http").contains("HTTP binding")
+        // Imported declarations hover too, though they have no file to open.
+        assert shown_at(mut e, "ValidationException").contains("error ValidationException")
+        assert e.request("textDocument/definition", place_params(SERVICE_URI, position_json(SERVICE, "ValidationException", 0, 0), "")) == .Null
+
+        assert texts_at(e.request("textDocument/documentSymbol", about(SERVICE_URI)), "name") == ["Shop", "GetItem"]
+        assert e.stop() == 0
+    }
+}
+
+test "session: a file outside any package is checked on its own" {
+    provide { std.sys.MemFs } {
+        let text = "structure A { b: Missing }\n"
+        write_file("/loose/scratch.cru", text)
+        let e = Editor.start()
+        for uri in ["file:///loose/scratch.cru", "untitled:Untitled-1"] {
+            e.open(uri, text)
+            // "No service" is about packages; the unknown type is the real problem.
+            let shown = e.diagnostics(uri)
+            assert items_of(shown).len() == 1
+            assert mentions(shown, "Missing") == 1
+            // Its own declarations are at the URI it was opened under.
+            let definition = e.request("textDocument/definition", place_params(uri, position_json(text, "A", 0, 0), ""))
+            assert text_at(definition, "uri") == uri
+        }
+        // Closing it takes its problems away.
+        e.notify("textDocument/didClose", about("untitled:Untitled-1"))
+        assert std.json.encode(e.diagnostics("untitled:Untitled-1")) == "[]"
+        assert e.request("textDocument/hover", place_params("untitled:Untitled-1", "{\"line\":0,\"character\":0}", "")) == .Null
+    }
+}
+
+test "session: the deprecated public is struck through and rewritten" {
+    provide { std.sys.MemFs } {
+        let uri = "file:///loose/scratch.cru"
+        let text = "/// Checks the service is up.\nreadonly public operation Ping {\n    http GET \"/ping\"\n}\n"
+        write_file("/loose/scratch.cru", text)
+        let e = Editor.start()
+        e.open(uri, text)
+        let found: Vec<std.json.Value> = [d.clone() for d in items_of(e.diagnostics(uri)) if text_at(d, "message").starts_with("deprecated.public:")]
+        assert found.len() == 1
+        assert text_at(found[0], "severity") == "2"
+        assert text_at(found[0], "tags") == "[2]"
+        let range = "{\"start\":{\"line\":1,\"character\":9},\"end\":{\"line\":1,\"character\":15}}"
+        assert text_at(found[0], "range") == range
+        let actions = e.request("textDocument/codeAction", code_action_params(uri, found))
+        assert texts_at(actions, "title") == ["Replace `public` with `anonymous`"]
+        assert text_at(actions, "0.isPreferred") == "true"
+        assert text_at(actions, "0.kind") == "quickfix"
+        assert text_at(actions, "0.edit") == "{\"changes\":{\"${uri}\":[{\"range\":${range},\"newText\":\"anonymous\"}]}}"
+        // Formatting writes it too.
+        let edits = e.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"${uri}\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}")
+        assert text_at(edits, "0.newText") == text.replace("readonly public", "readonly anonymous")
+    }
+}
+
+test "session: editing features work across the package" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+
+        // Completion after `id: ` offers the package's types and the built-ins.
+        let typing = SERVICE.replace("id: ItemId", "id: ")
+        e.change(SERVICE_URI, typing)
+        let offered = texts_at(e.request("textDocument/completion", place_params(SERVICE_URI, position_json(typing, "id: ", 0, 4), "")), "label")
+        assert among(offered, "ItemId") && among(offered, "string")
+        e.change(SERVICE_URI, SERVICE)
+
+        // References span both files; highlights stay in this one.
+        let position = position_json(SERVICE, "ItemId", 0, 0)
+        let on_type = place_params(SERVICE_URI, position, "")
+        let references = e.request("textDocument/references", place_params(SERVICE_URI, position, ",\"context\":{\"includeDeclaration\":true}"))
+        assert texts_at(references, "uri") == [SERVICE_URI, "file:///w/types.cru"]
+        let uses = e.request("textDocument/references", place_params(SERVICE_URI, position, ",\"context\":{\"includeDeclaration\":false}"))
+        assert texts_at(uses, "uri") == [SERVICE_URI]
+        assert texts_at(e.request("textDocument/documentHighlight", on_type), "kind") == ["2"]
+
+        // Rename edits every file; names that clash or come from imports are refused.
+        assert text_at(e.request("textDocument/prepareRename", on_type), "placeholder") == "ItemId"
+        let edit = std.json.encode(e.request("textDocument/rename", place_params(SERVICE_URI, position, ",\"newName\":\"ItemKey\"")))
+        assert edit.contains("\"${SERVICE_URI}\":[{") && edit.contains("\"file:///w/types.cru\":[{")
+        assert edit.split("\"newText\":\"ItemKey\"").len() == 3
+        assert e.refusal("textDocument/rename", place_params(SERVICE_URI, position, ",\"newName\":\"GetItem\"")) == "`GetItem` is already declared"
+        assert e.refusal("textDocument/rename", place_params(SERVICE_URI, position, ",\"newName\":\"9x\"")) == "`9x` is not a valid name"
+        let imported = position_json(SERVICE, "ValidationException", 0, 0)
+        assert e.request("textDocument/prepareRename", place_params(SERVICE_URI, imported, "")) == .Null
+        assert e.refusal("textDocument/rename", place_params(SERVICE_URI, imported, ",\"newName\":\"Other\"")) == "`ValidationException` is declared in an imported package"
+
+        assert items_of(e.request("textDocument/foldingRange", about(SERVICE_URI))).len() >= 2
+
+        // Formatting restores the house style, and leaves formatted text alone.
+        let options = "{\"textDocument\":{\"uri\":\"${SERVICE_URI}\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}"
+        assert std.json.encode(e.request("textDocument/formatting", options)) == "[]"
+        e.change(SERVICE_URI, SERVICE.replace("\n    ", "\n"))
+        assert text_at(e.request("textDocument/formatting", options), "0.newText") == SERVICE
+
+        // A misspelt type offers the close name and a declaration.
+        e.change(SERVICE_URI, SERVICE.replace("id: ItemId", "id: ItemIdd"))
+        let shown = items_of(e.diagnostics(SERVICE_URI))
+        let actions = e.request("textDocument/codeAction", code_action_params(SERVICE_URI, shown))
+        assert texts_at(actions, "title") == ["Change to `ItemId`", "Declare structure `ItemIdd`"]
+        assert texts_at(actions, "isPreferred") == ["true", "null"]
+        assert std.json.encode(pick(actions, "0.diagnostics")) == std.json.encode(shown)
+        e.change(SERVICE_URI, SERVICE)
+        assert among(e.symbols("geti"), "GetItem")
+
+        // The manifest is checked as it is edited.
+        let manifest = "file:///w/crucible.toml"
+        e.open(manifest, "${MANIFEST}namspace = \"x\"\n")
+        let problems = e.diagnostics(manifest)
+        assert text_at(problems, "0.message").contains("namspace")
+        assert text_at(problems, "0.range.start.line") == "3"
+    }
+}
+
+test "session: a burst of edits compiles once, and ends with the last text" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+        for version in 2..30 {
+            e.change(SERVICE_URI, SERVICE.replace("id: ItemId", "id: Typo${version}"))
+        }
+        assert e.server.dirty == ["/w"]
+        assert e.inbox.is_empty()
+        e.change(SERVICE_URI, SERVICE)
+        e.server.settle(mut e.out)
+        assert e.out.messages.len() == 1
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+    }
+}
+
+test "session: the workspace is compiled and changes on disk are seen" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let e = Editor.start_in("/w")
+        // The server asks to be told about model files and manifests.
+        let registration = e.inbox[0].clone()
+        assert text_at(registration, "method") == "client/registerCapability"
+        assert text_at(registration, "params.registrations.0.method") == "workspace/didChangeWatchedFiles"
+        let globs = texts_at(pick(registration, "params.registrations.0.registerOptions.watchers"), "globPattern")
+        assert globs == ["**/*.cru", "**/crucible.toml", "**/releases/*.json", "**/crucible.lock", "**/*"]
+        e.send("{\"jsonrpc\":\"2.0\",\"id\":\"crucible-register-watchers\",\"result\":null}")
+        // Nothing is open, yet the package's declarations are found.
+        assert e.symbols("itemid") == ["ItemId"]
+        e.open(SERVICE_URI, SERVICE)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+        // Another tool renames the type in a file the editor does not have open.
+        write_file("/w/types.cru", TYPES.replace("ItemId", "ItemKey"))
+        e.disk_changed("/w/types.cru", 2)
+        assert mentions(e.diagnostics(SERVICE_URI), "ItemId") == 1
+        write_file("/w/types.cru", TYPES)
+        e.disk_changed("/w/types.cru", 2)
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+    }
+}
+
+priv const SHOP_MODEL: str = r#"/// A shop item. See https://example.com/items.
+resource Item {
+    id itemId: ItemId
+    property size: Size
+}
+
+enum Size { SMALL, LARGE = "large" }
+
+@since("1")
+operation FindItem reads Item {
+    http GET "/items/{itemId}"
+    input { $itemId }
+    output { size: Size }
+}
+"#
+
+test "session: hints, lenses, links and signatures" {
+    provide { std.sys.MemFs } {
+        write_package()
+        write_file("/w/shop.cru", SHOP_MODEL)
+        let uri = "file:///w/shop.cru"
+        // Usage lenses are for clients that run their command.
+        assert pick(Editor.start().capabilities, "codeLensProvider") == .Null
+        let e = Editor.start_with("{\"capabilities\":{},\"initializationOptions\":{\"showReferences\":true}}")
+        assert text_at(e.capabilities, "codeLensProvider") == "{\"resolveProvider\":false}"
+        e.open(uri, SHOP_MODEL)
+
+        // The elided member's type and the enum value's implicit wire value.
+        let everything = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":99,\"character\":0}}"
+        let hints = e.request("textDocument/inlayHint", "{\"textDocument\":{\"uri\":\"${uri}\"},\"range\":${everything}}")
+        assert texts_at(hints, "label") == ["= \"SMALL\"", ": ItemId"]
+        assert texts_at(hints, "kind") == ["2", "1"]
+        assert texts_at(hints, "paddingLeft") == ["true", "false"]
+
+        let lenses = e.request("textDocument/codeLens", about(uri))
+        assert texts_at(lenses, "command.title") == ["1 usage", "2 usages", "no usages"]
+        assert text_at(lenses, "0.command.command") == "crucible.showReferences"
+        assert text_at(lenses, "0.command.arguments") == "[\"${uri}\",{\"line\":1,\"character\":9}]"
+
+        // From a member's name to its type, declared in another file.
+        let target = e.request("textDocument/typeDefinition", place_params(uri, position_json(SHOP_MODEL, "itemId: ItemId", 0, 0), ""))
+        assert text_at(target, "uri") == "file:///w/types.cru"
+        assert texts_at(e.request("textDocument/documentLink", about(uri)), "target") == ["https://example.com/items"]
+        let help = e.request("textDocument/signatureHelp", place_params(uri, position_json(SHOP_MODEL, "\"1\"", 0, 0), ""))
+        assert text_at(help, "signatures.0.label") == "@since(\"version\")"
+        assert text_at(help, "activeParameter") == "0"
+
+        // Formatting a selection touches only its lines.
+        let messy = SHOP_MODEL.replace("    id itemId", "id itemId").replace("    http GET", "http GET")
+        e.change(uri, messy)
+        let edits = e.request("textDocument/rangeFormatting", "{\"textDocument\":{\"uri\":\"${uri}\"},\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":3}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}")
+        assert std.json.encode(edits) == "[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":3,\"character\":0}},\"newText\":\"    id itemId: ItemId\\n\"}]"
+        // One past the end of the document is clamped to it.
+        let past = "{\"start\":{\"line\":400,\"character\":0},\"end\":{\"line\":4294967295,\"character\":4294967295}}"
+        assert std.json.encode(e.request("textDocument/rangeFormatting", "{\"textDocument\":{\"uri\":\"${uri}\"},\"range\":${past},\"options\":{\"tabSize\":0,\"insertSpaces\":true}}")) == "[]"
+    }
+}
+
+test "session: the manifest policy shows in model files, and edits apply at once" {
+    provide { std.sys.MemFs } {
+        write_package()
+        let policy = "${MANIFEST}\n[rules.naming]\nmembers = { case = \"PascalCase\", severity = \"warning\" }\n"
+        write_file("/w/crucible.toml", policy)
+        let e = Editor.start()
+        e.open(SERVICE_URI, SERVICE)
+        // `id` and `name` are not PascalCase: warnings at the member names, tagged with the rule.
+        let findings: Vec<std.json.Value> = [d.clone() for d in items_of(e.diagnostics(SERVICE_URI)) if text_at(d, "code") == "naming.members"]
+        assert findings.len() == 2
+        assert text_at(findings[0], "severity") == "2"
+        assert text_at(findings[0], "source") == "crucible policy"
+        for f in findings {
+            let actions = e.request("textDocument/codeAction", code_action_params(SERVICE_URI, [f.clone()]))
+            if text_at(f, "range.start") == position_json(SERVICE, "name: string", 0, 0) {
+                // `name` is spelled once, so it is renamed in place.
+                assert texts_at(actions, "title") == ["Rename to `Name`"]
+            } else {
+                // `id` is also the URI label `{id}`: renaming one would break the other.
+                assert std.json.encode(actions) == "[]"
+            }
+        }
+
+        // Editing the manifest, unsaved, changes what the model shows.
+        let manifest = "file:///w/crucible.toml"
+        e.open(manifest, policy)
+        e.change(manifest, "${MANIFEST}\n[rules.naming]\nmembers = \"camelCase\"\n")
+        assert std.json.encode(e.diagnostics(SERVICE_URI)) == "[]"
+
+        // The manifest completes its own keys and values, and a bad value is reported where it
+        // is written.
+        e.change(manifest, "[model]\nnamespace = \"example.shop\"\n\n[rules.naming]\nmembers = ")
+        let items = e.request("textDocument/completion", place_params(manifest, "{\"line\":4,\"character\":10}", ""))
+        assert among(texts_at(items, "label"), "camelCase")
+        e.change(manifest, "[model]\nnamespace = \"example.shop\"\n\n[rules.naming]\nmembers = \"Camel\"\n")
+        assert text_at(e.diagnostics(manifest), "0.range.start.line") == "4"
+    }
+}
+
+test "session: a policy-only manifest is checked at once" {
+    provide { std.sys.MemFs } {
+        let uri = "file:///w/crucible.toml"
+        let e = Editor.start()
+        e.open(uri, "[rules.naming]\nmembers = \"Camel\"\n")
+        assert e.server.dirty.is_empty()
+        assert text_at(e.inbox[0], "params.diagnostics.0.range.start.line") == "1"
+    }
+}
+
+test "session: nested and deleted packages stay current" {
+    provide { std.sys.MemFs } {
+        write_file("/n/crucible.toml", "[model]\nnamespace = \"example.outer\"\n")
+        write_file("/n/a.cru", "structure Outer {}\n")
+        write_file("/n/inner/crucible.toml", "[model]\nnamespace = \"example.inner\"\n")
+        write_file("/n/inner/b.cru", "structure Inner {}\n")
+        let e = Editor.start_in("/n")
+        // A nested package is its own: the outer one does not compile its files.
+        assert e.symbols("inner") == ["Inner"]
+        // A file changes on disk: the old name goes.
+        write_file("/n/inner/b.cru", "structure Renamed {}\n")
+        e.disk_changed("/n/inner/b.cru", 2)
+        assert e.symbols("renamed") == ["Renamed"]
+        assert e.symbols("inner").is_empty()
+        // The inner package's directory goes: so do its declarations, everywhere.
+        remove_path("/n/inner")
+        e.disk_changed("/n/inner", 3)
+        assert e.symbols("renamed").is_empty()
+        assert e.symbols("outer") == ["Outer"]
+    }
+}
+
+test "session: a nested manifest changes what the outer package compiles" {
+    provide { std.sys.MemFs } {
+        write_file("/n/crucible.toml", "[model]\nnamespace = \"example.outer\"\n")
+        write_file("/n/a.cru", "structure Outer {}\n")
+        write_file("/n/inner/b.cru", "structure Inner {}\n")
+        let e = Editor.start_in("/n")
+        // Without its own manifest, `inner/` is part of the outer package.
+        assert e.containers("Inner") == ["example.outer"]
+        write_file("/n/inner/crucible.toml", "[model]\nnamespace = \"example.inner\"\n")
+        e.disk_changed("/n/inner/crucible.toml", 1)
+        assert e.containers("Inner") == ["example.inner"]
+        // And goes again: the outer package takes it back.
+        remove_path("/n/inner/crucible.toml")
+        e.disk_changed("/n/inner/crucible.toml", 3)
+        assert e.containers("Inner") == ["example.outer"]
+    }
+}
+
+test "session: a package discovery finds is one whose changes are seen" {
+    provide { std.sys.MemFs } {
+        // Names are compared as spelled: `Build` is searched, `build` is not.
+        for dir in ["/c/Build/api", "/c/build/api", "/c/node_modules/x", "/c/.git/x"] {
+            write_file("${dir}/crucible.toml", "[model]\nnamespace = \"example.cased\"\n")
+            write_file("${dir}/a.cru", "structure First {}\n")
+        }
+        let e = Editor.start_in("/c")
+        assert e.symbols("first") == ["First"]
+        assert e.server.packages == ["/c/Build/api"]
+        write_file("/c/Build/api/a.cru", "structure Second {}\n")
+        e.disk_changed("/c/Build/api/a.cru", 2)
+        assert e.symbols("second") == ["Second"]
+        e.disk_changed("/c/build/api/a.cru", 2)
+        assert e.server.dirty.is_empty()
+    }
+}
+
+priv const MAIL: str = "resource Workspace {\n    id workspaceId: string\n    property name: string\n}\n\nresource Inbox in Workspace {\n    id inboxId: string as id\n    property title: string\n}\n\nresource Message in Inbox {\n    id messageId: string as id\n    property body: string\n    readonly property sentAt: timestamp\n}\n"
+
+test "session: a dollar completes what the member list may bind" {
+    provide { std.sys.MemFs } {
+        write_package()
+        write_file("/w/resources.cru", MAIL)
+        let uri = "file:///w/message.cru"
+        let text = "operation UpdateMessage updates Message {\n    input { $$in }\n}\n"
+        write_file("/w/message.cru", text)
+        let e = Editor.start()
+        assert std.json.encode(pick(e.capabilities, "completionProvider.triggerCharacters")) == "[\"@\",\":\",\"[\",\"\\\"\",\"{\",\"$$\"]"
+        e.open(uri, text)
+        let items = e.request("textDocument/completion", place_params(uri, position_json(text, "$$in", 0, 3), ""))
+        assert texts_at(items, "label") == ["workspaceId", "inboxId", "messageId", "body"]
+        assert text_at(items, "1.detail") == "string — identifier of Inbox"
+        // The `$` stays; `in` is replaced.
+        assert text_at(items, "1.textEdit.newText") == "inboxId"
+        assert std.json.encode(pick(items, "1.textEdit.range")) == "{\"start\":${position_json(text, "$$in", 0, 1)},\"end\":${position_json(text, "$$in", 0, 3)}}"
+        // A `$` typed where it binds nothing opens no list: in a comment, or at the top level.
+        e.change(uri, "// costs $$\n${text}$$")
+        for position in ["{\"line\":0,\"character\":10}", "{\"line\":4,\"character\":1}"] {
+            let shown = e.request("textDocument/completion", place_params(uri, position, ",\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"$$\"}"))
+            assert items_of(shown).is_empty()
+        }
+    }
+}

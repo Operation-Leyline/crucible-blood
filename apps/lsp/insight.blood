@@ -1,0 +1,425 @@
+/// What the editor shows beside the code rather than in it: inlay hints for what the source
+/// leaves implicit, links in comments and strings, the type a member has, and the parameters of
+/// the annotation or clause being written (Rust `crucible-lsp/src/insight.rs`).
+namespace crucible.lsp
+
+/// A hint drawn at a byte offset; `kind` is an `InlayHintKind`.
+@derive(Eq, std.Show)
+pub struct Hint {
+    pub offset: u64
+    pub label: str
+    pub kind: u32
+}
+
+/// Every resource declared in `parsed`, then `package`, by name; the first of a name counts.
+priv fn resources_in(parsed: crucible.lang.Parsed, package: [crucible.lang.Parsed]) -> crucible.ir.StrMap<crucible.lang.Resource> {
+    let out: crucible.ir.StrMap<crucible.lang.Resource> = crucible.ir.StrMap.new()
+    add_resources(mut out, parsed)
+    for i in 0..package.len {
+        add_resources(mut out, package[i])
+    }
+    out
+}
+
+priv fn add_resources(mut out: crucible.ir.StrMap<crucible.lang.Resource>, parsed: crucible.lang.Parsed) {
+    for item in parsed.file.items {
+        if item.decl is .Resource(resource) {
+            if !out.contains(resource.name.name) {
+                out.insert(resource.name.name.clone(), resource.clone())
+            }
+        }
+    }
+}
+
+/// `resource` and its ancestors, nearest first, as far as they are declared; a cycle ends the
+/// chain where it repeats.
+priv fn resource_chain(resources: crucible.ir.StrMap<crucible.lang.Resource>, resource: str) -> Vec<crucible.lang.Resource> {
+    let chain: Vec<crucible.lang.Resource> = []
+    let seen = crucible.ir.StrSet.new()
+    let current = resource.clone()
+    while !current.is_empty() && !seen.contains(current) {
+        let .Some(found) = resources.get(current) else { break }
+        chain.push(found.to_owned())
+        seen.insert(current.clone())
+        current = if found.parent is .Some(parent) { parent.name.clone() } else { "" }
+    }
+    chain
+}
+
+/// A resource entry and the name of the resource that declares it.
+pub struct OwnedEntry {
+    pub owner: str
+    pub entry: crucible.lang.ResourceEntry
+}
+
+/// A resource's identifier or property, as lowering finds it: the resource's own entries, then
+/// the identifiers its parents declare. A child does not inherit its parents' properties.
+priv fn resource_entry(resources: crucible.ir.StrMap<crucible.lang.Resource>, resource: str, name: str) -> Option<OwnedEntry> {
+    let own = true
+    for declaration in resource_chain(resources, resource) {
+        for entry in declaration.entries {
+            if entry.name.name == name && (own || entry.kind == .Id) {
+                return .Some(OwnedEntry { owner: declaration.name.name.clone(), entry: entry.clone() })
+            }
+        }
+        own = false
+    }
+    .None
+}
+
+/// A member list and the resource its elided members draw from; empty when there is none.
+pub struct MemberList {
+    pub resource: str
+    pub members: Vec<crucible.lang.Member>
+}
+
+/// Every member list of a file, in source order.
+priv fn member_lists(parsed: crucible.lang.Parsed) -> Vec<MemberList> {
+    let out: Vec<MemberList> = []
+    for item in parsed.file.items {
+        match item.decl {
+            .Structure(s) => {
+                let resource = if s.resource is .Some(r) { r.name.clone() } else { "" }
+                out.push(MemberList { resource, members: s.members.clone() })
+            }
+            .Union(u) => out.push(MemberList { resource: "", members: u.members.clone() }),
+            .Error(e) => out.push(MemberList { resource: "", members: error_members(e) }),
+            .Operation(o) => {
+                let resource = if o.attachment is .Some(a) { a.resource.name.clone() } else { "" }
+                push_bodies(mut out, o.entries, resource)
+            }
+            .Template(t) => push_bodies(mut out, t.entries, ""),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn push_bodies(mut out: Vec<MemberList>, entries: Vec<crucible.lang.OpEntry>, resource: str) {
+    for entry in entries {
+        if entry is .Body(body) {
+            out.push(MemberList { resource: resource.clone(), members: body.members.clone() })
+        }
+    }
+}
+
+/// The index of the first token that starts at or after `offset`.
+priv fn first_token_from(tokens: Vec<crucible.lang.Token>, offset: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = tokens.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid = lo + (hi - lo) / 2
+        if tokens[mid].span.start < offset {
+            continue(mid + 1, hi)
+        }
+        continue(lo, mid)
+    }
+}
+
+/// After the `?` that follows `end`, if one does: `$size?: integer` reads as a member does.
+priv fn after_question(parsed: crucible.lang.Parsed, end: u64) -> u64 {
+    let i = first_token_from(parsed.tokens, end)
+    while i < parsed.tokens.len() {
+        let token = parsed.tokens[i]
+        if !token.kind.is_trivia() {
+            return if token.kind == .Question { token.span.end } else { end }
+        }
+        i += 1
+    }
+    end
+}
+
+/// Hints between `start` and `end`: the type of each `$member` and the value of each string enum
+/// value written without one. `package` is every file of the package, so a resource declared
+/// elsewhere is found.
+priv fn inlay_hints(parsed: crucible.lang.Parsed, package: [crucible.lang.Parsed], start: u64, end: u64) -> Vec<Hint> {
+    let resources = resources_in(parsed, package)
+    let all: Vec<Hint> = []
+    for list in member_lists(parsed) {
+        if list.resource.is_empty() {
+            continue
+        }
+        for member in list.members {
+            if member.kind is .Elided { name, alias, .. } {
+                if resource_entry(resources, list.resource, name.name) is .Some(found) {
+                    let shown: u64 = if alias is .Some(a) { a.span.end } else { name.span.end }
+                    all.push(Hint { offset: after_question(parsed, shown), label: ": ${found.entry.ty.name.name}", kind: HINT_TYPE })
+                }
+            }
+        }
+    }
+    for item in parsed.file.items {
+        if item.decl is .Enum(declaration) {
+            // An integer enum's values are numbers the source must give.
+            let texts = if declaration.base is .Some(base) { base.name == "string" } else { true }
+            if !texts {
+                continue
+            }
+            for value in declaration.values {
+                if value.value.is_none() && !value.name.is_missing() {
+                    all.push(Hint { offset: value.name.span.end, label: "= \"${value.name.name}\"", kind: HINT_PARAMETER })
+                }
+            }
+        }
+    }
+    let out: Vec<Hint> = [h.clone() for h in all if start <= h.offset && h.offset <= end]
+    out.sort_by { a, b => a.offset.cmp(b.offset) }
+    out
+}
+
+priv fn covers(ident: crucible.lang.Ident, offset: u64) -> bool {
+    ident.span.start <= offset && offset <= ident.span.end
+}
+
+/// The name of the type the member or resource entry named at `offset` has: what "go to type"
+/// opens from a member's name.
+priv fn type_name_at(parsed: crucible.lang.Parsed, package: [crucible.lang.Parsed], offset: u64) -> Option<str> {
+    for item in parsed.file.items {
+        if item.decl is .Resource(resource) {
+            for entry in resource.entries {
+                if covers(entry.name, offset) {
+                    return .Some(entry.ty.name.name.clone())
+                }
+            }
+        }
+    }
+    let found: Option<str> = .None
+    for list in member_lists(parsed) {
+        for member in list.members {
+            match member.kind {
+                .Field { name, ty, .. } => {
+                    if covers(name, offset) && ty is .Some(t) {
+                        found = .Some(t.name.name.clone())
+                    }
+                }
+                .Elided { name, alias, .. } => {
+                    let aliased = if alias is .Some(a) { covers(a, offset) } else { false }
+                    if covers(name, offset) || aliased {
+                        found = .None
+                        if resource_entry(resources_in(parsed, package), list.resource, name.name) is .Some(entry) {
+                            found = .Some(entry.entry.ty.name.name.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// A link in a comment or string.
+@derive(Eq, std.Show)
+pub struct Link {
+    pub start: u64
+    pub end: u64
+    pub url: str
+}
+
+/// Unicode `White_Space`, as Rust's `char::is_whitespace` reads it.
+priv fn is_white_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Whether `c` ends a link in prose.
+priv fn ends_link(c: u32) -> bool {
+    is_white_space(c) || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+/// Where the link that starts at `start` of `body` ends: sentence punctuation after a link is
+/// not part of it.
+priv fn link_end(body: str, start: u64) -> u64 {
+    let end = start
+    while end < body.len() {
+        let next = std.text.decode_char(body, end)
+        let c: u32 = next.c
+        if ends_link(c) {
+            break
+        }
+        end += next.len
+    }
+    while end > start {
+        let c = body.byte(end - 1)
+        if !(c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?') {
+            break
+        }
+        end -= 1
+    }
+    end
+}
+
+/// `http://` and `https://` links in comments and strings.
+priv fn links(parsed: crucible.lang.Parsed, text: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for token in parsed.tokens {
+        if !(token.kind is .LineComment | .DocComment | .String) {
+            continue
+        }
+        let body = token.span.text(text)
+        let from: u64 = 0
+        while from < body.len() {
+            let secure = body.find_from("https://", from) ?? body.len()
+            let plain = body.find_from("http://", from) ?? body.len()
+            let start = if secure < plain { secure } else { plain }
+            if start >= body.len() {
+                break
+            }
+            let end = link_end(body, start)
+            if end - start > "https://".len() {
+                out.push(Link { start: token.span.start + start, end: token.span.start + end, url: crucible.lang.slice_text(body, start, end) })
+            }
+            from = if end > start { end } else { start + 1 }
+        }
+    }
+    out
+}
+
+/// A signature to show while arguments are written.
+@derive(Eq, std.Show)
+pub struct Signature {
+    pub label: str
+    pub documentation: str
+    pub parameters: Vec<str>
+    pub active: u32
+}
+
+/// A built-in annotation or clause that takes arguments. A parameter shown as `key: type` is
+/// written with its key; one shown as a quoted placeholder is a single positional string.
+pub struct Callable {
+    pub annotation: bool
+    pub parameters: Vec<str>
+    pub about: str
+}
+
+/// The built-in annotation or clause `name`. The compiler's checks in `crucible.lang` are the
+/// source of these; a test compiles the positional forms exactly as shown.
+priv fn callable(name: str) -> Option<Callable> {
+    if name == "since" {
+        .Some(Callable { annotation: true, parameters: ["\"version\""], about: "The version that added it." })
+    } else if name == "deprecated" {
+        .Some(Callable { annotation: true, parameters: ["message: string", "since: string"], about: "Deprecated, with why and since when." })
+    } else if name == "externalDocs" {
+        .Some(Callable { annotation: true, parameters: ["\"Name\" = \"https://…\""], about: "Links to documentation, as name and URL pairs." })
+    } else if name == "query" {
+        .Some(Callable { annotation: true, parameters: ["\"name\""], about: "Bound to a query parameter. The name is optional: `@query` alone uses the member's." })
+    } else if name == "header" {
+        .Some(Callable { annotation: true, parameters: ["\"X-Name\""], about: "Bound to an HTTP header." })
+    } else if name == "mutability" {
+        .Some(Callable { annotation: true, parameters: ["full | create | createAndRead | read | write"], about: "When a resource property can be written and read." })
+    } else if name == "paginated" {
+        .Some(Callable {
+            annotation: false,
+            parameters: ["inputToken: member", "outputToken: member", "items: member", "pageSize: member"],
+            about: "Pagination: the members that carry the token, the items and the page size.",
+        })
+    } else {
+        .None
+    }
+}
+
+/// Which argument the caret is in: how many commas come before it at this level, and the key
+/// written since the last one, empty when there is none.
+priv fn argument_at(b: Before, paren: u64) -> (u64, str) {
+    let depth: u64 = 0
+    let position: u64 = 0
+    let key: str = ""
+    for i in paren + 1..b.tokens.len() {
+        match b.kind(i) {
+            .LParen | .LBracket | .LBrace => depth += 1,
+            .RParen | .RBracket | .RBrace => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            .Comma => {
+                if depth == 0 {
+                    position += 1
+                    key = ""
+                }
+            }
+            .Ident => {
+                if depth == 0 && b.kind(i + 1) == .Colon {
+                    key = b.word(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    (position, key)
+}
+
+/// The parameter `key` names, else the one at `position`.
+priv fn active_parameter(parameters: Vec<str>, position: u64, key: str) -> u32 {
+    if !key.is_empty() {
+        for i in 0..parameters.len() {
+            if parameters[i].starts_with("$key:") || parameters[i].starts_with("$key?") || parameters[i] == key {
+                return i.to_u32()
+            }
+        }
+    }
+    let last = last_index(parameters.len())
+    (if position < last { position } else { last }).to_u32()
+}
+
+/// The signature of the annotation or clause call whose arguments surround `offset`, with the
+/// parameter being written.
+priv fn signature_at(parsed: crucible.lang.Parsed, package: [crucible.lang.Parsed], text: str, offset: u64) -> Option<Signature> {
+    let b = tokens_before(parsed, text, offset)
+    // The innermost `(` still open at the caret.
+    let paren: u64 = 0
+    for index in b.open() {
+        if b.kind(index) == .LParen {
+            paren = index
+        }
+    }
+    if paren == 0 || b.kind(paren - 1) != .Ident {
+        return .None
+    }
+    let name = b.word(paren - 1)
+    let annotation = paren > 1 && b.kind(paren - 2) == .At
+    if callable(name) is .Some(c) {
+        if c.annotation == annotation {
+            let (position, key) = argument_at(b, paren)
+            let prefix = if annotation { "@" } else { "" }
+            return .Some(Signature {
+                label: "$prefix$name(${std.text.join(c.parameters, ", ")})",
+                documentation: c.about.clone(),
+                parameters: c.parameters.clone(),
+                active: active_parameter(c.parameters, position, key),
+            })
+        }
+    }
+    if !annotation {
+        return .None
+    }
+    // A metadata annotation takes one value of the metadata's type.
+    let found = metadata_signature(parsed, name)
+    for i in 0..package.len {
+        if found is .Some(_) {
+            break
+        }
+        found = metadata_signature(package[i], name)
+    }
+    found ?? .None
+}
+
+/// The signature of the metadata annotation `name`, if `parsed` declares it; one without a value
+/// type takes no arguments.
+priv fn metadata_signature(parsed: crucible.lang.Parsed, name: str) -> Option<Option<Signature>> {
+    for item in parsed.file.items {
+        if item.decl is .Metadata(metadata) {
+            if metadata.name.name != name {
+                continue
+            }
+            let .Some(ty) = metadata.ty else { return .Some(.None) }
+            let parameter: str = match ty {
+                .Type(t) => "value: ${t.name.name}",
+                .Enum(values) => std.text.join([v.name.name.clone() for v in values], " | "),
+            }
+            let documentation: str = if item.doc is .Some(doc) { doc.text.trim() } else { "" }
+            return .Some(.Some(Signature { label: "@$name($parameter)", documentation, parameters: [parameter.clone()], active: 0 }))
+        }
+    }
+    .None
+}

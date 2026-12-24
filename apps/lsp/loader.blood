@@ -1,0 +1,394 @@
+/// Reads a package from disk with the editor's open files laid over it: an open file's text
+/// replaces what the disk holds, and a new one not saved yet belongs to its package when it lies
+/// under its sources (Rust `crucible-lang/src/package.rs`, `load_package_with_overlays`).
+namespace crucible.lsp
+
+/// Whether the open file `file` belongs to the source directory `root` of the package in `dir`,
+/// though neither has to be on disk: the walk up from it must reach `root` and then `dir`
+/// without leaving through a link or a package of its own.
+priv fn overlay_in_source(dir: str, root: str, file: str) -> bool needs { std.sys.Fs } {
+    if extension(file) != "cru" || among(file.split("/"), "..") || is_dir(file) {
+        return false
+    }
+    let package = cleaned(dir)
+    let source = cleaned(root)
+    let source_exists = is_dir(root)
+    let within_source = false
+    for parent in ancestors(file) {
+        if parent == source {
+            within_source = true
+        }
+        if parent == package {
+            return within_source && is_dir(parent)
+        }
+        match link_kind(parent) {
+            // The disk walk follows an explicitly selected existing root, its parents included,
+            // but never links below it. A root that does not exist follows none.
+            .Ok(.Symlink) => if !source_exists || !within_source || !is_dir(parent) {
+                return false
+            },
+            .Ok(.Dir) => {},
+            .Err(.NotFound) => {},
+            _ => return false,
+        }
+        if !within_source && is_package(parent) {
+            return false
+        }
+    }
+    false
+}
+
+/// `source` below `dir`, without the `.` parts of a path.
+priv fn source_root(dir: str, source: str) -> str {
+    let parts = path_parts(source)
+    if parts.is_empty() { dir.clone() } else { crucible.lang.join_display(dir, std.text.join(parts, "/")) }
+}
+
+/// The problems of the manifest `text` of the package in `dir`. A source directory that is not
+/// on disk yet is no problem while an open file lies in it.
+priv fn manifest_problems(dir: str, text: str, overlays: Vec<crucible.lang.SourceFile>) -> Vec<crucible.lang.Diagnostic> needs { std.sys.Fs } {
+    let facts = crucible.lang.PackageFacts.empty(dir)
+    for path in crucible.lang.manifest_paths(text) {
+        let at = crucible.lang.join_display(dir, path)
+        match kind_at(at) {
+            .Some(.Dir) => {
+                facts.directories.push(path.clone())
+                if read_file(crucible.lang.join_display(at, "crucible.toml")) is .Ok(manifest) {
+                    facts.manifests.push(crucible.lang.PackageText { path: path.clone(), text: manifest })
+                }
+            }
+            .Some(.File) => facts.files.push(path.clone()),
+            _ => if holds_overlay(dir, source_root(dir, path), overlays) {
+                facts.directories.push(path.clone())
+            },
+        }
+        if resolves_outside(dir, path) {
+            facts.outside.push(path.clone())
+        }
+    }
+    crucible.lang.check_manifest(text, facts)
+}
+
+priv fn holds_overlay(dir: str, root: str, overlays: Vec<crucible.lang.SourceFile>) -> bool needs { std.sys.Fs } {
+    for file in overlays {
+        if overlay_in_source(dir, root, file.path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Every `.cru` file under `root`, not entering linked directories nor nested packages.
+priv fn collect_cru(root: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    while (try pending.pop()).ok() is .Some(dir) {
+        let entries = match listed(dir) {
+            .Ok(found) => found,
+            .Err(error) => return .Err("cannot read ${dir}: ${error}"),
+        }
+        for entry in entries {
+            let path = crucible.lang.join_display(dir, entry.name)
+            if entry.kind == .Dir && !is_package(path) {
+                pending.push(path)
+            } else if extension(entry.name) == "cru" && kind_at(path) is .Some(.File) {
+                out.push(path)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// A package loaded with the directory it came from.
+pub struct LoadedPackage {
+    pub dir: str
+    pub package: crucible.lang.Package
+    /// Its dependencies and theirs, deepest first, each with its directory.
+    pub dependencies: Vec<LoadedDependency>
+}
+
+pub struct LoadedDependency {
+    pub dir: str
+    pub package: crucible.lang.DependencyPackage
+}
+
+/// How deep dependencies may nest; a cycle is refused before this.
+priv const MAX_DEPENDENCY_DEPTH: u64 = 64
+
+/// The package in `dir` whose manifest reads `text`, with `overlays` in place of what the disk
+/// holds; or every reason it does not load.
+priv fn load_package(dir: str, text: str, overlays: Vec<crucible.lang.SourceFile>) -> Result<crucible.lang.Package, str> needs { std.sys.Fs } {
+    let loading: Vec<str> = []
+    match load_nested(dir, text, overlays, mut loading) {
+        .Ok(loaded) => .Ok(loaded.package),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// `load_package`, with the directories of the packages being loaded above this one, so a
+/// dependency cycle is refused.
+priv fn load_nested(dir: str, text: str, overlays: Vec<crucible.lang.SourceFile>, mut loading: Vec<str>) -> Result<LoadedPackage, str> needs { std.sys.Fs } {
+    let manifest = crucible.lang.join_display(dir, "crucible.toml")
+    let problems = manifest_problems(dir, text, overlays)
+    if !problems.is_empty() {
+        let lines = crucible.lang.LineIndex.new(text)
+        let rendered: Vec<str> = []
+        for p in problems {
+            let (line, column) = lines.line_col(text, p.span.start)
+            rendered.push("${manifest}:${line}:${column}: ${p.message}")
+        }
+        return .Err(std.text.join(rendered, "\n"))
+    }
+    let .Some(model) = crucible.lang.read_manifest(text) else {
+        return .Err("${manifest} has no [model] table")
+    }
+    let dependencies = match load_dependencies(dir, model, mut loading) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let files = match source_files(dir, model, overlays) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    let package = crucible.lang.Package.new(model.r#namespace, files)
+    package.naming = model.naming.clone()
+    package.imports = model.imports.clone()
+    package.exports = model.exports.clone()
+    for d in dependencies {
+        package.dependencies.push(d.package.clone())
+    }
+    if model.baseline is .Some(baseline) {
+        let frozen = crucible.lang.join_display(dir, baseline)
+        package.releases = .Some(load_release_store(parent_path(frozen) ?? ""))
+        package.baseline = .Some(frozen)
+    }
+    .Ok(LoadedPackage { dir: dir.clone(), package, dependencies })
+}
+
+/// The `.cru` files of `model`'s sources in path order, so compilation is deterministic.
+priv fn source_files(dir: str, model: crucible.lang.Manifest, overlays: Vec<crucible.lang.SourceFile>) -> Result<Vec<crucible.lang.SourceFile>, str> needs { std.sys.Fs } {
+    let manifest = crucible.lang.join_display(dir, "crucible.toml")
+    let texts = crucible.ir.StrMap.new<str>()
+    for file in overlays {
+        texts.insert(cleaned(file.path), file.text.clone())
+    }
+    let paths: Vec<str> = []
+    for source in model.sources {
+        let root = source_root(dir, source)
+        if is_dir(root) {
+            if collect_cru(root, mut paths) is .Err(e) {
+                return .Err(e)
+            }
+        } else if !holds_overlay(dir, root, overlays) {
+            return .Err("${manifest}: [model].sources: ${root} is not a directory")
+        }
+        for file in overlays {
+            if overlay_in_source(dir, root, file.path) {
+                paths.push(file.path.clone())
+            }
+        }
+    }
+    paths.sort_by(|a, b| path_cmp(a, b))
+    let files: Vec<crucible.lang.SourceFile> = []
+    let last = ""
+    for path in paths {
+        let key = cleaned(path)
+        if key == last {
+            continue
+        }
+        if texts.get(key) is .Some(text) {
+            files.push(crucible.lang.SourceFile { path: path.clone(), text: text.to_owned() })
+        } else {
+            match read_file(path) {
+                .Ok(text) => files.push(crucible.lang.SourceFile { path: path.clone(), text }),
+                .Err(e) => return .Err("cannot read ${path}: ${e}"),
+            }
+        }
+        last = key
+    }
+    if files.is_empty() {
+        let quoted: Vec<str> = [crucible.lang.rust_debug(s) for s in model.sources]
+        return .Err("${manifest} declares no .cru files under [${std.text.join(quoted, ", ")}]")
+    }
+    .Ok(files)
+}
+
+/// The packages `model` imports that `[model.dependencies]` points at, with what they import
+/// in turn. A dependency is read from disk, as the build reads it.
+priv fn load_dependencies(dir: str, model: crucible.lang.Manifest, mut loading: Vec<str>) -> Result<Vec<LoadedDependency>, str> needs { std.sys.Fs } {
+    let out: Vec<LoadedDependency> = []
+    if model.dependencies.is_empty() {
+        return .Ok(out)
+    }
+    loading.push(canonical(dir) ?? dir.clone())
+    for import in model.imports {
+        let wanted: Option<str> = .None
+        for d in model.dependencies {
+            if d.name == import {
+                wanted = .Some(d.path.clone())
+            }
+        }
+        let .Some(path) = wanted else { continue }
+        let target = crucible.lang.join_display(dir, path)
+        let at = canonical(target) ?? target.clone()
+        if among(loading, at) || loading.len() >= MAX_DEPENDENCY_DEPTH {
+            return .Err("${crucible.lang.join_display(dir, "crucible.toml")}: dependency `${import}` imports this package back (a cycle through ${target})")
+        }
+        // A package reached again (a diamond) is loaded once.
+        if already_loaded(out, at) {
+            continue
+        }
+        let text = match read_file(crucible.lang.join_display(target, "crucible.toml")) {
+            .Ok(t) => t,
+            .Err(e) => return .Err("cannot read ${crucible.lang.join_display(target, "crucible.toml")}: ${e}"),
+        }
+        let loaded = match load_nested(target, text, [], mut loading) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        let found: Vec<LoadedDependency> = loaded.dependencies.clone()
+        found.push(LoadedDependency {
+            dir: loaded.dir.clone(),
+            package: crucible.lang.DependencyPackage {
+                r#namespace: loaded.package.r#namespace.clone(),
+                files: loaded.package.files.clone(),
+                imports: loaded.package.imports.clone(),
+            },
+        })
+        for d in found {
+            let seen: Option<str> = .None
+            for p in out {
+                if p.package.r#namespace == d.package.r#namespace {
+                    seen = .Some(p.dir.clone())
+                }
+            }
+            if seen is .Some(first) {
+                if (canonical(first) ?? first.clone()) != (canonical(d.dir) ?? d.dir.clone()) {
+                    return .Err("two dependencies are the package `${d.package.r#namespace}`: ${first} and ${d.dir}")
+                }
+            } else {
+                out.push(d.clone())
+            }
+        }
+    }
+    loading.truncate(loading.len() - 1)
+    .Ok(out)
+}
+
+priv fn already_loaded(loaded: Vec<LoadedDependency>, at: str) -> bool needs { std.sys.Fs } {
+    for p in loaded {
+        if (canonical(p.dir) ?? p.dir.clone()) == at {
+            return true
+        }
+    }
+    false
+}
+
+/// The releases directory `dir`: its lock and every `.json` file in it.
+priv fn load_release_store(dir: str) -> crucible.lang.ReleaseStore needs { std.sys.Fs } {
+    let store = crucible.lang.ReleaseStore.empty(dir)
+    store.lock = file_text(crucible.lang.join_display(dir, crucible.lang.RELEASE_LOCK))
+    let .Ok(entries) = listed(dir) else { return store }
+    for entry in entries {
+        if extension(entry.name) == "json" {
+            store.files.push(crucible.lang.ReleaseFile {
+                name: entry.name.clone(),
+                text: file_text(crucible.lang.join_display(dir, entry.name)),
+            })
+        }
+    }
+    store
+}
+
+/// The text the policy of a package in `dir` is read from: its manifest's (`manifest` when it is
+/// open), else the nearest one above that declares policy.
+priv fn policy_source(dir: str, manifest: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let own: Option<str> = match manifest {
+        .Some(text) => .Some(text.clone()),
+        .None => read_file(crucible.lang.join_display(dir, "crucible.toml")).ok(),
+    }
+    if own is .Some(text) {
+        if crucible.policy.Config.declares_policy(text) {
+            return .Some(text.clone())
+        }
+    }
+    for parent in ancestors(dir) {
+        if read_file(crucible.lang.join_display(parent, "crucible.toml")) is .Ok(text) {
+            if crucible.policy.Config.declares_policy(text) {
+                return .Some(text)
+            }
+        }
+    }
+    .None
+}
+
+// ---- discovery -------------------------------------------------------------
+
+/// Whether discovery skips a directory with this name: build output, dependencies and version
+/// control hold copies, not the user's models. Discovery and the file watcher ask the same
+/// question about the same spelling, so a package discovery finds is one whose changes are seen.
+priv fn is_skipped(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "node_modules" || name == "build" || name == "out" || name == "dist"
+}
+
+/// How deep below a workspace folder packages are looked for, and how many directories at most
+/// in each folder: a folder as large as a home directory is searched in bounded time.
+priv const DISCOVERY_DEPTH: u64 = 12
+priv const DISCOVERY_BUDGET: u64 = 20_000
+
+/// A directory still to search.
+pub struct Unvisited {
+    pub dir: str
+    /// How many levels below it are searched too.
+    pub depth: u64
+}
+
+/// The background search for packages below the workspace folders, one directory a step, so the
+/// editor's messages are answered between steps.
+pub struct Discovery {
+    /// The folders not started yet, last first.
+    pub roots: Vec<str>
+    /// What is left of the current folder, last first.
+    pub pending: Vec<Unvisited>
+    pub budget: u64
+}
+
+pub fn Discovery.new(roots: Vec<str>) -> Discovery {
+    let waiting: Vec<str> = []
+    for i in 0..roots.len() {
+        waiting.push(roots[roots.len() - 1 - i].clone())
+    }
+    Discovery { roots: waiting, pending: [], budget: 0 }
+}
+
+/// Whether every folder has been searched.
+pub fn Discovery.is_done(d: Discovery) -> bool {
+    d.roots.is_empty() && d.pending.is_empty()
+}
+
+/// Visits the next directory, and answers it when it is a package.
+pub fn Discovery.step(mut d: Discovery) -> Option<str> needs { std.sys.Fs } {
+    if d.pending.is_empty() {
+        // Each folder gets its own budget: a large first one must not leave the others unsearched.
+        let .Some(root) = (try d.roots.pop()).ok() else { return .None }
+        d.pending.push(Unvisited { dir: root, depth: DISCOVERY_DEPTH })
+        d.budget = DISCOVERY_BUDGET
+    }
+    let .Some(at) = (try d.pending.pop()).ok() else { return .None }
+    d.budget = if d.budget == 0 { 0 } else { d.budget - 1 }
+    let children: Vec<str> = []
+    if at.depth > 0 && listed(at.dir) is .Ok(entries) {
+        for entry in entries {
+            if entry.kind == .Dir && !is_skipped(entry.name) {
+                children.push(crucible.lang.join_display(at.dir, entry.name))
+            }
+        }
+    }
+    children.sort_by(|a, b| path_cmp(b, a))
+    for child in children {
+        d.pending.push(Unvisited { dir: child.clone(), depth: at.depth - 1 })
+    }
+    if d.budget == 0 {
+        d.pending = []
+    }
+    if is_package(at.dir) { .Some(at.dir) } else { .None }
+}
