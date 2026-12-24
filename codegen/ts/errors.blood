@@ -1,0 +1,225 @@
+/// `errors.ts`: one exception subclass per modelled error, so callers branch with `instanceof`
+/// and read typed fields (Rust `crucible-codegen-ts` `errors.rs`).
+namespace crucible.codegen.ts
+
+/// Properties an error inherits, which a member must not shadow.
+priv const INHERITED: [str; 7] = ["name", "stack", "cause", "$$metadata", "$$fault", "$$retryable", "toString"]
+
+/// One modelled error.
+priv struct ErrorShape {
+    priv id: crucible.ir.ShapeId
+    /// The class: the shape's name.
+    priv name: str
+    priv structure: crucible.ir.StructureShape
+    priv info: crucible.ir.ErrorInfo
+}
+
+/// The service's modelled errors, by name.
+priv fn error_shapes(service: crucible.ir.Service) -> Vec<ErrorShape> {
+    let out: Vec<ErrorShape> = []
+    for entry in service.shapes.entries {
+        let .Structure(structure) = entry.value else { continue }
+        let .Some(info) = structure.error else { continue }
+        out.push(ErrorShape { id: entry.key.clone(), name: service.name_of(entry.key), structure: structure.clone(), info: info.clone() })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// `client` or `server`: whose fault an error is.
+priv fn fault_name(fault: crucible.ir.Fault) -> str {
+    match fault {
+        .Client => "client"
+        .Server => "server"
+    }
+}
+
+/// `base`, or `base` with the first number no error class is called.
+priv fn documentation_name(errors: Vec<ErrorShape>, base: str) -> str {
+    let names = crucible.ir.StrSet.from_vec([e.name.clone() for e in errors])
+    numbered_name(base, "", mut names)
+}
+
+/// The contents of `src/errors.ts`.
+priv fn errors_file(names: ClientNames, mut diagnostics: crucible.ir.Diagnostics) -> str {
+    let service = names.service
+    let errors = error_shapes(service)
+    let exception = crucible.codegen.common.service_exception_name(service)
+    let helper = documentation_name(errors, "errorDocUrl")
+    let table = documentation_name(errors, "errorDocumentation")
+    let out = ""
+    for error in errors { push_error_class(mut out, names, error, helper, table, mut diagnostics) }
+    let header = crucible.codegen.common.TS_BANNER.clone()
+    header.push("import { $exception, formatModel } from \"./runtime.js\";\nexport { $exception } from \"./runtime.js\";\n")
+    if service.error_docs_base.is_some() { header.push("import { errorDocUrl as $helper } from \"./runtime.js\";\n") }
+    header.push(runtime_type_import(out, ["ResponseMetadata"]))
+    if out.contains("m.") { header.push("import type * as m from \"./models.js\";\n") }
+    header.push(doc_imports(out, false))
+    if service.error_docs_base.is_some() {
+        header.push("\nconst $table = globalThis.JSON.parse(${literal(documentation_table(service, errors))});\n")
+    }
+    "$header\nconst debugShapes = globalThis.JSON.parse(${literal(debug_shapes(service, errors))});\n$out"
+}
+
+/// Every documented error's links, by wire code, as JSON.
+priv fn documentation_table(service: crucible.ir.Service, errors: Vec<ErrorShape>) -> str {
+    let by_code: crucible.ir.StrMap<std.json.Value> = crucible.ir.StrMap.new()
+    for error in errors {
+        if crucible.codegen.common.error_documentation(service, error.id) is .Some(links) {
+            by_code.insert(error.info.wire_code.clone(), links.clone())
+        }
+    }
+    let w = crucible.ir.JsonWriter.new(false)
+    w.begin_object()
+    for entry in by_code.entries {
+        w.key(entry.key)
+        w.value(entry.value)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// One error's class.
+priv fn push_error_class(
+    mut out: str,
+    names: ClientNames,
+    error: ErrorShape,
+    helper: str,
+    table: str,
+    mut diagnostics: crucible.ir.Diagnostics,
+) {
+    let service = names.service
+    let scope = FileScope { models: "m.", client: CLIENT_SCOPE }
+    let structure = error.structure
+    out.push("\n")
+    push_model_doc(mut out, names, scope, "", structure.docs, structure.notes)
+    out.push("export class ${error.name} extends ${crucible.codegen.common.service_exception_name(service)} {\n")
+    for m in structure.members {
+        if is_listed(INHERITED, m.name) || (service.error_docs_base.is_some() && m.name == "docUrl") {
+            diagnostics.push(error.id.with_member(m.name), "an error member cannot be named `${m.name}` in TypeScript")
+            continue
+        }
+        push_model_doc(mut out, names, scope, "  ", m.docs, m.notes)
+        if m.name == "message" {
+            out.push("  declare message: string;\n")
+            continue
+        }
+        let marker = if m.optional_on_client() { "?" } else { "" }
+        out.push("  declare readonly ${property(m.name)}$marker: ${ts_type(names, m.target, "m.")};\n")
+    }
+    if !out.ends_with("{\n") { out.push("\n") }
+    let code = literal(error.info.wire_code)
+    let documentation = if crucible.codegen.common.error_documentation(service, error.id).is_some() { ", $helper($table[$code], fields)" } else { "" }
+    push_doc(mut out, "  ", "Construct from decoded model fields and HTTP response metadata.")
+    out.push("  constructor(fields: globalThis.Record<string, unknown>, metadata: ResponseMetadata) {\n")
+    out.push("    super($code, typeof fields.message === \"string\" ? fields.message : \"\", metadata, \"${fault_name(error.info.fault)}\", ${retryable(error.info)}$documentation);\n")
+    for m in structure.members {
+        if m.name == "message" { continue }
+        let name = literal(m.name)
+        out.push("    if (globalThis.Object.hasOwn(fields, $name)) globalThis.Object.defineProperty(this, $name, { value: fields[$name], enumerable: true });\n")
+    }
+    out.push("  }\n")
+    // Models are interfaces; only errors have a class representation.
+    out.push("  /** Describe modeled members with recursive sensitive-data redaction. */\n")
+    out.push("  override toString(): string { return formatModel(debugShapes, ${literal(error.id.text())}, this); }\n")
+    out.push("  /** Use the same redaction when inspected by Node.js. */\n")
+    out.push("  [globalThis.Symbol.for(\"nodejs.util.inspect.custom\")](): string { return this.toString(); }\n}\n")
+}
+
+/// The constructor's `retryable` argument: for an error with retryable reasons, decided by the
+/// reason it carries.
+priv fn retryable(info: crucible.ir.ErrorInfo) -> str {
+    if info.retryable_reasons is .Some(retry) && info.reason_member is .Some(reason) {
+        if !retry.values.is_empty() {
+            let member = literal(reason)
+            let values = crucible.ir.json_compact(crucible.codegen.common.json_strings(retry.values.items))
+            return "typeof fields[$member] === \"string\" && $values.includes(fields[$member]) ? { throttling: ${retry.throttling} } : undefined"
+        }
+    }
+    match info.retryable {
+        .Some(r) => "{ throttling: ${r.throttling} }"
+        .None => "undefined"
+    }
+}
+
+/// The errors and every shape they reach.
+priv fn error_closure(service: crucible.ir.Service, errors: Vec<ErrorShape>) -> crucible.ir.IdSet {
+    let reached = crucible.ir.IdSet.new()
+    let pending: Vec<crucible.ir.ShapeId> = [e.id.clone() for e in errors]
+    let at: u64 = 0
+    while at < pending.len() {
+        let id = pending[at].clone()
+        at += 1
+        if !reached.insert(id.clone()) { continue }
+        if service.shape(id) is .Some(shape) {
+            for target in shape.member_targets() { pending.push(target.clone()) }
+        }
+    }
+    reached
+}
+
+/// What `formatModel` needs to describe an error, as JSON: the kind, members, targets and
+/// sensitivity of every shape an error reaches.
+priv fn debug_shapes(service: crucible.ir.Service, errors: Vec<ErrorShape>) -> str {
+    let reachable = error_closure(service, errors)
+    let w = crucible.ir.JsonWriter.new(false)
+    w.begin_object()
+    for entry in service.shapes.entries {
+        if !reachable.contains(entry.key) { continue }
+        w.key(entry.key.text())
+        write_debug_shape(mut w, service, entry.key, entry.value)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_debug_shape(mut w: crucible.ir.JsonWriter, service: crucible.ir.Service, id: crucible.ir.ShapeId, shape: crucible.ir.Shape) {
+    w.begin_object()
+    w.key("kind")
+    w.string(shape.kind_name())
+    match shape {
+        .Structure(s) => write_debug_members(mut w, service, s.members)
+        .Union(s) => write_debug_members(mut w, service, s.members)
+        .List(list) => {
+            w.key("member")
+            write_debug_member(mut w, service, list.member)
+        }
+        .Map(map) => {
+            w.key("key")
+            write_debug_member(mut w, service, map.key)
+            w.key("value")
+            write_debug_member(mut w, service, map.value)
+        }
+        _ => {}
+    }
+    w.key("name")
+    w.string(service.name_of(id))
+    if shape.sensitive() {
+        w.key("sensitive")
+        w.boolean(true)
+    }
+    w.end_object()
+}
+
+priv fn write_debug_members(mut w: crucible.ir.JsonWriter, service: crucible.ir.Service, members: Vec<crucible.ir.Member>) {
+    w.key("members")
+    w.begin_object()
+    for m in members {
+        w.key(m.name)
+        write_debug_member(mut w, service, m)
+    }
+    w.end_object()
+}
+
+priv fn write_debug_member(mut w: crucible.ir.JsonWriter, service: crucible.ir.Service, member: crucible.ir.Member) {
+    w.begin_object()
+    w.key("target")
+    w.id(member.target)
+    w.key("attribute")
+    w.string(member.name)
+    if service.sensitive(member) {
+        w.key("sensitive")
+        w.boolean(true)
+    }
+    w.end_object()
+}

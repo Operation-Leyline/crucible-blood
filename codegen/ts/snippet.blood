@@ -1,0 +1,228 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): an ES module a caller can
+/// paste, with the client's imports, its token, the input as an object literal, the awaited call,
+/// the output, and one modelled error caught with `instanceof` (Rust `crucible-codegen-ts`
+/// `snippet.rs`).
+namespace crucible.codegen.ts
+
+priv const INDENT: str = "  "
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// A key and value of an object literal.
+priv struct ObjectEntry {
+    priv key: str
+    priv value: str
+}
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str> = .None
+}
+
+/// The input of a snippet: its declaration, and what it needs imported.
+priv struct SnippetInput {
+    /// The comment and `const input: ... = ...;`, with the blank line after them, or nothing.
+    priv declaration: str = ""
+    /// What the call passes: `input`, or nothing.
+    priv argument: str = ""
+    /// Whether there is one, so the `models` namespace is imported.
+    priv present: bool = false
+    /// Whether it constructs a `Decimal`.
+    priv decimal: bool = false
+}
+
+/// `target.name`, or `target["name"]` where the name is no identifier.
+priv fn member_access(target: str, name: str) -> str {
+    let key = property(name)
+    if !key.starts_with("\"") && !key.starts_with("[") { return "$target.$key" }
+    "$target[${crucible.codegen.common.trim_end_byte(crucible.codegen.common.trim_start_byte(key, '['), ']')}]"
+}
+
+/// The value as a TypeScript expression, nested values indented one level past `indent`. Sets
+/// `decimal` when it constructs one.
+priv fn value_expr(node: crucible.codegen.common.ValueNode, indent: str, depth: u64, mut decimal: bool) -> str {
+    if depth > MAX_VALUE_DEPTH { return "undefined" }
+    let inner = "$indent$INDENT"
+    match node.kind {
+        .Null => "null"
+        .Unit => "{}"
+        .Boolean(value) => "$value"
+        .String(text) => literal(text)
+        .Number { kind, text } => match kind {
+            .Long | .BigInteger => "${text}n"
+            .BigDecimal => {
+                decimal = true
+                "new Decimal(${literal(text)})"
+            }
+            _ => text.clone()
+        }
+        // `Date` parses a four-digit year; another instant is its milliseconds since the epoch.
+        .Timestamp(instant) => if instant.calendar() { "new Date(${literal(instant.rfc3339)})" } else { "new Date(${instant.millis()})" }
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => crucible.codegen.common.source_json(crucible.ir.json_compact(value))
+        .Enum(value) => literal(value.value)
+        .IntEnum(value) => "${value.value}"
+        .List(items) => {
+            if items.is_empty() { return "[]" }
+            let out = "[\n"
+            for item in items { out.push("$inner${value_expr(item, inner, depth + 1, mut decimal)},\n") }
+            out.push("$indent]")
+            out
+        }
+        .Map(entries) => {
+            let out: Vec<ObjectEntry> = []
+            for entry in entries {
+                let key: str = match entry.key.kind {
+                    .Enum(value) => value.value.clone()
+                    .String(text) => text.clone()
+                    _ => ""
+                }
+                out.push(ObjectEntry { key: property(key), value: value_expr(entry.value, inner, depth + 1, mut decimal) })
+            }
+            object_expr(out, indent)
+        }
+        .Structure(fields) => {
+            // Clearable members retain null to distinguish clearing from omission; ordinary
+            // optional properties still leave it out.
+            let out: Vec<ObjectEntry> = []
+            for field in fields {
+                if field.value.kind is .Null && !field.member.clearable { continue }
+                out.push(ObjectEntry { key: property(field.member.name), value: value_expr(field.value, inner, depth + 1, mut decimal) })
+            }
+            object_expr(out, indent)
+        }
+        .Union(field) => {
+            let set = field.view()
+            object_expr([ObjectEntry { key: property(set.member.name), value: value_expr(set.value, inner, depth + 1, mut decimal) }], indent)
+        }
+    }
+}
+
+/// Bytes as the text they spell, or one by one.
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if plain_text(bytes) is .Some(text) { return "new TextEncoder().encode(${literal(text)})" }
+    let out = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("0x")
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    "new Uint8Array([${out.finish()}])"
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+/// An object literal. `property` writes `__proto__` as a computed key, which a plain key would
+/// not be: it would set the prototype instead.
+priv fn object_expr(entries: Vec<ObjectEntry>, indent: str) -> str {
+    if entries.is_empty() { return "{}" }
+    let out = "{\n"
+    for entry in entries { out.push("$indent$INDENT${entry.key}: ${entry.value},\n") }
+    out.push("$indent}")
+    out
+}
+
+/// The statement constructing the client with its token, for a snippet and the README.
+priv fn construct_statement(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions, client: str) -> str {
+    let config: Vec<str> = []
+    if opts.endpoint.is_none() { config.push("endpoint: process.env.${crucible.codegen.common.env_var(service, "ENDPOINT")}") }
+    if crucible.codegen.common.has_bearer(service, service.auth) { config.push("token: process.env.${crucible.codegen.common.env_var(service, "TOKEN")}") }
+    if config.is_empty() { "const client = new $client();" } else { "const client = new $client({ ${std.text.join(config, ", ")} });" }
+}
+
+/// The import lines: the client and error classes (and `Decimal`) as values, the models as a type
+/// namespace when the snippet names one.
+priv fn snippet_imports(package: str, values: Vec<str>, types: bool) -> str {
+    let specifier = literal(package)
+    let out = "import { ${std.text.join(crucible.codegen.common.sorted_unique(values), ", ")} } from $specifier;\n"
+    if types { out.push("import type * as models from $specifier;\n") }
+    out
+}
+
+/// The input's declaration, introduced by which example its values come from.
+priv fn snippet_input(names: ClientNames, call: crucible.codegen.common.SnippetCall) -> SnippetInput {
+    let .Some(node) = call.input else { return SnippetInput {} }
+    let .Some(id) = call.operation.input else { return SnippetInput {} }
+    let decimal = false
+    let expr = value_expr(node, "", 0, mut decimal)
+    let empty = match node.kind {
+        .Structure(fields) => fields.is_empty()
+        _ => false
+    }
+    let provenance: str = match call.example {
+        .Some(title) => "// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n"
+        .None => "// Sample values generated from the model's types and constraints.\n"
+    }
+    if empty { provenance = "" }
+    let declaration = "${provenance}const input: models.${type_name(names, id)} = $expr;\n\n"
+    SnippetInput { declaration, argument: "input", present: true, decimal }
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(names: ClientNames, opts: crucible.codegen.GenerateOptions, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, op: crucible.ir.Operation) -> Snippets {
+    let service = names.service
+    let package = crucible.codegen.package_name(service, opts)
+    let methods = methods_of(names, op)
+    let call = crucible.codegen.common.snippet_call(service, op)
+    let input = snippet_input(names, call)
+    let setup: str = match crucible.codegen.common.added_headers_sentence(service, middleware) {
+        .Some(sentence) => "// ${crucible.codegen.common.comment_line(sentence)}\n"
+        .None => ""
+    }
+    setup.push("${construct_statement(service, opts, names.client)}\n\n${input.declaration}")
+    let values: Vec<str> = [names.client.clone()]
+    if input.decimal { values.push("Decimal") }
+    let paginated: Option<str> = .None
+    if methods.paginator is .Some(paginator) && call.pages is .Some(pages) {
+        let read: str = match pages.items {
+            .Some(items) => member_access("page", items.name)
+            .None => "page"
+        }
+        let out = "${snippet_imports(package, values, input.present)}\n$setup"
+        out.push("// Each page is one response; the paginator sends `${pages.paginated.input_token}` for the next.\n")
+        out.push("for await (const page of client.$paginator(${input.argument})) {\n${INDENT}console.log($read);\n}\n")
+        paginated = .Some(out)
+    }
+    let statements = call_statements(call, "await client.${methods.method}(${input.argument})")
+    if call.error is .Some(error) {
+        let name = service.name_of(error.id)
+        values.push(name.clone())
+        let message: str = match error.read {
+            .Some(m) => member_access("error", m.name)
+            .None => "error.message"
+        }
+        let body = "try {\n"
+        for line in statements { body.push("$INDENT$line\n") }
+        body.push("} catch (error) {\n  if (error instanceof $name) {\n")
+        body.push("    console.error(`$name (HTTP $${error.$$metadata.status}):`, $message);\n")
+        body.push("  } else {\n    throw error;\n  }\n}\n")
+        return Snippets { call: "${snippet_imports(package, values, input.present)}\n$setup$body", paginated }
+    }
+    let body = ""
+    for line in statements { body.push("$line\n") }
+    Snippets { call: "${snippet_imports(package, values, input.present)}\n$setup$body", paginated }
+}
+
+/// The call and what reads its result, a line each.
+priv fn call_statements(call: crucible.codegen.common.SnippetCall, invoke: str) -> Vec<str> {
+    if call.operation.response_mode == .ServerStream {
+        return ["const events = $invoke;", "for await (const event of events) {", "${INDENT}console.log(event);", "}"]
+    }
+    if call.output is .Some(output) {
+        if !output.members.is_empty() {
+            let out: Vec<str> = ["const output = $invoke;"]
+            for m in output.members { out.push("console.log(${member_access("output", m.name)});") }
+            return out
+        }
+    }
+    ["$invoke;"]
+}
