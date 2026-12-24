@@ -1,0 +1,299 @@
+namespace crucible.test
+
+/// Holds responses to a service's static descriptions (`crucible.wire.ServiceInfo`), for a suite
+/// that has the generated descriptors but no compiled model. It checks what descriptors say:
+/// the status, the content type, the error envelope, which members a body or header may carry
+/// and their scalar types, and, for an operation published as an MCP tool, its output schema.
+/// `Contract` checks the whole model; prefer it where a snapshot is at hand.
+pub struct WireContract {
+    pub service: crucible.wire.ServiceInfo
+    /// Compiled output schemas by operation name.
+    priv schemas: Vec<OutputSchema>
+}
+
+priv struct OutputSchema {
+    priv operation: str
+    priv schema: crucible.wire.JsonSchema
+}
+
+/// Compiles the output schemas of the service's tools.
+pub fn WireContract.new(service: crucible.wire.ServiceInfo) -> WireContract fails { crucible.wire.SchemaError } {
+    let schemas: Vec<OutputSchema> = []
+    for tool in service.mcp_tools ?? [] {
+        if tool.output_schema is .Some(text) {
+            let root: std.json.Value = crucible.wire.parse_json_opt(text) ?? std.json.Value.Null
+            schemas.push(OutputSchema { operation: tool.operation.clone(), schema: crucible.wire.JsonSchema.compile(root)? })
+        }
+    }
+    WireContract { service: service.clone(), schemas }
+}
+
+/// Every way a response of `operation` (its shape name) breaks its description; empty when it
+/// conforms.
+pub fn WireContract.check(c: WireContract, operation: str, status: u16, headers: crucible.wire.Headers, body: [u8]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(op) = c.service.operation(operation) else {
+        note(mut out, "", .UnknownOperation, "the service has no operation $operation")
+        return out
+    }
+    if is_error_status(status) {
+        check_error_envelope(c.service, op, status, headers, body, mut out)
+        return out
+    }
+    if status != op.status {
+        note(mut out, "", .Status, "status $status, the descriptor says ${op.status} for ${op.name}")
+    }
+    check_header_members(op.output, headers, mut out)
+    if op.server_stream {
+        check_content_type(headers, "text/event-stream", mut out)
+    } else {
+        check_output_body(c, op, headers, body, mut out)
+    }
+    out
+}
+
+/// `check` for a response of `crucible.server`.
+pub fn WireContract.check_response(c: WireContract, operation: str, response: crucible.server.ServerResponse) -> Vec<Finding> {
+    c.check(operation, response.status, response.headers, response_bytes(response))
+}
+
+/// `check`, failing the test with every finding.
+pub fn WireContract.assert_response(c: WireContract, operation: str, response: crucible.server.ServerResponse) needs { std.test.Asserts } {
+    let findings: Vec<Finding> = c.check_response(operation, response)
+    std.test.assert_msg(findings.is_empty(), "$operation answered outside its descriptor:\n${findings_text(findings)}")
+}
+
+/// The media type alone: `Application/JSON; charset=utf-8` is `application/json`.
+priv fn media_type(value: str) -> str {
+    let essence: str = value.split(";").get_cloned(0u64) ?? ""
+    crucible.wire.ascii_lowercase(essence.trim())
+}
+
+priv fn check_content_type(headers: crucible.wire.Headers, want: str, mut out: Vec<Finding>) {
+    let .Some(value) = headers.get_one("content-type") else {
+        note(mut out, "header content-type", .ContentType, "absent or repeated, not $want")
+        return
+    }
+    if media_type(value) != media_type(want) {
+        note(mut out, "header content-type", .ContentType, "$value, not $want")
+    }
+}
+
+/// A member sent as the whole body and its media type, if the operation has one.
+priv fn payload_type(members: Vec<crucible.wire.MemberInfo>) -> Option<str> {
+    for member in members {
+        match member.location {
+            .Payload { media_type: name } => return .Some(name.clone()),
+            .TextPayload { media_type: name } => return .Some(name.clone()),
+            .DocumentPayload { media_type: name } => return .Some(name.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn check_header_members(members: Vec<crucible.wire.MemberInfo>, headers: crucible.wire.Headers, mut out: Vec<Finding>) {
+    for member in members {
+        let .Header { name } = member.location else { continue }
+        let .Some(text) = headers.get(name) else { continue }
+        if !crucible.wire.header_value_is_text(text) {
+            note(mut out, "header $name", .Header, "not text")
+            continue
+        }
+        if bound_problem(text, member.scalar) is .Some(problem) {
+            note(mut out, "header $name", .Type, problem)
+        }
+    }
+}
+
+priv fn bound_problem(text: str, scalar: crucible.wire.Scalar) -> Option<str> {
+    try {
+        crucible.wire.BoundValue.parse(text, scalar)?
+        .None
+    } catch { err => .Some("${err.message}") }
+}
+
+priv fn check_output_body(c: WireContract, op: crucible.wire.OperationInfo, headers: crucible.wire.Headers, body: [u8], mut out: Vec<Finding>) {
+    if payload_type(op.output) is .Some(want) {
+        if body.len > 0u64 {
+            check_content_type(headers, want, mut out)
+        }
+        return
+    }
+    let in_body: u64 = op.output.count({ member => member.location is .Body })
+    if in_body == 0u64 && body.len == 0u64 {
+        return
+    }
+    check_content_type(headers, "application/json", mut out)
+    let .Some(value) = crucible.wire.parse_json_opt(body) else {
+        note(mut out, "body", .Body, "not JSON")
+        return
+    }
+    if crucible.wire.json_object_len(value).is_none() {
+        note(mut out, "body", .Body, "not a JSON object")
+        return
+    }
+    check_body_members("body", op.output, value, [], mut out)
+    check_schema(c, op, headers, value, mut out)
+}
+
+/// Members the description puts in the body: declared, and of their scalar's JSON type. `extra`
+/// are names the envelope itself adds.
+priv fn check_body_members(at: str, members: Vec<crucible.wire.MemberInfo>, value: std.json.Value, extra: Vec<str>, mut out: Vec<Finding>) {
+    for name in object_keys(value) {
+        if extra.contains(name) {
+            continue
+        }
+        let .Some(member) = member_named(members, name) else {
+            note(mut out, "$at/$name", .UndeclaredMember, "the descriptor has no member $name")
+            continue
+        }
+        if !(member.location is .Body) {
+            note(mut out, "$at/$name", .UndeclaredMember, "$name is not carried in the body")
+            continue
+        }
+        let .Some(found) = crucible.wire.json_get(value, name) else { continue }
+        if found is .Null {
+            // Whether a member may be null is the model's to say, not the descriptor's.
+            continue
+        }
+        if scalar_problem(found, member.scalar, 0u64) is .Some(problem) {
+            note(mut out, "$at/$name", .Type, problem)
+        }
+    }
+}
+
+priv fn member_named(members: Vec<crucible.wire.MemberInfo>, name: str) -> Option<crucible.wire.MemberInfo> {
+    for member in members {
+        if member.name == name {
+            return .Some(member.clone())
+        }
+    }
+    .None
+}
+
+/// Nested lists deeper than this are not looked into.
+priv const MAX_LIST_DEPTH: u64 = 128u64
+
+priv fn scalar_problem(value: std.json.Value, scalar: crucible.wire.Scalar, depth: u64) -> Option<str> {
+    if depth >= MAX_LIST_DEPTH {
+        return .Some("nested too deeply")
+    }
+    if scalar is .List { item } {
+        let items: Vec<std.json.Value> = try { crucible.wire.read_list(value, false)? } catch { err => return .Some(err.message.clone()) }
+        for i in 0u64..items.len() {
+            let .Some(entry) = items.get_cloned(i) else { break }
+            if entry is .Null {
+                continue
+            }
+            if scalar_problem(entry, item, depth + 1u64) is .Some(problem) {
+                return .Some("[$i]: $problem")
+            }
+        }
+        return .None
+    }
+    try {
+        match scalar {
+            .Text | .Base64 => {
+                crucible.wire.read_str(value)?
+                ()
+            }
+            .Integer => {
+                crucible.wire.read_integer(value, 64u64)?
+                ()
+            }
+            .Float => {
+                crucible.wire.read_f64(value)?
+                ()
+            }
+            .Boolean => {
+                crucible.wire.read_bool(value)?
+                ()
+            }
+            .BigInteger => {
+                crucible.wire.read_big_integer(value)?
+                ()
+            }
+            .BigDecimal => {
+                crucible.wire.read_big_decimal(value)?
+                ()
+            }
+            .DateTime => read_time(value, crucible.wire.TimestampFormat.DateTime)?,
+            .EpochSeconds => read_time(value, crucible.wire.TimestampFormat.EpochSeconds)?,
+            .HttpDate => read_time(value, crucible.wire.TimestampFormat.HttpDate)?,
+            .Timestamp { json: format, .. } => read_time(value, format)?,
+            .Json | .List { .. } => {}
+        }
+        .None
+    } catch { err => .Some(err.message.clone()) }
+}
+
+priv fn read_time(value: std.json.Value, format: crucible.wire.TimestampFormat) fails { crucible.wire.DecodeError } {
+    crucible.wire.read_timestamp(value, format)?
+    ()
+}
+
+/// The whole output, header members put back, against the tool's output schema.
+priv fn check_schema(c: WireContract, op: crucible.wire.OperationInfo, headers: crucible.wire.Headers, body: std.json.Value, mut out: Vec<Finding>) {
+    let whole: std.json.Value = body.clone()
+    let bound: Vec<crucible.wire.BoundEntry> = try { crucible.wire.read_header_members(op.output, headers)? } catch {
+        // `check_header_members` has reported it, and there is no whole output to check.
+        crucible.wire.TextError { .. } => return,
+    }
+    for entry in bound {
+        let value: std.json.Value = try { entry.value.to_json()? } catch {
+            err => {
+                note(mut out, "header ${entry.name}", .Type, err.message)
+                return
+            }
+        }
+        whole = crucible.wire.with_member(whole, entry.name, value)
+    }
+    for schema in c.schemas {
+        if schema.operation != op.name {
+            continue
+        }
+        if schema.schema.validate(whole) is .Some(failure) {
+            note(mut out, "body${schema_path(failure.path)}", .Schema, "breaks the output schema's `${failure.keyword}`")
+        }
+    }
+}
+
+/// `/a/0/b`, or nothing for the value itself.
+priv fn schema_path(path: Vec<str>) -> str {
+    if path.is_empty() { "" } else { "/${join_text(path, "/")}" }
+}
+
+priv fn check_error_envelope(service: crucible.wire.ServiceInfo, op: crucible.wire.OperationInfo, status: u16, headers: crucible.wire.Headers, body: [u8], mut out: Vec<Finding>) {
+    check_content_type(headers, "application/json", mut out)
+    let value: std.json.Value = crucible.wire.parse_json_opt(body) ?? std.json.Value.Null
+    if crucible.wire.json_object_len(value).is_none() {
+        note(mut out, "body", .Body, "an error body must be a JSON object")
+        return
+    }
+    let .Some(code) = error_header(headers) else {
+        note(mut out, "header ${crucible.wire.ERROR_HEADER}", .Header, "absent, so a client cannot tell which error this is")
+        return
+    }
+    if text_member(value, crucible.wire.ERROR_TYPE_MEMBER) != .Some(code.clone()) {
+        note(mut out, "body/${crucible.wire.ERROR_TYPE_MEMBER}", .Body, "is not the $code of the error header")
+    }
+    if text_member(value, "message").is_none() {
+        note(mut out, "body/message", .MissingMember, "an error must say what happened")
+    }
+    let declared: bool = op.declares(code) || service.reject == .Some(code.clone()) || service.internal == .Some(code.clone())
+    if service.error(code) is .Some(info) && declared {
+        if info.status != status {
+            note(mut out, "", .Status, "status $status, the descriptor says ${info.status} for $code")
+        }
+        check_header_members(info.members, headers, mut out)
+        check_body_members("body", info.members, value, [crucible.wire.ERROR_TYPE_MEMBER, "message"], mut out)
+        return
+    }
+    let framework: Option<u16> = framework_status(true, code)
+    if framework.is_none() {
+        note(mut out, "", .UndeclaredError, "$code, which ${op.name} does not declare")
+    } else if framework != .Some(status) {
+        note(mut out, "", .Status, "status $status for $code, which is ${framework ?? 0u16}")
+    }
+}

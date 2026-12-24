@@ -1,0 +1,470 @@
+/// A wire value against its member: type, null, length, range, pattern, enum.
+///
+/// Every value here has been through `crucible.wire.normalize_json`, which bounds its nesting
+/// at `crucible.wire.MAX_DEPTH`, so the walks below recurse no deeper than that.
+namespace crucible.test
+
+/// Which members a JSON object may carry: all of them, as at any depth below the body, or
+/// `members`, the rest travelling in `headers` or a payload.
+priv struct Carried {
+    priv all: bool = false
+    priv members: Vec<str> = []
+    priv headers: Vec<crucible.ir.Binding> = []
+}
+
+priv fn check_structure(
+    c: Contract,
+    at: str,
+    id: crucible.ir.ShapeId,
+    structure: crucible.ir.StructureShape,
+    object: std.json.Value,
+    carried: Carried,
+    mut out: Vec<Finding>,
+) {
+    for key in object_keys(object) {
+        if structure.member(key).is_none() {
+            note(mut out, "$at/$key", .UndeclaredMember, "not a member of ${id.name}")
+        } else if !carried.all && !carried.members.contains(key) {
+            let place: str = match bound_header(carried.headers, key) {
+                .Some(name) => "in header $name",
+                .None => "outside the body",
+            }
+            note(mut out, "$at/$key", .UndeclaredMember, "the model carries it $place, not in the body")
+        }
+    }
+    for member in structure.members {
+        if !carried.all && !carried.members.contains(member.name) {
+            continue
+        }
+        let path: str = "$at/${member.name}"
+        match object.get_view(member.name) {
+            .Some(std.json.Value.Null) => {
+                // An absent optional is omitted. Only a clearable input member says "cleared"
+                // with an explicit null.
+                if !member.clearable || member.required {
+                    note(mut out, path, .UnexpectedNull, "null, but the member is not clearable")
+                }
+            }
+            .Some(value) => check_value(c, path, member, value, mut out),
+            .None => {
+                if member.required_without_default() {
+                    note(mut out, path, .MissingMember, "required and absent")
+                }
+            }
+        }
+    }
+}
+
+/// `value` as `member` (a structure member, list item, or map key or value) allows it: its
+/// target's kind and the member's constraints.
+priv fn check_value(c: Contract, at: str, member: crucible.ir.Member, value: std.json.Value, mut out: Vec<Finding>) {
+    check_typed(c, at, member, value, c.service.document_timestamp_format(member), mut out)
+}
+
+priv fn check_typed(
+    c: Contract,
+    at: str,
+    member: crucible.ir.Member,
+    value: std.json.Value,
+    format: crucible.ir.TimestampFormat,
+    mut out: Vec<Finding>,
+) {
+    // A prelude shape the service does not list: nothing to check.
+    let .Some(shape) = c.service.shape(member.target) else { return }
+    match shape {
+        .Unit { .. } => {
+            if crucible.wire.json_object_len(value) != .Some(0u64) {
+                note(mut out, at, .Type, "not an empty object")
+            }
+        }
+        .Simple(simple) => check_simple(c, at, simple.kind, member.constraints, value, format, mut out),
+        .Enum(shape) => {
+            let text: Option<str> = crucible.wire.json_as_str(value)
+            let known: bool = false
+            for v in shape.values {
+                known = known || text == .Some(v.value.clone())
+            }
+            if !known {
+                note(mut out, at, .Enum, "${crucible.wire.json_text(value)} is not a value of ${member.target.name}")
+            }
+        }
+        .IntEnum(shape) => {
+            let number: Option<i64> = integer_value(value)
+            let known: bool = false
+            for v in shape.values {
+                known = known || number == .Some(v.value.to_i64())
+            }
+            if !known {
+                note(mut out, at, .Enum, "${crucible.wire.json_text(value)} is not a value of ${member.target.name}")
+            }
+        }
+        .List(list) => check_list(c, at, member, list, value, mut out),
+        .Map(map) => check_map(c, at, member, map, value, mut out),
+        .Structure(structure) => {
+            if crucible.wire.json_object_len(value).is_none() {
+                note(mut out, at, .Type, "${kind_of(value)} is not an object")
+            } else {
+                check_structure(c, at, member.target, structure, value, Carried { all: true }, mut out)
+            }
+        }
+        .Union(union) => check_union(c, at, member, union, value, mut out),
+    }
+}
+
+priv fn check_list(c: Contract, at: str, member: crucible.ir.Member, list: crucible.ir.ListShape, value: std.json.Value, mut out: Vec<Finding>) {
+    let .List { items } = value else {
+        note(mut out, at, .Type, "${kind_of(value)} is not a list")
+        return
+    }
+    check_length(at, items.len(), member.constraints, mut out)
+    if member.constraints.unique_items {
+        let seen: Vec<std.json.Value> = [items.get(i).clone() for i in 0u64..items.len()]
+        if !crucible.wire.values_unique(seen) {
+            note(mut out, at, .UniqueItems, "repeats an item")
+        }
+    }
+    for i in 0u64..items.len() {
+        let path: str = "$at/$i"
+        if items.get(i) is .Null {
+            if !list.sparse {
+                note(mut out, path, .UnexpectedNull, "null in a dense list")
+            }
+        } else {
+            check_value(c, path, list.member, items.get(i), mut out)
+        }
+    }
+}
+
+priv fn check_map(c: Contract, at: str, member: crucible.ir.Member, map: crucible.ir.MapShape, value: std.json.Value, mut out: Vec<Finding>) {
+    let .Object { keys, values } = value else {
+        note(mut out, at, .Type, "${kind_of(value)} is not a map")
+        return
+    }
+    let n: u64 = std.num.min(keys.len(), values.len())
+    check_length(at, n, member.constraints, mut out)
+    for i in 0u64..n {
+        let path: str = "$at/${keys.get(i)}"
+        check_value(c, "$path (key)", map.key, crucible.wire.json_str(keys.get(i)), mut out)
+        if values.get(i) is .Null {
+            if !map.sparse {
+                note(mut out, path, .UnexpectedNull, "null in a dense map")
+            }
+        } else {
+            check_value(c, path, map.value, values.get(i), mut out)
+        }
+    }
+}
+
+priv fn check_union(c: Contract, at: str, member: crucible.ir.Member, union: crucible.ir.StructureShape, value: std.json.Value, mut out: Vec<Finding>) {
+    let arms: Vec<str> = object_keys(value)
+    let .Some(name) = arms.get_view(0u64) else {
+        note(mut out, at, .Union, "not an object with exactly one member")
+        return
+    }
+    let .Some(inner) = value.get_view(name) else { return }
+    if arms.len() != 1u64 {
+        note(mut out, at, .Union, "not an object with exactly one member")
+        return
+    }
+    let path: str = "$at/$name"
+    let .Some(arm) = union.member(name) else {
+        note(mut out, path, .Union, "not an arm of ${member.target.name}")
+        return
+    }
+    if inner is .Null {
+        note(mut out, path, .UnexpectedNull, "a union arm is never null")
+    } else {
+        check_value(c, path, arm, inner, mut out)
+    }
+}
+
+priv fn check_simple(
+    c: Contract,
+    at: str,
+    kind: crucible.ir.SimpleKind,
+    constraints: crucible.ir.Constraints,
+    value: std.json.Value,
+    format: crucible.ir.TimestampFormat,
+    mut out: Vec<Finding>,
+) {
+    let conforms: bool = match kind {
+        .String => check_string(c, at, constraints, value, mut out),
+        .Blob => check_blob(at, constraints, value, mut out),
+        .Boolean => value is .Bool { .. },
+        .Byte => check_integer(at, -128i64, 127i64, constraints, value, mut out),
+        .Short => check_integer(at, -32768i64, 32767i64, constraints, value, mut out),
+        .Integer => check_integer(at, std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), constraints, value, mut out),
+        .Long => check_integer(at, std.i64.MIN, std.i64.MAX, constraints, value, mut out),
+        .Float | .Double => {
+            if is_special_float(crucible.wire.json_as_str(value) ?? "") {
+                true
+            } else {
+                check_number(at, number_value(value), constraints, mut out)
+            }
+        }
+        .BigInteger => check_number(at, big_value(value, true), constraints, mut out),
+        .BigDecimal => check_number(at, big_value(value, false), constraints, mut out),
+        .Timestamp => is_timestamp(value, format),
+        .Document => true,
+    }
+    if !conforms {
+        note(mut out, at, .Type, "${kind_of(value)} is not a ${describe(kind, format)}")
+    }
+}
+
+priv fn check_string(c: Contract, at: str, constraints: crucible.ir.Constraints, value: std.json.Value, mut out: Vec<Finding>) -> bool {
+    let .Str { value: text } = value else { return false }
+    check_length(at, crucible.wire.string_length(text), constraints, mut out)
+    if constraints.pattern is .Some(pattern) {
+        if !pattern_matches(c, pattern, text) {
+            note(mut out, at, .Pattern, "does not match $pattern")
+        }
+    }
+    true
+}
+
+priv fn check_blob(at: str, constraints: crucible.ir.Constraints, value: std.json.Value, mut out: Vec<Finding>) -> bool {
+    let .Str { value: text } = value else { return false }
+    let .Some(bytes) = crucible.wire.decode_base64_standard(text) else { return false }
+    check_length(at, bytes.len(), constraints, mut out)
+    true
+}
+
+/// A JSON number that is an integer, as `serde_json` reads an `i64`.
+priv fn integer_value(value: std.json.Value) -> Option<i64> {
+    let .Some(text) = crucible.wire.json_number_text(value) else { return .None }
+    crucible.wire.parse_rust_i64(text)
+}
+
+priv fn number_value(value: std.json.Value) -> Option<f64> {
+    let .Some(text) = crucible.wire.json_number_text(value) else { return .None }
+    crucible.wire.parse_rust_f64(text)
+}
+
+priv fn check_integer(at: str, min: i64, max: i64, constraints: crucible.ir.Constraints, value: std.json.Value, mut out: Vec<Finding>) -> bool {
+    let .Some(number) = integer_value(value) else { return false }
+    if number < min || number > max {
+        return false
+    }
+    // Bounds compare as f64: exact for every modelled bound up to 2^53.
+    check_number(at, .Some(number.to_f64()), constraints, mut out)
+}
+
+priv fn check_number(at: str, number: Option<f64>, constraints: crucible.ir.Constraints, mut out: Vec<Finding>) -> bool {
+    let .Some(x) = number else { return false }
+    if constraints.range is .Some(range) {
+        check_bounds(at, .Range, "range", x, bound_value(range.min), bound_value(range.max), mut out)
+    }
+    true
+}
+
+priv fn bound_value(bound: Option<std.json.Number>) -> Option<f64> {
+    match bound {
+        .Some(number) => crucible.wire.parse_rust_f64(number.text),
+        .None => .None,
+    }
+}
+
+priv fn check_length(at: str, length: u64, constraints: crucible.ir.Constraints, mut out: Vec<Finding>) {
+    let .Some(bounds) = constraints.length else { return }
+    let min: Option<f64> = match bounds.min { .Some(n) => .Some(n.to_f64()), .None => .None }
+    let max: Option<f64> = match bounds.max { .Some(n) => .Some(n.to_f64()), .None => .None }
+    check_bounds(at, .Length, "length", length.to_f64(), min, max, mut out)
+}
+
+/// `measured` against modelled bounds, either side open.
+priv fn check_bounds(at: str, kind: FindingKind, what: str, measured: f64, min: Option<f64>, max: Option<f64>, mut out: Vec<Finding>) {
+    let below: bool = match min { .Some(least) => measured < least, .None => false }
+    let above: bool = match max { .Some(most) => measured > most, .None => false }
+    if below || above {
+        note(mut out, at, kind, "$what ${crucible.wire.f64_text(measured)} is outside ${bound_text(min)}..${bound_text(max)}")
+    }
+}
+
+priv fn bound_text(bound: Option<f64>) -> str {
+    match bound {
+        .Some(x) => crucible.wire.f64_text(x),
+        .None => "",
+    }
+}
+
+priv fn is_special_float(text: str) -> bool {
+    text == "NaN" || text == "Infinity" || text == "-Infinity"
+}
+
+/// A big number, as a JSON number or its decimal text.
+priv fn big_value(value: std.json.Value, integer: bool) -> Option<f64> {
+    let parsed: Option<f64> = match value {
+        .Number { value: number } => crucible.wire.parse_rust_f64(number.text),
+        .Str { value: text } => if is_big_text(text, integer) { crucible.wire.parse_rust_f64(text) } else { .None },
+        _ => .None,
+    }
+    let .Some(number) = parsed else { return .None }
+    if integer && number != std.f64.floor(number) { .None } else { .Some(number) }
+}
+
+priv fn is_big_text(text: str, integer: bool) -> bool {
+    let bytes: [u8] = text
+    let from: u64 = if bytes.len > 0u64 && bytes[0u64] == '-' { 1u64 } else { 0u64 }
+    if from >= bytes.len {
+        return false
+    }
+    for i in from..bytes.len {
+        let b: u8 = bytes[i]
+        let digit: bool = b >= '0' && b <= '9'
+        let decimal: bool = b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-'
+        if !digit && (integer || !decimal) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_timestamp(value: std.json.Value, format: crucible.ir.TimestampFormat) -> bool {
+    let text: Option<str> = crucible.wire.json_as_str(value)
+    match format {
+        .DateTime => match text {
+            .Some(t) => crucible.wire.parse_date_time(t).is_some(),
+            .None => false,
+        },
+        .HttpDate => match text {
+            .Some(t) => crucible.wire.parse_http_date(t).is_some(),
+            .None => false,
+        },
+        .EpochSeconds => number_value(value).is_some(),
+    }
+}
+
+priv fn describe(kind: crucible.ir.SimpleKind, format: crucible.ir.TimestampFormat) -> str {
+    match kind {
+        .Timestamp => "${format.wire_name()} timestamp",
+        .Blob => "base64 blob",
+        _ => crucible.wire.ascii_lowercase(kind.name()),
+    }
+}
+
+priv fn kind_of(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => if crucible.wire.string_length(text) <= 40u64 { crucible.ir.rust_debug_str(text) } else { "a string" },
+        .List { .. } => "an array",
+        .Object { .. } => "an object",
+        _ => crucible.wire.json_text(value),
+    }
+}
+
+/// Members the model binds to headers, read back from their text.
+priv fn check_headers(c: Contract, structure: crucible.ir.StructureShape, bindings: crucible.ir.Bindings, headers: crucible.wire.Headers, mut out: Vec<Finding>) {
+    for binding in bindings.headers {
+        let .Some(member) = structure.member(binding.member) else { continue }
+        let at: str = "header ${binding.name}"
+        let values: Vec<str> = headers.get_all(binding.name)
+        if values.is_empty() {
+            if member.required_without_default() {
+                note(mut out, at, .Header, "required and absent")
+            }
+            continue
+        }
+        let readable: bool = true
+        for value in values {
+            readable = readable && crucible.wire.header_value_is_text(value)
+        }
+        if !readable {
+            note(mut out, at, .Header, "not text")
+            continue
+        }
+        // The binding's own format when it differs from the document's.
+        let format: Option<crucible.ir.TimestampFormat> = bound_format(bindings, binding.name)
+        if format.is_none() {
+            format = bound_format(bindings, member.name)
+        }
+        let base64: bool = bindings.header_encodings.contains(member.name) || bindings.header_encodings.contains(binding.name)
+        check_header(c, at, member, join_text(values, ","), format, base64, mut out)
+    }
+}
+
+priv fn bound_format(bindings: crucible.ir.Bindings, name: str) -> Option<crucible.ir.TimestampFormat> {
+    match bindings.timestamp_formats.get(name) {
+        .Some(format) => .Some(format.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn check_header(
+    c: Contract,
+    at: str,
+    member: crucible.ir.Member,
+    text: str,
+    format: Option<crucible.ir.TimestampFormat>,
+    base64: bool,
+    mut out: Vec<Finding>,
+) {
+    match c.service.shape(member.target) {
+        .Some(crucible.ir.Shape.List(list)) => check_header_list(c, at, member, list, text, format, mut out),
+        // Prefix headers spread a map over many names; not checked.
+        .Some(crucible.ir.Shape.Map(_)) => {}
+        _ => {
+            let own: crucible.ir.TimestampFormat = format ?? member.wire_timestamp_format
+            check_typed(c, at, member, header_value(c, member, text, own, base64), own, mut out)
+        }
+    }
+}
+
+/// A list's items carry their own format, as in a body. HTTP dates hold a comma and go
+/// unquoted, so every second comma separates two; other items are quoted when they hold a comma
+/// or a quote.
+priv fn check_header_list(
+    c: Contract,
+    at: str,
+    member: crucible.ir.Member,
+    list: crucible.ir.ListShape,
+    text: str,
+    format: Option<crucible.ir.TimestampFormat>,
+    mut out: Vec<Finding>,
+) {
+    let own: crucible.ir.TimestampFormat = format ?? list.member.wire_timestamp_format
+    let dates: bool = own is .HttpDate && simple_kind(c, list.member.target) == .Some(crucible.ir.SimpleKind.Timestamp) && !text.contains("\"")
+    let items: Vec<str> = if dates { crucible.wire.split_http_dates(text) } else { crucible.wire.split_header(text) }
+    check_length(at, items.len(), member.constraints, mut out)
+    if member.constraints.unique_items {
+        let seen: Vec<std.json.Value> = [crucible.wire.json_str(item) for item in items]
+        if !crucible.wire.values_unique(seen) {
+            note(mut out, at, .UniqueItems, "repeats an item")
+        }
+    }
+    for i in 0u64..items.len() {
+        let .Some(item) = items.get_cloned(i) else { break }
+        check_typed(c, "$at/$i", list.member, header_value(c, list.member, item, own, false), own, mut out)
+    }
+}
+
+priv fn simple_kind(c: Contract, id: crucible.ir.ShapeId) -> Option<crucible.ir.SimpleKind> {
+    match c.service.shape(id) {
+        .Some(crucible.ir.Shape.Simple(simple)) => .Some(simple.kind),
+        .Some(crucible.ir.Shape.IntEnum(_)) => .Some(crucible.ir.SimpleKind.Long),
+        _ => .None,
+    }
+}
+
+/// A header's text as the JSON value its member's kind would carry, so one set of rules checks
+/// both. Text that does not parse stays text and fails the type check.
+priv fn header_value(c: Contract, member: crucible.ir.Member, raw: str, format: crucible.ir.TimestampFormat, base64: bool) -> std.json.Value {
+    let text: str = raw.clone()
+    if base64 {
+        let decoded: Vec<u8> = crucible.wire.decode_base64_standard(raw) ?? return crucible.wire.json_str(raw)
+        text = text_of(decoded) ?? return crucible.wire.json_str(raw)
+    }
+    let .Some(kind) = simple_kind(c, member.target) else { return crucible.wire.json_str(text) }
+    let numeric: bool = match kind {
+        .Byte | .Short | .Integer | .Long => crucible.wire.parse_rust_i64(text).is_some(),
+        .Float | .Double => crucible.wire.parse_rust_f64(text).is_some(),
+        .Timestamp => format is .EpochSeconds && crucible.wire.parse_rust_f64(text).is_some(),
+        _ => false,
+    }
+    if numeric && crucible.wire.is_json_number(text) {
+        return crucible.wire.json_number(text)
+    }
+    if kind is .Boolean && (text == "true" || text == "false") {
+        return crucible.wire.json_bool(text == "true")
+    }
+    crucible.wire.json_str(text)
+}

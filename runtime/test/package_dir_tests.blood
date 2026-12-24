@@ -1,0 +1,128 @@
+/// `Contract.from_package`: packages on a file system in memory.
+namespace crucible.test
+
+priv fn put(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let written: bool = try {
+        std.sys.Fs.make_dir_all(parent_of(path))?
+        std.sys.Fs.write_atomic(path, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    assert written
+}
+
+/// Why the package in `dir` has no contract, or nothing when it has one.
+priv fn unloadable(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = Contract.from_package(dir)?
+        ""
+    } catch { err => err.text() }
+}
+
+/// The smallest package others can import.
+priv const TAGS_SOURCE: str = "string Tag\n"
+
+/// A manifest of `ns` that imports the packages at `paths`, by name.
+priv fn manifest_of(ns: str, imports: Vec<(str, str)>) -> str {
+    let names: str = std.text.join([crucible.ir.rust_debug_str(i.0) for i in imports], ", ")
+    let paths: str = std.text.join(["${crucible.ir.rust_debug_str(i.0)} = { path = ${crucible.ir.rust_debug_str(i.1)} }\n" for i in imports], "")
+    "schema_version = 1\n\n[model]\nnamespace = \"$ns\"\nlanguage = 1\nsources = [\".\"]\nimports = [$names]\n\n[model.dependencies]\n$paths"
+}
+
+test "a package directory compiles to the model Rust compiles it to" {
+    provide { std.sys.MemFs } {
+        put("model/crucible.toml", LIBRARY_MANIFEST)
+        put("model/library.cru", LIBRARY_SOURCE)
+        let c: Contract = Contract.from_package("model")?
+        assert c.service.operations.len() == library_contract().service.operations.len()
+        assert crucible.ir.write_contract(c.service, "test") == crucible.ir.write_contract(library_contract().service, "test")
+        assert_none(c.check("GET", "/books/b-0001", 200u16, revision(), "{\"book\":$BOOK}"))
+        assert !c.check("GET", "/books/b-0001", 200u16, revision(), book_body("pages", .Some("0"))).is_empty()
+    }
+}
+
+test "nested packages are not part of the one that holds them" {
+    provide { std.sys.MemFs } {
+        put("model/crucible.toml", LIBRARY_MANIFEST)
+        put("model/library.cru", LIBRARY_SOURCE)
+        put("model/other/crucible.toml", manifest_of("example.other", []))
+        put("model/other/other.cru", "this is not a model")
+        assert unloadable("model") == ""
+        put("model/part/broken.cru", "this is not a model")
+        assert unloadable("model").contains("model/part/broken.cru:1:1")
+    }
+}
+
+test "a package that cannot be read or compiled says why" {
+    provide { std.sys.MemFs } {
+        assert unloadable("missing") == "the model did not load: cannot read missing/crucible.toml: No such file or directory (os error 2)"
+        put("empty/crucible.toml", LIBRARY_MANIFEST)
+        assert unloadable("empty") == "the model did not load: empty/crucible.toml declares no .cru files under [\".\"]"
+        put("policy/crucible.toml", "schema_version = 1\n")
+        assert unloadable("policy") != ""
+        put("toml/crucible.toml", "[model\n")
+        assert unloadable("toml").contains("toml/crucible.toml:1:")
+        put("bad/crucible.toml", LIBRARY_MANIFEST)
+        put("bad/library.cru", LIBRARY_SOURCE.replace("title: ", "title: Nope"))
+        assert unloadable("bad").contains("bad/library.cru:")
+    }
+}
+
+test "dependencies are read from the paths the manifest names" {
+    provide { std.sys.MemFs } {
+        put("a/crucible.toml", manifest_of("example.library", [("example.tags", "../tags")]))
+        put("a/library.cru", LIBRARY_SOURCE)
+        put("tags/crucible.toml", manifest_of("example.tags", []))
+        put("tags/tags.cru", TAGS_SOURCE)
+        assert unloadable("a") == ""
+        put("tags/tags.cru", "this is not a model")
+        assert unloadable("a").contains("tags/tags.cru:1:1")
+    }
+}
+
+test "a package reached twice is loaded once, and two of one name are refused" {
+    provide { std.sys.MemFs } {
+        put("a/crucible.toml", manifest_of("example.library", [("example.b", "../b"), ("example.c", "../c")]))
+        put("a/library.cru", LIBRARY_SOURCE)
+        put("b/crucible.toml", manifest_of("example.b", [("example.tags", "../tags")]))
+        put("b/b.cru", "string InB\n")
+        put("c/crucible.toml", manifest_of("example.c", [("example.tags", "../tags")]))
+        put("c/c.cru", "string InC\n")
+        put("tags/crucible.toml", manifest_of("example.tags", []))
+        put("tags/tags.cru", TAGS_SOURCE)
+        assert unloadable("a") == ""
+        put("other/crucible.toml", manifest_of("example.tags", []))
+        put("other/tags.cru", TAGS_SOURCE)
+        put("c/crucible.toml", manifest_of("example.c", [("example.tags", "../other")]))
+        assert unloadable("a") == "the model did not load: two dependencies are the package `example.tags`: a/../b/../tags and a/../c/../other"
+    }
+}
+
+test "a baseline is read from its releases directory" {
+    provide { std.sys.MemFs } {
+        put("model/library.cru", LIBRARY_SOURCE)
+        put("model/crucible.toml", "$LIBRARY_MANIFEST\n[model.baseline]\npath = \"releases/2026-12-01.json\"\n")
+        assert unloadable("model").contains("model/crucible.toml:10:8: `releases/2026-12-01.json` is not a frozen release")
+        put("model/releases/2026-12-01.json", crucible.ir.write_contract(library_contract().service, "test"))
+        assert unloadable("model") == ""
+        put("model/releases/crucible.lock", "[releases]\n")
+        put("model/releases/notes.txt", "not a release")
+        let .Ok(package) = load_package("model") else { assert false }
+        let .Some(store) = package.releases else { assert false }
+        assert package.baseline == .Some("model/releases/2026-12-01.json")
+        assert store.dir == "model/releases"
+        assert store.lock == crucible.lang.FileText.Text("[releases]\n")
+        assert [f.name.clone() for f in store.files] == ["2026-12-01.json"]
+        put("model/crucible.toml", LIBRARY_MANIFEST.replace("[\".\"]", "[\"src\"]"))
+        assert unloadable("model").contains("model/crucible.toml:6:12: `src` is not a directory next to this manifest")
+    }
+}
+
+test "a cycle of dependencies is refused" {
+    provide { std.sys.MemFs } {
+        put("a/crucible.toml", manifest_of("example.a", [("example.b", "../b")]))
+        put("a/a.cru", LIBRARY_SOURCE)
+        put("b/crucible.toml", manifest_of("example.b", [("example.a", "../a")]))
+        put("b/b.cru", "")
+        assert unloadable("a") == "the model did not load: a/../b/crucible.toml: dependency `example.a` imports this package back (a cycle through a/../b/../a)"
+    }
+}

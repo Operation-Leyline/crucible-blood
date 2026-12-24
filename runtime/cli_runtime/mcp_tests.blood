@@ -1,0 +1,131 @@
+/// The MCP session: its handshake, its refusals, and that it never repeats what it was sent.
+namespace crucible.cli_rt
+
+priv fn tools() -> Vec<crucible.wire.ToolDescriptor> {
+    [crucible.wire.ToolDescriptor {
+        name: "get_city",
+        operation: "GetCity",
+        description: "Reads a city",
+        input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        output_schema: .Some(r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#),
+        read_only: true,
+    }]
+}
+
+/// What the session answers to `input`. The service echoes the id, fails on `fail`, and breaks
+/// its schema on `break`.
+priv fn session(input: str) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text(input)
+    serve_mcp("weather", "1.2.0", tools(), { operation, input => match crucible.wire.json_get(input, "id") {
+        .Some(id) => {
+            if id == crucible.wire.json_str("fail") {
+                .Err(CliError.request("secret detail"))
+            } else if id == crucible.wire.json_str("break") {
+                .Ok(json("{\"secret\":1}"))
+            } else {
+                .Ok(crucible.wire.with_member(input, "id", crucible.wire.json_str("$operation ${crucible.wire.json_as_str(id) ?? "?"}")))
+            }
+        }
+        .None => .Err(CliError.request("no id")),
+    } })?
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+priv const INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+priv const READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+
+/// What the session answers to `line` after its handshake.
+priv fn after_handshake(line: str) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+    let all: Vec<str> = session("$INITIALIZE\n$READY\n$line\n")?.split("\n")
+    all.get_cloned(1u64) ?? ""
+}
+
+priv fn refusal(id: str, code: str, message: str) -> str {
+    "{\"error\":{\"code\":$code,\"message\":\"$message\"},\"id\":$id,\"jsonrpc\":\"2.0\"}"
+}
+
+test "the handshake settles a version and opens the tools" {
+    provide { std.sys.Stdio.Capture } {
+        let want: str = r#"{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"protocolVersion":"2025-06-18","serverInfo":{"name":"weather","version":"1.2.0"}}}"#
+        assert session("$INITIALIZE\n")? == "$want\n"
+        // An unknown version is answered with the latest.
+        assert session("${INITIALIZE.replace("2025-06-18", "1999-01-01")}\n")? == "${want.replace("2025-06-18", "2025-11-25")}\n"
+        assert after_handshake(r#"{"jsonrpc":"2.0","id":"l","method":"tools/list"}"#)?.starts_with(r#"{"id":"l","jsonrpc":"2.0","result":{"tools":[{"annotations":"#)
+        assert after_handshake(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)? == r#"{"id":2,"jsonrpc":"2.0","result":{}}"#
+    }
+}
+
+test "a tool call answers with its output, or says only that it failed" {
+    provide { std.sys.Stdio.Capture } {
+        let call: str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_city","arguments":{"id":"ID"}}}"#
+        assert after_handshake(call.replace("ID", "oslo"))? == r#"{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"GetCity oslo\"}","type":"text"}],"isError":false,"structuredContent":{"id":"GetCity oslo"}}}"#
+        assert after_handshake(call.replace("ID", "fail"))? == r#"{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"Service call failed","type":"text"}],"isError":true}}"#
+        assert after_handshake(call.replace("ID", "break"))? == r#"{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"Service returned invalid tool output","type":"text"}],"isError":true}}"#
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "every malformed message gets its own refusal" {
+    provide { std.sys.Stdio.Capture } {
+        for (line, want) in [
+            ("", refusal("null", "-32700", "Parse error or frame too large")),
+            ("{secret", refusal("null", "-32700", "Parse error or frame too large")),
+            ("[]", refusal("null", "-32600", "Invalid Request")),
+            ("5", refusal("null", "-32600", "Invalid Request")),
+            (r#"{"jsonrpc":"1.0","id":4,"method":"ping"}"#, refusal("null", "-32600", "Invalid Request")),
+            (r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, refusal("null", "-32600", "Invalid Request")),
+            (r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, refusal("null", "-32600", "Invalid Request")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":5}"#, refusal("null", "-32600", "Invalid Request")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":[]}"#, refusal("4", "-32602", "Invalid params")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"secret"}"#, refusal("4", "-32601", "Method not found")),
+            (INITIALIZE, refusal("1", "-32600", "Already initialized")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"cursor":"x"}}"#, refusal("4", "-32602", "Pagination is not supported")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"tools/call"}"#, refusal("4", "-32602", "Unknown tool")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"secret"}}"#, refusal("4", "-32602", "Unknown tool")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_city"}}"#, refusal("4", "-32602", "Invalid tool arguments")),
+            (r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_city","arguments":{"id":7}}}"#, refusal("4", "-32602", "Invalid tool arguments")),
+        ] {
+            let got: str = after_handshake(line)?
+            std.test.assert_msg(got == want, "$line\n$got")
+        }
+    }
+}
+
+test "tools wait for the handshake, and notifications are never answered" {
+    provide { std.sys.Stdio.Capture } {
+        let list: str = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#
+        assert session("$list\n")? == "${refusal("5", "-32600", "Session is not initialized")}\n"
+        assert session("$READY\n$list\n")? == "${refusal("5", "-32600", "Session is not initialized")}\n"
+        assert session("$INITIALIZE\n$list\n")?.split("\n").get_cloned(1u64) == .Some(refusal("5", "-32600", "Session is not initialized"))
+        assert session(r#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#)? == ""
+        assert session(INITIALIZE.replace("\"capabilities\":{},", ""))? == "${refusal("1", "-32602", "Invalid initialize params")}\n"
+    }
+}
+
+test "an endless line is dropped, and the next one is served" {
+    provide { std.sys.Stdio.Capture } {
+        let ping: str = r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#
+        let pong: str = r#"{"id":6,"jsonrpc":"2.0","result":{}}"#
+        let too_large: str = refusal("null", "-32700", "Parse error or frame too large")
+        assert session("${"x".repeat(MAX_MCP_LINE * 2u64)}\n$ping\n")? == "$too_large\n$pong\n"
+        // The largest line, its line feed included, and one byte more.
+        let fill: u64 = MAX_MCP_LINE - ping.len() - 1u64
+        assert session("$ping${" ".repeat(fill)}\n")? == "$pong\n"
+        assert session("$ping${" ".repeat(fill + 1u64)}\n$ping")? == "$too_large\n$pong\n"
+    }
+}
+
+test "nesting without end is a parse error" {
+    provide { std.sys.Stdio.Capture } {
+        assert session("${"[".repeat(200000u64)}\n")? == "${refusal("null", "-32700", "Parse error or frame too large")}\n"
+    }
+}
+
+test "tools that cannot be registered are an input failure" {
+    provide { std.sys.Stdio.Capture } {
+        let bad: crucible.wire.ToolDescriptor = crucible.wire.ToolDescriptor { name: "a b", operation: "A", input_schema: "{}" }
+        let r: Result<(), CliError> = try serve_mcp("n", "v", [bad], { _name, input => .Ok(input.clone()) })
+        assert failure(r).starts_with("2: ")
+    }
+}

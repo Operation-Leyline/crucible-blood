@@ -1,0 +1,287 @@
+/// A local MCP server over standard input and output: one JSON-RPC message per line.
+///
+/// Nothing a request holds and nothing a service answers with is ever logged or repeated in an
+/// error: even a validation message can carry a sensitive value.
+namespace crucible.cli_rt
+
+/// The protocol versions the session speaks, oldest first.
+priv const PROTOCOL_VERSIONS: [str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"]
+priv const LATEST_PROTOCOL: str = "2025-11-25"
+
+/// The longest message, its line feed included.
+pub const MAX_MCP_LINE: u64 = 1_048_576
+
+priv const READ_SIZE: u64 = 65_536
+
+/// Serves `tools` until standard input ends. `call` runs one operation with checked arguments;
+/// the client is told only that a failed call failed.
+pub fn serve_mcp(
+    name: str,
+    version: str,
+    tools: Vec<crucible.wire.ToolDescriptor>,
+    call: (str, std.json.Value) -> Result<std.json.Value, CliError>,
+) needs { std.sys.Stdio } fails { CliError } {
+    let registry: crucible.wire.ToolRegistry = try { crucible.wire.ToolRegistry.new(tools)? } catch {
+        crucible.wire.SchemaError { message } => fail CliError.input(message),
+    }
+    let lines: LineReader = LineReader { held: std.bytes.Bytes.new() }
+    let state: SessionState = SessionState {}
+    loop {
+        let response: Option<std.json.Value> = match lines.next()? {
+            Line.End => return,
+            Line.Oversized => .Some(rpc_error(std.json.Value.Null, "-32700", "Parse error or frame too large")),
+            Line.Text { bytes } => match crucible.wire.parse_json_opt(bytes) {
+                .None => .Some(rpc_error(std.json.Value.Null, "-32700", "Parse error or frame too large")),
+                .Some(message) => match step(message, name, version, registry, mut state) {
+                    Reply.Silent => .None,
+                    Reply.Send { response } => .Some(response),
+                    Reply.Call { id, tool, operation, arguments } => {
+                        let outcome: Result<std.json.Value, CliError> = call(operation, arguments)
+                        .Some(rpc_result(id, tool_result(registry, tool, outcome)))
+                    }
+                },
+            },
+        }
+        if response is .Some(r) {
+            let text: str = crucible.wire.canonical_json(r)
+            text.push("\n")
+            write_text(text)?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SessionState {
+    priv initialized: bool = false
+    priv ready: bool = false
+}
+
+priv enum Reply {
+    Silent,
+    Send { response: std.json.Value },
+    Call { id: std.json.Value, tool: str, operation: str, arguments: std.json.Value },
+}
+
+priv fn refuse(id: std.json.Value, code: str, message: str) -> Reply {
+    Reply.Send { response: rpc_error(id, code, message) }
+}
+
+/// Answers one message, or names the tool call to make.
+priv fn step(message: std.json.Value, name: str, version: str, registry: crucible.wire.ToolRegistry, mut state: SessionState) -> Reply {
+    let found_id: Option<std.json.Value> = crucible.wire.json_get(message, "id")
+    let method: Option<str> = text_member(message, "method")
+    let id_fits: bool = match found_id {
+        .Some(id) => crucible.wire.json_as_str(id).is_some() || is_integer(id),
+        .None => true,
+    }
+    if text_member(message, "jsonrpc") != .Some("2.0") || method.is_none() || !id_fits {
+        return refuse(std.json.Value.Null, "-32600", "Invalid Request")
+    }
+    let params: Option<std.json.Value> = crucible.wire.json_get(message, "params")
+    let params_fit: bool = match params {
+        .Some(p) => crucible.wire.json_object_len(p).is_some(),
+        .None => true,
+    }
+    let .Some(id) = found_id else {
+        // A notification: it is never answered.
+        if state.initialized && params_fit && method == .Some("notifications/initialized") {
+            state.ready = true
+        }
+        return Reply.Silent
+    }
+    if !params_fit {
+        return refuse(id, "-32602", "Invalid params")
+    }
+    let given: std.json.Value = params ?? std.json.Value.Null
+    match method ?? "" {
+        "initialize" => {
+            if state.initialized {
+                return refuse(id, "-32600", "Already initialized")
+            }
+            let .Some(requested) = initialize_version(given) else {
+                return refuse(id, "-32602", "Invalid initialize params")
+            }
+            state.initialized = true
+            Reply.Send { response: rpc_result(id, initialize_result(requested, name, version)) }
+        }
+        "ping" => Reply.Send { response: rpc_result(id, std.json.object().finish()) },
+        "tools/list" => {
+            if !state.ready {
+                refuse(id, "-32600", "Session is not initialized")
+            } else if crucible.wire.json_get(given, "cursor").is_some() {
+                refuse(id, "-32602", "Pagination is not supported")
+            } else {
+                Reply.Send { response: rpc_result(id, registry.list) }
+            }
+        }
+        "tools/call" => {
+            if !state.ready {
+                return refuse(id, "-32600", "Session is not initialized")
+            }
+            let tool: str = text_member(given, "name") ?? ""
+            let .Some(descriptor) = registry.descriptor(tool) else {
+                return refuse(id, "-32602", "Unknown tool")
+            }
+            let arguments: std.json.Value = crucible.wire.json_get(given, "arguments") ?? std.json.object().finish()
+            match registry.arguments(tool, arguments) {
+                .Ok(checked) => Reply.Call { id: id.clone(), tool, operation: descriptor.operation.clone(), arguments: checked },
+                .Err(_) => refuse(id, "-32602", "Invalid tool arguments"),
+            }
+        }
+        _ => refuse(id, "-32601", "Method not found"),
+    }
+}
+
+/// The protocol version an `initialize` asks for, when its parameters are complete.
+priv fn initialize_version(params: std.json.Value) -> Option<str> {
+    let .Some(capabilities) = crucible.wire.json_get(params, "capabilities") else { return .None }
+    let .Some(client) = crucible.wire.json_get(params, "clientInfo") else { return .None }
+    if crucible.wire.json_object_len(capabilities).is_none() || text_member(client, "name").is_none() || text_member(client, "version").is_none() {
+        return .None
+    }
+    text_member(params, "protocolVersion")
+}
+
+/// The version asked for when the session speaks it, otherwise its latest.
+priv fn initialize_result(requested: str, name: str, version: str) -> std.json.Value {
+    let protocol: str = LATEST_PROTOCOL
+    for known in PROTOCOL_VERSIONS {
+        if known == requested {
+            protocol = requested.clone()
+        }
+    }
+    let server = std.json.object()
+    server.push("name", crucible.wire.json_str(name))
+    server.push("version", crucible.wire.json_str(version))
+    let tools = std.json.object()
+    tools.push("listChanged", crucible.wire.json_bool(false))
+    let capabilities = std.json.object()
+    capabilities.push("tools", tools.finish())
+    let out = std.json.object()
+    out.push("protocolVersion", crucible.wire.json_str(protocol))
+    out.push("serverInfo", server.finish())
+    out.push("capabilities", capabilities.finish())
+    out.finish()
+}
+
+/// The `tools/call` result of a finished call.
+priv fn tool_result(registry: crucible.wire.ToolRegistry, tool: str, outcome: Result<std.json.Value, CliError>) -> std.json.Value {
+    match outcome {
+        .Err(_) => tool_failure("Service call failed"),
+        .Ok(output) => match registry.output(tool, output) {
+            .Err(_) => tool_failure("Service returned invalid tool output"),
+            .Ok(checked) => {
+                let b = std.json.object()
+                b.push("content", text_content(crucible.wire.canonical_json(checked)))
+                b.push("structuredContent", checked)
+                b.push("isError", crucible.wire.json_bool(false))
+                b.finish()
+            }
+        },
+    }
+}
+
+priv fn tool_failure(message: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("content", text_content(message))
+    b.push("isError", crucible.wire.json_bool(true))
+    b.finish()
+}
+
+priv fn text_content(text: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", crucible.wire.json_str("text"))
+    b.push("text", crucible.wire.json_str(text))
+    crucible.wire.list_from([b.finish()])
+}
+
+priv fn rpc_result(id: std.json.Value, value: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push("jsonrpc", crucible.wire.json_str("2.0"))
+    b.push("id", id)
+    b.push("result", value)
+    b.finish()
+}
+
+priv fn rpc_error(id: std.json.Value, code: str, message: str) -> std.json.Value {
+    let e = std.json.object()
+    e.push("code", crucible.wire.json_number(code))
+    e.push("message", crucible.wire.json_str(message))
+    let b = std.json.object()
+    b.push("jsonrpc", crucible.wire.json_str("2.0"))
+    b.push("id", id)
+    b.push("error", e.finish())
+    b.finish()
+}
+
+priv fn text_member(v: std.json.Value, key: str) -> Option<str> {
+    match crucible.wire.json_get(v, key) {
+        .Some(found) => crucible.wire.json_as_str(found),
+        .None => .None,
+    }
+}
+
+priv enum Line {
+    End,
+    /// Longer than `MAX_MCP_LINE`: read to its end and dropped.
+    Oversized,
+    Text { bytes: Vec<u8> },
+}
+
+/// Lines of standard input. Memory stays bounded however long a line is.
+priv struct LineReader {
+    priv held: std.bytes.Bytes
+    /// Where the next line starts in `held`.
+    priv from: u64 = 0u64
+    priv ended: bool = false
+}
+
+priv fn LineReader.next(mut r: LineReader) -> Line needs { std.sys.Stdio } fails { CliError } {
+    let oversized: bool = false
+    let scan: u64 = r.from
+    loop {
+        let found: Option<u64> = next_newline(r.held, scan)
+        let end: u64 = match found {
+            .Some(at) => at + 1u64,
+            .None => r.held.len(),
+        }
+        if end - r.from > MAX_MCP_LINE {
+            oversized = true
+        }
+        if found.is_some() || r.ended {
+            let line: Line = if oversized {
+                Line.Oversized
+            } else if end == r.from {
+                Line.End
+            } else {
+                let bytes: [u8] = r.held
+                Line.Text { bytes: bytes[r.from..end].to_vec() }
+            }
+            r.from = end
+            return line
+        }
+        // Keep only the unfinished line, and nothing of one already too long.
+        let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !oversized {
+            let bytes: [u8] = r.held
+            rest.push_bytes(bytes[r.from..end])
+        }
+        r.held = rest
+        r.from = 0u64
+        scan = r.held.len()
+        let landed: u64 = try { std.sys.Stdio.read_in_max(mut r.held, READ_SIZE)? } catch {
+            err => fail CliError.request(io_text(err)),
+        }
+        r.ended = landed == 0u64
+    }
+}
+
+priv fn next_newline(b: std.bytes.Bytes, from: u64) -> Option<u64> {
+    let bytes: [u8] = b
+    for i in from..bytes.len {
+        if bytes[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}

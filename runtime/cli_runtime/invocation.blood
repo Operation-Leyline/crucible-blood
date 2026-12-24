@@ -1,0 +1,159 @@
+/// From process arguments to a request, and from a request to a written result.
+///
+/// A generated `main` is three steps: `parse` the arguments, provide the client's layers with
+/// `CredentialToken` for the settled token, and `dispatch`.
+namespace crucible.cli_rt
+
+/// The operation name of the `mcp` subcommand.
+pub const MCP_OPERATION: str = "mcp"
+
+/// A parsed command, ready to send. A service's `main` may change `settings` first.
+pub struct Invocation {
+    /// The modeled operation, or `mcp`.
+    pub operation: str
+    pub input: std.json.Value
+    pub settings: Settings
+    /// Whether to fetch every page of a paginated operation.
+    pub paginate: bool
+    pub output: Output
+    pub style: Style
+}
+
+/// The process's arguments without the program's name.
+pub fn process_args() -> Vec<str> needs { std.sys.Env } fails { CliError } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let .Some(raw) = std.sys.Env.arg_bytes(i) else { break }
+        let text: str = try { raw.to_str()? } catch {
+            std.Malformed { .. } => fail CliError.input("error: invalid UTF-8 was detected in one or more arguments\n"),
+        }
+        out.push(text)
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a command line, `args` without the program's name, against the descriptor `spec_json`.
+/// `.None` means the command was an offline one (help, version, completion, or a request
+/// template) and its output is written.
+pub fn parse(spec_json: str, args: Vec<str>) -> Option<Invocation>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
+    fails { CliError } {
+    let spec: Spec = Spec.parse(spec_json)?
+    let command: Command = Command.build(spec)?
+    let matches: Matches = match parse_args(command, args)? {
+        Parsed.Print { text } => {
+            write_text(text)?
+            return .None
+        }
+        Parsed.Run { matches } => matches,
+    }
+    if matches.value("generate-completion") is .Some(shell) {
+        write_text(completion_script(command, shell) ?? "")?
+        return .None
+    }
+    if matches.command.is_empty() {
+        write_text(help_text(command, spec.name))?
+        return .None
+    }
+    let output: Output = Output.parse(matches.value("output") ?? "json") ?? Output.Json
+    let style: Style = output_style(matches, output)
+    if matches.command == MCP_OPERATION {
+        return .Some(Invocation {
+            operation: MCP_OPERATION,
+            input: std.json.Value.Null,
+            settings: Settings.resolve(spec, matches)?,
+            paginate: false,
+            output: Output.Json,
+            style: Style {},
+        })
+    }
+    let .Some(op) = spec.operation(matches.command) else { fail CliError.input("unknown operation") }
+    if matches.has("generate-input") {
+        write_json(request_template(spec, op)?)?
+        return .None
+    }
+    let input: std.json.Value = request_input(spec, op, matches)?
+    let settings: Settings = Settings.resolve(spec, matches)?
+    .Some(Invocation {
+        operation: op.operation.clone(),
+        input,
+        settings,
+        paginate: op.paginated && !matches.has("no-paginate"),
+        output,
+        style,
+    })
+}
+
+/// Colour is for tables only; every other output is read by programs.
+priv fn output_style(matches: Matches, output: Output) -> Style needs { std.sys.Stdio, std.sys.Env } {
+    if output != Output.Table {
+        return Style {}
+    }
+    let choice: ColorChoice = ColorChoice.parse(matches.value("color") ?? "auto") ?? ColorChoice.Auto
+    Style.detect(choice, 1i32)
+}
+
+/// One operation of a generated CLI.
+pub struct ServiceOperation {
+    pub client: crucible.client.Operation
+    /// The model's path to the response token of a paginated operation.
+    pub output_token: str = ""
+}
+
+/// What a generated CLI consists of besides its descriptor.
+pub struct CliService {
+    pub name: str
+    pub version: str
+    pub operations: Vec<ServiceOperation>
+    pub tools: Vec<crucible.wire.ToolDescriptor> = []
+}
+
+/// Sends `invocation` and writes its result, every page of it when it is paginated, or serves
+/// MCP. An operation without output writes `null`.
+pub fn dispatch(service: CliService, invocation: Invocation)
+    needs { crucible.client.Runtime, std.sys.Stdio }
+    fails { CliError } {
+    let t: crucible.client.Transport = crucible.client.Transport.new(invocation.settings.client_config()?)
+    if invocation.operation == MCP_OPERATION {
+        serve_mcp(service.name, service.version, service.tools, { name, input => call_tool(service, t, name, input) })?
+        return
+    }
+    let .Some(op) = find_operation(service, invocation.operation) else { fail CliError.input("unknown operation") }
+    let sent: crucible.client.Operation = op.client.clone()
+    if invocation.paginate {
+        let pages = crucible.client.Paginator.new(sent, invocation.input, op.output_token)
+        write_pages(move pages, t, invocation.output, invocation.style)?
+        return
+    }
+    let response: crucible.client.Response = try { t.send(sent, invocation.input, crucible.client.CallOptions {})? } catch {
+        err => fail CliError.from_client(err),
+    }
+    let value: std.json.Value = if sent.descriptor.has_output { response.value } else { std.json.Value.Null }
+    write_output(value, invocation.output, invocation.style)?
+}
+
+priv fn find_operation(service: CliService, name: str) -> Option<view ServiceOperation> {
+    for i in 0u64..service.operations.len() {
+        let .Some(op) = service.operations.get_view(i) else { break }
+        if op.client.descriptor.info.name == name {
+            return .Some(op)
+        }
+    }
+    .None
+}
+
+/// One MCP tool call. Its failure stays inside the runtime: a service's message may be
+/// sensitive.
+priv fn call_tool(service: CliService, t: crucible.client.Transport, name: str, input: std.json.Value) -> Result<std.json.Value, CliError>
+    needs { crucible.client.Runtime } {
+    let .Some(op) = find_operation(service, name) else { return .Err(CliError.input("unknown tool")) }
+    let sent: crucible.client.Operation = op.client.clone()
+    try {
+        let response: crucible.client.Response = t.send(sent, input, crucible.client.CallOptions {})?
+        .Ok(if sent.descriptor.has_output { response.value } else { std.json.object().finish() })
+    } catch {
+        err => .Err(CliError.from_client(err)),
+    }
+}

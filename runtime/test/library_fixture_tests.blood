@@ -1,0 +1,154 @@
+/// The fixture the suites share: the `testdata/library` model, compiled, and a hand-written
+/// service that answers it the way a generated server would, with faults a request can ask for.
+namespace crucible.test
+
+priv fn library_contract() -> Contract {
+    Contract.from_snapshot(LIBRARY_MODEL) ?? Contract { service: crucible.ir.Service.new(crucible.ir.ShapeId.new("none", "None")), patterns: [], framework_errors: true }
+}
+
+priv fn json(text: str) -> std.json.Value {
+    crucible.wire.parse_json_opt(text) ?? crucible.wire.json_str("not JSON: $text")
+}
+
+/// `GetBook`'s answer for `b-0001`.
+priv const BOOK: str = r#"{"id":"b-0001","title":"Dune","pages":412,"rating":4.5,"genre":"fiction","tags":["classic","space"],"published":"1965-08-01T00:00:00Z","cover":"AAEC","shelf":{"floor":2},"notes":{"condition":"good"},"ratings":[5,null,4],"extra":{"anything":[1,"two"]}}"#
+
+/// `BOOK` with `member` replaced by the JSON `value`, or removed on `.None`, as `GetBook`'s body.
+priv fn book_body(member: str, value: Option<str>) -> str {
+    let book: std.json.Value = match value {
+        .Some(text) => crucible.wire.with_member(json(BOOK), member, json(text)),
+        .None => without_member(json(BOOK), member),
+    }
+    "{\"book\":${crucible.wire.json_text(book)}}"
+}
+
+/// Who a bearer token is: `admin` may do anything, `reader` may only read.
+@derive(Copy)
+priv enum LibraryRole {
+    Admin,
+    Reader,
+}
+
+priv fn library_role(req: crucible.server.ServerRequest) -> Option<LibraryRole> {
+    match req.head.headers.get("authorization") ?? "" {
+        "Bearer admin" => .Some(LibraryRole.Admin),
+        "Bearer reader" => .Some(LibraryRole.Reader),
+        _ => .None,
+    }
+}
+
+priv fn error_response(status: u16, code: str, members: str) -> crucible.server.ServerResponse {
+    let body: std.json.Value = crucible.wire.with_member(json(members), "__type", crucible.wire.json_str(code))
+    crucible.server.ServerResponse.json(status, crucible.wire.json_text(body)).with_header("x-crucible-error", code)
+}
+
+priv fn unauthenticated() -> crucible.server.ServerResponse {
+    error_response(401u16, "UnauthenticatedException", r#"{"message":"authentication is required"}"#)
+}
+
+priv fn forbidden() -> crucible.server.ServerResponse {
+    error_response(403u16, "ForbiddenException", r#"{"message":"access is forbidden"}"#)
+}
+
+/// `GetBook`'s body with the requested fault applied.
+priv fn faulty_book(fault: str) -> str {
+    match fault {
+        "extra-member" => book_body("isbn", .Some("\"978-0441013593\"")),
+        "null" => book_body("pages", .Some("null")),
+        "pattern" => book_body("id", .Some("\"B-1\"")),
+        "length" => book_body("title", .Some("\"\"")),
+        "range" => book_body("pages", .Some("0")),
+        "type" => book_body("rating", .Some("\"high\"")),
+        "enum" => book_body("genre", .Some("\"poetry\"")),
+        "unique" => book_body("tags", .Some("[\"a\",\"a\"]")),
+        "timestamp" => book_body("published", .Some("\"yesterday\"")),
+        "union" => book_body("shelf", .Some("{\"floor\":1,\"archive\":{}}")),
+        "dense-null" => book_body("tags", .Some("[\"a\",null]")),
+        "missing" => book_body("title", .None),
+        _ => "{\"book\":$BOOK}",
+    }
+}
+
+priv fn get_book(id: str, fault: str) -> crucible.server.ServerResponse {
+    match fault {
+        "undeclared-error" => return error_response(409u16, "ConflictError", r#"{"message":"busy"}"#),
+        "error-status" => return error_response(410u16, "NotFoundError", r#"{"message":"gone"}"#),
+        "error-missing-message" => return error_response(404u16, "NotFoundError", "{}"),
+        _ => {}
+    }
+    if id != "b-0001" {
+        return error_response(404u16, "NotFoundError", "{\"message\":\"No such book\",\"resourceId\":\"$id\"}")
+    }
+    let status: u16 = if fault == "status" { 201u16 } else { 200u16 }
+    crucible.server.ServerResponse.json(status, faulty_book(fault)).with_header("x-revision", if fault == "header" { "three" } else { "3" })
+}
+
+/// Answers a write: an administrator's is `done`, a reader's is refused.
+priv fn guarded(role: Option<LibraryRole>, move done: crucible.server.ServerResponse) -> crucible.server.ServerResponse {
+    match role {
+        .Some(.Admin) => done,
+        .Some(.Reader) => forbidden(),
+        .None => unauthenticated(),
+    }
+}
+
+priv fn library_answer(req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+    let fault: str = req.head.headers.get("x-fault") ?? ""
+    let role: Option<LibraryRole> = library_role(req)
+    let segments: Vec<str> = target_parts(req.head.path).segments
+    let id: str = segments.get_cloned(1u64) ?? ""
+    let route: str = "${req.head.method} ${segments.get_cloned(0u64) ?? ""} ${segments.len()}"
+    let book: str = "{\"book\":$BOOK}"
+    match route {
+        "GET health 1" => crucible.server.ServerResponse.json(200u16, if fault == "health-enum" { "{\"status\":\"down\"}" } else { "{\"status\":\"ok\"}" }),
+        "GET books 1" => if role.is_none() { unauthenticated() } else { crucible.server.ServerResponse.json(200u16, "{\"books\":[$BOOK],\"nextToken\":\"page-2\"}") },
+        "GET books 2" => if role.is_none() { unauthenticated() } else { get_book(id, fault) },
+        "POST books 1" => guarded(role, crucible.server.ServerResponse.json(201u16, book)),
+        "PATCH books 2" => guarded(role, crucible.server.ServerResponse.json(200u16, book)),
+        "DELETE books 2" => {
+            // The bug the parity suite catches: a reader may delete.
+            let may: Option<LibraryRole> = if role.is_some() && fault == "reader-deletes" { .Some(LibraryRole.Admin) } else { role }
+            guarded(may, crucible.server.ServerResponse.new(204u16))
+        }
+        _ => error_response(404u16, "UnknownOperation", r#"{"message":"no operation serves this request"}"#),
+    }
+}
+
+/// The fixture service, as a generated server would answer it.
+priv layer LibraryApp: crucible.server.App {
+    fn handle(req: crucible.server.ServerRequest) -> crucible.server.ServerResponse {
+        library_answer(req)
+    }
+
+    fn pull(mut _session: crucible.server.StreamSession) -> crucible.server.StreamChunk {
+        crucible.server.StreamChunk.End
+    }
+
+    fn abandon(mut _session: crucible.server.StreamSession) {
+        ()
+    }
+
+    fn connect(_req: crucible.server.ServerRequest, _connection_id: str) -> crucible.server.ChannelOpening {
+        crucible.server.ChannelOpening { response: crucible.server.ServerResponse.new(404u16), connection: .None }
+    }
+
+    fn channel(_connection: crucible.server.Connection, _event: crucible.server.ChannelEvent) -> crucible.server.ChannelReply {
+        crucible.server.ChannelReply.Handled
+    }
+
+    fn limits() -> crucible.server.AppLimits {
+        crucible.server.AppLimits { body_limit: 1_048_576u64, channels: [] }
+    }
+}
+
+/// A request to the fixture service. An empty token or fault is left out.
+priv fn library_request(method: str, target: str, token: str, fault: str) -> crucible.server.ServerRequest {
+    let req: crucible.server.ServerRequest = crucible.server.ServerRequest.new(method, target)
+    if !token.is_empty() {
+        req = req.with_header("authorization", "Bearer $token")
+    }
+    if !fault.is_empty() {
+        req = req.with_header("x-fault", fault)
+    }
+    req
+}

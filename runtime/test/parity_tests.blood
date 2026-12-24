@@ -1,0 +1,141 @@
+/// The parity matrix against the fixture service: a right table passes, and a wrong cell, a
+/// forgotten operation or a stale name fails, readably.
+namespace crucible.test
+
+/// A caller: a bearer token (empty for anonymous) and a fault to inject.
+@derive(std.Eq)
+priv struct Caller {
+    priv token: str = ""
+    priv fault: str = ""
+}
+
+/// The request for a cell: the operation's method and route, labels filled.
+priv fn ask_library(probe: Probe<Caller>) -> Observation {
+    let path: str = ""
+    for segment in probe.operation.uri.segments {
+        match segment {
+            .Literal(literal) => path.push("/$literal"),
+            .Label(_) => path.push("/b-0001"),
+        }
+    }
+    Observation.from_response(library_answer(library_request(probe.operation.method, path, probe.caller.token, probe.caller.fault)))
+}
+
+/// The library's policy: anyone may check health; readers read; admins do anything; nobody else
+/// is let in.
+priv fn policy(service: crucible.ir.Service) -> Parity<Caller> {
+    Parity.new<Caller>(service)
+        .actor("admin", Caller { token: "admin" })
+        .actor("reader", Caller { token: "reader" })
+        .actor("anonymous", Caller {})
+        .expect_all("Health", Expect.Allow)
+        .expect_unauthenticated("anonymous")
+        .expect_where("admin", Expect.Allow, { _ => true })
+        .expect_where("reader", Expect.Allow, { op => op.readonly })
+        .row("CreateBook", [("reader", Expect.Deny)])
+        .row("UpdateBook", [("reader", Expect.Deny)])
+        .row("DeleteBook", [("reader", Expect.Deny)])
+}
+
+test "the policy holds for every operation and actor" {
+    let parity: Parity<Caller> = policy(library_contract().service)
+    assert parity.coverage().is_complete()
+    let report: ParityReport = parity.run({ probe => ask_library(probe) })
+    report.assert_ok()
+    assert report.cells.len() == 18
+    assert parity.operations().len() == 6
+}
+
+test "a wrong cell is a mismatch shown in the matrix" {
+    let report: ParityReport = policy(library_contract().service)
+        .actor("buggy-reader", Caller { token: "reader", fault: "reader-deletes" })
+        .expect_where("buggy-reader", Expect.Allow, { op => op.readonly })
+        .row("CreateBook", [("buggy-reader", Expect.Deny)])
+        .row("UpdateBook", [("buggy-reader", Expect.Deny)])
+        .row("DeleteBook", [("buggy-reader", Expect.Deny)])
+        .run({ probe => ask_library(probe) })
+    assert !report.is_ok()
+    let mismatches: Vec<ProbedCell> = report.mismatches()
+    assert mismatches.len() == 1
+    assert mismatches[0].operation == "DeleteBook"
+    assert mismatches[0].actor == "buggy-reader"
+    assert mismatches[0].verdict == Verdict.Allow
+    assert report.text() == """
+authorization parity: 6 operations x 4 actors, 24 cells probed, 1 mismatched, 0 uncovered
+  operation  | admin | reader | anonymous | buggy-reader
+  CreateBook | ok    | ok     | ok        | ok
+  DeleteBook | ok    | ok     | ok        | Deny -> Allow (204)
+  GetBook    | ok    | ok     | ok        | ok
+  Health     | ok    | ok     | ok        | ok
+  ListBooks  | ok    | ok     | ok        | ok
+  UpdateBook | ok    | ok     | ok        | ok
+  (ok: as expected; ?: no expectation; -: exempt)
+mismatches:
+  DeleteBook as buggy-reader: expected Deny, observed Allow (204)
+
+"""
+}
+
+test "an operation the matrix forgets fails the run" {
+    let service: crucible.ir.Service = library_contract().service.clone()
+    let added: crucible.ir.Operation = service.operations[0].clone()
+    added.id = crucible.ir.ShapeId.new(added.id.ns, "ArchiveBook")
+    service.operations.push(added)
+    let report: ParityReport = policy(service).run({ probe => ask_library(probe) })
+    assert !report.is_ok()
+    assert report.mismatches().is_empty()
+    // Admin's and anonymous' cells come from rules over the model; the reader's are written per
+    // operation, so the new one has none.
+    assert report.coverage.uncovered == [("ArchiveBook", "reader")]
+    assert report.text().contains("  ArchiveBook as reader\n")
+    let excused: ParityReport = policy(service).exempt("ArchiveBook", "not reachable in this suite").run({ probe => ask_library(probe) })
+    assert excused.coverage.uncovered.is_empty()
+    // Admin's and anonymous' rules still name it.
+    assert excused.coverage.exempt_but_expected == ["ArchiveBook"]
+    assert !excused.cells.any({ cell => cell.operation == "ArchiveBook" })
+}
+
+test "stale names and bare exemptions are reported" {
+    let parity: Parity<Caller> = policy(library_contract().service)
+        .expect("RemovedOperation", "admin", Expect.Allow)
+        .expect("Health", "ghost", Expect.Allow)
+        .exempt("DeleteBook", " ")
+    let coverage: Coverage = parity.coverage()
+    assert coverage.unknown_operations == ["RemovedOperation"]
+    assert coverage.unknown_actors == ["ghost"]
+    assert coverage.unreasoned == ["DeleteBook"]
+    assert coverage.exempt_but_expected == ["DeleteBook"]
+    let report: ParityReport = parity.run({ probe => ask_library(probe) })
+    assert !report.is_ok()
+    assert report.text().contains("operations the model does not declare: RemovedOperation\n")
+    assert report.text().contains("actors never added: ghost\n")
+    assert !report.cells.any({ cell => cell.operation == "DeleteBook" })
+    let empty: Coverage = Parity.new<Caller>(library_contract().service).coverage()
+    assert empty.no_actors
+    assert !empty.is_complete()
+}
+
+test "custom expectations and classifiers" {
+    let report: ParityReport = Parity.new<Caller>(library_contract().service)
+        .actor("reader", Caller { token: "reader" })
+        .expect_all("Health", Expect.Satisfies("200 ok"))
+        .expect_where("reader", Expect.Allow, { op => op.id.name != "Health" })
+        .expect("DeleteBook", "reader", Expect.Error("ForbiddenException"))
+        .expect("GetBook", "reader", Expect.Status(200))
+        // A classifier that reads 403 as Allow makes the reader's refusals pass.
+        .run_with({ o => if o.status == 403 { Verdict.Allow } else { Verdict.classify(o) } }, { label, o => label == "200 ok" && o.status == 200 }, { probe => ask_library(probe) })
+    report.assert_ok()
+    let denied: Observation = Observation.new(404).with_error("NotFoundException")
+    assert Expect.Hidden.holds(denied, Verdict.classify(denied), { _label, _o => false })
+    assert Expect.Hidden.label() == "Hidden"
+    assert Verdict.classify(Observation.new(502)) == Verdict.Failed
+    assert !Expect.Allow.holds(Observation.new(500), Verdict.Failed, { _label, _o => true })
+}
+
+test "a rule no closure decides does not hold" {
+    let report: ParityReport = Parity.new<Caller>(library_contract().service)
+        .actor("admin", Caller { token: "admin" })
+        .expect_where("admin", Expect.Satisfies("mine"), { _ => true })
+        .run({ probe => ask_library(probe) })
+    assert report.mismatches().len() == 6
+}

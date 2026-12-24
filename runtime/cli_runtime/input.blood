@@ -1,0 +1,259 @@
+/// A request from `--input-json` and member flags, and the template `--generate-input` prints.
+///
+/// Flags override members of the document. The result is checked against the descriptor before
+/// anything is sent: the client checks scalar types, and this pass also catches unknown names,
+/// which a forward-compatible client ignores. No message repeats a value, and none repeats a name
+/// under a `@sensitive` shape or a map key: all of them may be credentials.
+namespace crucible.cli_rt
+
+/// The request `matches` describes for `op`.
+pub fn request_input(spec: Spec, op: SpecOperation, matches: Matches) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Fs }
+    fails { CliError } {
+    let value: std.json.Value = match matches.own_value("input-json") {
+        .Some(source) => crucible.wire.normalize_json(read_json_argument(source)?),
+        .None => empty_object(),
+    }
+    if crucible.wire.json_object_len(value).is_none() {
+        fail CliError.input("request input must be a JSON object")
+    }
+    let members: Vec<SpecMember> = spec.members(op)?
+    for i in 0u64..members.len() {
+        let .Some(m) = members.get_view(i) else { break }
+        if !is_given(matches.own, m.flag) {
+            continue
+        }
+        // A boolean flag with no value is `true`.
+        let raw: str = matches.own_value(m.flag) ?? "true"
+        let .Some(parsed) = member_value(m, spec.member_kind(m)?, raw) else {
+            let note: str = if m.sensitive { " (sensitive value omitted)" } else { "" }
+            fail CliError.input("invalid value for --${m.flag}$note")
+        }
+        value = crucible.wire.with_member(value, m.name, parsed)
+    }
+    match op.input {
+        .Some(target) => check_value_of(spec, target, value, "input", false, 0u64)?,
+        .None => {
+            if crucible.wire.json_object_len(value) != .Some(0u64) {
+                fail CliError.input("this operation takes no input")
+            }
+        }
+    }
+    crucible.wire.normalize_json(value)
+}
+
+priv fn empty_object() -> std.json.Value {
+    let b = std.json.object()
+    b.finish()
+}
+
+/// The document `source` names: itself, `file://PATH`, or `-` for standard input.
+priv fn read_json_argument(source: str) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { CliError } {
+    let text: std.bytes.Bytes = if source == "-" {
+        read_stdin(MAX_INPUT_BYTES)?
+    } else if source.starts_with("file://") {
+        try { read_file(source[7u64..source.len()].clone(), MAX_INPUT_BYTES)? } catch {
+            CliError { message, .. } => fail CliError.input("cannot read input file: $message"),
+        }
+    } else {
+        let own: std.bytes.Bytes = std.bytes.Bytes.new()
+        own.push_str(source)
+        own
+    }
+    try { crucible.wire.parse_json(text)? } catch {
+        err => fail CliError.input("invalid request JSON at ${json_position(err, text)}"),
+    }
+}
+
+/// Where a JSON text stops being JSON, counted as serde_json counts: at the end of the text the
+/// column is the last one read.
+pub fn json_position(e: std.json.Bad, bytes: [u8]) -> str {
+    let at: std.json.Location = e.location(bytes)
+    let column: u64 = if at.offset >= bytes.len { at.column.saturating_sub(1u64) } else { at.column }
+    "line ${at.line}, column $column"
+}
+
+/// The document value of flag text `raw`, or `.None` when it does not fit `kind`.
+priv fn member_value(m: SpecMember, kind: Kind, raw: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    // The client reads timestamps in the document's format, but the service documents the bound
+    // one: both are accepted.
+    if m.bound_format is .Some(bound) {
+        if m.timestamp_format is .Some(document) {
+            if crucible.wire.parse_timestamp(raw, bound) is .Some(time) {
+                let converted: Option<std.json.Value> = try { .Some(crucible.wire.timestamp_to_json(time, document)?) } catch {
+                    crucible.wire.TimeError { .. } => .None,
+                }
+                if converted is .Some(v) {
+                    return .Some(v.clone())
+                }
+            }
+        }
+    }
+    match kind {
+        Kind.String => .Some(crucible.wire.json_str(raw)),
+        Kind.Timestamp => .Some(crucible.wire.json_str(raw)),
+        Kind.Blob => blob_value(raw),
+        _ => {
+            let .Some(v) = crucible.wire.parse_json_opt(raw) else { return .None }
+            if crucible.wire.json_number_text(v) == .Some("-0") {
+                return if fits(kind, v) { .Some(crucible.wire.json_number("0")) } else { .None }
+            }
+            if fits(kind, v) { .Some(crucible.wire.normalize_json(v)) } else { .None }
+        }
+    }
+}
+
+priv fn blob_value(raw: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if raw.starts_with("fileb://") {
+        let bytes: std.bytes.Bytes = try { read_file(raw[8u64..raw.len()].clone(), MAX_INPUT_BYTES)? } catch {
+            CliError { .. } => return .None,
+        }
+        return .Some(crucible.wire.json_str(crucible.wire.Blob.from_bytes(bytes).to_base64()))
+    }
+    match crucible.wire.Blob.from_base64(raw) {
+        .Some(blob) => .Some(crucible.wire.json_str(blob.to_base64())),
+        .None => .None,
+    }
+}
+
+priv fn fits(kind: Kind, v: std.json.Value) -> bool {
+    match kind {
+        Kind.Boolean => v is std.json.Value.Bool { value: _ },
+        Kind.Integer => is_integer(v),
+        Kind.Number => crucible.wire.json_number_text(v).is_some(),
+        Kind.List => v is std.json.Value.List { items: _ },
+        Kind.Document => true,
+        _ => crucible.wire.json_object_len(v).is_some(),
+    }
+}
+
+/// Whether a JSON number is a signed or unsigned 64-bit integer.
+priv fn is_integer(v: std.json.Value) -> bool {
+    let .Some(text) = crucible.wire.json_number_text(v) else { return false }
+    let signed: bool = try {
+        let _ = std.text.parse_i64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    signed || try {
+        let _ = std.text.parse_u64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+}
+
+/// Checks `value` against shape `target`. A null is left for the client to judge.
+priv fn check_value_of(spec: Spec, target: str, value: std.json.Value, path: str, sensitive: bool, depth: u64) fails { CliError } {
+    if value is std.json.Value.Null {
+        return
+    }
+    if depth >= crucible.wire.MAX_DEPTH {
+        fail CliError.input("$path is nested too deeply")
+    }
+    let shape = spec.shape(target)?
+    let hidden: bool = sensitive || shape.sensitive
+    match shape.kind {
+        Kind.Structure => check_members(spec, shape, value, path, hidden, depth)?,
+        Kind.Union => check_members(spec, shape, value, path, hidden, depth)?,
+        Kind.Unit => check_members(spec, shape, value, path, hidden, depth)?,
+        Kind.List => {
+            let .Some(element) = shape.target else { return }
+            let std.json.Value.List { items } = value else { return }
+            for i in 0u64..items.len() {
+                check_value_of(spec, element, items.get(i), "$path[$i]", hidden, depth + 1u64)?
+            }
+        }
+        Kind.Map => {
+            let .Some(element) = shape.target else { return }
+            let std.json.Value.Object { keys, values } = value else { return }
+            for i in 0u64..std.num.min(keys.len(), values.len()) {
+                check_value_of(spec, element, values.get(i), "$path[value]", hidden, depth + 1u64)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_members(spec: Spec, shape: SpecShape, value: std.json.Value, path: str, hidden: bool, depth: u64) fails { CliError } {
+    let std.json.Value.Object { keys, values } = value else { fail CliError.input("$path must be an object") }
+    let n: u64 = std.num.min(keys.len(), values.len())
+    if shape.kind == Kind.Union && n != 1u64 {
+        fail CliError.input("$path must contain exactly one union member")
+    }
+    for i in 0u64..n {
+        let name: str = keys.get(i).clone()
+        let .Some(m) = member_named(shape, name) else {
+            fail CliError.input(if hidden { "unknown member in $path (sensitive name omitted)" } else { "unknown member $path.$name" })
+        }
+        check_value_of(spec, m.target, values.get(i), "$path.$name", hidden || m.sensitive, depth + 1u64)?
+    }
+    for i in 0u64..shape.members.len() {
+        let .Some(m) = shape.members.get_view(i) else { break }
+        if m.required && crucible.wire.json_get(value, m.name).is_none() {
+            fail CliError.input("missing required member $path.${m.name}")
+        }
+    }
+}
+
+priv fn member_named(shape: SpecShape, name: str) -> Option<SpecMember> {
+    for i in 0u64..shape.members.len() {
+        let .Some(m) = shape.members.get_cloned(i) else { break }
+        if m.name == name {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// A request template for `op`: every member with an empty value of its kind, names sorted.
+pub fn request_template(spec: Spec, op: SpecOperation) -> std.json.Value fails { CliError } {
+    match op.input {
+        .Some(target) => {
+            let open: Vec<str> = []
+            crucible.wire.normalize_json(sample(spec, target, mut open)?)
+        }
+        .None => empty_object(),
+    }
+}
+
+/// `open` is the shapes being written; one inside itself becomes null.
+priv fn sample(spec: Spec, target: str, mut open: Vec<str>) -> std.json.Value fails { CliError } {
+    if open.contains(target) || open.len() >= crucible.wire.MAX_DEPTH {
+        return std.json.Value.Null
+    }
+    let shape = spec.shape(target)?
+    match shape.kind {
+        Kind.Boolean => crucible.wire.json_bool(false),
+        Kind.Integer => crucible.wire.json_number("0"),
+        Kind.Number => crucible.wire.json_number("0"),
+        Kind.Timestamp => crucible.wire.json_str("1970-01-01T00:00:00Z"),
+        Kind.String => crucible.wire.json_str(""),
+        Kind.Blob => crucible.wire.json_str(""),
+        Kind.List => crucible.wire.list_from([]),
+        Kind.Map => empty_object(),
+        Kind.Document => std.json.Value.Null,
+        _ => {
+            open.push(target.clone())
+            let b = std.json.object()
+            for i in 0u64..shape.members.len() {
+                let .Some(m) = shape.members.get_view(i) else { break }
+                let v: std.json.Value = match m.kind {
+                    .Some(Kind.Number) => crucible.wire.json_number("0"),
+                    .Some(Kind.Integer) => crucible.wire.json_number("0"),
+                    .Some(Kind.String) => crucible.wire.json_str(""),
+                    _ => sample(spec, m.target, mut open)?,
+                }
+                b.push(m.name.clone(), v)
+                if shape.kind == Kind.Union {
+                    break
+                }
+            }
+            open.truncate(open.len().saturating_sub(1u64))
+            b.finish()
+        }
+    }
+}
