@@ -1,0 +1,295 @@
+/// The provider for the inventory model, against Rust's golden tree, and the lifecycles the
+/// target refuses (Rust `tests/generate.rs`).
+namespace crucible.codegen.terraform
+
+/// Stands in for the Go target: it names what it was asked for, and has a `go.mod` of its own.
+priv layer crucible.codegen.terraform.FakeGo: crucible.codegen.terraform.GoClient {
+    fn package_files(model: crucible.ir.Service, module_path: str, package_name: str) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        fake_client(module_path, package_name)?
+    }
+}
+
+/// A Go target whose client has a file where the plugin goes.
+priv layer crucible.codegen.terraform.CollidingGo: crucible.codegen.terraform.GoClient {
+    fn package_files(model: crucible.ir.Service, module_path: str, package_name: str) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        crucible.codegen.GeneratedTree.single("terraform.go", "package provider\n") catch {
+            crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+        }
+    }
+}
+
+/// A Go target that refuses the module path.
+priv layer crucible.codegen.terraform.RefusingGo: crucible.codegen.terraform.GoClient {
+    fn package_files(model: crucible.ir.Service, module_path: str, package_name: str) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        fail crucible.codegen.CodegenError.at(model.id, "invalid module path")
+    }
+}
+
+priv fn fake_client(module_path: str, package_name: str) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    let files: Vec<crucible.codegen.GeneratedFile> = [
+        crucible.codegen.GeneratedFile { path: "go.mod", contents: "module fake\n" },
+        crucible.codegen.GeneratedFile { path: "runtime.go", contents: "package $package_name // $module_path\n" },
+        crucible.codegen.GeneratedFile { path: "errors/errors.go", contents: "package errors\n" },
+    ]
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+priv fn inventory() -> crucible.ir.Service {
+    let compiled = crucible.lang.compile(crucible.lang.Package.new("example.infra", inventory_files()), .None)
+    assert !compiled.has_errors()
+    compiled.service ?? crucible.ir.Service.new(infra_id("Missing"))
+}
+
+priv fn infra_id(name: str) -> crucible.ir.ShapeId { crucible.ir.ShapeId.new("example.infra", name) }
+
+priv fn golden_options() -> Options {
+    Options {
+        module_path: "example.com/terraform-provider-inventory",
+        provider_name: "inventory",
+        provider_address: "registry.terraform.io/example/inventory",
+    }
+}
+
+priv fn request(bindings: str) -> crucible.codegen.GenerateOptions fails { std.json.Bad } {
+    let options = golden_options()
+    crucible.codegen.GenerateOptions {
+        bindings: .Some(std.json.decode<std.json.Value>(bindings)?),
+        module_path: .Some(options.module_path.clone()),
+        provider_name: .Some(options.provider_name.clone()),
+        provider_address: .Some(options.provider_address.clone()),
+    }
+}
+
+priv fn plan_of(service: crucible.ir.Service, bindings: str) -> crucible.codegen.infra.Plan fails { std.json.Bad, crucible.codegen.infra.DecodeError, crucible.codegen.infra.PlanRefused } {
+    let read = crucible.codegen.infra.Bindings.from_json(std.json.decode<std.json.Value>(bindings)?)?
+    crucible.codegen.infra.resolve(service, read)?
+}
+
+/// What generating from `plan` reports, one problem a line.
+priv fn provider_refusal(service: crucible.ir.Service, plan: crucible.codegen.infra.Plan, options: Options) -> str {
+    let made = try checked_descriptors(service, plan, options)
+    match made {
+        .Ok(_) => "generated"
+        .Err(e) => e.text()
+    }
+}
+
+/// `structure` with `edit` made to its member `name`.
+priv fn edit_structure(mut service: crucible.ir.Service, structure: str, edit: |mut crucible.ir.StructureShape| -> ()) {
+    for entry in mut service.shapes.entries {
+        if entry.key != infra_id(structure) { continue }
+        if entry.value is .Structure(found) {
+            let changed = found.clone()
+            edit(mut changed)
+            entry.value = .Structure(changed)
+        }
+    }
+}
+
+test "the provider matches the golden tree byte for byte" {
+    let tree = provide { FakeGo, Terraform } { crucible.codegen.emit(inventory(), request(BINDINGS_JSON)?)? }
+    assert tree.paths() == ["go.mod", "internal/provider/errors/errors.go", "internal/provider/runtime.go", "internal/provider/terraform.go", "main.go"]
+    assert tree.get("go.mod") == .Some(GOLDEN_MOD)
+    assert tree.get("main.go") == .Some(GOLDEN_MAIN)
+    assert tree.get("internal/provider/terraform.go") == .Some(GOLDEN_PROVIDER)
+    assert tree.get("internal/provider/runtime.go") == .Some("package provider // example.com/terraform-provider-inventory\n")
+}
+
+test "the Go target's refusal is the provider's" {
+    let made = provide { RefusingGo, Terraform } { try crucible.codegen.emit(inventory(), request(BINDINGS_JSON)?) }
+    let message = match made {
+        .Ok(_) => "generated"
+        .Err(e) => e.text()
+    }
+    assert message == "example.infra#Inventory: invalid module path"
+}
+
+test "a client file in the plugin's place is refused, not overwritten" {
+    let made = provide { CollidingGo, Terraform } { try crucible.codegen.emit(inventory(), request(BINDINGS_JSON)?) }
+    let message = match made {
+        .Ok(_) => "generated"
+        .Err(e) => e.text()
+    }
+    assert message == "duplicate generated path: internal/provider/terraform.go"
+}
+
+test "unreadable bindings are an option problem" {
+    let made = provide { FakeGo, Terraform } { try crucible.codegen.emit(inventory(), request("[]")?) }
+    let message = match made {
+        .Ok(_) => "generated"
+        .Err(e) => e.text()
+    }
+    assert message == "terraform: `bindings`: invalid type: sequence, expected struct Bindings"
+}
+
+test "a Terraform binding is read strictly" {
+    let service = inventory()
+    let cases = [
+        ("\"synchronous\": true,", "", "missing field `synchronous`"),
+        ("\"synchronous\": true", "\"synchronous\": 1", "invalid type: number, expected a boolean"),
+        ("\"synchronous\": true", "\"sync\": true", "unknown field `sync`, expected one of `name`, `synchronous`, `read_after_write_consistent`, `not_found_errors`"),
+        ("\"name\": \"widget\",", "\"name\": null,", "invalid type: null, expected a string"),
+    ]
+    for case in cases {
+        let refused = provider_refusal(service, plan_of(service, BINDINGS_JSON.replace(case.0, case.1))?, golden_options())
+        assert refused == "example.infra#Widget: invalid Terraform binding: ${case.2}\nexample.infra#Inventory: no resources opted in with a Terraform binding"
+    }
+}
+
+test "unrelated sources and sensitive identifiers are refused" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    for entry in mut plan.resources[0].properties.entries {
+        if entry.key != "name" { continue }
+        entry.value.source = .Some(crucible.codegen.infra.MemberPath { shape: infra_id("UpdateWidgetInput"), path: ["name"] })
+    }
+    let _ = service.shapes.insert(infra_id("Id"), .Simple(crucible.ir.SimpleShape { kind: .String, sensitive: true }))
+    let refused = provider_refusal(service, plan, golden_options())
+    assert refused.contains("example.infra#CreateWidget: Terraform property `name` source must be its canonical create input mapping")
+    assert refused.contains("example.infra#Widget: Terraform resource identifiers cannot be sensitive")
+    assert refused.contains("example.infra#DeleteWidget: Terraform identifier mapping must target the non-sensitive resource identifier type")
+}
+
+test "lifecycle operations must agree on a property" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    edit_structure(mut service, "UpdateWidgetInput") { mut s =>
+        for member in mut s.members {
+            if member.name == "name" { member.constraints.length = .Some(crucible.ir.LengthBounds { min: .Some(1), max: .Some(10) }) }
+        }
+    }
+    assert provider_refusal(service, plan, golden_options()) == "example.infra#UpdateWidget: Terraform property `name` has inconsistent type, constraints, or sensitivity across lifecycle mappings"
+}
+
+test "reserved names and integer refinements are refused" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    let properties = plan.resources[0].properties.clone()
+    for entry in plan.resources[0].properties.entries {
+        if entry.key != "name" { continue }
+        let refined = entry.value.clone()
+        refined.integer = true
+        let _ = properties.insert("count", refined)
+    }
+    plan.resources[0].properties = properties
+    let refused = provider_refusal(service, plan, golden_options())
+    assert refused.contains("Terraform property `count` must be a non-reserved lowercase identifier")
+    assert refused.contains("Terraform property `count` must match the lowered resource property's target")
+    assert refused.contains("Terraform property `count` uses an unsupported integer refinement of a non-integer model type")
+    assert refused.contains("Terraform lifecycle lacks input property `count`")
+    assert refused.contains("Terraform read lacks output property `count`; refresh must observe every managed property")
+}
+
+test "an unsafe lifecycle policy is refused" {
+    let service = inventory()
+    let bindings = BINDINGS_JSON.replace("\"synchronous\": true", "\"synchronous\": false").replace("\"required\": true", "\"required\": false")
+    let refused = provider_refusal(service, plan_of(service, bindings)?, golden_options())
+    assert refused.contains("Terraform requires explicit synchronous mutations")
+    assert refused.contains("optional mutable Terraform property `name` requires null/reset semantics")
+    assert refused.contains("example.infra#CreateWidget: Terraform property `name` must be required by its lifecycle input")
+}
+
+test "unmapped required inputs and unknown error names are refused" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON.replace("\"NotFound\"", "\"AccessDenied\""))?
+    edit_structure(mut service, "ReadWidgetInput") { mut s =>
+        let extra = s.members[0].clone()
+        extra.name = "owner"
+        s.members.push(extra)
+    }
+    assert provider_refusal(service, plan, golden_options()) == "example.infra#ReadWidget: Terraform lifecycle has unmapped required input `owner`\nexample.infra#ReadWidget: Terraform not-found error `AccessDenied` must be modelled by Read\nexample.infra#DeleteWidget: Terraform not-found error `AccessDenied` must be modelled by Delete"
+}
+
+test "the idempotency token is the client's to send" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    edit_structure(mut service, "CreateWidgetInput") { mut s =>
+        s.members.push(crucible.ir.Member { name: "token", target: crucible.ir.ShapeId.prelude("String"), required: true })
+    }
+    assert provider_refusal(service, plan, golden_options()) == "example.infra#CreateWidget: Terraform lifecycle has unmapped required input `token`"
+    for op in mut service.operations {
+        if op.id == infra_id("CreateWidget") { op.idempotency_token = .Some("token") }
+    }
+    assert provider_refusal(service, plan, golden_options()) == "generated"
+}
+
+test "required members beside a nested mapping are found, however deep it is" {
+    let service = inventory()
+    let op = crucible.ir.Operation { id: infra_id("Deep"), method: "POST", uri: crucible.ir.Uri { segments: [], query: [] } }
+    let deep: Vec<str> = []
+    for i in 0..200 {
+        let next = crucible.ir.Member { name: "next", target: infra_id("D${i + 1}"), required: true }
+        let owner = crucible.ir.Member { name: "owner", target: crucible.ir.ShapeId.prelude("String"), required: i == 2 }
+        let _ = service.shapes.insert(infra_id("D$i"), .Structure(crucible.ir.StructureShape { members: [next, owner] }))
+        deep.push("next")
+    }
+    let input: crucible.ir.StrMap<Vec<str>> = crucible.ir.StrMap.new()
+    let _ = input.insert("name", deep)
+    let errors = crucible.ir.Diagnostics.new()
+    check_required_inputs(service, op, infra_id("D0"), input, mut errors)
+    assert errors.text() == "example.infra#Deep: Terraform lifecycle input nests more than 128 deep\nexample.infra#Deep: Terraform lifecycle has unmapped required input `next.next.owner`\n"
+}
+
+test "an identifier type no operation reaches is its own diagnostic" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    let _ = service.shapes.remove(infra_id("Id"))
+    assert provider_refusal(service, plan, golden_options()) == "example.infra#Widget: Terraform identifier `widgetId` has type example.infra#Id, which no operation reaches; bind it in an operation input"
+}
+
+test "a missing stage is named, and update is optional for immutable resources" {
+    let service = inventory()
+    let bindings = BINDINGS_JSON.replace("\"immutable\": false", "\"immutable\": true")
+    for entry in mut service.resources.entries {
+        entry.value.lifecycle.update = .None
+        entry.value.lifecycle.delete = .None
+    }
+    assert provider_refusal(service, plan_of(service, bindings)?, golden_options()) == "example.infra#Widget: Terraform requires an explicit Delete lifecycle operation"
+    assert provider_refusal(service, plan_of(service, BINDINGS_JSON)?, golden_options()).contains("Terraform resources without update must mark every property immutable")
+}
+
+test "a lifecycle operation outside the service is refused, not skipped" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    service.operations.retain { op => op.id != infra_id("DeleteWidget") }
+    assert provider_refusal(service, plan, golden_options()) == "example.infra#DeleteWidget: Terraform lifecycle operation is not bound to this service"
+}
+
+test "provider names, addresses and declarations that conflict are refused" {
+    let service = inventory()
+    let plan = plan_of(service, BINDINGS_JSON)?
+    plan.resources.push(plan.resources[0].clone())
+    service.channels.push(crucible.ir.Channel { id: infra_id("Watch"), path: "/w", client_message: infra_id("Id"), server_message: infra_id("Id") })
+    let _ = service.shapes.insert(infra_id("_NEW"), .Simple(crucible.ir.SimpleShape { kind: .String }))
+    let options = Options { module_path: "m", provider_name: "Inventory", provider_address: "registry.terraform.io//inventory" }
+    assert provider_refusal(service, plan, options) == "example.infra#Watch: channels are not supported by infrastructure generators\nexample.infra#_NEW: Go declaration conflicts with the Terraform provider constructor New\nexample.infra#Inventory: Terraform provider name must be a lowercase identifier\nexample.infra#Inventory: Terraform provider address must be hostname/namespace/name\nexample.infra#Widget: duplicate Terraform resource name"
+    for address in ["a/b", "a/b/c/d", "a/b/c d", "a/b/é", ""] { assert !is_provider_address(address) }
+    assert is_provider_address("registry.terraform.io/ex_ample/in-ventory")
+}
+
+priv fn bounds_text(min: str, max: str) -> str fails { std.json.Bad } {
+    let low = std.json.decode<std.json.Value>(min)?
+    let high = std.json.decode<std.json.Value>(max)?
+    let range = crucible.ir.RangeBounds { min: number_of(low), max: number_of(high) }
+    let least = crucible.ir.json_compact(lower_bound(range.min, .Some(-128)))
+    let most = crucible.ir.json_compact(upper_bound(range.max, .Some(127)))
+    "$least..$most ${crucible.ir.json_compact(lower_bound(range.min, .None))}"
+}
+
+priv fn number_of(v: std.json.Value) -> Option<std.json.Number> {
+    match v {
+        .Number { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+test "a bound is the tighter of the model's and its type's" {
+    assert bounds_text("null", "null")? == "-128..127 null"
+    assert bounds_text("-5.50", "1e2")? == "-5.50..1e2 -5.50"
+    assert bounds_text("-129", "128")? == "-128..127 -129"
+    assert bounds_text("-128", "127.0")? == "-128..127.0 -128"
+    // No double holds these, so they bound nothing.
+    assert bounds_text("1e999", "-1e999")? == "-128..127 1e999"
+}

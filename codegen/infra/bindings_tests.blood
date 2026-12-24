@@ -1,0 +1,210 @@
+/// Bindings resolved against the weather model (Rust `tests/bindings.rs`).
+namespace crucible.codegen.infra
+
+priv const CITY: str = "example.weather#City"
+
+/// The weather model with `old` replaced by `new` in its sources.
+priv fn edited(old: str, new: str) -> crucible.ir.Service {
+    let files = weather_files()
+    let found = false
+    for file in mut files {
+        if file.text.contains(old) {
+            file.text = file.text.replace(old, new)
+            found = true
+        }
+    }
+    assert found
+    let compiled = crucible.lang.compile(crucible.lang.Package.new("example.weather", files), .None)
+    assert !compiled.has_errors()
+    compiled.service ?? crucible.ir.Service.new(crucible.ir.ShapeId.new("example.weather", "Missing"))
+}
+
+priv fn weather() -> crucible.ir.Service {
+    edited("service Weather", "service Weather")
+}
+
+/// One city. `property` adds fields to its `name` property, `attribute` is the path of its `id`
+/// attribute, and `context` adds entries beside its `secretArn` context value.
+priv fn bindings_text(property: str, attribute: str, context: str) -> str {
+    let name = "{\"source\": {\"shape\": \"example.weather#CreateCityInput\", \"path\": [\"name\"]}, \"required\": true$property}"
+    let id = "{\"source\": {\"shape\": \"example.weather#CreateCityOutput\", \"path\": $attribute}}"
+    let secret = "\"secretArn\": {\"target\": \"crucible.api#String\", \"required\": true}"
+    "{\"resources\": {\"$CITY\": {\"name\": \"City\", \"properties\": {\"name\": $name}, \"attributes\": {\"id\": $id}, \"cdk\": {\"resource_type\": \"Custom::WeatherCity\", \"context\": {$secret$context}}}}}"
+}
+
+priv fn read(text: str) -> Bindings fails { std.json.Bad, DecodeError } {
+    Bindings.from_json(std.json.decode<std.json.Value>(text)?)?
+}
+
+/// The city of the plan `text` resolves to.
+priv fn city(service: crucible.ir.Service, text: str) -> Resource fails { std.json.Bad, DecodeError, PlanRefused, NotFound } {
+    resolve(service, read(text)?)?.resources.get(0)?
+}
+
+/// What resolving `text` reports.
+priv fn refusal(service: crucible.ir.Service, text: str) -> crucible.ir.Diagnostics fails { std.json.Bad, DecodeError } {
+    let bindings = read(text)?
+    let refused = crucible.ir.Diagnostics.new()
+    let _ = resolve(service, bindings) catch {
+        PlanRefused { diagnostics } => {
+            refused = diagnostics.clone()
+            Plan {}
+        }
+    }
+    refused
+}
+
+priv fn property_of(properties: crucible.ir.StrMap<Property>, name: str) -> Property fails { NotFound } {
+    match properties.get(name) {
+        .Some(property) => property.to_owned()
+        .None => fail NotFound {}
+    }
+}
+
+priv fn context_of(resource: Resource, name: str) -> Property fails { NotFound } {
+    let .Some(cdk) = resource.cdk else { fail NotFound {} }
+    property_of(cdk.context, name)?
+}
+
+test "nested outputs and effective member constraints resolve" {
+    let found = city(weather(), bindings_text("", "[\"city\", \"id\"]", ""))?
+    let name = property_of(found.properties, "name")?
+    assert name.constraints.length == .Some(crucible.ir.LengthBounds { max: .Some(40) })
+    assert name.required
+    assert property_of(found.attributes, "id")?.target.text() == "example.weather#CityId"
+    assert context_of(found, "secretArn")?.required
+}
+
+test "a retired prelude context target reads as the current one" {
+    let text = bindings_text("", "[\"city\", \"id\"]", "").replace("crucible.api#String", "smithy.api#String")
+    assert context_of(city(weather(), text)?, "secretArn")?.target.text() == "crucible.api#String"
+}
+
+test "bad paths and unbound resources are collected" {
+    let text = bindings_text("", "[]", "").replace("\"path\": [\"name\"]", "\"path\": [\"typo\"]")
+    let more = text.replace("{\"resources\": {", "{\"resources\": {\"example.weather#Unknown\": {\"name\": \"Unknown\"}, ")
+    assert refusal(weather(), more)?.text() == "example.weather#City: property name: source example.weather#CreateCityInput has no member typo\nexample.weather#City: property id: source path must name at least one member\nexample.weather#Unknown: provisioning resource is not bound to this service\n"
+}
+
+test "a binding cannot override a model type or expose a sensitive parent" {
+    let service = edited("        city: CitySummary\n    }\n    errors [ConflictError]", "        sensitive city: CitySummary\n    }\n    errors [ConflictError]")
+    let text = bindings_text("", "[\"city\", \"id\"]", "").replace("\"source\": {\"shape\": \"example.weather#CreateCityInput\", \"path\": [\"name\"]}", "\"target\": \"crucible.api#String\"")
+    assert refusal(service, text)?.text() == "example.weather#City: property name: provide exactly one source member path (or a scalar target for provider context)\nexample.weather#City: attribute id exposes a sensitive model member\n"
+}
+
+test "an aggregate attribute cannot expose sensitive descendants" {
+    let service = edited("structure CitySummary {\n    id: CityId", "structure CitySummary {\n    sensitive id: CityId")
+    assert refusal(service, bindings_text("", "[\"city\"]", ""))?.text() == "example.weather#City: attribute id exposes a sensitive model member\n"
+}
+
+test "provider context cannot shadow the contract, and an unknown policy is refused" {
+    let text = bindings_text("", "[\"city\", \"id\"]", ", \"name\": {\"target\": \"crucible.api#String\"}")
+    assert refusal(weather(), text)?.text() == "example.weather#City: provider context name shadows a resource property\n"
+    let typo = std.json.decode<std.json.Value>(bindings_text(", \"requried\": true", "[\"city\", \"id\"]", ""))?
+    let refused = try Bindings.from_json(typo)
+    assert refused is .Err(_)
+}
+
+test "the service token belongs to the provider" {
+    let text = bindings_text("", "[\"city\", \"id\"]", ", \"serviceToken\": {\"target\": \"crucible.api#String\"}")
+    assert refusal(weather(), text)?.text() == "example.weather#City: serviceToken is reserved for the CDK provider\n"
+}
+
+test "mutability and timestamp representation are explicit" {
+    let service = edited("        @audited\n        name: CityName", "        @audited\n        @mutability(createAndRead)\n        name: CityName")
+    let created = ", \"createdAt\": {\"source\": {\"shape\": \"example.weather#CitySummary\", \"path\": [\"createdAt\"]}"
+    let found = city(service, bindings_text("", "[\"city\", \"id\"]", "$created, \"timestamp_format\": \"date-time\"}"))?
+    assert property_of(found.properties, "name")?.immutable
+    assert context_of(found, "createdAt")?.timestamp_format == .Some(.DateTime)
+    let modelled = city(service, bindings_text("", "[\"city\", \"id\"]", "$created}"))?
+    assert context_of(modelled, "createdAt")?.timestamp_format == .Some(.EpochSeconds)
+    let unknown = bindings_text("", "[\"city\", \"id\"]", "$created, \"timestamp_format\": \"unix\"}")
+    assert refusal(service, unknown)?.text() == "example.weather#City: property createdAt: timestamp_format must be date-time, http-date, or epoch-seconds\n"
+}
+
+test "a provider length refinement cannot weaken the model's bounds" {
+    let service = weather()
+    let narrowed = bindings_text("", "[\"city\", \"id\"]", "").replace("\"crucible.api#String\", ", "\"crucible.api#String\", \"length\": {\"min\": 1}, ")
+    assert context_of(city(service, narrowed)?, "secretArn")?.constraints.length == .Some(crucible.ir.LengthBounds { min: .Some(1) })
+    for length in ["{\"max\": 41}", "{\"min\": 9, \"max\": 8}", "{\"min\": 41}"] {
+        let refused = refusal(service, bindings_text(", \"length\": $length", "[\"city\", \"id\"]", ""))?
+        assert refused.text() == "example.weather#City: property name: length refinement must narrow the model's bounds\n"
+    }
+}
+
+test "a write-only member cannot come back as an attribute" {
+    let service = edited("        @audited\n        name: CityName", "        @audited\n        @mutability(write)\n        name: CityName")
+    let text = bindings_text("", "[\"name\"]", "").replace("CreateCityOutput", "CreateCityInput")
+    assert refusal(service, text)?.text() == "example.weather#City: attribute id exposes a write-only model member\n"
+    // Hidden below the member the attribute names.
+    let nested = edited("structure CitySummary {\n    id: CityId", "structure CitySummary {\n    @mutability(write)\n    id: CityId")
+    assert refusal(nested, bindings_text("", "[\"city\"]", ""))?.text() == "example.weather#City: attribute id exposes a write-only model member\n"
+}
+
+test "a numeric context refinement does not need the prelude type to be reachable" {
+    let service = weather()
+    let _ = service.shapes.remove(crucible.ir.ShapeId.prelude("Long"))
+    let text = bindings_text("", "[\"city\", \"id\"]", ", \"revision\": {\"target\": \"crucible.api#Long\", \"integer\": true}")
+    assert context_of(city(service, text)?, "revision")?.integer
+    let refused = refusal(service, text.replace("crucible.api#Long", "example.weather#Sky"))?
+    assert refused.text() == "example.weather#City: property revision: provider context must target a scalar model type\n"
+}
+
+test "refinements must fit their target" {
+    let service = weather()
+    let cases = [
+        ("\"integer\": true", "integer refinement requires a numeric model type"),
+        ("\"enum_values\": [\"a\"]", "enum_values refinement requires a model enum"),
+        ("\"timestamp_format\": \"date-time\"", "timestamp_format requires a timestamp source"),
+    ]
+    for case in cases {
+        let refused = refusal(service, bindings_text(", ${case.0}", "[\"city\", \"id\"]", ""))?
+        assert refused.text() == "example.weather#City: property name: ${case.1}\n"
+    }
+    let sky = bindings_text("", "[\"city\", \"id\"]", ", \"at\": {\"source\": {\"shape\": \"example.weather#PhotoSummary\", \"path\": [\"size\"]}, \"length\": {\"min\": 1}}")
+    assert refusal(service, sky)?.text() == "example.weather#City: property at: length refinement requires a string or collection target\n"
+}
+
+test "an enum refinement is a nonempty unique subset of the model's values" {
+    let service = edited("        location?: Location", "        location?: Location\n        sky?: Sky")
+    let bound = "\"sky\": {\"source\": {\"shape\": \"example.weather#CreateCityInput\", \"path\": [\"sky\"]}, \"enum_values\": VALUES}, \"name\": "
+    let text = bindings_text("", "[\"city\", \"id\"]", "").replace("\"properties\": {\"name\": ", "\"properties\": {$bound")
+    let found = city(service, text.replace("VALUES", "[\"cloudy\"]"))?
+    assert property_of(found.properties, "sky")?.enum_values == .Some(["cloudy"])
+    for values in ["[]", "[\"clear\", \"clear\"]", "[\"clear\", \"hail\"]"] {
+        let refused = refusal(service, text.replace("VALUES", values))?
+        assert refused.text() == "example.weather#City: property sky: enum_values must be a nonempty unique subset of the model enum\n"
+    }
+}
+
+test "names must be identifiers and resource names unique" {
+    let service = weather()
+    let text = bindings_text("", "[\"city\", \"id\"]", "").replace("\"name\": \"City\"", "\"name\": \"_City\"").replace("\"name\": {", "\"na\\tme\": {")
+    assert refusal(service, text)?.text() == "example.weather#City: resource name must be a unique identifier\nexample.weather#City: property \"na\\tme\" must be an identifier\n"
+    assert refusal(service, "{\"resources\": {}}")?.text() == "example.weather#Weather: provisioning bindings select no resources\n"
+}
+
+test "recursive and very deep models are walked without recursion" {
+    let service = weather()
+    let depth: u64 = 20000
+    for i in 0..depth {
+        let member = crucible.ir.Member { name: "next", target: crucible.ir.ShapeId.new("example.deep", "S${i + 1}") }
+        let shape = crucible.ir.StructureShape { members: [member], sensitive: i + 1 == depth }
+        service.shapes.entries.push(crucible.ir.IdEntry { key: crucible.ir.ShapeId.new("example.deep", "S$i"), value: .Structure(shape) })
+    }
+    service.shapes.entries.sort_by { a, b => crucible.ir.ShapeId.cmp(a.key, b.key) }
+    assert sensitive_shape(service, crucible.ir.ShapeId.new("example.deep", "S0"))
+    assert !write_only_path(service, MemberPath { shape: crucible.ir.ShapeId.new("example.deep", "S0"), path: ["next"] })
+    let last = crucible.ir.ShapeId.new("example.deep", "S${depth - 1}")
+    let cycle = crucible.ir.Member { name: "next", target: crucible.ir.ShapeId.new("example.deep", "S0") }
+    let _ = service.shapes.insert(last, .Structure(crucible.ir.StructureShape { members: [cycle] }))
+    assert !sensitive_shape(service, crucible.ir.ShapeId.new("example.deep", "S0"))
+}
+
+test "channels are refused, not skipped" {
+    let service = weather()
+    let id = crucible.ir.ShapeId.new("example.weather", "Watch")
+    let message = crucible.ir.ShapeId.new("example.weather", "Location")
+    service.channels.push(crucible.ir.Channel { id, path: "/watch", client_message: message.clone(), server_message: message })
+    assert unsupported_channels(service).text() == "example.weather#Watch: channels are not supported by infrastructure generators\n"
+}

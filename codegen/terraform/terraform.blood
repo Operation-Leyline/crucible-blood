@@ -1,0 +1,126 @@
+/// The Terraform target: Terraform/OpenTofu providers backed by the generated Go client's wire
+/// runtime (Rust `crucible_codegen_terraform`).
+namespace crucible.codegen.terraform
+
+/// The generated Go client a provider embeds. `crucible.codegen.go` implements it: a target does
+/// not run another target's `Generator`, whose output would carry the permission registry a
+/// provider never names.
+pub service GoClient {
+    /// The Go package `package_name` of the module `module_path`, without the `permissions` and
+    /// `roles` sub-packages or their name checks. Refuses a module path Go would. Its `go.mod`
+    /// is ignored: the provider has its own.
+    fn package_files(model: crucible.ir.Service, module_path: str, package_name: str) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError };
+}
+
+/// What a provider is published as.
+@derive(Eq, Show)
+pub struct Options {
+    /// The provider's Go module path.
+    pub module_path: str
+    /// The prefix of every resource type: `inventory` in `inventory_widget`.
+    pub provider_name: str
+    /// `hostname/namespace/name`, as Terraform's registry names it.
+    pub provider_address: str
+}
+
+/// The `terraform` target. `opts.bindings` selects the resources.
+pub layer crucible.codegen.terraform.Terraform: crucible.codegen.Generator needs { crucible.codegen.terraform.GoClient } {
+    fn kind() -> crucible.codegen.TargetKind { .Terraform }
+    /// The Go client refuses what it cannot call, and channels are refused by name.
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { crucible.codegen.all_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        generate_from(model, opts)?
+    }
+}
+
+priv fn generate_from(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree needs { GoClient } fails { crucible.codegen.CodegenError } {
+    let bindings = crucible.codegen.infra.Bindings.from_json(opts.bindings ?? .Null) catch {
+        crucible.codegen.infra.DecodeError { message } => fail crucible.codegen.CodegenError.Options { target: "terraform", problems: ["`bindings`: $message"] }
+    }
+    let plan = crucible.codegen.infra.resolve(model, bindings) catch {
+        crucible.codegen.infra.PlanRefused { diagnostics } => fail crucible.codegen.CodegenError.Refused { diagnostics }
+    }
+    let options = Options {
+        module_path: (opts.module_path ?? "").clone(),
+        provider_name: (opts.provider_name ?? "").clone(),
+        provider_address: (opts.provider_address ?? "").clone(),
+    }
+    provider(model, plan, options)?
+}
+
+/// The provider `plan` describes: `main.go`, `go.mod`, and `internal/provider` with the Go client
+/// and the plugin over it. Every problem is refused together, before the client is generated.
+pub fn provider(service: crucible.ir.Service, plan: crucible.codegen.infra.Plan, options: Options) -> crucible.codegen.GeneratedTree needs { GoClient } fails { crucible.codegen.CodegenError } {
+    let descriptors = checked_descriptors(service, plan, options)?
+    let client = GoClient.package_files(service, options.module_path, "provider")?
+    let files: Vec<crucible.codegen.GeneratedFile> = []
+    for file in client.entries() {
+        if file.path != "go.mod" {
+            files.push(crucible.codegen.GeneratedFile { path: "internal/provider/${file.path}", contents: file.contents.clone() })
+        }
+    }
+    files.push(crucible.codegen.GeneratedFile { path: "go.mod", contents: go_mod(options) })
+    files.push(crucible.codegen.GeneratedFile { path: "internal/provider/terraform.go", contents: plugin_source(options, descriptors) })
+    files.push(crucible.codegen.GeneratedFile { path: "main.go", contents: main_source(options) })
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+/// Every resource's descriptor, or every reason there is no provider.
+priv fn checked_descriptors(service: crucible.ir.Service, plan: crucible.codegen.infra.Plan, options: Options) -> std.json.Value fails { crucible.codegen.CodegenError } {
+    let errors = crucible.codegen.infra.unsupported_channels(service)
+    for entry in service.shapes.entries {
+        if entry.key.is_prelude() { continue }
+        let bare = crucible.codegen.common.trim_start_byte(service.name_of(entry.key), '_')
+        if crucible.ir.ascii_lower(bare) == "new" {
+            errors.push(entry.key, "Go declaration conflicts with the Terraform provider constructor New")
+        }
+    }
+    if !valid_name(options.provider_name) { errors.push(service.id, "Terraform provider name must be a lowercase identifier") }
+    if !is_provider_address(options.provider_address) { errors.push(service.id, "Terraform provider address must be hostname/namespace/name") }
+    let names: Set<str> = Set.new()
+    let descriptors: Vec<std.json.Value> = []
+    for resource in plan.resources {
+        let .Some(found) = descriptor(service, resource, mut errors) else { continue }
+        let name = match found.get_view("Name") {
+            .Some(value) => crucible.ir.json_str(value) ?? ""
+            .None => ""
+        }
+        if !names.insert(name.clone()) { errors.push(resource.id, "duplicate Terraform resource name") }
+        descriptors.push(found.clone())
+    }
+    if descriptors.is_empty() { errors.push(service.id, "no resources opted in with a Terraform binding") }
+    if !errors.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: errors } }
+    crucible.codegen.common.json_array(descriptors)
+}
+
+/// Three parts of ASCII letters, digits, `.`, `_` and `-`.
+priv fn is_provider_address(address: str) -> bool {
+    let parts = address.split("/")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if !crucible.codegen.common.is_ascii_alnum_scalar(c) && c != '.' && c != '_' && c != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn go_mod(options: Options) -> str {
+    "module ${options.module_path}\n\ngo 1.24.0\n\nrequire github.com/hashicorp/terraform-plugin-framework v1.16.1\n"
+}
+
+/// The plugin, with its name and descriptors as Go string literals. JSON's own quoting would
+/// leave a byte order mark raw, which Go refuses anywhere but a file's start.
+priv fn plugin_source(options: Options, descriptors: std.json.Value) -> str {
+    let named = PROVIDER_RUNTIME.replace("__PROVIDER_NAME__", crucible.codegen.common.quoted(options.provider_name))
+    named.replace("__DESCRIPTORS__", crucible.codegen.common.quoted(crucible.ir.json_compact(descriptors)))
+}
+
+priv fn main_source(options: Options) -> str {
+    let package = crucible.codegen.common.quoted("${options.module_path}/internal/provider")
+    let address = crucible.codegen.common.quoted(options.provider_address)
+    "package main\nimport (\n\"context\"\n\"log\"\n\"github.com/hashicorp/terraform-plugin-framework/providerserver\"\n$package\n)\nfunc main() { if err := providerserver.Serve(context.Background(), provider.New, providerserver.ServeOpts{Address: $address, ProtocolVersion: 6}); err != nil { log.Fatal(err) } }\n"
+}
