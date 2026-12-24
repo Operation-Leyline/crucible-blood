@@ -43,7 +43,7 @@ test "only this machine is reached unencrypted" {
 priv enum Change {
     Set { name: str, value: str },
     /// Moves the client's own credential into another header.
-    Move { to: str },
+    Move { from: str, to: str },
     Address { url: str },
     /// As `Address`, from the second attempt on.
     Later { url: str },
@@ -82,9 +82,9 @@ priv layer Changing: Interceptor needs { Interceptor, Steer, http.ClientStubCtrl
         for change in Steer.changes() {
             match change {
                 .Set { name, value } => request.headers.set(name, value) ?? (),
-                .Move { to } => {
-                    let value: str = request.headers.get("authorization") ?? ""
-                    request.headers.remove("authorization")
+                .Move { from, to } => {
+                    let value: str = request.headers.get(from) ?? ""
+                    request.headers.remove(from)
                     request.headers.set(to, value) ?? ()
                 }
                 .Address { url } => { request.url = url.clone() }
@@ -99,7 +99,7 @@ priv layer Changing: Interceptor needs { Interceptor, Steer, http.ClientStubCtrl
 priv bundle Steering = { Bench, Steered, Changing, std.sys.Clock.Test }
 
 /// `config`'s bearer call as `token`'s holder: how it ended, buffered and then streamed, and the
-/// `Authorization` headers of the requests that left.
+/// credentials of the requests that left.
 priv fn calls(move config: ClientConfig, token: str, changes: Vec<Change>, replies: Vec<http.StubReply>) -> (Vec<str>, Vec<str>) needs { Harness, Steer } {
     Steer.take(token, changes)
     let t = Transport.new(ClientConfig.with_retry(move config, eager(3u32)))
@@ -123,9 +123,14 @@ priv fn calls(move config: ClientConfig, token: str, changes: Vec<Change>, repli
 priv fn sent_credentials() -> Vec<str> needs { http.ClientStubCtrl } {
     let out: Vec<str> = []
     for r in http.ClientStubCtrl.requests() {
-        out.push(r.headers.get("authorization") ?? "none")
+        out.push(credential_in(r.headers))
     }
     out
+}
+
+/// The credential in `headers`: `Authorization`, or else the API key.
+priv fn credential_in(headers: http.ClientHeaders) -> str {
+    headers.get("authorization") ?? headers.get("x-api-key") ?? "anonymous"
 }
 
 /// A buffered reply that also opens a stream.
@@ -138,6 +143,18 @@ priv const REFUSED: str = "invalid request: refusing to send credentials over an
 
 priv fn plain() -> ClientConfig {
     ClientConfig.new(PLAIN)
+}
+
+/// A client of `endpoint` whose API key goes in a header of its own.
+priv fn keyed(endpoint: str) -> ClientConfig fails { ClientError } {
+    ClientConfig.new(endpoint).with_api_key("X-Api-Key", crucible.compat_pure.redact_str("k-secret"))?
+}
+
+/// As `keyed`, without the key: only the header's name is left.
+priv fn unkeyed(endpoint: str) -> ClientConfig fails { ClientError } {
+    let config = keyed(endpoint)?
+    config.headers.remove("x-api-key")
+    config
 }
 
 /// Both calls fail with `text`, and nothing left.
@@ -156,7 +173,7 @@ test "credentials are refused over http before anything is sent, and the refusal
         assert_kept(plain().with_api_key("Authorization", crucible.compat_pure.redact_str("secret"))?, "", [], REFUSED)
         // An interceptor adds one, moves the client's into another header, or changes the address.
         assert_kept(plain(), "", [Change.Set { name: "authorization", value: "Basic c2VjcmV0" }], REFUSED)
-        assert_kept(plain(), "secret", [Change.Move { to: "x-api-key" }], REFUSED)
+        assert_kept(plain(), "secret", [Change.Move { from: "authorization", to: "x-other" }], REFUSED)
         assert_kept(ClientConfig.new("https://api.example"), "secret", [Change.Address { url: "${PLAIN}/moved?key=secret" }], REFUSED)
         // The default port is left out, as in Rust.
         assert_kept(ClientConfig.new("http://api.example:80"), "secret", [], REFUSED.replace(":8080", ""))
@@ -174,18 +191,18 @@ test "an address that only looks local, or that no parser accepts, gets no crede
     }
 }
 
-/// Both calls succeed, and leave with `authorization`.
-priv fn assert_sent(move config: ClientConfig, token: str, changes: Vec<Change>, authorization: str) needs { Harness, Steer } {
+/// Both calls succeed, and leave with `credential`.
+priv fn assert_sent(move config: ClientConfig, token: str, changes: Vec<Change>, credential: str) needs { Harness, Steer } {
     let (ends, left) = calls(move config, token, changes, [answer()])
     assert ends == ["{}", "{}"]
-    assert left == [authorization.clone(), authorization.clone()]
+    assert left == [credential.clone(), credential.clone()]
 }
 
 test "http stays open without credentials, to this machine, or when allowed" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
-        assert_sent(plain(), "", [], "none")
-        // Only `Authorization` counts, as in Rust.
-        assert_sent(plain().with_api_key("x-api-key", crucible.compat_pure.redact_str("k-1"))?.with_header("Cookie", "a=b")?, "", [], "none")
+        assert_sent(plain(), "", [], "anonymous")
+        // Only `Authorization` and what `with_api_key` named count: no name is guessed.
+        assert_sent(plain().with_header("x-api-key", "k-1")?.with_header("Cookie", "a=b")?, "", [], "k-1")
         assert_sent(plain().with_allow_plaintext_credentials(true), "secret", [], "Bearer secret")
         assert_sent(ClientConfig.new("https://api.example"), "secret", [], "Bearer secret")
         assert_sent(ClientConfig.new("http://api.localhost:8080"), "secret", [], "Bearer secret")
@@ -199,6 +216,38 @@ test "a retry that would leave for a plaintext address is refused" {
         assert ends == [REFUSED.clone(), REFUSED.clone()]
         // One request of each call, to this machine.
         assert left == ["Bearer secret", "Bearer secret"]
+    }
+}
+
+test "an API key is a credential, whatever its header and whoever sets it" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        assert_kept(keyed(PLAIN)?, "", [], REFUSED)
+        // Two headers named, and a key in the second alone.
+        let both = unkeyed(PLAIN)?.with_api_key("x-client-id", crucible.compat_pure.redact_str("id-secret"))?
+        assert_kept(move both, "", [], REFUSED)
+        // Set by hand, before the call and in an interceptor.
+        assert_kept(unkeyed(PLAIN)?.with_header("x-API-key", "by hand")?, "", [], REFUSED)
+        assert_kept(unkeyed(PLAIN)?, "", [Change.Set { name: "x-api-KEY", value: "by hand" }], REFUSED)
+        // An interceptor moves the key into another header, or changes the address.
+        assert_kept(keyed(PLAIN)?, "", [Change.Move { from: "x-api-key", to: "x-other" }], REFUSED)
+        assert_kept(keyed("https://api.example")?, "", [Change.Address { url: "${PLAIN}/moved?key=secret" }], REFUSED)
+
+        // The name alone keeps nothing back.
+        assert_sent(unkeyed(PLAIN)?, "", [], "anonymous")
+        assert_sent(keyed(PLAIN)?.with_allow_plaintext_credentials(true), "", [], "k-secret")
+        assert_sent(keyed("https://api.example")?, "", [], "k-secret")
+        for host in ["localhost", "LOCALHOST", "api.localhost", "127.0.0.1", "127.10.20.30", "[::1]"] {
+            assert_sent(keyed("http://$host:8080")?, "", [], "k-secret")
+        }
+    }
+}
+
+test "a retry that would take an API key to a plaintext address is refused" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Steering } {
+        let (ends, left) = calls(keyed("http://localhost")?, "", [Change.Later { url: PLAIN }], [reply(503u16, ""), answer()])
+        assert ends == [REFUSED.clone(), REFUSED.clone()]
+        // One request of each call, to this machine.
+        assert left == ["k-secret", "k-secret"]
     }
 }
 
@@ -264,6 +313,53 @@ test "a channel keeps credentials off ws, except to this machine or when allowed
         assert connected(runner_channel("http://runner.example")?, "") == ["connect ws://runner.example/run?key=secret anonymous", "close"]
         assert connected(runner_channel("http://api.localhost:1")?, "secret") == ["connect ws://api.localhost:1/run?key=secret Bearer secret", "close"]
         assert connected(runner_channel("https://runner.example")?, "secret") == ["connect wss://runner.example/run?key=secret Bearer secret", "close"]
+    }
+}
+
+test "a channel keeps an API key off ws, except to this machine or when allowed" {
+    provide { ChannelBench, Steered, Cancellation.Never } {
+        assert connected(ChannelConfig.new(keyed("http://runner.example")?, "/run")?, "") == [CHANNEL_REFUSED.clone()]
+        // Set by hand on the channel itself.
+        let own = ChannelConfig.new(unkeyed("http://runner.example")?, "/run")?
+        own.headers.set("x-API-key", "by hand")
+        assert connected(move own, "") == [CHANNEL_REFUSED.clone()]
+
+        assert connected(ChannelConfig.new(unkeyed("http://runner.example")?, "/run")?, "") == ["connect ws://runner.example/run anonymous", "close"]
+        let allowed = ChannelConfig.new(keyed("http://runner.example")?.with_allow_plaintext_credentials(true), "/run")?
+        assert connected(move allowed, "") == ["connect ws://runner.example/run k-secret", "close"]
+        assert connected(ChannelConfig.new(keyed("https://runner.example")?, "/run")?, "") == ["connect wss://runner.example/run k-secret", "close"]
+        for host in ["localhost", "api.localhost", "127.10.20.30", "[::1]"] {
+            assert connected(ChannelConfig.new(keyed("http://$host:1")?, "/run")?, "") == ["connect ws://$host:1/run k-secret", "close"]
+        }
+    }
+}
+
+test "a reconnect sends an API key again, under the same rule" {
+    provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+        Sockets.script([], [SocketEvent.Ended { reason: "gone" }])
+        assert seen_events(ChannelConfig.new(keyed("http://localhost")?, "/run")?, 2u64) == ["disconnected: gone", "reconnected"]
+        assert Sockets.log() == ["connect ws://localhost/run k-secret", "close", "connect ws://localhost/run k-secret", "close"]
+
+        // The channel's own settings cannot change once it is open, so the address changes under it.
+        Sockets.script([], [SocketEvent.Ended { reason: "gone" }])
+        let c: ChannelClient = ChannelClient.connect(ChannelConfig.new(keyed("http://localhost")?, "/run")?)?
+        defer ChannelClient.close(move c)
+        c.config.url = "ws://runner.example/run"
+        assert [event_text(c.recv()), event_text(c.recv())] == ["disconnected: gone", "closed: ${CHANNEL_REFUSED}"]
+        assert Sockets.log() == ["connect ws://localhost/run k-secret", "close"]
+    }
+}
+
+test "a channel that takes no authentication gets no API key, on ws or wss, at first or again" {
+    for (endpoint, url) in [("http://runner.example", "ws://runner.example/run"), ("https://runner.example", "wss://runner.example/run")] {
+        provide { ChannelBench, TokenProvider.None, Cancellation.Never } {
+            Sockets.script([], [SocketEvent.Ended { reason: "gone" }])
+            let config: ChannelConfig = ChannelConfig.new(keyed(endpoint)?.with_header("x-team", "blue")?, "/run")?.without_token()
+            // The program's other headers stay.
+            assert config.headers.get("x-team") == .Some("blue")
+            assert seen_events(move config, 2u64) == ["disconnected: gone", "reconnected"]
+            assert Sockets.log() == ["connect $url anonymous", "close", "connect $url anonymous", "close"]
+        }
     }
 }
 

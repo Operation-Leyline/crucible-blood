@@ -52,19 +52,20 @@ refusing to send credentials over an unencrypted connection to http://weather.in
 
 A [channel](streaming.md#a-client-for-both) with a `ws` address fails with `ChannelError.Invalid`. A reconnect that is refused closes the channel.
 
-- **Credentials are the token and any `Authorization` header**: one from `with_header`, a header member or an `Interceptor` too. As in Rust, other headers do not count, and neither does a key that `with_api_key` puts in one, such as `x-api-key`.
+- **Credentials are the token, any `Authorization` header, and API keys** set with `ClientConfig.with_api_key`, whatever their header. A header counts too when your program sets it itself, with `with_header`, a header member or an `Interceptor`.
+- **A key in a header that `with_api_key` does not name is not recognised**, such as one set with `with_header("x-api-key", key)` alone. It is sent over `http` to any address. Set keys with `with_api_key`.
 - **This machine needs no setting:** `localhost`, names under `.localhost`, `127.0.0.0/8` and `[::1]`.
-- **An `anonymous` channel never gets the token**, over `ws` or `wss`. Neither does one whose authentication schemes are all something other than bearer.
+- **An `anonymous` channel never gets the token or an API key**, over `ws` or `wss`. Neither does one whose authentication schemes are all something other than bearer. `anonymous` operations get no token, but they do get the API key. If something in front of the service needs a key on such a channel, connect it with a `ClientConfig` of its own that sets the header with `with_header` and never names it in `with_api_key`: a named header is left out, whoever set it. Do this only for a `wss` address, because the check does not recognise such a key.
 
-**This breaks services that call each other over plain `http` with a token**, also inside a private or container network. Change the address to `https`. If you accept that anyone on the network path can read and reuse the token, allow it for that client; its channels inherit the setting:
+**This breaks programs that send a token or an API key over plain `http` to another machine**, also inside a private or container network, and programs whose `anonymous` channels need the API key. Change the address to `https`. If you accept that anyone on the network path can read and reuse the credential, allow it for that client; its channels inherit the setting:
 
 ```blood
 let config = crucible.client.ClientConfig.new("http://weather.internal:3000").with_allow_plaintext_credentials(true)
 ```
 
-It is not enough on its own: `http.Client.Host` still refuses every `http` address, and `http.Client.Reactor` and `ChannelSockets.Live` until you allow cleartext there. Packages generated before this change need `crucible generate` again to keep the token off anonymous channels. Tests over `http.Call.Loopback` that send a token must use `crucible.test.loopback_config()` or an endpoint of this machine.
+It is not enough on its own: `http.Client.Host` still refuses every `http` address, and `http.Client.Reactor` and `ChannelSockets.Live` until you allow cleartext there. Packages generated before this change need `crucible generate` again to keep the token and the API key off anonymous channels. Tests over `http.Call.Loopback` that send a token must use `crucible.test.loopback_config()` or an endpoint of this machine.
 
-The client follows no redirects. If you add `http.Client.Redirects`, the check does not see where it goes; that layer drops `Authorization` when the scheme, host or port changes, but keeps other headers. It does not see headers that other layers under `http.Call.FromClient` add either, such as those of `http.Client.Bearer`.
+The client follows no redirects. If you add `http.Client.Redirects`, the check does not see where it goes; that layer drops `Authorization` when the scheme, host or port changes, but keeps other headers. **An API key in a header of its own, such as `x-api-key`, follows the redirect to the other address.** Do not use that layer with such a key unless you trust every address the service can redirect to. The check does not see headers that other layers under `http.Call.FromClient` add either, such as those of `http.Client.Bearer`.
 
 ## Testing a service with its client
 
