@@ -7,7 +7,7 @@ Compares the Blood `crucible` binary (`apps/cli`, `crucible.cli.main`) directly 
 | **Layer 1** | `crucible check` | All models under `tests/models/*` + `e2e/weather-model` | Exit-code parity (accept vs refuse) and diagnostic code parity |
 | **Layer 2** | `crucible compile --json` | All valid models under `tests/models/*` + `e2e/weather-model` | Byte-for-byte canonical `FORMAT = 5` IR JSON parity (normalizing only `"compiler"`) |
 | **Layer 3** | `crucible diff --json` | Versioned models & `e2e/weather-model` | Identical exit code and JSON diff output |
-| **Layer 4** | `crucible generate <target>` | All `crates/crucible-codegen-*/tests/golden` target suites | Byte-for-byte generated file-tree parity (normalizing provenance strings) |
+| **Layer 4** | `crucible generate <target>`, `new`, `scaffold`, `export-artifact`, every command's arguments and help | Every model package and golden directory of the checkout | Equal file trees, standard output and error, refusals and exit codes (normalizing only the provenance `compiler` string) |
 
 ## Usage
 
@@ -24,6 +24,10 @@ python3 tools/parity/run_parity.py \
   --layer all \
   --json-report tools/parity/reports/parity.json
 
+# One codegen target, or one command, of layer 4
+python3 tools/parity/run_parity.py --layer 4 --target go
+python3 tools/parity/run_parity.py --layer 4 --target rust --target scaffold --filter 'rust output*'
+
 # Strict CI mode (fails if any command is still unimplemented)
 python3 tools/parity/run_parity.py \
   --rust-repo /home/orca/projects/crucible/crucible \
@@ -35,4 +39,16 @@ python3 tools/parity/run_parity.py \
 
 - **Read-only on Rust Crucible:** If `--rust-bin` is not supplied and no prebuilt binary exists under `<rust-repo>/target/`, the runner builds `crucible-cli` into `tools/parity/.cache/rust-target` (`CARGO_TARGET_DIR`) so the upstream Rust checkout is never modified or dirtied.
 - **Blood binary:** If `--blood-bin` is not supplied, the runner builds `crucible.cli.main` into `tools/parity/.cache/crucible-blood`.
-- **Phase 0 baseline:** Commands not yet implemented in `apps/cli` exit `2` with `"not yet implemented"` and are tallied under `NotImpl` rather than crashing the harness.
+- **Not yet implemented:** Commands that exit `2` with `"not yet implemented"` (now `crucible sdk`) are tallied under `NotImpl`.
+
+## Layer 4
+
+`layer4.py` runs each case's command lines with both CLIs, each in its own directory laid out the same way, and compares the exit codes, both output streams and every file, link and directory left behind. The groups `--target` names are the codegen targets (`rust-server` is `generate rust` without `--client`) and `args`, `new`, `scaffold` and `export-artifact`. For each target the cases are:
+
+- every model package, for the external and the internal audience, and for each older release it froze;
+- the target's options, with good and bad values, and for `cdk` and `terraform` the bindings and configuration with each value removed or replaced in turn;
+- what may be in the output already: the last run's files, edited, removed or stale; files, directories and links of the user's; good, broken and hostile `.crucible` manifests; and a copy of each golden directory.
+
+`args` reads the commands and options from the Rust CLI's help, so a new one is compared without a change here. `export-artifact` runs over a fake Cargo.
+
+A difference that is meant is listed in `KNOWN` with its reason and the pattern that explains it: with the pattern replaced on both sides, the case must match in full. Such cases are counted under `Skip`. The whole layer takes about two minutes on 16 processors; `--jobs` sets how many cases run at once.

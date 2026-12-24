@@ -7,11 +7,13 @@ modifies or dirties it) and compares outputs across four parity layers:
   Layer 1: `check` exit-code (accept vs refuse) and diagnostic codes on `tests/models/*`
   Layer 2: `compile --json` (FORMAT = 5) byte-for-byte IR JSON parity (normalizing `"compiler"`)
   Layer 3: `diff --json` compatibility findings & `.cru` formatter parity on versioned models
-  Layer 4: Golden file-tree parity across all `crates/crucible-codegen-*/tests/golden` targets
+  Layer 4: whole file trees, output, refusals and exit codes of `generate <target>`, `new`,
+           `scaffold` and `export-artifact` over every model and golden directory
 
 Usage:
   python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 1 --filter weather
   python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer all --json-report tools/parity/reports/latest.json
+  python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 4 --target go
 """
 
 from __future__ import annotations
@@ -25,20 +27,18 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+import layer4
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = REPO_ROOT / "tools" / "parity" / ".cache"
 
 DIAG_CODE_RE = re.compile(r"\b(?:[EW]\d{3,4}|crucible\.[a-z0-9._-]+|compat\.[a-z0-9._-]+)\b")
 COMPILER_FIELD_RE = re.compile(r'("compiler"\s*:\s*)"[^"]*"')
-PROVENANCE_LINE_RE = re.compile(
-    r"(crucible(?:-blood)?\s+\d+\.\d+\.\d+(?:\s+\([^)]+\))?)", re.IGNORECASE
-)
 
 
 @dataclass
@@ -103,10 +103,6 @@ def normalize_ir_json(text: str) -> str:
     return COMPILER_FIELD_RE.sub(r'\1"<normalized>"', text)
 
 
-def normalize_generated_text(text: str) -> str:
-    return PROVENANCE_LINE_RE.sub("crucible <normalized>", text)
-
-
 def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     if explicit:
         p = Path(explicit).expanduser().resolve()
@@ -130,6 +126,8 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env.setdefault("CARGO_BUILD_JOBS", "4")
+    # Built without a source revision, as the Blood binary is, so `new` writes the same manifest.
+    env["GIT_DIR"] = "/nonexistent"
     print(f"[parity] Building Rust crucible into {target_dir} (read-only against {rust_repo})...", flush=True)
     proc = subprocess.run(
         [
@@ -405,152 +403,25 @@ def run_layer_3(rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str |
 
 # Canonical CLI flags to invoke `crucible generate <target>` against e2e/weather-model
 # for each of the codegen crates carrying `tests/golden`.
-TARGET_GENERATE_ARGS: dict[str, list[str]] = {
-    "openapi": ["openapi", "{model}", "--out", "{out}/weather.openapi.json"],
-    "jsonschema": ["jsonschema", "{model}", "--shape", "GetCityInput", "--out", "{out}/schema.json"],
-    "docs": ["docs", "{model}", "--out", "{out}"],
-    "rust": ["rust", "{model}", "--out", "{out}/weather.rs"],
-    "ts": ["ts", "{model}", "--out", "{out}", "--package-name", "@example/weather"],
-    "python": ["python", "{model}", "--out", "{out}", "--package-name", "weather-sdk", "--module-name", "weather_sdk"],
-    "go": ["go", "{model}", "--out", "{out}", "--module-path", "example.com/weather", "--package-name", "weather"],
-    "java": ["java", "{model}", "--out", "{out}", "--group-id", "com.example", "--artifact-id", "weather", "--package-name", "com.example.weather"],
-    "kotlin": ["kotlin", "{model}", "--out", "{out}", "--group-id", "com.example", "--artifact-id", "weather", "--package-name", "com.example.weather"],
-    "csharp": ["csharp", "{model}", "--out", "{out}", "--namespace", "Example.Weather", "--package-id", "Example.Weather"],
-    "swift": ["swift", "{model}", "--out", "{out}", "--package-name", "WeatherSDK", "--module-name", "WeatherSDK"],
-    "dart": ["dart", "{model}", "--out", "{out}", "--package-name", "weather_sdk"],
-    "php": ["php", "{model}", "--out", "{out}", "--package-name", "example/weather", "--namespace", "Example\\Weather"],
-    "ruby": ["ruby", "{model}", "--out", "{out}", "--package-name", "weather_sdk", "--module-name", "WeatherSdk"],
-    "cpp": ["cpp", "{model}", "--out", "{out}", "--package-name", "weather_sdk", "--namespace", "weather"],
-    "c": ["c", "{model}", "--out", "{out}", "--package-name", "weather_sdk", "--prefix", "weather"],
-    "r": ["r", "{model}", "--out", "{out}", "--package-name", "weathersdk"],
-}
-
-
-def snapshot_tree(root: Path) -> dict[str, str]:
-    files: dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            rel = path.relative_to(root).as_posix()
-            files[rel] = normalize_generated_text(path.read_text(encoding="utf-8", errors="replace"))
-    return files
-
-
-def run_layer_4(rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None) -> LayerSummary:
-    summary = LayerSummary(layer=4, title="All-Language Codegen Golden Tree Parity (`generate <target>`)")
-    crates_dir = rust_repo / "crates"
-    weather_model = rust_repo / "e2e" / "weather-model"
-
-    golden_dirs = sorted(crates_dir.glob("crucible-codegen-*/tests/golden"))
-    for golden_dir in golden_dirs:
-        crate_name = golden_dir.parents[1].name  # e.g. crucible-codegen-ts
-        target = crate_name.removeprefix("crucible-codegen-")
-        if not matches_filter(target, pattern) and not matches_filter(crate_name, pattern):
-            continue
-
-        golden_file_count = sum(1 for p in golden_dir.rglob("*") if p.is_file())
-        args_template = TARGET_GENERATE_ARGS.get(target)
-        summary.total += 1
-
-        if not args_template or not weather_model.is_dir():
-            # Targets requiring extra config/bindings (cdk, terraform, cli) or internal common crate:
-            # still probe `blood generate <target>` so status is recorded cleanly.
-            t0 = time.monotonic()
-            b_rc, _b_out, b_err = run_cmd([str(blood_bin), "generate", target])
-            ms = int((time.monotonic() - t0) * 1000)
-            if is_not_implemented(b_rc, b_err):
-                summary.not_implemented += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=4,
-                        name=f"{crate_name} ({golden_file_count} golden files)",
-                        status="not_implemented",
-                        detail="blood=not_implemented (requires target-specific bindings/config)",
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
-            else:
-                summary.skipped += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=4,
-                        name=f"{crate_name} ({golden_file_count} golden files)",
-                        status="skip",
-                        detail="target requires explicit bindings/config fixture",
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
-            continue
-
-        t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix=f"parity-{target}-") as tmp:
-            rust_out = Path(tmp) / "rust"
-            blood_out = Path(tmp) / "blood"
-            rust_out.mkdir()
-            blood_out.mkdir()
-
-            r_args = [a.format(model=weather_model, out=rust_out) for a in args_template]
-            b_args = [a.format(model=weather_model, out=blood_out) for a in args_template]
-
-            r_rc, _r_out, r_err = run_cmd([str(rust_bin), "generate", *r_args])
-            b_rc, _b_out, b_err = run_cmd([str(blood_bin), "generate", *b_args])
-            ms = int((time.monotonic() - t0) * 1000)
-
-            label = f"{crate_name} ({golden_file_count} golden files)"
-            if is_not_implemented(b_rc, b_err):
-                summary.not_implemented += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=4,
-                        name=label,
-                        status="not_implemented",
-                        detail=f"rust_rc={r_rc}, blood=not_implemented",
-                        rust_rc=r_rc,
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
-                continue
-
-            if r_rc != 0 or b_rc != 0:
-                summary.failed += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=4,
-                        name=label,
-                        status="fail",
-                        detail=f"generate failed: rust_rc={r_rc} blood_rc={b_rc} ({b_err.strip()[:120]})",
-                        rust_rc=r_rc,
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
-                continue
-
-            r_tree = snapshot_tree(rust_out)
-            b_tree = snapshot_tree(blood_out)
-            if r_tree == b_tree:
-                summary.passed += 1
-                summary.cases.append(
-                    CaseResult(layer=4, name=label, status="pass", rust_rc=r_rc, blood_rc=b_rc, duration_ms=ms)
-                )
-            else:
-                missing = sorted(set(r_tree) - set(b_tree))
-                extra = sorted(set(b_tree) - set(r_tree))
-                changed = sorted(k for k in (set(r_tree) & set(b_tree)) if r_tree[k] != b_tree[k])
-                summary.failed += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=4,
-                        name=label,
-                        status="fail",
-                        detail=f"tree mismatch: missing={len(missing)} extra={len(extra)} changed={len(changed)}",
-                        rust_rc=r_rc,
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
+def run_layer_4(
+    rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None, targets: list[str], jobs: int
+) -> LayerSummary:
+    """What both CLIs write: see `layer4.py` for the cases."""
+    summary = LayerSummary(layer=4, title="Generated Trees, Refusals & Exit Codes (`generate`, `new`, `scaffold`, `export-artifact`)")
+    for target, verdicts in layer4.run(rust_bin, blood_bin, rust_repo, targets, lambda name: matches_filter(name, pattern), jobs):
+        counts = {"pass": 0, "known": 0, "fail": 0, "not_implemented": 0}
+        for verdict in verdicts:
+            counts[verdict.status] += 1
+            status = "skip" if verdict.status == "known" else verdict.status
+            name = f"{target} {verdict.case.name}"
+            summary.cases.append(CaseResult(4, name, status, verdict.detail, verdict.rust_rc, verdict.blood_rc, verdict.ms))
+        summary.total += len(verdicts)
+        summary.passed += counts["pass"]
+        summary.skipped += counts["known"]
+        summary.failed += counts["fail"]
+        summary.not_implemented += counts["not_implemented"]
+        shown = ", ".join(f"{count} {status}" for status, count in counts.items() if count)
+        print(f"[parity] {target}: {shown or 'no cases'}", flush=True)
     return summary
 
 
@@ -623,6 +494,18 @@ def main() -> int:
         help="Substring or glob filter on model or target names",
     )
     parser.add_argument(
+        "--target",
+        action="append",
+        choices=[*layer4.TARGETS, *layer4.GROUPS],
+        help="Layer 4 only: one codegen target or command to compare; repeat for more (default: all)",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(8, os.cpu_count() or 1),
+        help="Layer 4 only: how many cases run at once (default: 8, or the number of processors)",
+    )
+    parser.add_argument(
         "--json-report",
         default=None,
         help="Optional path to write full JSON parity report",
@@ -656,7 +539,7 @@ def main() -> int:
         elif layer == 3:
             summaries.append(run_layer_3(rust_bin, blood_bin, rust_repo, args.filter))
         elif layer == 4:
-            summaries.append(run_layer_4(rust_bin, blood_bin, rust_repo, args.filter))
+            summaries.append(run_layer_4(rust_bin, blood_bin, rust_repo, args.filter, args.target or [*layer4.TARGETS, *layer4.GROUPS], args.jobs))
 
     print_scorecard(summaries, rust_ver, blood_ver)
 

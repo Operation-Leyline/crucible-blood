@@ -1,0 +1,344 @@
+/// `crucible generate <target>` (Rust `crucible-cli/src/main.rs`, `generate`): the model lowered
+/// for the target, the files its options name read, its generator run, and the output published.
+namespace crucible.cli
+
+/// Runs `crucible generate` for the target `kind`.
+priv fn generate_command(kind: crucible.codegen.TargetKind, m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match kind {
+        .Docs => docs_command(m, mut console)
+        .OpenApi | .JsonSchema => document_command(kind, m, mut console)
+        .Cdk | .Terraform => provisioning_command(kind, m, mut console)
+        .Cli => service_cli_command(m, mut console)
+        .Rust => if has_option(m, "client") { client_command(kind, m, mut console) } else { rust_server_command(m, mut console) }
+        _ => client_command(kind, m, mut console)
+    }
+}
+
+// ── The model ────────────────────────────────────────────────────────────────────────────
+
+priv fn audience_of(m: CommandLine) -> crucible.ir.Audience {
+    if option_value(m, "audience") is .Some("internal") { .Internal } else { .External }
+}
+
+/// The model the command names, guarded, as the release `--api-version` names sees it.
+priv fn lowered(m: CommandLine, mut console: Console) -> Result<crucible.ir.Service, str> needs { std.sys.Fs } {
+    match build_guarded(Source { model: operand_at(m, 0), service: option_value(m, "service") }, mut console) {
+        .Ok(full) => select_release(full, option_value(m, "api-version")),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn projected(service: crucible.ir.Service, audience: crucible.ir.Audience) -> Result<crucible.ir.Service, str> {
+    try { .Ok(crucible.ir.project(service, audience)?) } catch {
+        crucible.ir.AudienceRefused { diagnostics } => .Err(diagnostics.text())
+    }
+}
+
+/// `lowered`, projected to the audience asked for.
+priv fn lowered_for_audience(m: CommandLine, mut console: Console) -> Result<crucible.ir.Service, str> needs { std.sys.Fs } {
+    match lowered(m, mut console) {
+        .Ok(service) => projected(service, audience_of(m)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Why `service` cannot be generated with `capabilities`.
+priv fn require(service: crucible.ir.Service, capabilities: crucible.ir.Capabilities) -> Result<(), str> {
+    let missing = capabilities.check(required_features(service))
+    if missing.is_empty() { .Ok(()) } else { .Err(missing.text()) }
+}
+
+/// The model a client is generated from. Its capabilities are checked on what the client
+/// generates, without the sender-signed operations it leaves out, so a construct only they use
+/// does not stop it.
+priv fn lowered_for_client(m: CommandLine, capabilities: crucible.ir.Capabilities, mut console: Console) -> Result<crucible.ir.Service, str> needs { std.sys.Fs } {
+    let service = match lowered_for_audience(m, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match require(crucible.ir.client_view(service), capabilities) {
+        .Ok(_) => .Ok(service),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ── The outcome ──────────────────────────────────────────────────────────────────────────
+
+/// A generator's refusal under `told`; files that cannot be written together are told as
+/// writing them would tell it.
+priv fn refusal(told: str, out: str, e: crucible.codegen.CodegenError) -> str {
+    match e {
+        .Refused { diagnostics } => "${told}:\n${diagnostics.text()}"
+        .Output { message } => "cannot write ${out}: ${message}"
+        .Options { .. } => "${told}:\n${e.text()}"
+    }
+}
+
+/// Publishes `tree` in `out`, and says so.
+priv fn publish_package(out: str, tree: crucible.codegen.GeneratedTree, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    if publish(out, tree) is .Err(e) {
+        return .Err("cannot write ${out}: ${e}")
+    }
+    console.out.push_str("wrote ${tree.len()} files to ${out}\n")
+    .Ok(())
+}
+
+/// Writes one generated file in a directory that must be there, and says so.
+priv fn publish_file(out: str, text: str, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    if write_plain_file(out, text) is .Err(e) {
+        return .Err(e)
+    }
+    console.out.push_str("wrote ${out}\n")
+    .Ok(())
+}
+
+// ── Clients ──────────────────────────────────────────────────────────────────────────────
+
+/// A client package in the language `kind` writes.
+priv fn client_command(kind: crucible.codegen.TargetKind, m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let service = match lowered_for_client(m, target_capabilities(kind), mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let opts = client_options(m)
+    if option_value(m, "package-json") is .Some(path) {
+        match read_json(path, .Anything, "${path} is not JSON") {
+            .Ok(value) => opts.package_json = .Some(crucible.ir.json_dedupe(value)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    match read_metadata(m) {
+        .Ok(metadata) => opts.metadata = metadata,
+        .Err(e) => return .Err(e),
+    }
+    let runtime_problem: Option<str> = .None
+    if option_value(m, "runtime-path") is .Some(path) {
+        match resolved(path) {
+            .Ok(at) => match local_runtime_version(at) {
+                .Ok(version) => opts.runtime = .Path { path: at, version },
+                .Err(e) => {
+                    // The generator tells every other problem, and this one in its place.
+                    opts.runtime = .Path { path: at, version: "" }
+                    runtime_problem = .Some(e)
+                }
+            }
+            .Err(e) => return .Err("cannot locate ${path}: ${e}"),
+        }
+    }
+    let out = option_value(m, "out") ?? ""
+    let told = if kind == .Rust { "cannot generate the Rust SDK" } else { "cannot generate the ${kind.spec().display} client" }
+    let tree: crucible.codegen.GeneratedTree = target_tree(kind, service, opts) catch {
+        crucible.codegen.CodegenError.Refused { diagnostics } => return .Err("${told}:\n${with_runtime_problem(diagnostics, runtime_problem).text()}")
+        e => return .Err(refusal(told, out, e))
+    }
+    publish_package(out, tree, mut console)
+}
+
+/// `diagnostics` with what is wrong with the local runtime said as it was found.
+priv fn with_runtime_problem(diagnostics: crucible.ir.Diagnostics, problem: Option<str>) -> crucible.ir.Diagnostics {
+    let .Some(found) = problem else { return diagnostics.clone() }
+    let out = crucible.ir.Diagnostics.new()
+    for d in diagnostics.items {
+        out.push(d.shape, if d.message.contains("invalid local runtime Cargo package version") { found } else { d.message })
+    }
+    out
+}
+
+/// What the command line says of a client package. An option the target does not have is never
+/// given, so each is read whatever the target.
+priv fn client_options(m: CommandLine) -> crucible.codegen.GenerateOptions {
+    crucible.codegen.GenerateOptions {
+        audience: audience_of(m),
+        package_name: option_value(m, "package-name"),
+        package_version: option_value(m, "package-version"),
+        group_id: option_value(m, "group-id"),
+        artifact_id: option_value(m, "artifact-id"),
+        package_id: option_value(m, "package-id"),
+        module_name: option_value(m, "module-name"),
+        module_path: option_value(m, "module-path"),
+        namespace_name: option_value(m, "namespace"),
+        prefix: option_value(m, "prefix"),
+        client_name: option_value(m, "client-name"),
+        endpoint: option_value(m, "endpoint"),
+        middleware: option_values(m, "middleware"),
+    }
+}
+
+/// The metadata a package carries, with the files it names read as text with LF line endings.
+priv fn read_metadata(m: CommandLine) -> Result<crucible.codegen.common.PackageMetadata, str> needs { std.sys.Fs } {
+    let metadata = crucible.codegen.common.PackageMetadata {}
+    metadata.description = option_value(m, "description")
+    metadata.repository = option_value(m, "repository")
+    metadata.homepage = option_value(m, "homepage")
+    metadata.documentation = option_value(m, "documentation")
+    metadata.license = option_value(m, "license")
+    metadata.authors = option_values(m, "author")
+    metadata.keywords = option_values(m, "keyword")
+    metadata.is_private = has_option(m, "private")
+    for name in ["license-file", "readme", "agents"] {
+        let .Some(path) = option_value(m, name) else { continue }
+        let text: Option<str> = match read_file(path) {
+            .Ok(t) => .Some(crucible.codegen.common.normalize_text(t)),
+            .Err(e) => return .Err("cannot read ${path}: ${e}"),
+        }
+        if name == "license-file" {
+            metadata.license_file = text
+        } else if name == "readme" {
+            metadata.readme = text
+        } else {
+            metadata.agents = text
+        }
+    }
+    if option_value(m, "npm-registry") is .Some(url) {
+        metadata.registry = .Some(.Npm { url, access: option_value(m, "npm-access") })
+    }
+    .Ok(metadata)
+}
+
+/// Whether the command line says anything of a package's metadata.
+priv fn gives_metadata(m: CommandLine) -> bool {
+    for flag in metadata_flags() {
+        if has_option(m, flag.name) {
+            return true
+        }
+    }
+    false
+}
+
+// ── Rust server bindings ─────────────────────────────────────────────────────────────────
+
+/// `generate rust` without `--client`: the bindings, as one file. A server keeps the full
+/// contract, whatever the audience.
+priv fn rust_server_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    if gives_metadata(m) {
+        return .Err("package metadata describes a client package: add --client")
+    }
+    let service = match lowered(m, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if require(service, crucible.codegen.rust.rust_capabilities()) is .Err(e) {
+        return .Err(e)
+    }
+    let options = crucible.codegen.ServerOptions {
+        validation_error: shape_value(m, "validation-error"),
+        internal_error: shape_value(m, "internal-error"),
+        unknown_operation_error: shape_value(m, "unknown-operation-error"),
+        strict_inputs: has_option(m, "strict-inputs"),
+    }
+    let out = option_value(m, "out") ?? ""
+    let code: str = crucible.codegen.rust.generate_server(service, options) catch {
+        e => return .Err(refusal("cannot generate the Rust code", out, e))
+    }
+    publish_file(out, code, mut console)
+}
+
+/// The shape id given for the option `name`; the parser has checked that it is one.
+priv fn shape_value(m: CommandLine, name: str) -> Option<crucible.ir.ShapeId> {
+    match option_value(m, name) {
+        .Some(text) => crucible.ir.ShapeId.try_parse(text),
+        .None => .None,
+    }
+}
+
+// ── OpenAPI and JSON Schema ──────────────────────────────────────────────────────────────
+
+/// The targets that write one JSON file.
+priv fn document_command(kind: crucible.codegen.TargetKind, m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let service = match lowered_for_audience(m, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if require(service, target_capabilities(kind)) is .Err(e) {
+        return .Err(e)
+    }
+    let out = option_value(m, "out") ?? ""
+    let told = "cannot generate ${kind.spec().display}"
+    let text: str = if kind == .OpenApi {
+        crucible.codegen.openapi.openapi_document(service, option_value(m, "endpoint")) catch { e => return .Err(refusal(told, out, e)) }
+    } else {
+        crucible.codegen.jsonschema.schema_document(service, option_value(m, "shape") ?? "") catch { e => return .Err(refusal(told, out, e)) }
+    }
+    publish_file(out, text, mut console)
+}
+
+// ── CDK and Terraform ────────────────────────────────────────────────────────────────────
+
+/// The targets that provision a service's resources.
+priv fn provisioning_command(kind: crucible.codegen.TargetKind, m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let service = match lowered_for_audience(m, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let at = option_value(m, "bindings") ?? ""
+    let document = match read_json(at, .Bindings, "invalid configuration ${at}") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let bindings: crucible.codegen.infra.Bindings = crucible.codegen.infra.Bindings.from_json(document) catch {
+        crucible.codegen.infra.DecodeError { message } => return .Err("invalid configuration ${at}: ${message}")
+    }
+    let options: Option<crucible.codegen.cdk.Options> = .None
+    if option_value(m, "config") is .Some(path) {
+        match read_json(path, .CdkOptions, "invalid configuration ${path}") {
+            .Ok(value) => {
+                let read: crucible.codegen.cdk.Options = crucible.codegen.cdk.Options.from_json(value) catch {
+                    crucible.codegen.infra.DecodeError { message } => return .Err("invalid configuration ${path}: ${message}")
+                }
+                options = .Some(read)
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    let plan: crucible.codegen.infra.Plan = crucible.codegen.infra.resolve(service, bindings) catch {
+        crucible.codegen.infra.PlanRefused { diagnostics } => return .Err("invalid provisioning bindings:\n${diagnostics.text()}")
+    }
+    let out = option_value(m, "out") ?? ""
+    let tree: crucible.codegen.GeneratedTree = if options is .Some(library) {
+        crucible.codegen.cdk.library(service, plan, library) catch { e => return .Err(refusal("cannot generate CDK constructs", out, e)) }
+    } else {
+        let provider = crucible.codegen.terraform.Options {
+            module_path: option_value(m, "module-path") ?? "",
+            provider_name: option_value(m, "provider-name") ?? "",
+            provider_address: option_value(m, "provider-address") ?? "",
+        }
+        terraform_provider(service, plan, provider) catch { e => return .Err(refusal("cannot generate Terraform provider", out, e)) }
+    }
+    publish_package(out, tree, mut console)
+}
+
+priv fn terraform_provider(service: crucible.ir.Service, plan: crucible.codegen.infra.Plan, options: crucible.codegen.terraform.Options) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    provide { crucible.codegen.go.GoClientForTerraform } { crucible.codegen.terraform.provider(service, plan, options)? }
+}
+
+// ── The service CLI ──────────────────────────────────────────────────────────────────────
+
+/// `generate cli`: a Cargo package over the runtimes of a Crucible checkout.
+priv fn service_cli_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let service = match lowered_for_client(m, crucible.ir.Capabilities.new([]), mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let given = option_value(m, "runtime-path") ?? ""
+    let checkout = match resolved(given) {
+        .Ok(at) => at,
+        .Err(e) => return .Err("cannot resolve runtime path ${given}: ${e}"),
+    }
+    for name in ["crucible-client-runtime-rust", "crucible-cli-runtime"] {
+        if !is_file(crucible.lang.join_display(checkout, "crates/${name}/Cargo.toml")) {
+            return .Err("${checkout} is not a Crucible checkout: missing crates/${name}/Cargo.toml")
+        }
+    }
+    let opts = crucible.codegen.GenerateOptions {
+        audience: audience_of(m),
+        bin_name: option_value(m, "bin-name"),
+        package_version: option_value(m, "package-version"),
+        endpoint: option_value(m, "endpoint"),
+        runtime: .Path { path: checkout, version: "" },
+    }
+    let out = option_value(m, "out") ?? ""
+    let tree: crucible.codegen.GeneratedTree = target_tree(.Cli, service, opts) catch {
+        e => return .Err(refusal("cannot generate the service CLI", out, e))
+    }
+    publish_package(out, tree, mut console)
+}

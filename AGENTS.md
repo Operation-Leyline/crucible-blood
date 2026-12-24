@@ -83,7 +83,7 @@ To enable conflict-free parallel worktrees across agents, every PR owns **only i
 | `crucible.auth` | `runtime/auth` | host+net | Bearer chain, JWT/JWKS verifier + cache, API-key verifier + cache |
 | `crucible.oauth` | `runtime/oauth` | host+net | OAuth 2.1, PKCE, CIMD metadata, server & store |
 | `crucible.client` | `runtime/client` | host+net | HTTP/1.1+2 client transport, jittered retries, pagination, streaming |
-| `crucible.cli` | `apps/cli` | host+net | `crucible` executable (`check`, `compile`, `diff`, `fmt`, `generate`, `freeze`, `capabilities`, `sdk`, `new`, `scaffold`, `upgrade-guide`) |
+| `crucible.cli` | `apps/cli` | host+net | `crucible` executable (`check`, `compile`, `diff`, `fmt`, `generate`, `freeze`, `capabilities`, `sdk`, `new`, `scaffold`, `export-artifact`, `upgrade-guide`) |
 
 ### Parallel-Worktree Rules
 - **Do not edit `workspace.blood` or `package.lock`** unless your task explicitly adds a new workspace package or external dependency.
