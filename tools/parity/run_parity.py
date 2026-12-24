@@ -1,45 +1,50 @@
 #!/usr/bin/env python3
-"""Differential parity harness comparing Blood `crucible` against Rust `crucible`.
+"""Compares the Blood `crucible` and `crucible-lsp` with the Rust ones, which are only read.
 
-Runs read-only against an upstream Rust `Operation-Leyline/crucible` checkout (never
-modifies or dirties it) and compares outputs across four parity layers:
-
-  Layer 1: `check` exit-code (accept vs refuse) and diagnostic codes on `tests/models/*`
-  Layer 2: `compile --json` (FORMAT = 5) byte-for-byte IR JSON parity (normalizing `"compiler"`)
-  Layer 3: `diff --json` compatibility findings & `.cru` formatter parity on versioned models
-  Layer 4: whole file trees, output, refusals and exit codes of `generate <target>`, `new`,
-           `scaffold`, `export-artifact` and `sdk` over every model and golden directory
+README.md, beside this file, says what each layer runs and compares.
 
 Usage:
   python3 tools/parity/run_parity.py --layer 1 --filter weather
   python3 tools/parity/run_parity.py --layer all --json-report tools/parity/reports/latest.json
   python3 tools/parity/run_parity.py --layer 4 --target go
+  python3 tools/parity/run_parity.py --layer 5,6 --long
 """
 
 from __future__ import annotations
 
 import argparse
-import difflib
 import fnmatch
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
-import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
+import commands
+import judging
+import language_server
 import layer4
+import mutations
 import reference
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = REPO_ROOT / "tools" / "parity" / ".cache"
 
-DIAG_CODE_RE = re.compile(r"\b(?:[EW]\d{3,4}|crucible\.[a-z0-9._-]+|compat\.[a-z0-9._-]+)\b")
-COMPILER_FIELD_RE = re.compile(r'("compiler"\s*:\s*)"[^"]*"')
+# The seed of a routine run, and how much longer a long one is.
+SEED = 1
+LONG = 10
+TITLES = {
+    1: "Checks (`check`)",
+    2: "Compiled models (`compile`)",
+    3: "Releases (`diff`, `upgrade-guide`, `freeze`)",
+    4: "Generated trees (`generate`, `new`, `scaffold`, `export-artifact`, `sdk`) and help",
+    5: "Language server sessions and `fmt`",
+    6: "Changed and random inputs",
+}
 
 
 @dataclass
@@ -51,6 +56,8 @@ class CaseResult:
     rust_rc: int | None = None
     blood_rc: int | None = None
     duration_ms: int = 0
+    # Why the difference is accepted, where it is.
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -91,57 +98,35 @@ def run_cmd(
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def is_not_implemented(rc: int, stderr: str) -> bool:
-    return rc == 2 and "not yet implemented" in stderr.lower()
+def given(option: str, explicit: str) -> Path:
+    path = Path(explicit).expanduser().resolve()
+    if not path.is_file():
+        raise SystemExit(f"error: {option} not found: {path}")
+    return path
 
 
-def extract_diag_codes(text: str) -> list[str]:
-    return sorted(set(DIAG_CODE_RE.findall(text)))
-
-
-def normalize_ir_json(text: str) -> str:
-    """Normalize only the top-level `"compiler"` metadata string, keeping byte layout intact."""
-    return COMPILER_FIELD_RE.sub(r'\1"<normalized>"', text)
-
-
-def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
+def resolve_rust_bin(rust_repo: Path, option: str, explicit: str | None, package: str, binary: str) -> Path:
     if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not p.is_file():
-            raise SystemExit(f"error: --rust-bin not found: {p}")
-        return p
+        return given(option, explicit)
 
     # Named for the commit it was built from, so a change of reference builds a new one.
     commit = reference.git(rust_repo, "rev-parse", "HEAD")
-    cached = CACHE_DIR / f"crucible-rust-{commit[:12]}"
-    # It says its own: one built without a revision writes other output.
-    if reference.problem(rust_repo) is None and os.access(cached, os.X_OK) and f"({commit})" in run_cmd([str(cached), "--version"])[1]:
-        return cached
+    cached = CACHE_DIR / f"{binary.replace('crucible', 'crucible-rust', 1)}-{commit[:12]}"
+    # The CLI says its own: one built without a revision writes other output.
+    if reference.problem(rust_repo) is None and os.access(cached, os.X_OK):
+        if package != "crucible-cli" or f"({commit})" in run_cmd([str(cached), "--version"])[1]:
+            return cached
 
     # Build into reusable cache dir OUTSIDE the read-only Rust repo so we never dirty it.
     target_dir = CACHE_DIR / "rust-target"
     target_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(target_dir)
-    env.setdefault("CARGO_BUILD_JOBS", "4")
-    print(f"[parity] Building Rust crucible into {target_dir} (read-only against {rust_repo})...", flush=True)
-    proc = subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--release",
-            "--manifest-path",
-            str(rust_repo / "Cargo.toml"),
-            "-p",
-            "crucible-cli",
-        ],
-        env=env,
-        check=False,
-    )
+    env = {"CARGO_BUILD_JOBS": "4", **os.environ, "CARGO_TARGET_DIR": str(target_dir)}
+    print(f"[parity] Building Rust {package} into {target_dir} (read-only against {rust_repo})...", flush=True)
+    proc = subprocess.run(["cargo", "build", "--release", "--manifest-path", str(rust_repo / "Cargo.toml"), "-p", package], env=env, check=False)
     if proc.returncode != 0:
         raise SystemExit(f"error: cargo build failed (exit {proc.returncode})")
 
-    built = target_dir / "release" / "crucible"
+    built = target_dir / "release" / binary
     if not built.is_file():
         raise SystemExit(f"error: expected built Rust binary at {built}")
     if reference.problem(rust_repo) is not None:
@@ -150,279 +135,54 @@ def resolve_rust_bin(rust_repo: Path, explicit: str | None) -> Path:
     return cached
 
 
-def resolve_blood_bin(explicit: str | None) -> Path:
+def resolve_blood_bin(option: str, explicit: str | None, name: str, build: list[str]) -> Path:
+    """Runs `build` with the path to write as its last argument, unless a binary was named."""
     if explicit:
-        p = Path(explicit).expanduser().resolve()
-        if not p.is_file():
-            raise SystemExit(f"error: --blood-bin not found: {p}")
-        return p
+        return given(option, explicit)
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    out = CACHE_DIR / "crucible-blood"
-    print(f"[parity] Building Blood crucible -> {out} ...", flush=True)
-    proc = subprocess.run(
-        [str(REPO_ROOT / "tools" / "build_cli.sh"), str(out)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    out = CACHE_DIR / name
+    env = {**os.environ, "PATH": f"{Path.home() / '.blood' / 'bin'}:{os.environ.get('PATH', '')}"}
+    print(f"[parity] Building Blood {name} -> {out} ...", flush=True)
+    proc = subprocess.run([*build, str(out)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)
-        raise SystemExit(f"error: tools/build_cli.sh failed (exit {proc.returncode})")
+        raise SystemExit(f"error: {build[0]} failed (exit {proc.returncode})")
     return out
 
 
-def discover_models(rust_repo: Path, pattern: str | None) -> list[tuple[str, Path]]:
-    models: list[tuple[str, Path]] = []
-    models_root = rust_repo / "tests" / "models"
-    if models_root.is_dir():
-        for entry in sorted(models_root.iterdir()):
-            if entry.is_dir() and (entry / "crucible.toml").is_file():
-                name = entry.name
-                if matches_filter(name, pattern):
-                    models.append((name, entry))
-    weather_e2e = rust_repo / "e2e" / "weather-model"
-    if weather_e2e.is_dir() and (weather_e2e / "crucible.toml").is_file():
-        if matches_filter("e2e/weather-model", pattern):
-            models.append(("e2e/weather-model", weather_e2e))
-    return models
-
-
-def run_layer_1(rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None) -> LayerSummary:
-    summary = LayerSummary(layer=1, title="Front-End & Diagnostics (`check`)")
-    models = discover_models(rust_repo, pattern)
-    for name, model_dir in models:
-        t0 = time.monotonic()
-        r_rc, r_out, r_err = run_cmd([str(rust_bin), "check", str(model_dir)])
-        b_rc, b_out, b_err = run_cmd([str(blood_bin), "check", str(model_dir)])
-        ms = int((time.monotonic() - t0) * 1000)
-
-        summary.total += 1
-        if is_not_implemented(b_rc, b_err):
-            summary.not_implemented += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=1,
-                    name=name,
-                    status="not_implemented",
-                    detail=f"rust={'accept' if r_rc == 0 else f'refuse({r_rc})'}, blood=not_implemented",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-            continue
-
-        r_ok = r_rc == 0
-        b_ok = b_rc == 0
-        if r_ok != b_ok:
-            summary.failed += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=1,
-                    name=name,
-                    status="fail",
-                    detail=f"exit mismatch: rust={r_rc} blood={b_rc}",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-        elif not r_ok:
-            r_codes = extract_diag_codes(r_out + "\n" + r_err)
-            b_codes = extract_diag_codes(b_out + "\n" + b_err)
-            if r_codes and r_codes != b_codes:
-                summary.failed += 1
-                summary.cases.append(
-                    CaseResult(
-                        layer=1,
-                        name=name,
-                        status="fail",
-                        detail=f"diag code mismatch: rust={r_codes} blood={b_codes}",
-                        rust_rc=r_rc,
-                        blood_rc=b_rc,
-                        duration_ms=ms,
-                    )
-                )
-            else:
-                summary.passed += 1
-                summary.cases.append(
-                    CaseResult(layer=1, name=name, status="pass", rust_rc=r_rc, blood_rc=b_rc, duration_ms=ms)
-                )
-        else:
-            summary.passed += 1
-            summary.cases.append(
-                CaseResult(layer=1, name=name, status="pass", rust_rc=r_rc, blood_rc=b_rc, duration_ms=ms)
-            )
-    return summary
-
-
-def run_layer_2(rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None) -> LayerSummary:
-    summary = LayerSummary(layer=2, title="Canonical IR Snapshot (`compile --json`, FORMAT = 5)")
-    models = discover_models(rust_repo, pattern)
-    for name, model_dir in models:
-        t0 = time.monotonic()
-        r_rc, r_out, _r_err = run_cmd([str(rust_bin), "compile", str(model_dir), "--json"])
-        if r_rc != 0:
-            # Refusal / multi-service models that fail compile are covered by Layer 1.
-            continue
-
-        b_rc, b_out, b_err = run_cmd([str(blood_bin), "compile", str(model_dir), "--json"])
-        ms = int((time.monotonic() - t0) * 1000)
-        summary.total += 1
-
-        if is_not_implemented(b_rc, b_err):
-            summary.not_implemented += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=2,
-                    name=name,
-                    status="not_implemented",
-                    detail=f"rust_bytes={len(r_out.encode('utf-8'))}, blood=not_implemented",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-            continue
-
-        if b_rc != 0:
-            summary.failed += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=2,
-                    name=name,
-                    status="fail",
-                    detail=f"blood compile failed (exit {b_rc}): {b_err.strip()[:160]}",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-            continue
-
-        r_norm = normalize_ir_json(r_out)
-        b_norm = normalize_ir_json(b_out)
-        if r_norm == b_norm:
-            summary.passed += 1
-            summary.cases.append(
-                CaseResult(layer=2, name=name, status="pass", rust_rc=r_rc, blood_rc=b_rc, duration_ms=ms)
-            )
-        else:
-            diff_lines = list(
-                difflib.unified_diff(
-                    r_norm.splitlines()[:20],
-                    b_norm.splitlines()[:20],
-                    fromfile="rust",
-                    tofile="blood",
-                    lineterm="",
-                )
-            )
-            summary.failed += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=2,
-                    name=name,
-                    status="fail",
-                    detail="IR JSON mismatch: " + " | ".join(diff_lines[:6]),
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-    return summary
-
-
-def run_layer_3(rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None) -> LayerSummary:
-    summary = LayerSummary(layer=3, title="Formatter & Compatibility Diff (`diff --json` / `fmt`)")
-    models = discover_models(rust_repo, pattern)
-    # Focus on versioned models and weather-model for diff --json parity.
-    version_models = [
-        (name, path)
-        for name, path in models
-        if "version" in name.lower() or "weather" in name.lower() or (path / "releases").is_dir()
-    ]
-    if not version_models:
-        version_models = models[:10]
-
-    for name, model_dir in version_models:
-        t0 = time.monotonic()
-        r_rc, r_out, _r_err = run_cmd([str(rust_bin), "diff", str(model_dir), str(model_dir), "--json"])
-        if r_rc not in (0, 1):
-            continue
-        b_rc, b_out, b_err = run_cmd([str(blood_bin), "diff", str(model_dir), str(model_dir), "--json"])
-        ms = int((time.monotonic() - t0) * 1000)
-        summary.total += 1
-
-        if is_not_implemented(b_rc, b_err):
-            summary.not_implemented += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=3,
-                    name=f"diff:{name}",
-                    status="not_implemented",
-                    detail=f"rust_rc={r_rc}, blood=not_implemented",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-            continue
-
-        if r_rc == b_rc and r_out == b_out:
-            summary.passed += 1
-            summary.cases.append(
-                CaseResult(layer=3, name=f"diff:{name}", status="pass", rust_rc=r_rc, blood_rc=b_rc, duration_ms=ms)
-            )
-        else:
-            summary.failed += 1
-            summary.cases.append(
-                CaseResult(
-                    layer=3,
-                    name=f"diff:{name}",
-                    status="fail",
-                    detail=f"diff mismatch: rust_rc={r_rc} blood_rc={b_rc}",
-                    rust_rc=r_rc,
-                    blood_rc=b_rc,
-                    duration_ms=ms,
-                )
-            )
-    return summary
-
-
-# Canonical CLI flags to invoke `crucible generate <target>` against e2e/weather-model
-# for each of the codegen crates carrying `tests/golden`.
-def run_layer_4(
-    rust_bin: Path, blood_bin: Path, rust_repo: Path, pattern: str | None, targets: list[str], jobs: int
-) -> LayerSummary:
-    """What both CLIs write: see `layer4.py` for the cases."""
-    summary = LayerSummary(layer=4, title="Generated Trees, Refusals & Exit Codes (`generate`, `new`, `scaffold`, `export-artifact`, `sdk`)")
-    for target, verdicts in layer4.run(rust_bin, blood_bin, rust_repo, targets, lambda name: matches_filter(name, pattern), jobs):
+def run_layer(layer: int, groups: Iterable[tuple[str, list[judging.Verdict]]], whole: bool) -> LayerSummary:
+    """Counts a layer's verdicts. After a `whole` run, a listed difference no case showed fails."""
+    summary = LayerSummary(layer=layer, title=TITLES[layer])
+    for group, verdicts in groups:
+        if whole:
+            verdicts = [*verdicts, *judging.unseen(group, verdicts)]
         counts = {"pass": 0, "known": 0, "fail": 0, "not_implemented": 0}
         for verdict in verdicts:
             counts[verdict.status] += 1
             status = "skip" if verdict.status == "known" else verdict.status
-            name = f"{target} {verdict.case.name}"
-            summary.cases.append(CaseResult(4, name, status, verdict.detail, verdict.rust_rc, verdict.blood_rc, verdict.ms))
+            name = f"{group} {verdict.case.name}"
+            reasons = [known.reason for known in verdict.known] if status == "skip" else []
+            summary.cases.append(CaseResult(layer, name, status, verdict.detail, verdict.rust_rc, verdict.blood_rc, verdict.ms, reasons))
         summary.total += len(verdicts)
         summary.passed += counts["pass"]
         summary.skipped += counts["known"]
         summary.failed += counts["fail"]
         summary.not_implemented += counts["not_implemented"]
         shown = ", ".join(f"{count} {status}" for status, count in counts.items() if count)
-        print(f"[parity] {target}: {shown or 'no cases'}", flush=True)
+        print(f"[parity] {group}: {shown or 'no cases'}", flush=True)
     return summary
 
 
 def parse_layers(spec: str) -> list[int]:
     if spec.strip().lower() == "all":
-        return [1, 2, 3, 4]
+        return list(TITLES)
     out: list[int] = []
     for part in spec.split(","):
         p = part.strip()
-        if p not in {"1", "2", "3", "4"}:
-            raise SystemExit(f"error: invalid --layer value '{p}' (expected 1|2|3|4|all)")
+        if p not in map(str, TITLES):
+            raise SystemExit(f"error: invalid --layer value '{p}' (expected {'|'.join(map(str, TITLES))}|all)")
         n = int(p)
         if n not in out:
             out.append(n)
@@ -448,6 +208,12 @@ def print_scorecard(summaries: list[LayerSummary], rust_ver: str, blood_ver: str
         )
     print("-" * 82)
     print(f"{'TOTAL':<6} {tot:>6} {pas:>6} {fl:>6} {ni:>8} {sk:>6}")
+
+    accepted = Counter(reason for s in summaries for c in s.cases for reason in c.reasons)
+    if accepted:
+        print("\nAccepted differences, and the cases that show them:")
+        for reason, count in accepted.most_common():
+            print(f"  {count:>6}  {reason}")
 
     failures = [c for s in summaries for c in s.cases if c.status == "fail"]
     if failures:
@@ -481,12 +247,12 @@ def main() -> int:
     parser.add_argument(
         "--layer",
         default="all",
-        help="Parity layer(s) to run: 1, 2, 3, 4, comma-separated, or all (default: all)",
+        help="Layer(s) to run: 1 to 6, comma-separated, or all (default: all)",
     )
     parser.add_argument(
         "--filter",
         default=None,
-        help="Substring or glob filter on model or target names",
+        help="Run only the cases whose name holds this text or matches this glob; a name is a group and a case, as the report shows them",
     )
     parser.add_argument(
         "--target",
@@ -498,7 +264,28 @@ def main() -> int:
         "--jobs",
         type=int,
         default=min(8, os.cpu_count() or 1),
-        help="Layer 4 only: how many cases run at once (default: 8, or the number of processors)",
+        help="How many cases run at once (default: 8, or the number of processors)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=SEED,
+        help="Where the random choices of layers 3, 5 and 6 start (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--long",
+        action="store_true",
+        help=f"Make {LONG} times as many random choices",
+    )
+    parser.add_argument(
+        "--rust-lsp",
+        default=None,
+        help="Layer 5 only: path to the Rust crucible-lsp binary (built from --rust-repo if omitted)",
+    )
+    parser.add_argument(
+        "--blood-lsp",
+        default=None,
+        help="Layer 5 only: path to the Blood crucible-lsp binary (built if omitted)",
     )
     parser.add_argument(
         "--json-report",
@@ -519,25 +306,36 @@ def main() -> int:
         raise SystemExit(f"error: {problem}\n(--any-commit compares with it all the same)")
 
     layers = parse_layers(args.layer)
-    rust_bin = resolve_rust_bin(rust_repo, args.rust_bin)
-    blood_bin = resolve_blood_bin(args.blood_bin)
+    rust_bin = resolve_rust_bin(rust_repo, "--rust-bin", args.rust_bin, "crucible-cli", "crucible")
+    blood_bin = resolve_blood_bin("--blood-bin", args.blood_bin, "crucible-blood", ["tools/build_cli.sh"])
 
     _, r_ver_out, _ = run_cmd([str(rust_bin), "--version"])
     _, b_ver_out, _ = run_cmd([str(blood_bin), "--version"])
     rust_ver = r_ver_out.strip() or str(rust_bin)
     blood_ver = b_ver_out.strip() or str(blood_bin)
 
-    summaries: list[LayerSummary] = []
-    for layer in layers:
-        if layer == 1:
-            summaries.append(run_layer_1(rust_bin, blood_bin, rust_repo, args.filter))
-        elif layer == 2:
-            summaries.append(run_layer_2(rust_bin, blood_bin, rust_repo, args.filter))
-        elif layer == 3:
-            summaries.append(run_layer_3(rust_bin, blood_bin, rust_repo, args.filter))
-        elif layer == 4:
-            summaries.append(run_layer_4(rust_bin, blood_bin, rust_repo, args.filter, args.target or [*layer4.TARGETS, *layer4.GROUPS], args.jobs))
+    scale = LONG if args.long else 1
+    # Only then must every listed difference turn up.
+    whole = args.filter is None and args.seed == SEED and not args.any_commit
 
+    def matches(name: str) -> bool:
+        return matches_filter(name, args.filter)
+
+    def judged(layer: int) -> Iterable[tuple[str, list[judging.Verdict]]]:
+        if layer == 4:
+            return layer4.run(rust_bin, blood_bin, rust_repo, args.target or [*layer4.TARGETS, *layer4.GROUPS], matches, args.jobs)
+        if layer == 5:
+            servers = [
+                resolve_rust_bin(rust_repo, "--rust-lsp", args.rust_lsp, "crucible-lsp", "crucible-lsp"),
+                resolve_blood_bin("--blood-lsp", args.blood_lsp, "crucible-blood-lsp", ["blood", "build", "crucible.lsp.main", "-o"]),
+            ]
+            return language_server.run(servers, blood_bin, rust_repo, matches, args.jobs, args.seed, scale)
+        source = mutations if layer == 6 else commands
+        names = mutations.SIZES if layer == 6 else commands.LAYERS[layer]
+        groups = ((name, source.cases(name, rust_repo, args.seed, scale)) for name in names)
+        return judging.run(groups, rust_bin, blood_bin, matches, args.jobs)
+
+    summaries = [run_layer(layer, judged(layer), whole) for layer in layers]
     print_scorecard(summaries, rust_ver, blood_ver)
 
     if args.json_report:
