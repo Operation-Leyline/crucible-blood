@@ -34,6 +34,8 @@ RUN = [
     ("runner-channel", "runner-service", "runner-service-sdk"),
     ("version-line-renames", "shop", None),
 ]
+# The README and the tests host Weather's tools too.
+RUN_SERVER_OPTIONS = {"weather": ["mcp"]}
 SERVER_OPTIONS = [[], ["mcp", "explorer"], ["strict"]]
 CLIENT_OPTIONS = [[], ["endpoint", "sha256"]]
 
@@ -201,7 +203,7 @@ def main():
             for side, name in (("server", server), ("client", client)):
                 if name is None:
                     continue
-                ok, said = generate(work, side, f"{models}/{model}", f"{work}/gen/{name}", [])
+                ok, said = generate(work, side, f"{models}/{model}", f"{work}/gen/{name}", RUN_SERVER_OPTIONS.get(model, []) if side == "server" else [])
                 if not ok:
                     sys.exit(f"{model}: {said}")
                 shutil.rmtree(f"{work}/gen/{name}/snippets", ignore_errors=True)
