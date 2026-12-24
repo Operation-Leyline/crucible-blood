@@ -1,0 +1,551 @@
+/// What a package whose operations stream their response adds to the runtime: files of Rust
+/// Crucible 0.10.1's `crucible-codegen-dart/runtime`, unchanged.
+namespace crucible.codegen.dart
+
+/// The files under `lib/src/runtime/` that only a package with response streams has.
+priv const STREAM_FILES: [RuntimeFile; 6] = [
+    RuntimeFile { name: "client_stream", source: CLIENT_STREAM_RUNTIME },
+    RuntimeFile { name: "response_stream", source: RESPONSE_STREAM_RUNTIME },
+    RuntimeFile { name: "stream_sse", source: STREAM_SSE_RUNTIME },
+    RuntimeFile { name: "stream_transport", source: STREAM_TRANSPORT_RUNTIME },
+    RuntimeFile { name: "stream_platform_io", source: STREAM_PLATFORM_IO_RUNTIME },
+    RuntimeFile { name: "stream_platform_web", source: STREAM_PLATFORM_WEB_RUNTIME },
+]
+
+/// `client_stream.dart`: opening a stream, a part of `client_runtime.dart`.
+priv const CLIENT_STREAM_RUNTIME: str = r#"part of 'client_runtime.dart';
+
+extension StreamingRuntime on ClientRuntime {
+  Future<ResponseStream<T>> open<T>(String name, WireModel input,
+      {CancellationToken? cancellation}) async {
+    if (_closed) throw StateError('Client is closed');
+    final scope = CallScope(config.timeout, cancellation);
+    _streamScopes.add(scope);
+    void release() => _streamScopes.remove(scope);
+    try {
+      scope.check();
+      final op = _operation(name);
+      final prepared = _prepare(name, op, _input(op, input));
+      final limit = config.maxStreamEventBytes;
+      final transport = _transport;
+      if (!_owned && transport is! StreamingHttpTransport) {
+        throw StateError(
+            'The configured transport does not support response streaming');
+      }
+      return await scope.run(() async {
+        final safe = op['safe'] == true;
+        for (var attempt = 1; attempt <= config.maxAttempts; attempt++) {
+          var request = await _request(op, prepared, scope);
+          scope.check();
+          request = request.copyWith(headers: {
+            ...request.headers,
+            'accept': request.headers['accept'] ?? 'text/event-stream',
+            'accept-encoding': 'identity',
+          });
+          late final StreamingHttpResponse response;
+          try {
+            response = transport is StreamingHttpTransport
+                ? await transport.openStream(request, scope.token)
+                : await openNativeStream(request, scope.token);
+          } catch (error) {
+            scope.check();
+            if (error is CancelledException || error is TimeoutException)
+              rethrow;
+            if (!safe || attempt == config.maxAttempts)
+              throw NetworkException(error);
+            await scope.sleep(retryDelay(attempt, null));
+            continue;
+          }
+          var transferred = false;
+          final unlink = scope.token.listen(response.close);
+          try {
+            scope.check();
+            final metadata = response.metadata;
+            if (metadata.status >= 200 && metadata.status < 300) {
+              validateStreamProfile(metadata.headers['content-type'],
+                  metadata.headers['content-encoding']);
+              final target = wireString(op['output']);
+              final stream = ResponseStream<T>(response, scope, limit, (value) {
+                final document = codec.document(target, value, encode: false);
+                return codec.decode(document, codec.context(target)) as T;
+              }, (fields) => _streamError(op, metadata, fields), release);
+              transferred = true;
+              return stream;
+            }
+            final HttpResponse openingError;
+            try {
+              openingError = await response.openingError(limit, scope);
+            } on NetworkException {
+              response.close();
+              scope.check();
+              if (!safe || attempt == config.maxAttempts) rethrow;
+              await scope
+                  .sleep(retryDelay(attempt, metadata.headers['retry-after']));
+              continue;
+            }
+            final error = _failure(op, openingError);
+            response.close();
+            scope.check();
+            final retry = error.metadata.throttling ||
+                safe &&
+                    (error.metadata.retryable ||
+                        [500, 502, 503, 504].contains(metadata.status));
+            if (!retry || attempt == config.maxAttempts) throw error;
+            await scope
+                .sleep(retryDelay(attempt, metadata.headers['retry-after']));
+          } finally {
+            unlink();
+            if (!transferred) response.close();
+          }
+        }
+        throw StateError('No request attempt');
+      });
+    } catch (_) {
+      scope.token.cancel();
+      scope.close();
+      release();
+      rethrow;
+    }
+  }
+
+  ServiceError _streamError(Map<String, Object?> op, HttpResponse response,
+      Map<String, Object?> envelope) {
+    final name = wireString(envelope['type']);
+    final status = envelope['status'];
+    if (name.isEmpty ||
+        status is! JsonNumber ||
+        !RegExp(r'^[45][0-9]{2}$').hasMatch(status.toString())) {
+      throw const StreamProtocolError(
+          'Invalid terminal error identity or status');
+    }
+    final code = int.parse(status.toString());
+    final fields = wireObject(envelope['error']);
+    final target = wireArray(op['errors']).cast<String>().where((id) {
+      final shape = codec.shape(id);
+      return (wireObject(shape['error'])['wireCode'] ?? shape['name']) == name;
+    }).firstOrNull;
+    final traits =
+        target == null ? null : wireObject(codec.shape(target)['error']);
+    final metadata = ErrorMetadata(
+        name: name,
+        status: code,
+        headers: response.headers,
+        message: fields['message'] is String
+            ? fields['message'] as String
+            : 'HTTP $code',
+        requestId: response.headers['x-request-id'],
+        retryable: traits?['retryable'] == true,
+        throttling: traits?['throttling'] == true);
+    if (target == null) return UnknownServiceError(metadata);
+    final document = codec.document(target, fields, encode: false);
+    return errors(target, document, codec.context(target), metadata);
+  }
+}
+"#
+
+/// `response_stream.dart`: the typed, single-consumer stream a caller reads.
+priv const RESPONSE_STREAM_RUNTIME: str = r#"import 'dart:async';
+import 'cancellation.dart';
+import 'codec.dart' show wireObject;
+import 'errors.dart';
+import 'json.dart';
+import 'stream_sse.dart';
+import 'stream_transport.dart';
+import 'transport.dart';
+
+export 'stream_sse.dart' show StreamProtocolError;
+export 'stream_transport.dart'
+    show StreamingHttpTransport, StreamingHttpResponse;
+
+/// One open response. Consume it with [Stream.listen] or await-for.
+/// If abandoning it before listening, call [close].
+final class ResponseStream<T> extends Stream<T> {
+  final StreamingHttpResponse _response;
+  final CallScope _scope;
+  final StreamFrames _frames;
+  final T Function(Map<String, Object?>) _decode;
+  final ServiceError Function(Map<String, Object?>) _lateError;
+  final void Function() _release;
+  late final void Function() _unlink;
+  StreamIterator<T>? _reader;
+  var _listened = false;
+  var _closed = false;
+
+  ResponseStream(this._response, this._scope, int limit, this._decode,
+      this._lateError, this._release)
+      : _frames = StreamFrames(limit) {
+    _unlink = _scope.token.listen(() {
+      _response.close();
+      _scope.close();
+      _release();
+    });
+  }
+
+  HttpResponse get metadata => _response.metadata;
+
+  /// Stops consumption and releases the connection, even before listening.
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _scope.token.cancel();
+    _unlink();
+    _scope.close();
+    _response.close();
+    unawaited(_reader?.cancel());
+  }
+
+  @override
+  StreamSubscription<T> listen(void Function(T)? onData,
+      {Function? onError, void Function()? onDone, bool? cancelOnError}) {
+    if (_listened) throw StateError('A response stream has one consumer');
+    _listened = true;
+    late final StreamController<T> controller;
+    Completer<void>? paused;
+    var cancelled = false;
+    void resume() {
+      paused?.complete();
+      paused = null;
+    }
+
+    Future<void> iterate() async {
+      try {
+        if (_closed) return;
+        final reader = _reader = StreamIterator(_items());
+        var hasItem = false;
+        while (!_closed) {
+          _scope.check();
+          if (controller.isPaused) {
+            await (paused ??= Completer<void>()).future;
+          } else if (hasItem) {
+            hasItem = false;
+            controller.add(reader.current);
+          } else {
+            if (!await _scope.run(reader.moveNext)) return;
+            hasItem = true;
+          }
+        }
+      } catch (error, stack) {
+        if (!cancelled && !_closed) controller.addError(error, stack);
+      } finally {
+        close();
+        unawaited(controller.close());
+      }
+    }
+
+    controller = StreamController<T>(
+        sync: true,
+        onListen: () => unawaited(Future<void>(iterate)),
+        onResume: resume,
+        onCancel: () {
+          cancelled = true;
+          close();
+          resume();
+        });
+    // An explicit close while paused also wakes the producer.
+    final unlinkPause = _scope.token.listen(resume);
+    unawaited(controller.done.whenComplete(unlinkPause));
+    return controller.stream.listen(onData,
+        onError: onError, onDone: onDone, cancelOnError: cancelOnError);
+  }
+
+  Stream<T> _items() async* {
+    ServiceError? terminalError;
+    try {
+      await for (final chunk in _response.body) {
+        for (final byte in chunk) {
+          _scope.check();
+          final frame = _frames.push(byte);
+          if (frame == null) continue;
+          final (event, data) = frame;
+          final object = wireObject(exactJsonDecode(data));
+          switch (event) {
+            case '' || 'message':
+              final item = _decode(object);
+              _scope.check();
+              yield item;
+            case 'crucible.complete':
+              if (object.isNotEmpty)
+                throw const StreamProtocolError('Invalid completion');
+              _frames.terminal = true;
+            case 'crucible.error':
+              terminalError = _lateError(object);
+              _frames.terminal = true;
+            default:
+              throw const StreamProtocolError('Unknown event');
+          }
+        }
+      }
+      _frames.finish();
+      _scope.check();
+    } on StreamProtocolError {
+      _scope.check();
+      rethrow;
+    } catch (_) {
+      _scope.check();
+      throw const StreamProtocolError('Invalid or interrupted response stream');
+    }
+    if (terminalError != null) throw terminalError;
+  }
+}
+"#
+
+/// `stream_sse.dart`: the framing of the response.
+priv const STREAM_SSE_RUNTIME: str = r#"import 'dart:convert';
+import 'dart:typed_data';
+
+/// The response did not follow the Crucible JSON-over-SSE profile.
+final class StreamProtocolError implements Exception {
+  final String message;
+  const StreamProtocolError(this.message);
+  @override
+  String toString() => 'StreamProtocolError: $message';
+}
+
+void validateStreamProfile(String? type, String? encoding) {
+  final parts = (type ?? '').split(';');
+  if (parts.first.trim().toLowerCase() != 'text/event-stream' ||
+      (encoding != null && encoding.trim().toLowerCase() != 'identity')) {
+    throw const StreamProtocolError(
+        'Unsupported response media type or encoding');
+  }
+  final parameters = <String, String>{};
+  for (final part in parts.skip(1)) {
+    if (part.trim().isEmpty) continue;
+    final match = RegExp(r'^\s*([\w-]+)\s*=\s*(?:"([^"]*)"|([^\s"]+))\s*$')
+        .firstMatch(part);
+    if (match == null || parameters.containsKey(match[1]!.toLowerCase())) {
+      throw const StreamProtocolError('Invalid response media type parameters');
+    }
+    parameters[match[1]!.toLowerCase()] = match[2] ?? match[3]!;
+  }
+  if (parameters['crucible-stream'] != '1' ||
+      (parameters['charset'] ?? 'utf-8').toLowerCase() != 'utf-8') {
+    throw const StreamProtocolError('Unsupported response stream profile');
+  }
+}
+
+/// Incremental physical frame parser. It retains at most one bounded frame.
+final class StreamFrames {
+  final int limit;
+  final _line = BytesBuilder();
+  var _data = <String>[];
+  var _event = '';
+  var _size = 0;
+  var _crSize = 0;
+  var _cr = false;
+  var _first = true;
+  bool terminal = false;
+
+  StreamFrames(this.limit);
+
+  (String, String)? push(int byte) {
+    if (_cr) {
+      _cr = false;
+      if (byte == 10) {
+        if (_crSize + 1 > limit) _overflow();
+        if (_size != 0) _size++;
+        return null;
+      }
+    }
+    if (terminal) throw const StreamProtocolError('Bytes after terminal event');
+    if (++_size > limit) _overflow();
+    if (byte != 10 && byte != 13) {
+      _line.addByte(byte);
+      return null;
+    }
+    _cr = byte == 13;
+    _crSize = _size;
+    final raw = _line.takeBytes();
+    late final String line;
+    try {
+      // Dart's UTF-8 decoder strips a BOM at the start of each conversion.
+      // Prefix a byte so a BOM on a later SSE line is preserved.
+      final decoded = utf8.decode([32, ...raw]).substring(1);
+      line = _first && decoded.startsWith('\ufeff')
+          ? decoded.substring(1)
+          : decoded;
+    } on FormatException {
+      throw const StreamProtocolError('Invalid UTF-8');
+    }
+    _first = false;
+    if (line.isEmpty) {
+      final event = _event;
+      final data = _data;
+      _event = '';
+      _data = [];
+      _size = 0;
+      if (data.isNotEmpty) return (event, data.join('\n'));
+      if (event.isNotEmpty && event != 'message') {
+        throw const StreamProtocolError('Control event has no data');
+      }
+      return null;
+    }
+    if (line.startsWith(':')) return null;
+    final colon = line.indexOf(':');
+    final field = colon < 0 ? line : line.substring(0, colon);
+    var value = colon < 0 ? '' : line.substring(colon + 1);
+    if (value.startsWith(' ')) value = value.substring(1);
+    if (field == 'event') _event = value;
+    if (field == 'data') _data.add(value);
+    return null;
+  }
+
+  void finish() {
+    if (_size != 0) throw const StreamProtocolError('Incomplete SSE frame');
+    if (!terminal)
+      throw const StreamProtocolError('EOF without terminal event');
+  }
+
+  Never _overflow() =>
+      throw const StreamProtocolError('SSE frame exceeds byte limit');
+}
+"#
+
+/// `stream_transport.dart`: the transport of a response read as it arrives.
+priv const STREAM_TRANSPORT_RUNTIME: str = r#"import 'dart:async';
+import 'dart:typed_data';
+import 'package:http/http.dart' as http;
+import 'cancellation.dart';
+import 'errors.dart';
+import 'stream_platform_web.dart' if (dart.library.io) 'stream_platform_io.dart'
+    as platform;
+import 'stream_sse.dart';
+import 'transport.dart';
+
+/// An HTTP transport that can hand ownership of a response body to a stream.
+abstract interface class StreamingHttpTransport implements HttpTransport {
+  Future<StreamingHttpResponse> openStream(
+      HttpRequest request, CancellationToken cancellation);
+}
+
+/// Response headers and a single-consumer body. [close] releases the body,
+/// including if it was never listened to. It must be safe to call repeatedly.
+final class StreamingHttpResponse {
+  final HttpResponse metadata;
+  final Stream<List<int>> body;
+  final void Function() close;
+  final bool rawEncoding;
+  StreamingHttpResponse(this.metadata, this.body, this.close,
+      {this.rawEncoding = true});
+
+  Future<HttpResponse> openingError(int limit, CallScope scope) async {
+    final encoding = metadata.headers['content-encoding']?.trim().toLowerCase();
+    final source = _bounded(body, limit, scope);
+    final bytes = BytesBuilder(copy: false);
+    try {
+      final decoded =
+          rawEncoding ? platform.decodeOpening(source, encoding) : source;
+      await for (final chunk in _bounded(decoded, limit, scope)) {
+        bytes.add(chunk);
+      }
+    } on FormatException {
+      scope.check();
+      throw const StreamProtocolError('Invalid compressed opening error');
+    } on StreamProtocolError {
+      scope.check();
+      rethrow;
+    } catch (error) {
+      scope.check();
+      if (error is CancelledException || error is TimeoutException) rethrow;
+      throw NetworkException(error);
+    }
+    return HttpResponse(
+        status: metadata.status,
+        headers: metadata.headers,
+        body: bytes.takeBytes());
+  }
+
+  static Stream<List<int>> _bounded(
+      Stream<List<int>> source, int limit, CallScope scope) async* {
+    var size = 0;
+    await for (final chunk in source) {
+      scope.check();
+      size += chunk.length;
+      if (size > limit)
+        throw const StreamProtocolError('Opening error exceeds byte limit');
+      yield chunk;
+    }
+  }
+}
+
+Future<StreamingHttpResponse> openNativeStream(
+    HttpRequest request, CancellationToken cancellation) async {
+  cancellation.throwIfCancelled();
+  final client = platform.streamingClient();
+  final aborted = Completer<void>();
+  var closed = false;
+  void Function() unlink = () {};
+  void close() {
+    if (closed) return;
+    closed = true;
+    unlink();
+    aborted.complete();
+    client.close();
+  }
+
+  unlink = cancellation.listen(close);
+  try {
+    final native = http.AbortableRequest(request.method, request.url,
+        abortTrigger: aborted.future)
+      ..followRedirects = false;
+    if (request.body != null) native.bodyBytes = request.body!;
+    native.headers.addAll(request.headers);
+    native.headers.remove('host');
+    if (!platform.rawEncoding) native.headers.remove('accept-encoding');
+    native.headers['cache-control'] = 'no-cache, no-store';
+    final response = await client.send(native);
+    cancellation.throwIfCancelled();
+    return StreamingHttpResponse(
+        HttpResponse(status: response.statusCode, headers: response.headers),
+        response.stream,
+        close,
+        rawEncoding: platform.rawEncoding);
+  } catch (_) {
+    close();
+    cancellation.throwIfCancelled();
+    rethrow;
+  }
+}
+"#
+
+/// `stream_platform_io.dart`: that transport on the native backend.
+priv const STREAM_PLATFORM_IO_RUNTIME: str = r#"import 'dart:io';
+import 'dart:math' as math;
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+
+const rawEncoding = true;
+
+http.Client streamingClient() => IOClient(HttpClient()..autoUncompress = false);
+
+Stream<List<int>> decodeOpening(Stream<List<int>> source, String? encoding) =>
+    switch (encoding) {
+      null || '' || 'identity' => source,
+      'gzip' => gzip.decoder.bind(_compressedChunks(source)),
+      'deflate' => zlib.decoder.bind(_compressedChunks(source)),
+      _ => throw const FormatException('Unsupported opening error encoding'),
+    };
+
+// Feed the inflater in small increments so the output bound can stop a high
+// expansion ratio before the inflater allocates the entire expansion.
+Stream<List<int>> _compressedChunks(Stream<List<int>> source) async* {
+  const size = 256;
+  await for (final chunk in source) {
+    for (var offset = 0; offset < chunk.length; offset += size) {
+      yield chunk.sublist(offset, math.min(offset + size, chunk.length));
+    }
+  }
+}
+"#
+
+/// `stream_platform_web.dart`: that transport on the JavaScript backend.
+priv const STREAM_PLATFORM_WEB_RUNTIME: str = r#"import 'package:http/http.dart' as http;
+
+const rawEncoding = false;
+
+http.Client streamingClient() => http.Client();
+
+// Fetch exposes decoded bytes.
+Stream<List<int>> decodeOpening(Stream<List<int>> source, String? encoding) =>
+    source;
+"#
