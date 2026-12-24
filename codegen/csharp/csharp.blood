@@ -1,0 +1,150 @@
+/// The C# client target (Rust `crucible-codegen-csharp`): native .NET 8 models, blocking and
+/// asynchronous client methods, and NuGet packaging. The package holds:
+/// - `Models/<Name>.cs`: a type per shape
+/// - `<Service>Client.cs`: the client class
+/// - `Permissions/` and `Roles/`: the service's authorization catalogue, where it has one
+/// - `ModelRegistry.cs`, `schema.json`: what the runtime reads (internal)
+/// - the vendored runtime, a file per type
+/// - `Client.csproj`, `README.md`, `AGENTS.md`, `crucible.json`
+namespace crucible.codegen.csharp
+
+/// Generates the package.
+pub layer crucible.codegen.csharp.Csharp: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .Csharp }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { csharp_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        csharp_package(package_of(model, opts))?
+    }
+}
+
+/// Describes what the package shows its callers.
+pub layer crucible.codegen.csharp.CsharpSurface: crucible.codegen.SurfaceGenerator {
+    fn surface(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Surface fails { crucible.codegen.CodegenError } {
+        let package = package_of(model, opts)
+        let out = csharp_surface(package)
+        out.guide = .Some(crucible.codegen.common.guide_document(model, out, csharp_guide(package)))
+        out
+    }
+}
+
+/// What the generated client supports: everything a model can use but WebSocket channels and
+/// `retryable when`, which the runtime does not read.
+priv fn csharp_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new([
+        .GreedyLabels, .IntEnum, .BigInteger, .BigDecimal, .Sparse, .NonBlobPayload, .Clearable, .MediaTypeHeaders,
+        .ErrorPayload, .ErrorDocumentation, .VersionHeader, .UnversionedRequired, .ServerStreaming,
+    ])
+}
+
+/// Refuses what the client cannot call and lowering records no use of: channels and reasons that
+/// decide a retry (Rust `Service::require_capabilities`).
+priv fn check_unrecorded(service: crucible.ir.Service) fails { crucible.codegen.CodegenError } {
+    let uses: Vec<crucible.ir.FeatureUse> = []
+    for channel in service.channels {
+        uses.push(crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") })
+    }
+    for entry in service.shapes.entries {
+        let .Structure(s) = entry.value else { continue }
+        let .Some(info) = s.error else { continue }
+        if info.retryable_reasons.is_none() { continue }
+        uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+    }
+    let diagnostics = csharp_capabilities().check(uses)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+}
+
+/// One package under construction: the service, and the names every file agrees on.
+priv struct Package {
+    priv service: crucible.ir.Service
+    /// The root namespace; models live in `<ns>.Models`.
+    priv ns: str
+    /// The NuGet package id.
+    priv id: str
+    priv version: str
+    /// The client class: the service name plus `Client`.
+    priv client: str
+    /// The service's exception class, the base of its modelled errors.
+    priv exception: str
+    priv endpoint: Option<str>
+    priv metadata: crucible.codegen.common.PackageMetadata
+}
+
+/// The package `opts` asks for. The registry requires the namespace and package id.
+priv fn package_of(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> Package {
+    Package {
+        service: service.clone(),
+        ns: opts.namespace_name.clone() ?? "",
+        id: opts.package_id.clone() ?? "",
+        version: opts.version_for(.Csharp),
+        client: "${pascal(service.id.name)}Client",
+        exception: crucible.codegen.common.service_exception_name(service),
+        endpoint: opts.endpoint.clone(),
+        metadata: opts.metadata.clone(),
+    }
+}
+
+/// The package's files, or every reason it cannot be generated.
+priv fn csharp_package(p: Package) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    let service = p.service
+    check_unrecorded(service)?
+    let exception_clash = crucible.codegen.common.check_service_exception_name(service)
+    if !exception_clash.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: exception_clash } }
+    let diagnostics = crucible.ir.Diagnostics.new()
+    check_coordinates(p, mut diagnostics)
+    check_models(p, mut diagnostics)
+    check_methods(p, mut diagnostics)
+    let resources = crucible.codegen.common.client_resources(service)
+    let roles = crucible.codegen.common.client_roles(service)
+    check_permissions(service, resources, mut diagnostics)
+    check_roles(service, roles, mut diagnostics)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+
+    let schema = crucible.ir.json_compact(crucible.codegen.common.wire_schema(service) { name => field(name) })
+    let surface = csharp_surface(p)
+    let guide = csharp_guide(p)
+    let files: Vec<crucible.codegen.GeneratedFile> = []
+    push_models(mut files, p)
+    files.push(cs_file("${p.client}.cs", client_file(p)))
+    files.push(cs_file("Client.csproj", project_file(p)))
+    files.push(cs_file(crucible.codegen.common.README_FILE, crucible.codegen.common.readme(service, surface, guide)))
+    files.push(cs_file(crucible.codegen.common.AGENTS_FILE, crucible.codegen.common.agents(service, surface, guide)))
+    files.push(cs_file(crucible.codegen.common.PROVENANCE_FILE, provenance_file(service, schema)))
+    files.push(cs_file("schema.json", schema))
+    push_runtime(mut files, p)
+    push_permissions(mut files, p, resources)
+    push_roles(mut files, p, roles)
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+priv fn cs_file(path: str, contents: str) -> crucible.codegen.GeneratedFile {
+    crucible.codegen.GeneratedFile { path: path.clone(), contents: contents.clone() }
+}
+
+/// What every generated C# file starts with, down to its namespace.
+priv fn file_header(ns: str) -> str {
+    "// Generated by Crucible. DO NOT EDIT.\n#nullable enable\n#pragma warning disable CS0618\nnamespace $ns;\n\n"
+}
+
+/// `Client.csproj`. The package's README is its NuGet page (`PackageReadmeFile`), and it and
+/// `AGENTS.md` are packed at the package root.
+priv fn project_file(p: Package) -> str {
+    let out = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n"
+    out.push("    <TargetFramework>net8.0</TargetFramework><GenerateDocumentationFile>true</GenerateDocumentationFile><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><LangVersion>12</LangVersion>\n")
+    out.push("    <PackageId>${p.id}</PackageId><Version>${p.version}</Version><AssemblyName>${p.id}</AssemblyName><RootNamespace>${p.ns}</RootNamespace><IsTrimmable>false</IsTrimmable><PackageReadmeFile>README.md</PackageReadmeFile>\n")
+    out.push("  </PropertyGroup>\n")
+    out.push("  <ItemGroup><EmbeddedResource Include=\"schema.json\" LogicalName=\"crucible.schema.json\"/><EmbeddedResource Include=\"crucible.json\" LogicalName=\"crucible.provenance.json\"/><None Include=\"README.md\" Pack=\"true\" PackagePath=\"\\\"/><None Include=\"AGENTS.md\" Pack=\"true\" PackagePath=\"\\\"/></ItemGroup>\n")
+    out.push("</Project>\n")
+    out
+}
+
+/// `crucible.json`: the generator, the service and the schema this package was made from.
+priv fn provenance_file(service: crucible.ir.Service, schema: str) -> str {
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("generatorVersion", crucible.revision.VERSION)
+    out.text("service", service.id.text())
+    out.text("serviceVersion", service.version)
+    out.text("schemaSha256", crucible.compat_pure.sha256_hex(schema))
+    crucible.ir.json_pretty(out.build())
+}

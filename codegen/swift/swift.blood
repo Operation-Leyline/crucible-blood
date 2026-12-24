@@ -1,0 +1,154 @@
+/// The Swift client target (Rust `crucible-codegen-swift`): native Swift 6 models and an async
+/// client. The package holds, under `Sources/<Module>/`:
+/// - `Models.swift`: a type per shape
+/// - `<Service>Client.swift`: the client class
+/// - `Permissions.swift` and `Roles.swift`: the service's authorization catalogue, where it has one
+/// - `Resources/`: the schema the runtime reads, and `crucible.json`
+/// - `<Module>.docc/`: the DocC catalog's landing page
+/// - the vendored runtime
+///
+/// and beside them `Package.swift`, `README.md` and `AGENTS.md`.
+namespace crucible.codegen.swift
+
+/// Generates the package.
+pub layer crucible.codegen.swift.Swift: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .Swift }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { swift_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        swift_package(package_of(model, opts))?
+    }
+}
+
+/// Describes what the package shows its callers.
+pub layer crucible.codegen.swift.SwiftSurface: crucible.codegen.SurfaceGenerator {
+    fn surface(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Surface fails { crucible.codegen.CodegenError } {
+        let package = package_of(model, opts)
+        let out = swift_surface(package)
+        out.guide = .Some(crucible.codegen.common.guide_document(model, out, swift_guide(package)))
+        out
+    }
+}
+
+/// What the generated client supports: everything a model can use but response streams, WebSocket
+/// channels and `retryable when`, which the runtime does not read.
+priv fn swift_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new([
+        .NonBlobPayload, .MediaTypeHeaders, .ErrorPayload, .GreedyLabels, .IntEnum, .BigInteger, .BigDecimal, .Sparse,
+        .Clearable, .ErrorDocumentation, .VersionHeader, .UnversionedRequired,
+    ])
+}
+
+/// Refuses what the client cannot call and lowering records no use of: channels and reasons that
+/// decide a retry (Rust `Service::require_capabilities`).
+priv fn check_unrecorded(service: crucible.ir.Service) fails { crucible.codegen.CodegenError } {
+    let uses: Vec<crucible.ir.FeatureUse> = []
+    for channel in service.channels {
+        uses.push(crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") })
+    }
+    for entry in service.shapes.entries {
+        let .Structure(s) = entry.value else { continue }
+        let .Some(info) = s.error else { continue }
+        if info.retryable_reasons.is_none() { continue }
+        uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+    }
+    let diagnostics = swift_capabilities().check(uses)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+}
+
+/// One package under construction: the service, and the names every file agrees on.
+priv struct Package {
+    priv service: crucible.ir.Service
+    /// The SwiftPM package.
+    priv name: str
+    priv module: str
+    priv version: str
+    /// The client class: the service name plus `Client`.
+    priv client: str
+    /// The protocol the service's modelled errors conform to.
+    priv exception: str
+    priv endpoint: Option<str>
+    priv metadata: crucible.codegen.common.PackageMetadata
+    /// The type names the module declares for models, which would make a caller's unqualified
+    /// `String` ambiguous with `Swift.String`.
+    priv models: crucible.ir.StrSet
+}
+
+/// The package `opts` asks for. The registry requires the package and module names.
+priv fn package_of(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> Package {
+    let models: Vec<str> = [model_name(service.name_of(entry.key)) for entry in service.shapes.entries if !entry.key.is_prelude()]
+    Package {
+        service: service.clone(),
+        name: opts.package_name.clone() ?? "",
+        module: opts.module_name.clone() ?? "",
+        version: opts.version_for(.Swift),
+        client: "${service.id.name}Client",
+        exception: crucible.codegen.common.service_exception_name(service),
+        endpoint: opts.endpoint.clone(),
+        metadata: opts.metadata.clone(),
+        models: crucible.ir.StrSet.from_vec(models),
+    }
+}
+
+/// The package's files, or every reason it cannot be generated.
+priv fn swift_package(p: Package) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    let service = p.service
+    check_unrecorded(service)?
+    let exception_clash = crucible.codegen.common.check_service_exception_name(service)
+    if !exception_clash.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: exception_clash } }
+    let diagnostics = crucible.ir.Diagnostics.new()
+    if !is_name(p.name) { diagnostics.push(service.id, "invalid Swift package name") }
+    if !is_name(p.module) || is_reserved(p.module) { diagnostics.push(service.id, "invalid Swift module name") }
+    check_recursion(service, mut diagnostics)
+    check_error_docs(service, mut diagnostics)
+    check_models(p, mut diagnostics)
+    check_operations(service, mut diagnostics)
+    let resources = crucible.codegen.common.client_resources(service)
+    let roles = crucible.codegen.common.client_roles(service)
+    check_permissions(p, resources, mut diagnostics)
+    check_roles(p, roles, mut diagnostics)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+
+    let sources = "Sources/${p.module}"
+    let schema = crucible.ir.json_compact(crucible.codegen.common.wire_schema(service) { name => field(name) })
+    let surface = swift_surface(p)
+    let guide = swift_guide(p)
+    let files = [
+        swift_file("$sources/${p.client}.swift", client_file(p)),
+        swift_file("$sources/Models.swift", models_file(p)),
+        swift_file("$sources/Resources/${crucible.codegen.common.PROVENANCE_FILE}", provenance_file(p, schema)),
+        swift_file("$sources/Resources/schema.json", schema),
+        swift_file("$sources/${p.module}.docc/${p.module}.md", catalog_page(p)),
+        swift_file(crucible.codegen.common.README_FILE, crucible.codegen.common.readme(service, surface, guide)),
+        swift_file(crucible.codegen.common.AGENTS_FILE, crucible.codegen.common.agents(service, surface, guide)),
+        swift_file("Package.swift", manifest_file(p)),
+    ].to_vec()
+    if !resources.is_empty() { files.push(swift_file("$sources/$PERMISSIONS_NAMESPACE.swift", permissions_file(p, resources))) }
+    if !roles.is_empty() { files.push(swift_file("$sources/$ROLES_NAMESPACE.swift", roles_file(p, roles))) }
+    for file in runtime_files() { files.push(swift_file("$sources/${file.name}.swift", specialized(service, file))) }
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+priv fn swift_file(path: str, contents: str) -> crucible.codegen.GeneratedFile {
+    crucible.codegen.GeneratedFile { path: path.clone(), contents: contents.clone() }
+}
+
+/// `Package.swift`.
+priv fn manifest_file(p: Package) -> str {
+    let module = literal(p.module)
+    let out = "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: ${literal(p.name)},\n    platforms: [.macOS(.v12), .iOS(.v15)],\n"
+    out.push("    products: [.library(name: $module, targets: [$module])],\n    targets: [.target(name: $module, resources: [.process(\"Resources\")])]\n)\n")
+    out
+}
+
+/// `crucible.json`: the generator, the service and the schema this package was made from.
+priv fn provenance_file(p: Package, schema: str) -> str {
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("generatorVersion", crucible.revision.VERSION)
+    out.text("service", p.service.id.text())
+    out.text("serviceVersion", p.service.version)
+    out.text("packageVersion", p.version)
+    out.text("schemaSha256", crucible.compat_pure.sha256_hex(schema))
+    crucible.ir.json_pretty(out.build())
+}

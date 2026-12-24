@@ -1,0 +1,388 @@
+/// The C# runtime every package carries: retry policies, rate limiting and telemetry hooks.
+/// Each constant is the text of a file of Rust Crucible 0.10.1's `crucible-codegen-csharp/runtime`,
+/// unchanged; `runtime.blood` specializes it per service.
+namespace crucible.codegen.csharp
+
+/// `RetryMode.cs`.
+priv const SOURCE_RETRY_MODE: str = r#"/// <summary>How a client limits its retries; docs/sdk-runtime-policy.md is the cross-language contract.</summary>
+public enum RetryMode
+{
+    /// <summary>Retries every eligible failure up to the attempt limit, without a quota.</summary>
+    Legacy,
+    /// <summary>Adds the client's shared retry quota.</summary>
+    Standard,
+    /// <summary>Standard plus a client-side send-rate limiter that reacts to throttling.</summary>
+    Adaptive,
+}
+"#
+
+/// `RetryQuota.cs`.
+priv const SOURCE_RETRY_QUOTA: str = r#"/// <summary>A token bucket bounding how much of a client's traffic may be retries; shared by all of its calls.</summary>
+public sealed class RetryQuota
+{
+    /// <summary>The size of a full bucket.</summary>
+    public const int InitialTokens = 500;
+    /// <summary>Tokens spent by one retry.</summary>
+    public const int RetryCost = 5;
+    /// <summary>Tokens spent by one retry after a timeout.</summary>
+    public const int TimeoutRetryCost = 10;
+    /// <summary>Tokens refunded by a call that never retried.</summary>
+    public const int NoRetryIncrement = 1;
+    private readonly object gate = new();
+    private int available;
+
+    /// <summary>A full bucket.</summary>
+    public RetryQuota() : this(InitialTokens) { }
+    /// <summary>A partly filled bucket.</summary>
+    /// <param name="available">The starting tokens, from 0 to <see cref="InitialTokens"/>.</param>
+    public RetryQuota(int available)
+    {
+        if (available < 0 || available > InitialTokens) throw new ArgumentOutOfRangeException(nameof(available));
+        this.available = available;
+    }
+    /// <summary>The tokens currently available.</summary>
+    public int Available { get { lock (gate) return available; } }
+
+    /// <summary>The cost of one retry, or null (and nothing spent) when the quota cannot pay for it.</summary>
+    public int? TryAcquire(bool timeout)
+    {
+        var cost = timeout ? TimeoutRetryCost : RetryCost;
+        lock (gate)
+        {
+            if (cost > available) return null;
+            available -= cost;
+            return cost;
+        }
+    }
+
+    /// <summary>A successful call refunds its last retry's cost, or adds a small increment when it never retried.</summary>
+    public void Release(int? lastRetryCost)
+    {
+        lock (gate) available = Math.Min(InitialTokens, available + (lastRetryCost ?? NoRetryIncrement));
+    }
+}
+"#
+
+/// `RetryStrategy.cs`.
+priv const SOURCE_RETRY_STRATEGY: str = r#"/// <summary>One client's retry state: its mode, quota and rate limiter, shared by all of its calls.</summary>
+internal sealed class RetryStrategy
+{
+    private readonly TimeProvider clock;
+    private readonly TimeSpan baseDelay;
+    private readonly TimeSpan maxDelay;
+    internal Func<double> Jitter = Random.Shared.NextDouble;
+    internal RetryQuota? Quota { get; }
+    internal AdaptiveRateLimiter? Limiter { get; }
+
+    internal RetryStrategy(RetryMode mode, TimeProvider clock, TimeSpan baseDelay, TimeSpan maxDelay)
+    {
+        this.clock = clock; this.baseDelay = baseDelay; this.maxDelay = maxDelay;
+        if (mode != RetryMode.Legacy) Quota = new RetryQuota();
+        if (mode == RetryMode.Adaptive) Limiter = new AdaptiveRateLimiter(Now());
+    }
+    /// <summary>Seconds on the client's monotonic clock.</summary>
+    internal double Now() => clock.GetTimestamp() / (double)clock.TimestampFrequency;
+    internal TimeSpan SendDelay() => Limiter is null ? TimeSpan.Zero : TimeSpan.FromSeconds(Limiter.BeforeSend(Now()));
+    internal void CancelSend() => Limiter?.ReturnToken();
+    internal void AfterAttempt(bool throttled) => Limiter?.AfterAttempt(throttled, Now());
+    /// <summary>Whether a retry may proceed, and the quota it consumed.</summary>
+    internal (bool Granted, int? Cost) AcquireRetry(bool timeout)
+    {
+        if (Quota is null) return (true, null);
+        var cost = Quota.TryAcquire(timeout);
+        return (cost is not null, cost);
+    }
+    internal void Succeeded(int? lastRetryCost) => Quota?.Release(lastRetryCost);
+    /// <summary>Full-jitter exponential backoff after the given (1-based) failed attempt.</summary>
+    internal TimeSpan Backoff(int attempt) =>
+        TimeSpan.FromMilliseconds(Jitter() * Math.Min(maxDelay.TotalMilliseconds, baseDelay.TotalMilliseconds * Math.Pow(2, Math.Min(attempt - 1, 30))));
+}
+"#
+
+/// `CubicCalculator.cs`.
+priv const SOURCE_CUBIC_CALCULATOR: str = r#"/// <summary>CUBIC congestion control applied to a client's send rate, as in the AWS SDKs' adaptive retry mode.</summary>
+public sealed class CubicCalculator
+{
+    /// <summary>Multiplicative decrease applied to the rate on throttling.</summary>
+    public const double Beta = 0.7;
+    /// <summary>The CUBIC growth scale.</summary>
+    public const double ScaleConstant = 0.4;
+    private double lastMaxRate;
+    private double k;
+    private double lastThrottle;
+
+    /// <summary>Starts a CUBIC curve.</summary>
+    /// <param name="lastMaxRate">The rate at the last throttle.</param>
+    /// <param name="lastThrottleTime">When the last throttle happened, in seconds.</param>
+    public CubicCalculator(double lastMaxRate, double lastThrottleTime)
+    {
+        this.lastMaxRate = lastMaxRate;
+        k = ZeroPoint();
+        lastThrottle = lastThrottleTime;
+    }
+    private double ZeroPoint() => Math.Cbrt(lastMaxRate * (1 - Beta) / ScaleConstant);
+
+    /// <summary>The rate after a response that was not throttled, at <paramref name="time"/> seconds.</summary>
+    public double Success(double time)
+    {
+        var x = time - lastThrottle - k;
+        return ScaleConstant * x * x * x + lastMaxRate;
+    }
+
+    /// <summary>Records a throttle at <paramref name="rate"/> and returns the reduced rate.</summary>
+    public double Throttle(double rate, double time)
+    {
+        lastMaxRate = rate;
+        k = ZeroPoint();
+        lastThrottle = time;
+        return rate * Beta;
+    }
+}
+"#
+
+/// `AdaptiveRateLimiter.cs`.
+priv const SOURCE_ADAPTIVE_RATE_LIMITER: str = r#"/// <summary>
+/// Measures a client's response rate and, after its first throttling response, limits its send rate with CUBIC.
+/// Times are seconds on the client's clock. Thread-safe; shared by every call of one client.
+/// </summary>
+public sealed class AdaptiveRateLimiter
+{
+    /// <summary>The slowest send rate, in requests per second.</summary>
+    public const double MinFillRate = 0.5;
+    /// <summary>The smallest token bucket size.</summary>
+    public const double MinCapacity = 1;
+    /// <summary>Weight of history in the smoothed measured rate.</summary>
+    public const double Smoothing = 0.8;
+    /// <summary>Width in seconds of one rate measurement bucket.</summary>
+    public const double TimeBucketRange = 0.5;
+    /// <summary>How far above the measured rate the fill rate may climb.</summary>
+    public const double MaxRateAdjustScale = 2.0;
+    private readonly object gate = new();
+    private readonly CubicCalculator cubic;
+    // The smoothed rate of responses, measured in half-second buckets.
+    private double measured;
+    private int count;
+    private double lastBucket;
+    // The send token bucket, disabled until the first throttle.
+    private double fillRate = MinFillRate;
+    private double maxCapacity = MinCapacity;
+    private double capacity;
+    private double? last;
+    private bool enabled;
+
+    /// <summary>Starts disabled; throttling responses enable it.</summary>
+    /// <param name="now">The current monotonic time in seconds.</param>
+    public AdaptiveRateLimiter(double now)
+    {
+        lastBucket = Math.Floor(now);
+        cubic = new CubicCalculator(0, now);
+    }
+    /// <summary>The smoothed rate of responses, in requests per second.</summary>
+    public double MeasuredRate { get { lock (gate) return measured; } }
+    /// <summary>The current token refill rate, in requests per second.</summary>
+    public double FillRate { get { lock (gate) return fillRate; } }
+    /// <summary>Whether a throttling response has enabled rate limiting.</summary>
+    public bool Enabled { get { lock (gate) return enabled; } }
+
+    /// <summary>Takes one send token, possibly on credit, and returns how many seconds to wait before sending.</summary>
+    public double BeforeSend(double now)
+    {
+        lock (gate)
+        {
+            if (!enabled) return 0;
+            Refill(now);
+            capacity -= 1;
+            return capacity >= 0 ? 0 : -capacity / fillRate;
+        }
+    }
+
+    /// <summary>Returns the token of a send that was cancelled while waiting.</summary>
+    public void ReturnToken()
+    {
+        lock (gate) if (enabled) capacity = Math.Min(maxCapacity, capacity + 1);
+    }
+
+    /// <summary>Records an attempt that reached the transport; only a modeled throttling error counts as throttled.</summary>
+    public void AfterAttempt(bool throttled, double now)
+    {
+        lock (gate)
+        {
+            var bucket = Math.Floor(now * (1 / TimeBucketRange)) / (1 / TimeBucketRange);
+            count++;
+            if (bucket > lastBucket)
+            {
+                measured = count / (bucket - lastBucket) * Smoothing + measured * (1 - Smoothing);
+                count = 0;
+                lastBucket = bucket;
+            }
+            double rate;
+            if (throttled)
+            {
+                rate = cubic.Throttle(enabled ? Math.Min(measured, fillRate) : measured, now);
+                enabled = true;
+            }
+            else rate = cubic.Success(now);
+            rate = Math.Min(rate, MaxRateAdjustScale * measured);
+            // Tokens earned at the old rate are credited before the rate changes.
+            Refill(now);
+            fillRate = Math.Max(rate, MinFillRate);
+            maxCapacity = Math.Max(rate, MinCapacity);
+            capacity = Math.Min(capacity, maxCapacity);
+        }
+    }
+
+    private void Refill(double now)
+    {
+        if (last is double previous) capacity = Math.Min(maxCapacity, capacity + (now - previous) * fillRate);
+        last = now;
+    }
+}
+"#
+
+/// `TelemetryHook.cs`.
+priv const SOURCE_TELEMETRY_HOOK: str = r#"/// <summary>
+/// Receives a client's telemetry: for every call <c>OnOperationStarted</c>, one <c>OnAttemptStarted</c>/<c>OnAttemptFinished</c>
+/// pair per attempt that reached the transport, then <c>OnOperationFinished</c>. Events never carry bodies, inputs, outputs,
+/// error messages, credentials or sensitive member values. Methods run synchronously on the calling thread and may run
+/// concurrently for concurrent calls. A method that throws is traced (<see cref="System.Diagnostics.Trace"/>) and never
+/// changes the call's result, retries or timing.
+/// </summary>
+public abstract class TelemetryHook
+{
+    /// <summary>A call began.</summary>
+    /// <param name="e">The event.</param>
+    public virtual void OnOperationStarted(OperationStarted e) { }
+    /// <summary>An attempt is about to reach the transport.</summary>
+    /// <param name="e">The event.</param>
+    public virtual void OnAttemptStarted(AttemptStarted e) { }
+    /// <summary>An attempt finished, successfully or not.</summary>
+    /// <param name="e">The event.</param>
+    public virtual void OnAttemptFinished(AttemptFinished e) { }
+    /// <summary>A call finished.</summary>
+    /// <param name="e">The event.</param>
+    public virtual void OnOperationFinished(OperationFinished e) { }
+}
+"#
+
+/// `OperationStarted.cs`.
+priv const SOURCE_OPERATION_STARTED: str = r#"/// <summary>A call started. <see cref="Time"/> is read from the client's <see cref="TimeProvider"/>.</summary>
+public sealed record OperationStarted(string InvocationId, string Service, string Operation, DateTimeOffset Time);
+"#
+
+/// `AttemptStarted.cs`.
+priv const SOURCE_ATTEMPT_STARTED: str = r#"/// <summary>
+/// One attempt is being sent. <see cref="Endpoint"/> is the scheme, host, port and base path (never user information);
+/// <see cref="Target"/> (path and query) and <see cref="Headers"/> (lowercase names) are as sent, with credential and sensitive values replaced by <c>***</c>.
+/// <see cref="RequestBytes"/> is the Content-Length sent, or null for a chunked or bodiless request.
+/// </summary>
+public sealed record AttemptStarted(string InvocationId, string Service, string Operation, int Attempt, string Method,
+    string Endpoint, string Target, IReadOnlyDictionary<string, string> Headers, long? RequestBytes, DateTimeOffset Time);
+"#
+
+/// `AttemptFinished.cs`.
+priv const SOURCE_ATTEMPT_FINISHED: str = r#"/// <summary>
+/// One attempt ended. <see cref="Status"/> is null when no response arrived. <see cref="Error"/> is a modeled or wire
+/// error name or the exception type name, never a message. <see cref="RetryReason"/> (<c>throttling</c>, <c>transient</c>,
+/// <c>timeout</c> or <c>network</c>) and <see cref="RetryDelay"/> are set only when another attempt follows.
+/// <see cref="ResponseBytes"/> counts the bytes read.
+/// </summary>
+public sealed record AttemptFinished(string InvocationId, string Service, string Operation, int Attempt, int? Status, string? Error,
+    string? RequestId, long? ResponseBytes, TimeSpan Latency, string? RetryReason, TimeSpan? RetryDelay, DateTimeOffset Time);
+"#
+
+/// `OperationFinished.cs`.
+priv const SOURCE_OPERATION_FINISHED: str = r#"/// <summary>A call ended. <see cref="Status"/> is the last attempt's; <see cref="Attempts"/> is zero when the call failed before sending.</summary>
+public sealed record OperationFinished(string InvocationId, string Service, string Operation, int Attempts, int? Status, string? Error,
+    TimeSpan Latency, DateTimeOffset Time);
+"#
+
+/// `ActivityTelemetryHook.cs`.
+priv const SOURCE_ACTIVITY_TELEMETRY_HOOK: str = r#"using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+
+/// <summary>
+/// Maps telemetry onto .NET's built-in <see cref="ActivitySource"/> and <see cref="Meter"/>, which OpenTelemetry .NET
+/// listens to: one client activity per operation named <c>Service.Operation</c> with <c>rpc.*</c> tags, each attempt as a
+/// <c>crucible.attempt</c> activity event, and an error status when the call failed. It also records the
+/// <c>crucible.client.operation.duration</c> histogram (seconds) and the <c>crucible.client.attempts</c> counter.
+/// Nothing is recorded unless a listener is attached. Both default to the source and meter named <see cref="Name"/>.
+/// </summary>
+public sealed class ActivityTelemetryHook : TelemetryHook
+{
+    /// <summary>The name of the <see cref="System.Diagnostics.ActivitySource"/> and <see cref="System.Diagnostics.Metrics.Meter"/> a client reports to by default.</summary>
+    public const string Name = "Crucible.Client";
+    private static readonly ActivitySource DefaultSource = new(Name);
+    private static readonly Meter DefaultMeter = new(Name);
+    private static readonly Histogram<double> DefaultDuration = Duration(DefaultMeter);
+    private static readonly Counter<long> DefaultAttempts = Attempts(DefaultMeter);
+    private readonly ActivitySource source;
+    private readonly Histogram<double> duration;
+    private readonly Counter<long> attempts;
+    private readonly ConcurrentDictionary<string, Activity> activities = new(StringComparer.Ordinal);
+
+    /// <summary>Reports to the default <see cref="Name"/> source and meter.</summary>
+    public ActivityTelemetryHook() : this(DefaultSource, DefaultDuration, DefaultAttempts) { }
+    /// <summary>Reports to a caller-supplied source and meter.</summary>
+    /// <param name="source">Receives one activity per operation and attempt.</param>
+    /// <param name="meter">Receives the duration and attempt instruments.</param>
+    public ActivityTelemetryHook(ActivitySource source, Meter meter) : this(source, Duration(meter), Attempts(meter)) { }
+    private ActivityTelemetryHook(ActivitySource source, Histogram<double> duration, Counter<long> attempts)
+    { this.source = source; this.duration = duration; this.attempts = attempts; }
+    private static Histogram<double> Duration(Meter meter) =>
+        meter.CreateHistogram<double>("crucible.client.operation.duration", "s", "Client operation duration, including retries");
+    private static Counter<long> Attempts(Meter meter) =>
+        meter.CreateCounter<long>("crucible.client.attempts", "{attempt}", "Attempts that reached the transport");
+
+    /// <summary>Starts the operation activity.</summary>
+    /// <param name="e">The event.</param>
+    public override void OnOperationStarted(OperationStarted e)
+    {
+        var activity = source.StartActivity(e.Service.Split('#')[^1] + "." + e.Operation, ActivityKind.Client, default(ActivityContext),
+            [new("rpc.system", "crucible"), new("rpc.service", e.Service), new("rpc.method", e.Operation)]);
+        if (activity is not null) activities[e.InvocationId] = activity;
+    }
+
+    /// <summary>Starts an attempt activity beneath the operation.</summary>
+    /// <param name="e">The event.</param>
+    public override void OnAttemptStarted(AttemptStarted e)
+    {
+        if (!activities.TryGetValue(e.InvocationId, out var activity)) return;
+        activity.SetTag("server.address", e.Endpoint);
+        activity.SetTag("http.request.method", e.Method);
+        if (e.Attempt > 1) activity.SetTag("http.request.resend_count", e.Attempt - 1);
+    }
+
+    /// <summary>Finishes the attempt activity and records its latency.</summary>
+    /// <param name="e">The event.</param>
+    public override void OnAttemptFinished(AttemptFinished e)
+    {
+        attempts.Add(1, new KeyValuePair<string, object?>("rpc.service", e.Service), new KeyValuePair<string, object?>("rpc.method", e.Operation));
+        if (!activities.TryGetValue(e.InvocationId, out var activity)) return;
+        var tags = new ActivityTagsCollection { ["crucible.attempt"] = e.Attempt, ["crucible.latency"] = e.Latency.TotalSeconds };
+        if (e.Status is int status) tags["http.response.status_code"] = status;
+        if (e.Error is not null) tags["error.type"] = e.Error;
+        if (e.RetryReason is not null) tags["crucible.retry_reason"] = e.RetryReason;
+        if (e.RequestId is not null) tags["crucible.request_id"] = e.RequestId;
+        activity.AddEvent(new ActivityEvent("crucible.attempt", tags: tags));
+    }
+
+    /// <summary>Finishes the operation activity and records its duration.</summary>
+    /// <param name="e">The event.</param>
+    public override void OnOperationFinished(OperationFinished e)
+    {
+        var tags = new TagList { { "rpc.service", e.Service }, { "rpc.method", e.Operation } };
+        if (e.Error is not null) tags.Add("error.type", e.Error);
+        duration.Record(e.Latency.TotalSeconds, tags);
+        if (!activities.TryRemove(e.InvocationId, out var activity)) return;
+        activity.SetTag("crucible.attempts", e.Attempts);
+        if (e.Status is int status) activity.SetTag("http.response.status_code", status);
+        if (e.Error is not null)
+        {
+            activity.SetTag("error.type", e.Error);
+            activity.SetStatus(ActivityStatusCode.Error);
+        }
+        activity.Stop();
+    }
+}
+"#

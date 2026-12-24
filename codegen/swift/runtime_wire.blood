@@ -1,0 +1,734 @@
+/// The Swift runtime every package carries: JSON, the wire codec, exact numbers, timestamps and descriptions.
+/// Each constant is the text of a file of Rust Crucible 0.10.1's `crucible-codegen-swift/runtime`,
+/// unchanged; `runtime.blood` specializes it per service.
+namespace crucible.codegen.swift
+
+/// `JSONValue.swift`.
+priv const SOURCE_JSON_VALUE: str = r#"import Foundation
+
+/// A JSON document retaining the original spelling of every numeric token.
+public indirect enum JSONValue: Sendable, Equatable, CustomStringConvertible {
+    case null
+    case bool(Bool)
+    case string(String)
+    case number(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    /// The document as JSON text.
+    public var description: String {
+        (try? data()).flatMap { String(data: $0, encoding: .utf8) } ?? "<invalid JSON>"
+    }
+    /// Parses `data`, keeping every numeric token exactly. Throws ``WireError`` for invalid or trailing input.
+    public init(data: Data) throws {
+        var reader = JSONReader(bytes: Array(data))
+        self = try reader.value(depth: 0)
+        reader.whitespace()
+        guard reader.offset == reader.bytes.count else { throw WireError("Trailing JSON data") }
+    }
+    /// Encodes the document as UTF-8 JSON.
+    public func data() throws -> Data {
+        Data(try rendered().utf8)
+    }
+    private func rendered(depth: Int = 0) throws -> String {
+        guard depth <= 255 else { throw WireError("JSON nesting limit exceeded") }
+        switch self {
+        case .null: return "null"
+        case .bool(let value): return value ? "true" : "false"
+        case .string(let value):
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            return String(decoding: try encoder.encode(value), as: UTF8.self)
+        case .number(let value):
+            guard case .number = try JSONValue(data: Data(value.utf8)) else { throw WireError("Invalid numeric token") }
+            return value
+        case .array(let values): return "[" + (try values.map { try $0.rendered(depth: depth + 1) }).joined(separator: ",") + "]"
+        case .object(let values):
+            return "{" + (try values.keys.sorted().map { key in
+                try JSONValue.string(key).rendered() + ":" + values[key]!.rendered(depth: depth + 1)
+            }).joined(separator: ",") + "}"
+        }
+    }
+    internal subscript(_ key: String) -> JSONValue? {
+        guard case .object(let value) = self else { return nil }
+        return value[key]
+    }
+    internal var object: [String: JSONValue] {
+        get throws { guard case .object(let value) = self else { throw WireError("Expected object") }; return value }
+    }
+    internal var array: [JSONValue] {
+        get throws { guard case .array(let value) = self else { throw WireError("Expected array") }; return value }
+    }
+    internal var string: String {
+        get throws { guard case .string(let value) = self else { throw WireError("Expected string") }; return value }
+    }
+    internal var number: String {
+        get throws { guard case .number(let value) = self else { throw WireError("Expected number") }; return value }
+    }
+    internal var text: String? { if case .string(let value) = self { return value }; return nil }
+    internal var flag: Bool { if case .bool(let value) = self { return value }; return false }
+}
+
+/// A value could not be encoded or decoded, or a setting was invalid.
+public struct WireError: Error, Sendable, CustomStringConvertible {
+    public let description: String
+    public init(_ message: String) { description = message }
+}
+
+private struct JSONReader {
+    let bytes: [UInt8]
+    var offset = 0
+    mutating func whitespace() {
+        while offset < bytes.count && [9, 10, 13, 32].contains(bytes[offset]) { offset += 1 }
+    }
+    mutating func consume(_ byte: UInt8) -> Bool {
+        if offset < bytes.count && bytes[offset] == byte { offset += 1; return true }
+        return false
+    }
+    mutating func expect(_ byte: UInt8) throws {
+        guard consume(byte) else { throw WireError("Unexpected JSON token") }
+    }
+    mutating func string() throws -> String {
+        let start = offset
+        try expect(34)
+        var escaped = false
+        while offset < bytes.count {
+            let byte = bytes[offset]; offset += 1
+            if escaped { escaped = false }
+            else if byte == 92 { escaped = true }
+            else if byte == 34 { return try JSONDecoder().decode(String.self, from: Data(bytes[start..<offset])) }
+        }
+        throw WireError("Unterminated JSON string")
+    }
+    mutating func value(depth: Int) throws -> JSONValue {
+        guard depth < 256 else { throw WireError("JSON nesting exceeds 255 levels") }
+        whitespace()
+        guard offset < bytes.count else { throw WireError("Missing JSON value") }
+        switch bytes[offset] {
+        case 34: return .string(try string())
+        case 123:
+            offset += 1; whitespace()
+            var result: [String: JSONValue] = [:]
+            if consume(125) { return .object(result) }
+            while true {
+                let key = try string(); whitespace(); try expect(58)
+                result[key] = try value(depth: depth + 1); whitespace()
+                if consume(125) { return .object(result) }
+                try expect(44); whitespace()
+            }
+        case 91:
+            offset += 1; whitespace()
+            var result: [JSONValue] = []
+            if consume(93) { return .array(result) }
+            while true {
+                result.append(try value(depth: depth + 1)); whitespace()
+                if consume(93) { return .array(result) }
+                try expect(44); whitespace()
+            }
+        case 116: try word("true"); return .bool(true)
+        case 102: try word("false"); return .bool(false)
+        case 110: try word("null"); return .null
+        default:
+            let start = offset
+            _ = consume(45)
+            if !consume(48) { try digits() }
+            if consume(46) { try digits() }
+            if consume(101) || consume(69) { if !consume(43) { _ = consume(45) }; try digits() }
+            return .number(String(decoding: bytes[start..<offset], as: UTF8.self))
+        }
+    }
+    private mutating func digits() throws {
+        let start = offset
+        while offset < bytes.count && (48...57).contains(bytes[offset]) { offset += 1 }
+        guard offset > start else { throw WireError("Invalid JSON number") }
+    }
+    private mutating func word(_ word: String) throws {
+        for byte in word.utf8 { try expect(byte) }
+    }
+}
+
+/// Converts numeric tokens without passing through floating point.
+internal struct WireNumber {
+    let negative: Bool
+    let digits: String
+    let point: Int
+    init(_ raw: String) throws {
+        guard case .number = try JSONValue(data: Data(raw.utf8)) else { throw WireError("Expected number") }
+        negative = raw.hasPrefix("-")
+        let unsigned = negative ? String(raw.dropFirst()) : raw
+        let parts = unsigned.lowercased().split(separator: "e", omittingEmptySubsequences: false)
+        let decimal = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        let coefficient = decimal.map(String.init).joined()
+        digits = String(coefficient.drop(while: { $0 == "0" }))
+        // Typed numbers have bounded precision. Documents retain any valid exponent.
+        guard let exponent = parts.count == 1 ? 0 : Int(parts[1]), (-10000...10000).contains(exponent) else { throw WireError("Numeric exponent out of range") }
+        point = decimal[0].count + exponent - (coefficient.count - digits.count)
+    }
+    func components(fractionDigits: Int) throws -> (String, String) {
+        if digits.allSatisfy({ $0 == "0" }) { return ("0", String(repeating: "0", count: fractionDigits)) }
+        guard point <= 20 && point >= -fractionDigits else { throw WireError("Number outside supported precision") }
+        let whole: String
+        let fraction: String
+        if point < 0 { whole = "0"; fraction = String(repeating: "0", count: -point) + digits }
+        else if point >= digits.count { whole = digits + String(repeating: "0", count: point - digits.count); fraction = "" }
+        else { whole = String(digits.prefix(point)); fraction = String(digits.dropFirst(point)) }
+        guard fraction.dropFirst(fractionDigits).allSatisfy({ $0 == "0" }) else { throw WireError("Number exceeds supported precision") }
+        let trimmed = whole.drop(while: { $0 == "0" })
+        let integer = (negative ? "-" : "") + (trimmed.isEmpty ? "0" : String(trimmed))
+        let padded = String(fraction.prefix(fractionDigits)) + String(repeating: "0", count: max(0, fractionDigits - fraction.count))
+        return (integer, padded)
+    }
+    func integer<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+        let (whole, _) = try components(fractionDigits: 0)
+        guard let result = T(whole) else { throw WireError("Integer overflow") }
+        return result
+    }
+}
+"#
+
+/// `WireCodec.swift`.
+priv const SOURCE_WIRE_CODEC: str = r#"import Foundation
+
+/// Distinguishes an omitted member from JSON null and a supplied value.
+public indirect enum OptionalValue<Value: Sendable>: Sendable {
+    /// The member was omitted.
+    case unset
+    /// The member was sent as an explicit null.
+    case null
+    /// The member has a value.
+    case value(Value)
+    /// Whether the member was omitted (false) or present, null or not (true).
+    public var isSet: Bool { if case .unset = self { return false }; return true }
+    /// The value, or nil when omitted or null.
+    public var value: Value? { if case .value(let value) = self { return value }; return nil }
+}
+extension OptionalValue: Equatable where Value: Equatable {}
+
+internal protocol WireCodable: Sendable {
+    static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self
+    func toWire(_ context: WireContext) throws -> JSONValue
+}
+internal struct WireContext: Sendable {
+    let codec: WireCodec
+    let target: String
+    let format: String
+    var shape: JSONValue { get throws { try codec.shape(target) } }
+    func child(_ member: JSONValue) throws -> WireContext {
+        guard let target = member["target"]?.text else { throw WireError("Schema target missing") }
+        return try codec.context(target, format: member["format"]?.text)
+    }
+}
+internal struct WireCodec: Sendable {
+    let schema: JSONValue
+    func shape(_ target: String) throws -> JSONValue {
+        guard let shape = schema["shapes"]?[target] else { throw WireError("Unknown shape: \(target)") }
+        return shape
+    }
+    func context(_ target: String, format: String? = nil) throws -> WireContext {
+        WireContext(codec: self, target: target, format: try format ?? shape(target)["format"]?.text ?? "date-time")
+    }
+    func encode<T: WireCodable>(_ target: String, _ value: T) throws -> JSONValue {
+        try value.toWire(context(target))
+    }
+    func decode<T: WireCodable>(_ target: String, _ value: JSONValue, as: T.Type) throws -> T {
+        try T.fromWire(value, context(target))
+    }
+    // Members the shape does not declare are dropped; member names are the JSON names.
+    func document(_ target: String, _ value: JSONValue, encode: Bool) throws -> JSONValue {
+        if value == .null { return value }
+        let shape = try shape(target)
+        switch shape["kind"]?.text {
+        case "structure", "union":
+            let object = try value.object
+            let members = try shape["members"]!.object
+            var result: [String: JSONValue] = [:]
+            for (name, member) in members {
+                if let item = object[name] { result[name] = try document(member["target"]!.string, item, encode: encode) }
+            }
+            if shape["kind"]?.text == "union" {
+                for (name, item) in object where members[name] == nil { result[name] = item }
+            }
+            return .object(result)
+        case "list":
+            return .array(try value.array.map { try document(shape["member"]!["target"]!.string, $0, encode: encode) })
+        case "map":
+            var result: [String: JSONValue] = [:]
+            for (name, item) in try value.object { result[name] = try document(shape["value"]!["target"]!.string, item, encode: encode) }
+            return .object(result)
+        default: return value
+        }
+    }
+    func member(_ target: String, _ name: String) throws -> JSONValue {
+        guard let member = try shape(target)["members"]?[name] else { throw WireError("Unknown member: \(name)") }
+        return member
+    }
+    func read<T: WireCodable>(_ target: String, _ name: String, _ object: [String: JSONValue], as: T.Type) throws -> T {
+        let member = try member(target, name)
+        let value = object[name]
+        let fallback = member["default"] ?? .null
+        if value == nil, fallback == .null, member["required"]?.flag == true {
+            throw WireError("Missing required member: \(name)")
+        }
+        return try T.fromWire(value ?? fallback, context(target).child(member))
+    }
+    func optional<T: WireCodable>(_ target: String, _ name: String, _ object: [String: JSONValue], as: T.Type) throws -> OptionalValue<T> {
+        let member = try member(target, name)
+        guard let value = object[name] ?? member["default"].flatMap({ $0 == .null ? nil : $0 }) else { return .unset }
+        if value == .null { return .null }
+        return .value(try T.fromWire(value, context(target).child(member)))
+    }
+    func put<T: WireCodable>(_ target: String, _ name: String, _ value: T, into object: inout [String: JSONValue]) throws {
+        object[name] = try value.toWire(context(target).child(member(target, name)))
+    }
+    func put<T: WireCodable>(_ target: String, _ name: String, _ value: OptionalValue<T>, into object: inout [String: JSONValue]) throws {
+        switch value {
+        case .unset: break
+        case .null: object[name] = .null
+        case .value(let value): try put(target, name, value, into: &object)
+        }
+    }
+    /// Re-encodes a member value from its document format into an HTTP binding format.
+    func rebind(_ member: JSONValue, _ value: JSONValue, format: String) throws -> JSONValue {
+        let target = try member["target"]!.string
+        let shape = try shape(target)
+        switch shape["kind"]?.text {
+        case "timestamp":
+            return try Timestamp.fromWire(value, context(target, format: member["format"]?.text)).toWire(context(target, format: format))
+        case "list": return .array(try value.array.map { try rebind(shape["member"]!, $0, format: format) })
+        default: return value
+        }
+    }
+    func header(_ member: JSONValue, _ text: String, format: String? = nil) throws -> JSONValue {
+        let shape = try shape(member["target"]!.string)
+        if let format, shape["kind"]?.text == "timestamp" {
+            let target = try member["target"]!.string
+            let wire = format == "epoch-seconds" ? try JSONValue(data: Data(text.utf8)) : .string(text)
+            return try Timestamp.fromWire(wire, context(target, format: format)).toWire(context(target, format: member["format"]?.text))
+        }
+        switch shape["kind"]?.text {
+        case "list":
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .array([]) }
+            var values: [JSONValue] = []; var part = ""; var quoted = false; var escaped = false
+            func append(_ part: String) throws {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                let decoded = trimmed.hasPrefix("\"") ? try JSONValue(data: Data(trimmed.utf8)).string : trimmed
+                values.append(try header(shape["member"]!, decoded, format: format))
+            }
+            let element = shape["member"]!
+            if try self.shape(element["target"]!.string)["kind"]?.text == "timestamp", (format ?? element["format"]?.text) == "http-date",
+               !text.drop(while: \.isWhitespace).hasPrefix("\"") {
+                // Every IMF-fixdate holds a comma and the protocols write these lists unquoted, so only a comma
+                // that is followed by the next date's weekday separates two values.
+                let weekdays = ["Mon,", "Tue,", "Wed,", "Thu,", "Fri,", "Sat,", "Sun,"]
+                for index in text.indices {
+                    if text[index] == "," {
+                        let next = text[text.index(after: index)...].drop(while: \.isWhitespace)
+                        if weekdays.contains(where: { next.hasPrefix($0) }) { try append(part); part = ""; continue }
+                    }
+                    part.append(text[index])
+                }
+                try append(part)
+                return .array(values)
+            }
+            for character in text {
+                if character == "," && !quoted { try append(part); part = ""; continue }
+                part.append(character)
+                if escaped { escaped = false }
+                else if character == "\\" && quoted { escaped = true }
+                else if character == "\"" { quoted.toggle() }
+            }
+            guard !quoted else { throw WireError("Unterminated quoted header") }
+            try append(part)
+            return .array(values)
+        case "byte", "short", "integer", "long", "intEnum", "bigInteger", "bigDecimal", "float", "double", "boolean": return try JSONValue(data: Data(text.utf8))
+        case "timestamp" where member["format"]?.text == "epoch-seconds": return try JSONValue(data: Data(text.utf8))
+        default: return .string(text)
+        }
+    }
+    func bound(_ value: JSONValue) throws -> String {
+        switch value {
+        case .string(let value), .number(let value): return value
+        case .bool(let value): return value ? "true" : "false"
+        case .array(let values):
+            return try values.map { item in
+                let value = try bound(item)
+                if value.isEmpty || value.contains(",") || value.contains("\"") || value.contains("\\") || value.trimmingCharacters(in: .whitespacesAndNewlines) != value {
+                    return String(decoding: try JSONValue.string(value).data(), as: UTF8.self)
+                }
+                return value
+            }.joined(separator: ", ")
+        default: throw WireError("Expected bound scalar")
+        }
+    }
+}
+
+extension String: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> String { try value.string }
+    internal func toWire(_ context: WireContext) throws -> JSONValue { .string(self) }
+}
+extension Bool: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Bool {
+        guard case .bool(let result) = value else { throw WireError("Expected boolean") }; return result
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue { .bool(self) }
+}
+internal protocol WireInteger: FixedWidthInteger, WireCodable {}
+extension WireInteger {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self { try WireNumber(value.number).integer(Self.self) }
+    internal func toWire(_ context: WireContext) throws -> JSONValue { .number(String(self)) }
+}
+extension Int8: WireInteger {}
+extension Int16: WireInteger {}
+extension Int32: WireInteger {}
+extension Int64: WireInteger {}
+extension Float: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Float {
+        guard let result = try Float(value.number), result.isFinite else { throw WireError("Float overflow") }; return result
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        guard isFinite else { throw WireError("Non-finite float") }; return .number(String(self))
+    }
+}
+extension Double: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Double {
+        guard let result = try Double(value.number), result.isFinite else { throw WireError("Double overflow") }; return result
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        guard isFinite else { throw WireError("Non-finite double") }; return .number(String(self))
+    }
+}
+extension Data: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Data {
+        guard let bytes = try Data(base64Encoded: value.string) else { throw WireError("Invalid base64 blob") }; return bytes
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue { .string(base64EncodedString()) }
+}
+extension JSONValue: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> JSONValue { value }
+    internal func toWire(_ context: WireContext) throws -> JSONValue { self }
+}
+extension Array: WireCodable where Element: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self {
+        let child = try context.child(context.shape["member"]!)
+        let values = try value.array
+        try context.codec.collection(values, shape: context.shape)
+        return try values.map { try Element.fromWire($0, child) }
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        let child = try context.child(context.shape["member"]!)
+        let values = try map { try $0.toWire(child) }
+        try context.codec.collection(values, shape: context.shape)
+        return .array(values)
+    }
+}
+extension Dictionary: WireCodable where Key: WireCodable, Value: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self {
+        let shape = try context.shape
+        let key = try context.child(shape["key"]!); let item = try context.child(shape["value"]!)
+        var result: Self = [:]
+        for (name, value) in try value.object {
+            if value == .null && shape["sparse"]?.flag != true { throw WireError("Null in dense map") }
+            result.updateValue(try Value.fromWire(value, item), forKey: try Key.fromWire(.string(name), key))
+        }
+        return result
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        let shape = try context.shape
+        let key = try context.child(shape["key"]!); let item = try context.child(shape["value"]!)
+        var result: [String: JSONValue] = [:]
+        for (name, value) in self {
+            let encoded = try value.toWire(item)
+            if encoded == .null && shape["sparse"]?.flag != true { throw WireError("Null in dense map") }
+            result[try name.toWire(key).string] = encoded
+        }
+        return .object(result)
+    }
+}
+extension Optional: WireCodable where Wrapped: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self {
+        value == .null ? nil : try Wrapped.fromWire(value, context)
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        try map { try $0.toWire(context) } ?? .null
+    }
+}
+extension WireCodec {
+    func collection(_ values: [JSONValue], shape: JSONValue) throws {
+        if shape["sparse"]?.flag != true && values.contains(.null) { throw WireError("Null in dense list") }
+        if shape["set"]?.flag == true {
+            for index in values.indices {
+                if try values[..<index].contains(where: { try $0.equivalent(to: values[index]) }) { throw WireError("Duplicate set member") }
+            }
+        }
+    }
+}
+"#
+
+/// `BigNumbers.swift`.
+priv const SOURCE_BIG_NUMBERS: str = r#"import Foundation
+
+/// An exact integer, including values beyond machine integer limits.
+public struct BigInteger: Sendable, Hashable, CustomStringConvertible, WireCodable {
+    public let description: String
+    private let exact: ExactNumber
+    public init(_ value: String) throws {
+        exact = try ExactNumber(value)
+        guard !exact.exponent.hasPrefix("-") else { throw WireError("Expected integral number") }
+        description = value
+    }
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.exact == rhs.exact }
+    public func hash(into hasher: inout Hasher) { hasher.combine(exact) }
+    static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self { try Self(value.number) }
+    func toWire(_ context: WireContext) throws -> JSONValue { .number(description) }
+}
+
+/// An exact decimal. Construction and serialization never round through Double.
+public struct BigDecimal: Sendable, Hashable, CustomStringConvertible, WireCodable {
+    public let description: String
+    private let exact: ExactNumber
+    public init(_ value: String) throws { exact = try ExactNumber(value); description = value }
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.exact == rhs.exact }
+    public func hash(into hasher: inout Hasher) { hasher.combine(exact) }
+    static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Self { try Self(value.number) }
+    func toWire(_ context: WireContext) throws -> JSONValue { .number(description) }
+}
+
+// Normalize the coefficient and exponent separately: even a huge exponent does
+// not allocate a string proportional to the represented integer's magnitude.
+internal struct ExactNumber: Sendable, Hashable {
+    let coefficient: String
+    let exponent: String
+    init(_ raw: String) throws {
+        guard case .number = try JSONValue(data: Data(raw.utf8)) else { throw WireError("Expected number") }
+        let negative = raw.hasPrefix("-")
+        let unsigned = negative ? String(raw.dropFirst()) : raw
+        let parts = unsigned.lowercased().split(separator: "e", omittingEmptySubsequences: false)
+        let decimal = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        var digits = decimal.joined().drop(while: { $0 == "0" })
+        if digits.isEmpty { coefficient = "0"; exponent = "0"; return }
+        let initial = digits.count
+        while digits.last == "0" { digits = digits.dropLast() }
+        coefficient = (negative ? "-" : "") + digits
+        let adjustment = initial - digits.count - (decimal.count == 2 ? decimal[1].count : 0)
+        exponent = Self.add(parts.count == 2 ? String(parts[1]) : "0", adjustment)
+    }
+    private static func add(_ raw: String, _ amount: Int) -> String {
+        var negative = raw.hasPrefix("-")
+        var digits = Array(raw.drop(while: { $0 == "-" || $0 == "+" || $0 == "0" }).reversed()).map { $0.wholeNumberValue! }
+        if digits.isEmpty { digits = [0]; negative = false }
+        var remaining = amount
+        // The adjustment is bounded by input length, not the exponent value.
+        while remaining != 0 {
+            let subtract = (remaining < 0) != negative
+            if subtract {
+                if digits == [0] { negative.toggle(); digits = [1] }
+                else {
+                    var index = 0
+                    while digits[index] == 0 { digits[index] = 9; index += 1 }
+                    digits[index] -= 1
+                    while digits.count > 1 && digits.last == 0 { digits.removeLast() }
+                    if digits == [0] { negative = false }
+                }
+            } else {
+                var index = 0
+                while index < digits.count && digits[index] == 9 { digits[index] = 0; index += 1 }
+                if index == digits.count { digits.append(1) } else { digits[index] += 1 }
+            }
+            remaining += remaining < 0 ? 1 : -1
+        }
+        return (negative ? "-" : "") + digits.reversed().map(String.init).joined()
+    }
+}
+
+extension JSONValue {
+    internal func equivalent(to other: JSONValue) throws -> Bool {
+        switch (self, other) {
+        case (.number(let left), .number(let right)): return try ExactNumber(left) == ExactNumber(right)
+        case (.array(let left), .array(let right)):
+            return try left.count == right.count && zip(left, right).allSatisfy { try $0.equivalent(to: $1) }
+        case (.object(let left), .object(let right)):
+            return try left.count == right.count && left.allSatisfy { key, value in
+                guard let other = right[key] else { return false }; return try value.equivalent(to: other)
+            }
+        default: return self == other
+        }
+    }
+}
+"#
+
+/// `Timestamp.swift`.
+priv const SOURCE_TIMESTAMP: str = r#"import Foundation
+
+/// Whole epoch seconds and nanoseconds; Date conversion has Date's floating-point precision.
+public struct Timestamp: Sendable, Equatable, CustomStringConvertible {
+    /// Whole seconds since the Unix epoch.
+    public let seconds: Int64
+    /// The fraction of a second, below one billion.
+    public let nanoseconds: UInt32
+    /// RFC 3339 in UTC, with the fraction only when it is not zero.
+    public var description: String {
+        // RFC 3339 only covers years 1-9999; other instants show as raw epoch text.
+        guard (-62_135_596_800...253_402_300_799).contains(seconds) else {
+            return nanoseconds == 0 ? "\(seconds)" : "\(seconds).\(Self.fractionDigits(nanoseconds))"
+        }
+        // Civil-from-days arithmetic instead of a shared formatter: no allocation per call, no shared mutable state.
+        let days = seconds >= 0 ? seconds / 86_400 : -((-seconds + 86_399) / 86_400)
+        let remainder = Int(seconds - days * 86_400)
+        let shifted = days + 719_468
+        let era = (shifted >= 0 ? shifted : shifted - 146_096) / 146_097
+        let dayOfEra = shifted - era * 146_097
+        let yearOfEra = (dayOfEra - dayOfEra / 1_460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
+        let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+        let monthIndex = (5 * dayOfYear + 2) / 153
+        let day = dayOfYear - (153 * monthIndex + 2) / 5 + 1
+        let month = monthIndex < 10 ? monthIndex + 3 : monthIndex - 9
+        let year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0)
+        func pad(_ value: Int64, _ width: Int) -> String {
+            let digits = String(value)
+            return String(repeating: "0", count: max(0, width - digits.count)) + digits
+        }
+        var text = "\(pad(year, 4))-\(pad(month, 2))-\(pad(day, 2))T\(pad(Int64(remainder / 3_600), 2)):\(pad(Int64(remainder % 3_600 / 60), 2)):\(pad(Int64(remainder % 60), 2))"
+        if nanoseconds != 0 { text += "." + Self.fractionDigits(nanoseconds) }
+        return text + "Z"
+    }
+    private static func fractionDigits(_ nanoseconds: UInt32) -> String {
+        var fraction = String(nanoseconds)
+        fraction = String(repeating: "0", count: 9 - fraction.count) + fraction
+        while fraction.hasSuffix("0") { fraction.removeLast() }
+        return fraction
+    }
+    /// Throws ``WireError`` when `nanoseconds` is a second or more.
+    public init(seconds: Int64, nanoseconds: UInt32 = 0) throws {
+        guard nanoseconds < 1_000_000_000 else { throw WireError("Nanoseconds must be below one second") }
+        self.seconds = seconds; self.nanoseconds = nanoseconds
+    }
+    /// Throws ``WireError`` when `date` is not finite or outside the timestamp range.
+    public init(date: Date) throws {
+        let value = date.timeIntervalSince1970
+        guard value.isFinite, let seconds = Int64(exactly: floor(value)) else { throw WireError("Date outside timestamp range") }
+        try self.init(seconds: seconds, nanoseconds: UInt32((value - floor(value)) * 1_000_000_000))
+    }
+    /// The instant as a `Date`, with its floating-point precision.
+    public var date: Date { Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1_000_000_000) }
+    private static func httpFormatter() -> DateFormatter {
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        formatter.isLenient = false
+        return formatter
+    }
+    private var fraction: String {
+        let digits = String(nanoseconds)
+        return (String(repeating: "0", count: 9 - digits.count) + digits).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+    }
+}
+extension Timestamp: WireCodable {
+    internal static func fromWire(_ value: JSONValue, _ context: WireContext) throws -> Timestamp {
+        if context.format == "epoch-seconds" {
+            let number = try WireNumber(value.number)
+            let (whole, fraction) = try number.components(fractionDigits: 9)
+            guard let seconds = Int64(whole), let nanos = UInt32(fraction) else { throw WireError("Timestamp out of range") }
+            if number.negative && nanos > 0 {
+                let (normalized, overflow) = seconds.subtractingReportingOverflow(1)
+                guard !overflow else { throw WireError("Timestamp out of range") }
+                return try Timestamp(seconds: normalized, nanoseconds: 1_000_000_000 - nanos)
+            }
+            return try Timestamp(seconds: seconds, nanoseconds: nanos)
+        }
+        let text = try value.string
+        if context.format == "http-date" {
+            guard let date = httpFormatter().date(from: text) else { throw WireError("Invalid HTTP timestamp") }
+            return try Timestamp(date: date)
+        }
+        var base = text; var nanos: UInt32 = 0
+        if let dot = text.firstIndex(of: ".") {
+            let suffix = text[text.index(after: dot)...]
+            let fraction = suffix.prefix(while: { $0.isASCII && $0.isNumber })
+            guard !fraction.isEmpty, fraction.dropFirst(9).allSatisfy({ $0 == "0" }) else { throw WireError("Timestamp exceeds nanosecond precision") }
+            let digits = String(fraction.prefix(9))
+            nanos = UInt32(digits + String(repeating: "0", count: 9 - digits.count))!
+            base = String(text[..<dot]) + String(suffix.dropFirst(fraction.count))
+        }
+        guard let date = ISO8601DateFormatter().date(from: base) else { throw WireError("Invalid ISO timestamp") }
+        let whole = try Timestamp(date: date)
+        return try Timestamp(seconds: whole.seconds, nanoseconds: nanos)
+    }
+    internal func toWire(_ context: WireContext) throws -> JSONValue {
+        switch context.format {
+        case "epoch-seconds":
+            if nanoseconds == 0 { return .number(String(seconds)) }
+            if seconds < 0 {
+                let digits = String(1_000_000_000 - nanoseconds)
+                let fraction = (String(repeating: "0", count: 9 - digits.count) + digits).replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+                return .number((seconds == -1 ? "-0" : String(seconds + 1)) + "." + fraction)
+            }
+            return .number(String(seconds) + "." + fraction)
+        case "http-date": return .string(Self.httpFormatter().string(from: Date(timeIntervalSince1970: Double(seconds))))
+        default:
+            let base = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double(seconds)))
+            guard base.hasSuffix("Z") else { throw WireError("Timestamp outside ISO date range") }
+            return .string(nanoseconds == 0 ? base : String(base.dropLast()) + "." + fraction + "Z")
+        }
+    }
+}
+"#
+
+/// `Describe.swift`.
+priv const SOURCE_DESCRIBE: str = r#"import Foundation
+
+/// A generated model prints as `TypeName(member=value, ...)`.
+///
+/// Members the service left unset are omitted, nested models and collections
+/// recurse, blobs show only their length, and `@sensitive` members print
+/// `*** Sensitive Data Redacted ***` instead of their value. Conformers also
+/// answer `debugDescription` and reflection (`dump`, `String(reflecting:)`)
+/// with that same text, so no inspection path reveals a sensitive value.
+public protocol ModelDescription: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {}
+
+extension ModelDescription {
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["description": description]) }
+}
+
+/// Formatting shared by the description of every generated model.
+internal enum Describe {
+    static let redacted = "*** Sensitive Data Redacted ***"
+
+    /// Replaces a present sensitive value; an absent one stays absent so it is omitted.
+    static func redact(_ value: Any?) -> Any? {
+        guard let value, render(value) != nil else { return nil }
+        return redacted
+    }
+
+    static func format(_ type: String, _ members: [(String, Any?)]) -> String {
+        var parts: [String] = []
+        for (name, value) in members {
+            if let value, let text = render(value) { parts.append("\(name)=\(text)") }
+        }
+        return "\(type)(\(parts.joined(separator: ", ")))"
+    }
+
+    /// Nil for an absent optional, so callers can omit it.
+    static func render(_ value: Any) -> String? {
+        if let data = value as? Data { return "<\(data.count) bytes>" }
+        let mirror = Mirror(reflecting: value)
+        switch mirror.displayStyle {
+        case .optional:
+            guard let child = mirror.children.first else { return nil }
+            return render(child.value)
+        case .collection:
+            return "[" + mirror.children.map { render($0.value) ?? "null" }.joined(separator: ", ") + "]"
+        case .set:
+            // Hash order varies between runs; sort so output is stable.
+            return "[" + mirror.children.map { render($0.value) ?? "null" }.sorted().joined(separator: ", ") + "]"
+        case .dictionary:
+            let entries = mirror.children.map { child -> (String, String) in
+                let pair = Array(Mirror(reflecting: child.value).children)
+                return (render(pair[0].value) ?? "null", render(pair[1].value) ?? "null")
+            }.sorted { $0.0 < $1.0 }
+            return "{" + entries.map { "\($0.0)=\($0.1)" }.joined(separator: ", ") + "}"
+        default:
+            return "\(value)"
+        }
+    }
+}
+"#

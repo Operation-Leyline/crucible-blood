@@ -1,0 +1,142 @@
+/// `Models/<Name>.cs`, a file per shape, and `ModelRegistry.cs`, through which the runtime finds
+/// their types.
+namespace crucible.codegen.csharp
+
+/// Writes every model's file, and the registry.
+priv fn push_models(mut files: Vec<crucible.codegen.GeneratedFile>, p: Package) {
+    let registry = file_header(p.ns)
+    registry.push("internal static class ModelRegistry {\n    internal static readonly global::System.Collections.Generic.Dictionary<string, global::System.Type> Types = new() {\n")
+    for entry in p.service.shapes.entries {
+        if !is_modelled(entry.key, entry.value) { continue }
+        registry.push("        [${literal(entry.key.text())}] = typeof(${cs_type(p, entry.key)}),\n")
+        if model_declaration(p, entry.key, entry.value) is .Some(source) {
+            files.push(cs_file("Models/${p.service.name_of(entry.key)}.cs", "${file_header("${p.ns}.Models")}$source"))
+        }
+    }
+    registry.push("    };\n}\n")
+    files.push(cs_file("ModelRegistry.cs", registry))
+}
+
+/// A shape's class or record; none for a collection, which is the platform's own type.
+priv fn model_declaration(p: Package, id: crucible.ir.ShapeId, shape: crucible.ir.Shape) -> Option<str> {
+    let name = p.service.name_of(id)
+    match shape {
+        .Structure(s) => .Some(class_source(p, id, s, false))
+        .Union(s) => .Some(class_source(p, id, s, true))
+        .Enum(e) => {
+            let about = XmlDoc { model: e.docs.clone(), notes: ["An open enum: a value this client does not know is kept as is, so compare with the constants or Value."], meta: e.notes.clone() }
+            let out = open_record(p, "@$name(string Value)", "Value", about)
+            for v in e.values {
+                let doc = XmlDoc { model: v.docs.clone(), notes: ["The ${v.value} value."], meta: v.notes.clone() }
+                out.push("${xml_comment(p, "    ", doc)}    public static readonly @$name @${pascal(v.name)} = new(${literal(v.value)});\n")
+            }
+            out.push("}\n")
+            .Some(out)
+        }
+        .IntEnum(e) => {
+            let about = XmlDoc { model: e.docs.clone(), notes: ["An open integer enum: a value this client does not know is kept as is, so compare with the constants or Value."], meta: e.notes.clone() }
+            let out = open_record(p, "@$name(int Value)", "Value.ToString(global::System.Globalization.CultureInfo.InvariantCulture)", about)
+            for v in e.values {
+                let doc = XmlDoc { model: v.docs.clone(), notes: ["The ${v.value} value."], meta: v.notes.clone() }
+                out.push("${xml_comment(p, "    ", doc)}    public static readonly @$name @${pascal(v.name)} = new(${v.value});\n")
+            }
+            out.push("}\n")
+            .Some(out)
+        }
+        .List(list) => {
+            if !is_collection_cycle(p.service, id) { return .None }
+            let doc = xml_comment(p, "", XmlDoc { model: list.docs.clone(), notes: ["A recursive list; a nominal type breaks the cycle."], meta: list.notes.clone() })
+            .Some("${doc}public sealed class @$name : global::System.Collections.Generic.List<${cs_type(p, list.member.target)}> {}\n")
+        }
+        .Map(map) => {
+            if !is_collection_cycle(p.service, id) { return .None }
+            let doc = xml_comment(p, "", XmlDoc { model: map.docs.clone(), notes: ["A recursive map; a nominal type breaks the cycle."], meta: map.notes.clone() })
+            .Some("${doc}public sealed class @$name : global::System.Collections.Generic.Dictionary<${cs_type(p, map.key.target)}, ${cs_type(p, map.value.target)}> {}\n")
+        }
+        .Simple(_) | .Unit { .. } => .None
+    }
+}
+
+/// An open enum's record, down to its constants: `head` declares it, `text` is what it prints as.
+priv fn open_record(p: Package, head: str, text: str, about: XmlDoc) -> str {
+    let out = xml_comment(p, "", XmlDoc { model: about.model.clone(), notes: about.notes.clone(), tags: [param_tag("Value", "The wire value.")], meta: about.meta.clone() })
+    out.push("public sealed record $head {\n    /// <inheritdoc/>\n    public override string ToString() => $text;\n")
+    out
+}
+
+/// What a class says of itself after the model's documentation.
+priv fn class_note(p: Package, id: crucible.ir.ShapeId, s: crucible.ir.StructureShape, is_union: bool) -> str {
+    if s.error is .Some(error) {
+        let fault = if error.fault == .Client { "client" } else { "server" }
+        return "A modeled error: HTTP ${error.status}, a $fault fault. It is thrown by operations that list it and derives from ${p.exception}."
+    }
+    if is_union { return "A union: exactly one variant is set. A variant this client does not know is kept in UnknownVariant." }
+    "Construct it with an object initializer. Model shape ${id.text()}."
+}
+
+/// A structure, union or error class. `ToString` formats every member, a sensitive one as a
+/// redaction marker (see `ModelFormat`).
+priv fn class_source(p: Package, id: crucible.ir.ShapeId, s: crucible.ir.StructureShape, is_union: bool) -> str {
+    let name = p.service.name_of(id)
+    let clears = clear_methods(s, name)
+    let out = xml_comment(p, "", XmlDoc { model: s.docs.clone(), notes: [class_note(p, id, s, is_union)], meta: s.notes.clone() })
+    let base = if s.error.is_some() { " : global::${p.ns}.${p.exception}" } else { "" }
+    out.push("public sealed class @$name$base {\n")
+    // The members `ToString` formats, each as `, ("Name", value)`.
+    let shown = if s.error.is_some() && s.member("message").is_none() { ", (\"Message\", Message)" } else { "" }
+    for m in s.members {
+        let property = field(m.name)
+        let stored = if has_presence(is_union, m) { "@${property}Presence" } else { "@$property" }
+        let hidden = crucible.codegen.common.is_redacted(p.service, s.sensitive, m)
+        shown.push(", (\"$property\", ${if hidden { "global::${p.ns}.ModelFormat.Redact($stored)" } else { stored }})")
+        if has_presence(is_union, m) {
+            push_optional_property(mut out, p, m)
+        } else {
+            let note = if m.default.is_some() { "Has a default value when left unset." } else { "Required." }
+            out.push(member_doc(p, m, note))
+            out.push("    public ${cs_type(p, m.target)} @$property { get; set; } = default!;\n")
+        }
+        if clears.get(m.name) is .Some(method) {
+            out.push(xml_comment(p, "    ", XmlDoc { model: .Some("Sends explicit null for `${m.name}`.") }))
+            out.push("    public void $method() => @${property}Presence = global::${p.ns}.Optional<${cs_type(p, m.target)}>.Null;\n")
+        }
+    }
+    if is_union {
+        out.push(xml_comment(p, "    ", note_doc("The variant this client does not recognize, or null. Its payload is never printed, since it may be sensitive.")))
+        out.push("    public global::${p.ns}.UnknownUnion? UnknownVariant { get; set; }\n")
+        shown.push(", (\"UnknownVariant\", global::${p.ns}.ModelFormat.Optional(UnknownVariant))")
+    }
+    out.push("    /// <summary>\n    /// Formats every set member as <c>Type(Member=value, ...)</c>; sensitive members print as a redaction marker, never their value.\n    /// </summary>\n    /// <returns>The debug representation.</returns>\n")
+    out.push("    public override string ToString() => global::${p.ns}.ModelFormat.Format(${literal(name)}$shown);\n}\n")
+    out
+}
+
+/// A property's comment: the model's documentation, or the member's name, then `note`.
+priv fn member_doc(p: Package, m: crucible.ir.Member, note: str) -> str {
+    let model = m.docs.clone() ?? "The `${m.name}` member."
+    xml_comment(p, "    ", XmlDoc { model: .Some(model), notes: [note.clone()], meta: m.notes.clone() })
+}
+
+/// The two properties of a member that may be left out: whether it is set, and its value.
+priv fn push_optional_property(mut out: str, p: Package, m: crucible.ir.Member) {
+    let property = field(m.name)
+    let of = cs_type(p, m.target)
+    let optional = "global::${p.ns}.Optional<$of>"
+    out.push(xml_comment(p, "    ", note_doc("Whether ${m.name} was set, to a value or to an explicit null.")))
+    out.push("    public $optional @${property}Presence { get; set; }\n")
+    out.push(member_doc(p, m, "Optional: null when unset or explicitly null; ${property}Presence tells the two apart."))
+    let value = if is_value_type(p.service, m.target) { "value.Value" } else { "value" }
+    out.push("    public $of? @$property { get => @${property}Presence.IsSet && !@${property}Presence.IsNull ? @${property}Presence.Value : ($of?)null; set => @${property}Presence = value is null ? $optional.Null : $optional.Of($value); }\n")
+}
+
+/// Whether a shape is generated as a C# value type, whose `T?` is `Nullable<T>`.
+priv fn is_value_type(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    match shape {
+        .Simple(simple) => match simple.kind {
+            .String | .Blob | .Document => false
+            _ => true
+        }
+        _ => false
+    }
+}
