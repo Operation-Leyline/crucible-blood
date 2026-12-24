@@ -1,0 +1,211 @@
+/// Model literals read against the shape they are a value of: an unquoted identifier where an
+/// enum is expected names a symbol, at any depth. Mirrors Rust `crucible-lang/src/literal.rs`.
+namespace crucible.lang
+
+/// A resolved literal and the problems found: one for each map whose keys collide.
+pub struct ResolvedLiteral {
+    pub json: std.json.Value
+    pub problems: Vec<str>
+}
+
+/// Rewrites each enum symbol in `json`, the plain conversion of `value`, to its wire value,
+/// following `target` through structures, unions, lists and maps. A quoted string is already a
+/// wire value and is left alone, even when it spells another symbol's name. A map key is text,
+/// except an unquoted key of a map keyed by an enum, which names a symbol as a value would.
+pub fn resolve_enum_symbols(shapes: crucible.ir.IdMap<crucible.ir.Shape>, target: crucible.ir.ShapeId, value: Value, json: std.json.Value) -> ResolvedLiteral {
+    let problems: Vec<str> = []
+    let out = resolve_symbols_at(shapes, target, value, json, mut problems, 0)
+    ResolvedLiteral { json: out, problems }
+}
+
+priv fn enum_wire_value(e: crucible.ir.EnumShape, symbol: str) -> Option<str> {
+    for v in e.values {
+        if v.name == symbol {
+            return .Some(v.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_symbols_at(
+    shapes: crucible.ir.IdMap<crucible.ir.Shape>,
+    target: crucible.ir.ShapeId,
+    value: Value,
+    json: std.json.Value,
+    mut problems: Vec<str>,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_PARSE_DEPTH {
+        return json.clone()
+    }
+    let .Some(shape) = shapes.get(target) else { return json.clone() }
+    match shape {
+        .Enum(e) => {
+            if value is .Ident(symbol) {
+                if enum_wire_value(e, symbol.name) is .Some(wire) {
+                    return json_text(wire)
+                }
+            }
+            json.clone()
+        }
+        .IntEnum(e) => {
+            if value is .Ident(symbol) {
+                for v in e.values {
+                    if v.name == symbol.name {
+                        return .Number { value: std.json.Number { text: "${v.value}" } }
+                    }
+                }
+            }
+            json.clone()
+        }
+        .List(list) => {
+            let .List(items, _) = value else { return json.clone() }
+            let .List { items: array } = json else { return json.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..array.len() {
+                if items.get_view(i) is .Some(item) {
+                    out.push(resolve_symbols_at(shapes, list.member.target, item, array[i], mut problems, depth + 1))
+                } else {
+                    out.push(array[i].clone())
+                }
+            }
+            json_list(out)
+        }
+        .Map(map) => resolve_map_symbols(shapes, map, value, json, mut problems, depth),
+        .Structure(s) => resolve_member_symbols(shapes, s, value, json, mut problems, depth),
+        .Union(s) => resolve_member_symbols(shapes, s, value, json, mut problems, depth),
+        _ => json.clone(),
+    }
+}
+
+/// The last field of `fields` whose key is `key`.
+priv fn last_field(fields: Vec<Field>, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].key.text() == key {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn resolve_map_symbols(
+    shapes: crucible.ir.IdMap<crucible.ir.Shape>,
+    map: crucible.ir.MapShape,
+    value: Value,
+    json: std.json.Value,
+    mut problems: Vec<str>,
+    depth: u64,
+) -> std.json.Value {
+    let .Object(fields, _) = value else { return json.clone() }
+    let .Some(object) = JsonObject.of(json) else { return json.clone() }
+    // The conversion keeps a key's last value; its last field says whether the key was a
+    // symbol. Entries are written back in their last field's order.
+    let order: Vec<(u64, u64)> = []
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..object.keys.len() {
+        let key = object.keys[i].clone()
+        let at: u64 = 0
+        if last_field(fields, key) is .Some(index) {
+            at = index
+            let field = fields.get_view(index)
+            if field is .Some(f) {
+                values.push(resolve_symbols_at(shapes, map.value.target, f.value, object.values[i], mut problems, depth + 1))
+                if f.key is .Name(name) {
+                    if shapes.get(map.key.target) is .Some(key_shape) {
+                        if key_shape is .Enum(symbols) {
+                            if enum_wire_value(symbols, name.name) is .Some(wire) {
+                                key = wire
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            values.push(object.values[i].clone())
+        }
+        keys.push(key)
+        order.push((at, i))
+    }
+    order.sort_by { a, b =>
+        let by = a.0.cmp(b.0)
+        if by is .Equal { a.1.cmp(b.1) } else { by }
+    }
+    let out = JsonObject.new()
+    for o in order {
+        // A symbol and another key may name one wire value.
+        if out.insert(keys[o.1], values[o.1].clone()) {
+            problems.push("`${keys[o.1]}` is given twice")
+        }
+    }
+    out.into_value()
+}
+
+priv fn resolve_member_symbols(
+    shapes: crucible.ir.IdMap<crucible.ir.Shape>,
+    s: crucible.ir.StructureShape,
+    value: Value,
+    json: std.json.Value,
+    mut problems: Vec<str>,
+    depth: u64,
+) -> std.json.Value {
+    let .Object(fields, _) = value else { return json.clone() }
+    let .Some(object) = JsonObject.of(json) else { return json.clone() }
+    // A key given twice keeps its last value, as the conversion does.
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        if fields.get_view(i) is .Some(field) {
+            let key = field.key.text()
+            if seen.insert(key.clone()) {
+                if s.member(key) is .Some(m) {
+                    if object.index_of(key) is .Some(at) {
+                        let resolved = resolve_symbols_at(shapes, m.target, field.value, object.values[at], mut problems, depth + 1)
+                        object.values[at] = resolved
+                    }
+                }
+            }
+        }
+    }
+    object.into_value()
+}
+
+/// Each key `value` gives twice in one object, at any depth, as written. Objects are walked
+/// from the last pushed, as the Rust walk does.
+pub fn duplicate_literal_keys(value: Value) -> Vec<str> {
+    let problems: Vec<str> = []
+    duplicate_keys_at(value, mut problems, 0)
+    problems
+}
+
+priv fn duplicate_keys_at(value: Value, mut problems: Vec<str>, depth: u64) {
+    if depth > MAX_PARSE_DEPTH {
+        return
+    }
+    match value {
+        .List(items, _) => {
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                duplicate_keys_at(items[i], mut problems, depth + 1)
+            }
+        }
+        .Object(fields, _) => {
+            let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+            for f in fields {
+                let key = f.key.text()
+                if !seen.insert(key.clone()) {
+                    problems.push("`${key}` is given twice")
+                }
+            }
+            let i = fields.len()
+            while i > 0 {
+                i -= 1
+                duplicate_keys_at(fields[i].value, mut problems, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}

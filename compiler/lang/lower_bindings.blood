@@ -1,0 +1,282 @@
+/// Lowering of HTTP bindings and URIs (Rust `lower.rs`: `bindings`, `payload`,
+/// `header_encodings`, `binding_timestamp_formats`, `pagination_args`, `uri`).
+namespace crucible.lang
+
+/// The string value of a member's trait.
+priv fn trait_text(traits: crucible.ir.IdMap<std.json.Value>, name: str) -> Option<str> {
+    match traits.get(builtin(name)) {
+        .Some(value) => crucible.ir.json_str(value),
+        .None => .None,
+    }
+}
+
+priv fn lw_bindings(mut lw: Lowerer, owner: crucible.ir.ShapeId, members: Vec<crucible.ir.Member>, request: bool) -> crucible.ir.Bindings {
+    let bindings = crucible.ir.Bindings {}
+    for member in members {
+        let query: Option<str> = if request { trait_text(member.traits, "httpQuery") } else { .None }
+        let header = trait_text(member.traits, "httpHeader")
+        if member.traits.contains(builtin("httpPayload")) {
+            if bindings.payload.is_some() {
+                lw_error_at(mut lw, owner.with_member(member.name), "only one member may be the payload")
+            } else {
+                bindings.payload = lw_payload(mut lw, owner, member)
+            }
+        } else if request && member.traits.contains(builtin("httpLabel")) {
+            bindings.labels.push(member.name.clone())
+        } else if query is .Some(parameter) {
+            bindings.query.push(crucible.ir.Binding { member: member.name.clone(), name: parameter })
+        } else if header is .Some(field) {
+            bindings.headers.push(crucible.ir.Binding { member: member.name.clone(), name: field })
+        } else {
+            bindings.body.push(member.name.clone())
+        }
+    }
+    // Duplicate names, binding targets and a payload beside body members are checked by the
+    // IR's validation.
+    header_encodings(mut lw, owner, members, mut bindings)
+    binding_timestamp_formats(lw, members, mut bindings)
+    bindings
+}
+
+/// What a payload's target says of it.
+priv struct PayloadTarget {
+    kind: crucible.ir.PayloadKind
+    media_type: Option<str>
+}
+
+priv fn payload_target(lw: Lowerer, target: crucible.ir.ShapeId) -> Option<PayloadTarget> {
+    let .Some(shape) = lw.shapes.get(target) else { return .None }
+    match shape {
+        .Simple(s) => {
+            let media_type = trait_text(s.traits, "mediaType")
+            match s.kind {
+                .Blob => .Some(PayloadTarget { kind: .Blob, media_type }),
+                .String => .Some(PayloadTarget { kind: .String, media_type }),
+                .Document => .Some(PayloadTarget { kind: .Document, media_type }),
+                _ => .None,
+            }
+        }
+        .Enum(e) => .Some(PayloadTarget { kind: .String, media_type: trait_text(e.traits, "mediaType") }),
+        .Structure(s) => .Some(PayloadTarget { kind: .Document, media_type: trait_text(s.traits, "mediaType") }),
+        .Union(s) => .Some(PayloadTarget { kind: .Document, media_type: trait_text(s.traits, "mediaType") }),
+        _ => .None,
+    }
+}
+
+priv fn lw_payload(mut lw: Lowerer, owner: crucible.ir.ShapeId, member: crucible.ir.Member) -> Option<crucible.ir.Payload> {
+    let at = owner.with_member(member.name)
+    let .Some(found) = payload_target(lw, member.target) else {
+        lw_error_at(mut lw, at, "a payload is a blob, string, structure, union or document")
+        return .None
+    }
+    let fallback = match found.kind {
+        .Blob => "application/octet-stream",
+        .String => "text/plain",
+        .Document => "application/json",
+    }
+    if member.clearable && !(found.kind is .Document) {
+        lw_error_at(mut lw, at, "`clearable` does not apply to a raw `@payload` member")
+    }
+    if !(found.kind is .Blob) {
+        lw_require(mut lw, at, .NonBlobPayload, builtin("httpPayload"))
+    }
+    .Some(crucible.ir.Payload { kind: found.kind, member: member.name.clone(), media_type: found.media_type ?? fallback })
+}
+
+priv fn member_named(members: Vec<crucible.ir.Member>, name: str) -> Option<view crucible.ir.Member> from { members } {
+    for i in 0..members.len() {
+        if members[i].name == name {
+            return members.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Whether a header's value is text with a media type, itself or in a list, which HTTP headers
+/// carry in base64.
+priv fn is_media_text(lw: Lowerer, target: crucible.ir.ShapeId, through_list: bool) -> bool {
+    let .Some(shape) = lw.shapes.get(target) else { return false }
+    match shape {
+        .Simple(s) => s.kind is .String && s.traits.contains(builtin("mediaType")),
+        .Enum(e) => e.traits.contains(builtin("mediaType")),
+        .List(list) => through_list && is_media_text(lw, list.member.target, false),
+        _ => false,
+    }
+}
+
+priv fn header_encodings(mut lw: Lowerer, owner: crucible.ir.ShapeId, members: Vec<crucible.ir.Member>, mut bindings: crucible.ir.Bindings) {
+    let names: Vec<str> = [b.member.clone() for b in bindings.headers]
+    for name in names {
+        if member_named(members, name) is .Some(member) {
+            if is_media_text(lw, member.target, true) {
+                lw_require(mut lw, owner.with_member(name), .MediaTypeHeaders, builtin("mediaType"))
+                bindings.header_encodings.insert(name.clone(), .Base64)
+            }
+        }
+    }
+}
+
+/// The timestamp format a bound member's value is written in, when it differs from the
+/// document's.
+priv fn bound_format(lw: Lowerer, member: crucible.ir.Member, header: bool) -> Option<crucible.ir.TimestampFormat> {
+    let own = member.timestamp_format
+    let target = member.target.clone()
+    if lw.shapes.get(target) is .Some(shape) {
+        if shape is .List(list) {
+            own = list.member.timestamp_format
+            target = list.member.target.clone()
+        }
+    }
+    let .Some(shape) = lw.shapes.get(target) else { return .None }
+    let .Simple(simple) = shape else { return .None }
+    if !(simple.kind is .Timestamp) {
+        return .None
+    }
+    if own.is_none() {
+        own = simple.timestamp_format
+    }
+    // An explicit format is the document's too.
+    if own.is_some() {
+        return .None
+    }
+    let document = lw.protocol.timestamp_format(false)
+    let binding: crucible.ir.TimestampFormat = if header { lw.protocol.timestamp_format(true) } else { .DateTime }
+    if binding != document { .Some(binding) } else { .None }
+}
+
+priv fn binding_timestamp_formats(lw: Lowerer, members: Vec<crucible.ir.Member>, mut bindings: crucible.ir.Bindings) {
+    let headers: Vec<str> = [b.member.clone() for b in bindings.headers]
+    let others: Vec<str> = [b.member.clone() for b in bindings.query]
+    for label in bindings.labels {
+        others.push(label.clone())
+    }
+    for name in headers {
+        if member_named(members, name) is .Some(member) {
+            if bound_format(lw, member, true) is .Some(format) {
+                bindings.timestamp_formats.insert(name.clone(), format)
+            }
+        }
+    }
+    for name in others {
+        if member_named(members, name) is .Some(member) {
+            if bound_format(lw, member, false) is .Some(format) {
+                bindings.timestamp_formats.insert(name.clone(), format)
+            }
+        }
+    }
+}
+
+/// `paginated(inputToken: a, outputToken: b, items: c, pageSize: d)`: each key known and given
+/// once.
+priv fn pagination_args(mut lw: Lowerer, file: u64, args: Vec<Arg>) -> JsonObject {
+    let out = JsonObject.new()
+    for arg in args {
+        let read = false
+        if arg.key is .Some(.Name(key)) {
+            if arg.value is .Ident(member) {
+                read = true
+                if key.name != "inputToken" && key.name != "outputToken" && key.name != "items" && key.name != "pageSize" {
+                    lw_error(mut lw, file, key.span, "`${key.name}` is not a pagination key; the keys are inputToken, outputToken, items and pageSize")
+                } else if out.insert(key.name, json_text(member.name)) {
+                    lw_error(mut lw, file, key.span, "`${key.name}` is given twice")
+                }
+            }
+        }
+        if !read {
+            lw_error(mut lw, file, arg.value.span(), "`paginated` takes `inputToken:`, `outputToken:`, `items:` and `pageSize:` member names")
+        }
+    }
+    out
+}
+
+/// `text` before and after the first `at`, if it holds one.
+pub fn split_first(text: str, at: str) -> Option<(str, str)> {
+    let found: Option<u64> = try { .Some(std.text.find(text, at)?) } catch { NotFound { .. } => .None }
+    let .Some(i) = found else { return .None }
+    .Some((slice_text(text, 0, i), slice_text(text, i + at.len(), text.len())))
+}
+
+/// Whether `name` is ASCII letters, digits and `_`, not starting with a digit.
+priv fn is_label_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0 || (b[0] >= '0' && b[0] <= '9') {
+        return false
+    }
+    for i in 0..b.len {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lw_uri(mut lw: Lowerer, file: u64, span: Span, pattern: str) -> crucible.ir.Uri {
+    let path = pattern.clone()
+    let query: str = ""
+    if split_first(pattern, "?") is .Some(parts) {
+        path = parts.0.clone()
+        query = parts.1.clone()
+    }
+    if !path.starts_with("/") {
+        lw_error(mut lw, file, span, "a URI starts with `/`")
+    }
+    if path.contains("//") {
+        lw_error(mut lw, file, span, "a URI has no empty path segments")
+    }
+    if query.contains("{") || query.contains("}") {
+        lw_error(mut lw, file, span, "the query string of a URI cannot contain labels")
+    }
+    let uri = crucible.ir.Uri {}
+    for piece in path.split("/") {
+        let part = piece.clone()
+        if part.is_empty() {
+            continue
+        }
+        if part.len() >= 2 && part.starts_with("{") && part.ends_with("}") {
+            let label = slice_text(part, 1, part.len() - 1)
+            let greedy = label.ends_with("+")
+            let name = if greedy { slice_text(label, 0, label.len() - 1) } else { label }
+            if name.is_empty() {
+                lw_error(mut lw, file, span, "`{}` is an empty URI label: name the member it binds")
+            } else if name.contains("{") || name.contains("}") {
+                lw_error(mut lw, file, span, "URI segment `${part}` holds more than one label; a segment is one label or literal text")
+            } else if !is_label_name(name) {
+                lw_error(mut lw, file, span, "URI label `{${name}}` must name a member, which is an identifier")
+            } else {
+                if greedy {
+                    uri.greedy_labels.push(name.clone())
+                }
+                uri.segments.push(.Label(name))
+            }
+        } else if part.contains("{") || part.contains("}") {
+            lw_error(mut lw, file, span, "URI segment `${part}` mixes a label with literal text")
+        } else {
+            uri.segments.push(.Literal(part))
+        }
+    }
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for segment in uri.segments {
+        if segment is .Label(name) {
+            if !seen.insert(name.clone()) {
+                lw_error(mut lw, file, span, "URI label {${name}} appears twice")
+            }
+        }
+    }
+    if uri.greedy_labels.len() > 1 {
+        lw_error(mut lw, file, span, "a URI has at most one greedy label")
+    }
+    for piece in query.split("&") {
+        let pair = piece.clone()
+        if pair.is_empty() {
+            continue
+        }
+        if split_first(pair, "=") is .Some(parts) {
+            uri.query.push(crucible.ir.QueryLiteral { key: parts.0.clone(), value: .Some(parts.1.clone()) })
+        } else {
+            uri.query.push(crucible.ir.QueryLiteral { key: pair, value: .None })
+        }
+    }
+    uri
+}

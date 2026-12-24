@@ -1,0 +1,329 @@
+/// What each `[Name]` doc link names (Rust `lower.rs`: `resolve_doc_links`, `doc_link`,
+/// `resolve_colliding_body_doc_links`, `names_in_release`).
+namespace crucible.lang
+
+/// The resolved links by label, and for each `[Operation.member]` label the operation it
+/// names.
+priv struct ResolvedLinks {
+    links: crucible.ir.StrMap<crucible.ir.ShapeId> = crucible.ir.StrMap { entries: [] }
+    owners: crucible.ir.StrMap<crucible.ir.ShapeId> = crucible.ir.StrMap { entries: [] }
+}
+
+/// What one label names.
+priv enum LinkTarget {
+    /// An id, and the operation an operation's member is named by.
+    Found { id: crucible.ir.ShapeId, owner: Option<crucible.ir.ShapeId> }
+    /// Something with no page of its own: the link renders as plain text.
+    Plain
+    /// Nothing; why.
+    Nothing(str)
+}
+
+priv fn link_site_cmp(a: LinkSite, b: LinkSite) -> Ordering {
+    let by = a.label.cmp(b.label)
+    if by is .Equal { by = a.file.cmp(b.file) }
+    if by is .Equal { by = a.span.start.cmp(b.span.start) }
+    if by is .Equal { by = a.span.end.cmp(b.span.end) }
+    if by is .Equal { by = a.from.cmp(b.from) }
+    by
+}
+
+/// Each site once, by label, file and place.
+priv fn sorted_sites(sites: Vec<LinkSite>) -> Vec<LinkSite> {
+    let sorted = sites.clone()
+    sorted.sort_by { a, b => link_site_cmp(a, b) }
+    let out: Vec<LinkSite> = []
+    for i in 0..sorted.len() {
+        if i == 0 || !(link_site_cmp(sorted[i - 1], sorted[i]) is .Equal) {
+            out.push(sorted[i].clone())
+        }
+    }
+    out
+}
+
+/// What each doc link names: a declaration of the package or its imports, or a member, enum
+/// value or operation input or output member of one, by id. A link that names nothing is an
+/// error. A prelude type, and a declaration that is not an operation, type, resource or
+/// service (a template, metadata, rule), is accepted with no entry, so it renders as plain
+/// text. `service` is none when no service is lowered: the links are still checked, so every
+/// package reports its own.
+priv fn resolve_doc_links(mut lw: Lowerer, m: Model, service: Option<crucible.ir.ShapeId>, operations: Vec<crucible.ir.Operation>, shapes: crucible.ir.IdMap<crucible.ir.Shape>) -> ResolvedLinks {
+    if !lw.rejected_bodies.is_empty() {
+        return resolve_colliding_links(mut lw, m, service, operations, shapes)
+    }
+    let out = ResolvedLinks {}
+    let sites = sorted_sites(lw.doc_link_sites)
+    lw.doc_link_sites = []
+    for site in sites {
+        match doc_link_target(lw, m, site.label, service, operations, shapes) {
+            .Found { id, owner } => add_link(mut out, site.label, id, owner),
+            .Plain => {}
+            .Nothing(message) => lw_error(mut lw, site.file, site.span, message),
+        }
+    }
+    // A migration describes what changed, so its documentation may name what the release it
+    // comes from had: a removed operation, a member's older name. Such a label links nothing,
+    // and renders as its text; one the current model has links as any other.
+    let releases: crucible.ir.StrMap<Option<crucible.ir.Service>> = crucible.ir.StrMap.new()
+    let migrations = sorted_sites(lw.migration_link_sites)
+    lw.migration_link_sites = []
+    for site in migrations {
+        match doc_link_target(lw, m, site.label, service, operations, shapes) {
+            .Found { id, owner } => add_link(mut out, site.label, id, owner),
+            .Plain => {}
+            .Nothing(message) => {
+                if !releases.contains(site.from) {
+                    let _ = releases.insert(site.from.clone(), release_named(m, site.from))
+                }
+                let known = match releases.get(site.from) {
+                    .Some(.Some(release)) => names_in_release(release, site.label),
+                    _ => false,
+                }
+                if !known {
+                    // Name the release before the advice on brackets.
+                    let release = ", nor in release \"${site.from}\", which this migration comes from;"
+                    let said = match split_first(message, ";") {
+                        .Some(parts) => "${parts.0}${release}${parts.1}",
+                        .None => "${message}${release}",
+                    }
+                    lw_error(mut lw, site.file, site.span, said)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_link(mut out: ResolvedLinks, label: str, id: crucible.ir.ShapeId, owner: Option<crucible.ir.ShapeId>) {
+    if owner is .Some(operation) {
+        out.owners.insert(label.clone(), operation.clone())
+    }
+    let _ = out.links.insert(label.clone(), id.clone())
+}
+
+/// The frozen release `version`, when it loads.
+priv fn release_named(m: Model, version: str) -> Option<crucible.ir.Service> {
+    let .Some(store) = m.releases else { return .None }
+    let .Ok(name) = release_file_name(version) else { return .None }
+    match load_release(store, name) {
+        .Ok(service) => .Some(service),
+        .Err(_) => .None,
+    }
+}
+
+priv fn members_contain(members: Vec<crucible.ir.Member>, name: str) -> bool {
+    for m in members {
+        if m.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `shape` has a member or value `name`.
+priv fn shape_has(shape: crucible.ir.Shape, name: str) -> bool {
+    match shape {
+        .Enum(e) => {
+            for v in e.values {
+                if v.name == name { return true }
+            }
+            false
+        }
+        .IntEnum(e) => {
+            for v in e.values {
+                if v.name == name { return true }
+            }
+            false
+        }
+        _ => members_contain(shape.members(), name),
+    }
+}
+
+/// Whether `label`, a doc link's, names something `release` has: an operation, a shape, a
+/// member, an enum value, or an operation's input or output member, by name, as a link in the
+/// current model would.
+priv fn names_in_release(release: crucible.ir.Service, label: str) -> bool {
+    let (name, member) = crucible.ir.doc_label_split(label)
+    for op in release.operations {
+        if op.id.name == name {
+            let .Some(wanted) = member else { return true }
+            if op.input is .Some(side) {
+                if release.shapes.get(side) is .Some(shape) {
+                    if shape_has(shape, wanted) { return true }
+                }
+            }
+            if op.output is .Some(side) {
+                if release.shapes.get(side) is .Some(shape) {
+                    if shape_has(shape, wanted) { return true }
+                }
+            }
+            break
+        }
+    }
+    for e in release.shapes.entries {
+        if e.key.name == name {
+            return match member {
+                .None => true,
+                .Some(wanted) => shape_has(e.value, wanted),
+            }
+        }
+    }
+    member.is_none() && release.id.name == name
+}
+
+/// The side of `operation` that has a member `name`; the input's first, since what a caller
+/// sends is what operation documentation names most.
+priv fn operation_side(operation: crucible.ir.Operation, shapes: crucible.ir.IdMap<crucible.ir.Shape>, name: str) -> Option<crucible.ir.ShapeId> {
+    if operation.input is .Some(side) {
+        if shapes.get(side) is .Some(shape) {
+            if members_contain(shape.members(), name) { return .Some(side.clone()) }
+        }
+    }
+    if operation.output is .Some(side) {
+        if shapes.get(side) is .Some(shape) {
+            if members_contain(shape.members(), name) { return .Some(side.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn doc_link_target(lw: Lowerer, m: Model, label: str, service: Option<crucible.ir.ShapeId>, operations: Vec<crucible.ir.Operation>, shapes: crucible.ir.IdMap<crucible.ir.Shape>) -> LinkTarget {
+    let (name, member) = crucible.ir.doc_label_split(label)
+    let .Some(item) = named_item(m, name) else {
+        let prelude = prelude_kind(name).is_some()
+        if prelude || lw.rule_names.contains(name) {
+            if member.is_none() {
+                return .Plain
+            }
+            return .Nothing("the doc link `[${label}]` names nothing: `${name}` is a ${if prelude { "prelude type" } else { "rule" }}, with no members")
+        }
+        return .Nothing("the doc link `[${label}]` names nothing in this package or its imports; write `\\[${label}]` or a code span if it is not a link")
+    }
+    let id = ref_id(m, name)
+    let .Some(wanted) = member else {
+        match item.decl {
+            .Service(_) => {
+                if service is .Some(s) {
+                    if s.name == name {
+                        return .Found { id: s.clone(), owner: .None }
+                    }
+                }
+                return .Plain
+            }
+            .Operation(_) | .Resource(_) => return .Found { id, owner: .None },
+            _ => return if is_type(item.decl) { .Found { id, owner: .None } } else { .Plain },
+        }
+    }
+    let why = "`${name}` has no members to link; an operation, structure, union, error or enum does"
+    match item.decl {
+        .Operation(_) => {
+            for op in operations {
+                if op.id == id {
+                    if operation_side(op, shapes, wanted) is .Some(side) {
+                        return .Found { id: side.with_member(wanted), owner: .Some(id) }
+                    }
+                    break
+                }
+            }
+            why = "neither `${name}`'s input nor its output has a member `${wanted}`"
+        }
+        .Structure(_) | .Union(_) | .Error(_) | .Enum(_) => {
+            let what = "member"
+            if shapes.get(id) is .Some(shape) {
+                if shape_has(shape, wanted) {
+                    return .Found { id: id.with_member(wanted), owner: .None }
+                }
+                if shape is .Enum(_) | .IntEnum(_) {
+                    what = "value"
+                }
+            }
+            why = "`${name}` has no ${what} `${wanted}`"
+        }
+        _ => {}
+    }
+    .Nothing("the doc link `[${label}]` names nothing: ${why}")
+}
+
+/// Checks rejected bodies and every doc-link site in one isolated view. Each rejected side has
+/// its own identity there, so two operations, or both sides of one operation, cannot borrow
+/// each other's members.
+priv fn resolve_colliding_links(mut lw: Lowerer, m: Model, service: Option<crucible.ir.ShapeId>, operations: Vec<crucible.ir.Operation>, shapes: crucible.ir.IdMap<crucible.ir.Shape>) -> ResolvedLinks {
+    let probe = lw.clone()
+    probe.diagnostics = []
+    probe.rejected_bodies = []
+    let view_shapes = shapes.clone()
+    let view_operations = operations.clone()
+    let synthetic: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    let next: u64 = 0
+    for rejected in lw.rejected_bodies {
+        let id = rejected.key.clone()
+        let source = rejected.value.clone()
+        let .Some(body) = body_at(m, source.body) else { continue }
+        // Member lowering has source-map and semantic side effects. None may change the
+        // retained body or another rejected body's checks.
+        let apart = lw.clone()
+        apart.diagnostics = []
+        apart.doc_link_sites = []
+        apart.shapes = shapes.clone()
+        lw_locate(mut apart, id, source.body.file, body.span)
+        let _ = apart.shapes.remove(id)
+        apart.visiting.insert(id.clone())
+        apart.pending.insert(id.clone(), .Structure)
+        apart.http_inputs.remove(id)
+        apart.http_outputs.remove(id)
+        if body.kind is .Input {
+            apart.http_inputs.insert(id.clone())
+        } else {
+            apart.http_outputs.insert(id.clone())
+        }
+        // Lower against the source id so diagnostics never name a synthetic identity. Only
+        // the doc resolver sees this new id.
+        let shape = body_shape(mut apart, m, id, source)
+        let view_id = crucible.ir.ShapeId.prelude("__RejectedBody${next}")
+        next += 1
+        while view_shapes.contains(view_id) {
+            view_id = crucible.ir.ShapeId.prelude("__RejectedBody${next}")
+            next += 1
+        }
+        view_shapes.insert(view_id.clone(), shape)
+        synthetic.insert(view_id.clone())
+        if operation_at(m, DeclRef { file: source.body.file, item: source.body.item }) is .Some(operation) {
+            let operation_id = ref_id(m, operation.name.name)
+            for i in 0..view_operations.len() {
+                if view_operations[i].id == operation_id {
+                    if body.kind is .Input {
+                        view_operations[i].input = .Some(view_id.clone())
+                    } else {
+                        view_operations[i].output = .Some(view_id.clone())
+                    }
+                }
+            }
+        }
+        for d in apart.diagnostics {
+            probe.diagnostics.push(d.clone())
+        }
+        for site in apart.doc_link_sites {
+            probe.doc_link_sites.push(site.clone())
+        }
+    }
+    let found = resolve_doc_links(mut probe, m, service, view_operations, view_shapes)
+    // A rejected member is valid to name in source, but has no published target.
+    // Diagnostic-only ids must not enter the editor's best-effort IR.
+    let out = ResolvedLinks {}
+    for e in found.links.entries {
+        if !synthetic.contains(e.value.root()) {
+            out.links.insert(e.key.clone(), e.value.clone())
+        }
+    }
+    for e in found.owners.entries {
+        if out.links.contains(e.key) {
+            out.owners.insert(e.key.clone(), e.value.clone())
+        }
+    }
+    lw.doc_link_sites = []
+    lw.migration_link_sites = []
+    for d in probe.diagnostics {
+        lw.diagnostics.push(d.clone())
+    }
+    out
+}

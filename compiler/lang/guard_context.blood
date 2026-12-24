@@ -1,0 +1,527 @@
+/// A migration read against the two models it joins: what its paths name in each, its renames,
+/// and the enum value changes its steps declare together (Rust `guard.rs`, `Context`).
+namespace crucible.lang
+
+/// A problem with one step, at the word that causes it.
+priv struct StepProblem {
+    diagnostic: Diagnostic
+}
+
+priv fn step_problem(span: Span, message: str) -> StepProblem {
+    StepProblem { diagnostic: Diagnostic.error(span, message) }
+}
+
+priv struct EnumProblem {
+    span: Span
+    message: str
+}
+
+/// What the checks of a migration's steps share. The two models are passed beside it.
+priv struct StepContext {
+    /// The package's namespace.
+    ns: str
+    /// How messages name the two models: the baseline and the current model, or two releases,
+    /// frozen or as the current model sees them.
+    older: str
+    newer: str
+    /// The migration's renames that name a member of both releases, old member id to new.
+    renames: crucible.ir.IdMap<crucible.ir.ShapeId>
+    /// The members the migration retypes, as the newer model names them.
+    retyped: crucible.ir.IdSet
+    /// What the migration's renames and additions of enum values leave ambiguous, at the step
+    /// that does it.
+    enum_problems: Vec<EnumProblem>
+    /// For each enum those steps change, the values whose removal or addition no step
+    /// declares. An enum missing here is wholly explained.
+    unexplained: crucible.ir.IdMap<Vec<str>>
+}
+
+/// Where a dotted path points: a shape, or a member of one.
+priv struct StepTarget {
+    shape: crucible.ir.ShapeId
+    member: Option<str>
+}
+
+/// One path in each of the two models.
+priv struct StepSides {
+    old: StepTarget
+    new: StepTarget
+}
+
+/// A renamed enum value (older name, newer name) or an added one (value, downgrade).
+priv struct ValueChange {
+    from: str
+    to: str
+    span: Span
+}
+
+/// One enum's value changes a migration declares, each at its step.
+priv struct EnumChanges {
+    old: crucible.ir.ShapeId
+    renames: Vec<ValueChange>
+    adds: Vec<ValueChange>
+}
+
+priv fn step_context(ns: str, old: crucible.ir.Service, new: crucible.ir.Service, migration: Migration, older: str, newer: str) -> StepContext {
+    let c = StepContext {
+        ns: ns.clone(),
+        older: older.clone(),
+        newer: newer.clone(),
+        renames: crucible.ir.IdMap.new(),
+        retyped: crucible.ir.IdSet.new(),
+        enum_problems: [],
+        unexplained: crucible.ir.IdMap.new(),
+    }
+    for step in migration.steps {
+        match step.kind {
+            .Retype { path, .. } => {
+                if resolve_path(ns, new, path) is .Some(target) {
+                    if target.member is .Some(member) {
+                        let _ = c.retyped.insert(target.shape.with_member(member))
+                    }
+                }
+            }
+            .Rename { path, to } => {
+                if both_sides(c, old, new, path) is .Some(sides) {
+                    if sides.old.member is .Some(from) {
+                        if has_member(old, sides.old.shape, from) && has_member(new, sides.new.shape, to.name) {
+                            let _ = c.renames.insert(sides.old.shape.with_member(from), sides.new.shape.with_member(to.name))
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    enum_changes(mut c, old, new, migration)
+    c
+}
+
+/// The index of the operation `name`.
+priv fn operation_index(service: crucible.ir.Service, name: str) -> Option<u64> {
+    for i in 0..service.operations.len() {
+        if service.operations[i].id.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The index of the operation with this id.
+priv fn operation_index_by_id(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> Option<u64> {
+    for i in 0..service.operations.len() {
+        if service.operations[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `Shape`, `Shape.member`, `Op.input`, `Op.output.member`, resolved in `service`: an
+/// operation's input and output are their structures.
+priv fn resolve_path(ns: str, service: crucible.ir.Service, path: Dotted) -> Option<StepTarget> {
+    let head = part_at(path, 0)
+    let side = part_at(path, 1)
+    let count = path.parts.len()
+    if count == 0 {
+        return .None
+    }
+    if side == "input" || side == "output" {
+        let .Some(at) = operation_index(service, head) else { return .None }
+        let found: Option<crucible.ir.ShapeId> = if side == "input" { service.operations[at].input.clone() } else { service.operations[at].output.clone() }
+        let .Some(shape) = found else { return .None }
+        return if count == 2 {
+            .Some(StepTarget { shape, member: .None })
+        } else if count == 3 {
+            .Some(StepTarget { shape, member: .Some(part_at(path, 2)) })
+        } else {
+            .None
+        }
+    }
+    let shape = crucible.ir.ShapeId.new(ns, head)
+    if count == 1 {
+        .Some(StepTarget { shape, member: .None })
+    } else if count == 2 {
+        .Some(StepTarget { shape, member: .Some(side) })
+    } else {
+        .None
+    }
+}
+
+/// The path's part `i`, or nothing.
+priv fn part_at(path: Dotted, i: u64) -> str {
+    match path.parts.get_view(i) {
+        .Some(p) => p.name.clone(),
+        .None => "",
+    }
+}
+
+priv fn dotted_text(path: Dotted) -> str {
+    let names: Vec<str> = [p.name.clone() for p in path.parts]
+    std.text.join(names, ".")
+}
+
+/// A path resolved in both models, if it names something in each.
+priv fn both_sides(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted) -> Option<StepSides> {
+    (try step_sides(c, old, new, path)).ok()
+}
+
+/// A path resolved in both models.
+priv fn step_sides(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, path: Dotted) -> StepSides fails { StepProblem } {
+    let .Some(before) = resolve_path(c.ns, old, path) else { fail step_problem(path.span, "${capitalized(c.older)} has no `${dotted_text(path)}`") }
+    let .Some(after) = resolve_path(c.ns, new, path) else { fail step_problem(path.span, "${capitalized(c.newer)} has no `${dotted_text(path)}`") }
+    StepSides { old: before, new: after }
+}
+
+/// `text` with its first letter capitalized, to start a message.
+priv fn capitalized(text: str) -> str {
+    let b: [u8] = text
+    if b.len == 0 || b[0] < 'a' || b[0] > 'z' {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b[0] - 32)
+    out.push_str(slice_text(text, 1, b.len))
+    out.to_str() ?? ""
+}
+
+/// Whether `shape` has the member or the enum value `member`.
+priv fn has_member(service: crucible.ir.Service, shape: crucible.ir.ShapeId, member: str) -> bool {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) | .Some(.Union(s)) => s.member(member).is_some(),
+        .Some(.Enum(_)) | .Some(.IntEnum(_)) => crucible.ir.version_has(service, shape.with_member(member)),
+        _ => false,
+    }
+}
+
+/// The member `name` of the structure or union `shape`.
+priv fn find_member(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<crucible.ir.Member> {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) | .Some(.Union(s)) => match s.member(name) {
+            .Some(m) => .Some(m.to_owned()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The member `name` of the structure `shape`; a union's member is none.
+priv fn structure_member(service: crucible.ir.Service, shape: crucible.ir.ShapeId, name: str) -> Option<crucible.ir.Member> {
+    match service.shapes.get(shape) {
+        .Some(.Structure(s)) => match s.member(name) {
+            .Some(m) => .Some(m.to_owned()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Whether `shape` is a string or an integer enum.
+priv fn is_enum(service: crucible.ir.Service, shape: crucible.ir.ShapeId) -> bool {
+    enum_word(service, shape).is_some()
+}
+
+/// `an enum` or `an integer enum`; nothing for any other shape.
+priv fn enum_word(service: crucible.ir.Service, shape: crucible.ir.ShapeId) -> Option<str> {
+    match service.shapes.get(shape) {
+        .Some(.Enum(_)) => .Some("an enum"),
+        .Some(.IntEnum(_)) => .Some("an integer enum"),
+        _ => .None,
+    }
+}
+
+/// The wire value of each value of the enum `shape`, by name.
+priv fn enum_wires(service: crucible.ir.Service, shape: crucible.ir.ShapeId) -> crucible.ir.StrMap<str> {
+    let out: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    match service.shapes.get(shape) {
+        .Some(.Enum(e)) => {
+            for v in e.values {
+                let _ = out.insert(v.name.clone(), v.value.clone())
+            }
+        }
+        .Some(.IntEnum(e)) => {
+            for v in e.values {
+                let _ = out.insert(v.name.clone(), "${v.value}")
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The step's enum, when its path names a value of an enum in both models.
+priv fn enum_change_at(mut changes: crucible.ir.IdMap<EnumChanges>, old: crucible.ir.Service, new: crucible.ir.Service, sides: StepSides, change: ValueChange, rename: bool) {
+    if !is_enum(old, sides.old.shape) || !is_enum(new, sides.new.shape) {
+        return
+    }
+    let entry: EnumChanges = match changes.get(sides.new.shape) {
+        .Some(known) => known.to_owned(),
+        .None => EnumChanges { old: sides.old.shape.clone(), renames: [], adds: [] },
+    }
+    entry.old = sides.old.shape.clone()
+    if rename {
+        entry.renames.push(change.clone())
+    } else {
+        entry.adds.push(change.clone())
+    }
+    let _ = changes.insert(sides.new.shape.clone(), entry)
+}
+
+/// Composes, for each enum, the value renames and additions the migration declares, as the
+/// server applies them: one lookup per value each way.
+priv fn enum_changes(mut c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, migration: Migration) {
+    let changes: crucible.ir.IdMap<EnumChanges> = crucible.ir.IdMap.new()
+    for step in migration.steps {
+        match step.kind {
+            .Rename { path, to } => {
+                if both_sides(c, old, new, path) is .Some(sides) {
+                    if sides.old.member is .Some(from) {
+                        enum_change_at(mut changes, old, new, sides, ValueChange { from: from.clone(), to: to.name.clone(), span: path.span }, true)
+                    }
+                }
+            }
+            .Add { path, name, downgrade, .. } => {
+                if name.is_none() {
+                    if both_sides(c, old, new, path) is .Some(sides) {
+                        if sides.new.member is .Some(value) {
+                            enum_change_at(mut changes, old, new, sides, ValueChange { from: value.clone(), to: downgrade.name.clone(), span: path.span }, false)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for entry in changes.entries {
+        compose_enum(mut c, entry.key, entry.value, enum_wires(old, entry.value.old), enum_wires(new, entry.key))
+    }
+}
+
+/// An older value and the step, if any, that sends it where it goes.
+priv struct ValueSource {
+    name: str
+    span: Option<Span>
+}
+
+priv fn first_span(sources: Vec<ValueSource>) -> Option<Span> {
+    for s in sources {
+        if s.span is .Some(span) {
+            return .Some(span)
+        }
+    }
+    .None
+}
+
+/// Refuses, at a step taking part, a composition that sends one newer value to two older ones,
+/// or two older values to one newer one (an older client's two values would read the same).
+/// Records the values whose removal or addition no step declares, so the enum's
+/// `compatibility.enum` finding is covered only when the steps explain the whole change.
+priv fn compose_enum(mut c: StepContext, shape: crucible.ir.ShapeId, change: EnumChanges, older: crucible.ir.StrMap<str>, newer: crucible.ir.StrMap<str>) {
+    // Upgrade: what each older value becomes. Two reaching one newer value could not be told
+    // apart again.
+    let reached: crucible.ir.StrMap<Vec<ValueSource>> = crucible.ir.StrMap.new()
+    for entry in older.entries {
+        let target: Option<str> = .None
+        let span: Option<Span> = .None
+        let renamed = false
+        for r in change.renames {
+            if r.from == entry.key && !renamed {
+                renamed = true
+                span = .Some(r.span)
+                if newer.get(r.to) is .Some(wire) {
+                    target = .Some(wire.to_owned())
+                }
+            }
+        }
+        if !renamed && has_wire(newer, entry.value) {
+            target = .Some(entry.value.clone())
+        }
+        if target is .Some(wire) {
+            let sources: Vec<ValueSource> = match reached.get(wire) {
+                .Some(known) => known.to_owned(),
+                .None => [],
+            }
+            sources.push(ValueSource { name: entry.key.clone(), span })
+            let _ = reached.insert(wire.clone(), sources)
+        }
+    }
+    for entry in reached.entries {
+        if entry.value.len() < 2 {
+            continue
+        }
+        if first_span(entry.value) is .Some(span) {
+            c.enum_problems.push(EnumProblem {
+                span,
+                message: "older clients' ${shape.name}.${entry.value[0].name} and ${shape.name}.${entry.value[1].name} would both be read as `${entry.key}`; rename to a value the release did not have",
+            })
+        }
+    }
+    // Downgrade: what older clients see of each newer value. Two steps sending it two ways is
+    // ambiguous.
+    for entry in newer.entries {
+        downgrade_enum(mut c, shape, change, older, entry.key, entry.value)
+    }
+    // What changed on the wire that no step declares.
+    let missing: Vec<str> = []
+    for entry in older.entries {
+        let explained = false
+        for r in change.renames {
+            if wire_is(older, r.from, entry.value) {
+                explained = true
+            }
+        }
+        if !explained && !has_wire(newer, entry.value) {
+            missing.push("${entry.key} removed")
+        }
+    }
+    for entry in newer.entries {
+        let explained = false
+        for r in change.renames {
+            if wire_is(newer, r.to, entry.value) {
+                explained = true
+            }
+        }
+        for a in change.adds {
+            if wire_is(newer, a.from, entry.value) {
+                explained = true
+            }
+        }
+        if !explained && !has_wire(older, entry.value) {
+            missing.push("${entry.key} added")
+        }
+    }
+    if !missing.is_empty() {
+        let _ = c.unexplained.insert(shape.clone(), missing)
+    }
+}
+
+priv fn has_wire(values: crucible.ir.StrMap<str>, wire: str) -> bool {
+    for entry in values.entries {
+        if entry.value == wire {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the value named `name` is `wire` on the wire.
+priv fn wire_is(values: crucible.ir.StrMap<str>, name: str, wire: str) -> bool {
+    match values.get(name) {
+        .Some(found) => found == wire,
+        .None => false,
+    }
+}
+
+priv fn downgrade_enum(mut c: StepContext, shape: crucible.ir.ShapeId, change: EnumChanges, older: crucible.ir.StrMap<str>, name: str, wire: str) {
+    let seen: Vec<ValueSource> = []
+    for r in change.renames {
+        if r.to == name {
+            seen.push(ValueSource { name: r.from.clone(), span: .Some(r.span) })
+        }
+    }
+    for a in change.adds {
+        if a.from == name {
+            seen.push(ValueSource { name: a.to.clone(), span: .Some(a.span) })
+        }
+    }
+    if seen.is_empty() {
+        return
+    }
+    // A value the release already had stays itself, unless a rename took it away.
+    let kept = false
+    for entry in older.entries {
+        let taken = false
+        for r in change.renames {
+            if r.from == entry.key {
+                taken = true
+            }
+        }
+        if !kept && !taken && entry.value == wire {
+            kept = true
+            seen.push(ValueSource { name: entry.key.clone(), span: .None })
+        }
+    }
+    let names = crucible.ir.StrSet.from_vec([s.name.clone() for s in seen])
+    if names.len() < 2 {
+        return
+    }
+    if first_span(seen) is .Some(span) {
+        c.enum_problems.push(EnumProblem {
+            span,
+            message: "${shape.name}.${name} would reach older clients as both ${shape.name}.${names.items[0]} and ${shape.name}.${names.items[1]}; declare one step for it",
+        })
+    }
+}
+
+/// What `enum_changes` found wrong with the step at `span`.
+priv fn enum_problem_at(c: StepContext, span: Span) -> Option<StepProblem> {
+    for p in c.enum_problems {
+        if p.span == span {
+            return .Some(step_problem(span, p.message))
+        }
+    }
+    .None
+}
+
+/// The older name of `member` of `shape`: the one a rename in this migration gave it, else its
+/// own.
+priv fn older_name(c: StepContext, shape: crucible.ir.ShapeId, member: str) -> str {
+    let id = shape.with_member(member)
+    for entry in c.renames.entries {
+        if entry.value == id {
+            return entry.key.member.clone() ?? member.clone()
+        }
+    }
+    member.clone()
+}
+
+/// What a rename in this migration calls the older model's `member`.
+priv fn newer_name(c: StepContext, shape: crucible.ir.ShapeId, member: str) -> Option<str> {
+    match c.renames.get(shape.with_member(member)) {
+        .Some(id) => id.member.clone(),
+        .None => .None,
+    }
+}
+
+/// The shape `name` in `service`: the package's own, else an imported one, such as
+/// `crucible.errors#ValidationException`.
+priv fn named_shape(ns: str, service: crucible.ir.Service, name: str) -> crucible.ir.ShapeId {
+    let own = crucible.ir.ShapeId.new(ns, name)
+    if service.shapes.contains(own) {
+        return own
+    }
+    for entry in service.shapes.entries {
+        if entry.key.name == name {
+            return entry.key.clone()
+        }
+    }
+    own
+}
+
+/// A `require .. default` literal as JSON, before its enum symbols resolve.
+priv fn literal_json(value: Value) -> std.json.Value {
+    match value {
+        .Str(s) => json_text(s.value),
+        .Number(n) => match json_number(n.text) {
+            .Some(number) => .Number { value: number },
+            .None => .Null,
+        },
+        .Ident(ident) => {
+            if ident.name == "true" { .Bool { value: true } }
+            else if ident.name == "false" { .Bool { value: false } }
+            else if ident.name == "null" { .Null }
+            else { json_text(ident.name) }
+        }
+        .List(items, _) => {
+            let out: Vec<std.json.Value> = [literal_json(item) for item in items]
+            json_list(out)
+        }
+        .Object(fields, _) => {
+            let object = JsonObject.new()
+            for field in fields {
+                let _ = object.insert(field.key.text(), literal_json(field.value))
+            }
+            object.into_value()
+        }
+    }
+}

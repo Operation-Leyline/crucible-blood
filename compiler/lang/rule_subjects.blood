@@ -1,0 +1,589 @@
+/// The elements a policy rule ranges over, taken from the lowered model, with the few facts
+/// only the syntax tree has: a role, a resource's parent, a shape nothing reaches. Only the
+/// compiled package's own elements are subjects: an imported package's shapes are checked
+/// where that package is compiled (Rust `rules/subject.rs`).
+namespace crucible.lang
+
+/// What the rules read: the compiled package and what lowering made of it.
+priv struct RuleInputs {
+    package: str
+    files: Vec<SourceFile>
+    parsed: Vec<Parsed>
+    namespaces: Vec<str>
+    service: crucible.ir.Service
+    source_map: crucible.ir.IdMap<Location>
+    /// Types named outside any shape's members: they count as referenced.
+    named_types: crucible.ir.IdSet
+    /// Members a role template put in an operation.
+    template_members: crucible.ir.IdSet
+}
+
+@derive(Copy, Eq)
+priv enum Side {
+    Input
+    Output
+}
+
+/// What a named shape is, from the lowered shape or, for one no operation reaches, from its
+/// declaration.
+@derive(Copy, Eq)
+priv enum ShapeClass {
+    Error
+    Structure
+    Union
+    StringEnum
+    IntEnum
+    List
+    Map
+    Simple(crucible.ir.SimpleKind)
+}
+
+priv fn class_of(shape: crucible.ir.Shape) -> Option<ShapeClass> {
+    match shape {
+        .Unit { .. } => .None,
+        .Simple(s) => .Some(.Simple(s.kind)),
+        .Enum(_) => .Some(.StringEnum),
+        .IntEnum(_) => .Some(.IntEnum),
+        .List(_) => .Some(.List),
+        .Map(_) => .Some(.Map),
+        .Union(_) => .Some(.Union),
+        .Structure(s) => if s.error.is_some() { .Some(.Error) } else { .Some(.Structure) },
+    }
+}
+
+priv fn simple_rule_kind(kind: crucible.ir.SimpleKind) -> RuleKind {
+    match kind {
+        .Boolean => .Boolean,
+        .String => .String,
+        .Byte => .Byte,
+        .Short => .Short,
+        .Integer => .Integer,
+        .Long => .Long,
+        .Float => .Float,
+        .Double => .Double,
+        .BigInteger => .BigInteger,
+        .BigDecimal => .BigDecimal,
+        .Timestamp => .Timestamp,
+        .Blob => .Blob,
+        .Document => .Document,
+    }
+}
+
+/// Whether a shape of this class is what `kind` ranges over.
+priv fn class_is(class: ShapeClass, kind: RuleKind) -> bool {
+    if kind == .Shape {
+        return true
+    }
+    match class {
+        .Error => kind == .Error,
+        .Structure => kind == .Structure,
+        .Union => kind == .Union,
+        .List => kind == .List,
+        .Map => kind == .Map,
+        .StringEnum => kind == .Enum || kind == .String,
+        .IntEnum => kind == .Enum || kind == .Number,
+        .Simple(simple) => {
+            let own = simple_rule_kind(simple)
+            let numeric = match own {
+                .Byte | .Short | .Integer | .Long | .Float | .Double | .BigInteger | .BigDecimal => true,
+                _ => false,
+            }
+            kind == own || (kind == .Number && numeric)
+        }
+    }
+}
+
+/// A scalar's class by its keyword.
+priv fn scalar_class(word: str) -> Option<ShapeClass> {
+    let kind: crucible.ir.SimpleKind = if word == "string" {
+        .String
+    } else if word == "boolean" {
+        .Boolean
+    } else if word == "byte" {
+        .Byte
+    } else if word == "short" {
+        .Short
+    } else if word == "integer" {
+        .Integer
+    } else if word == "long" {
+        .Long
+    } else if word == "float" {
+        .Float
+    } else if word == "double" {
+        .Double
+    } else if word == "bigInteger" {
+        .BigInteger
+    } else if word == "bigDecimal" {
+        .BigDecimal
+    } else if word == "timestamp" {
+        .Timestamp
+    } else if word == "blob" {
+        .Blob
+    } else if word == "document" {
+        .Document
+    } else {
+        return .None
+    }
+    .Some(.Simple(kind))
+}
+
+/// The class of a built-in type by its shape name (`String`, `BigDecimal`).
+priv fn prelude_class(name: str) -> Option<ShapeClass> {
+    let b: [u8] = name
+    if b.len == 0 {
+        return .None
+    }
+    let word = std.bytes.Bytes.new()
+    word.push_byte(std.text.ascii_lower(b[0]))
+    word.push_str(slice_text(name, utf8_width(b[0]), b.len))
+    scalar_class(word.to_str() ?? "")
+}
+
+/// What a subject is.
+priv enum Entity {
+    Service
+    Resource {
+        documented: bool
+        internal: bool
+        /// Its identifiers and properties.
+        members: Vec<str>
+    }
+    /// The service's operation at this index.
+    Operation(u64)
+    Shape {
+        /// Where the service's shapes hold it; none for a shape no operation reaches, which
+        /// was never lowered.
+        at: Option<u64>
+        class: ShapeClass
+        documented: bool
+        referenced: bool
+    }
+    Member {
+        member: crucible.ir.Member
+        /// Which sides of an operation carry the structure it belongs to.
+        sides: Vec<Side>
+        template: bool
+        /// The built-in annotations that bind it: `query`, `header`, `payload`.
+        bindings: Vec<str>
+    }
+}
+
+priv struct Subject {
+    entity: Entity
+    /// What the subject is called: a shape, operation or resource name, or a member's.
+    name: str
+    /// What a diagnostic shows: the name, or `Shape.member`.
+    display: str
+    /// The other names an exception may give: a member's shape, and for an input or output
+    /// member its operations.
+    aliases: Vec<str>
+    id: crucible.ir.ShapeId
+    /// Where it is declared when the source map does not say.
+    declared: Option<Location>
+}
+
+/// What the rules know beyond the subjects themselves.
+priv struct RuleWorld {
+    /// Each attached operation's role word.
+    roles: crucible.ir.StrMap<str>
+    parents: crucible.ir.StrMap<Option<str>>
+    /// Each resource's own identifiers; a child also answers to its parents'.
+    identifiers: crucible.ir.StrMap<Vec<str>>
+    subjects: Vec<Subject>
+}
+
+priv fn is_own_file(m: RuleInputs, file: u64) -> bool {
+    m.namespaces.get_cloned(file) == .Some(m.package.clone())
+}
+
+/// Whether documentation has something in it.
+priv fn says_something(doc: Option<Doc>) -> bool {
+    match doc {
+        .Some(d) => !d.text.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn docs_say(docs: Option<str>) -> bool {
+    match docs {
+        .Some(d) => !d.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn rule_world(m: RuleInputs) -> RuleWorld {
+    let world = RuleWorld {
+        roles: crucible.ir.StrMap.new(),
+        parents: crucible.ir.StrMap.new(),
+        identifiers: crucible.ir.StrMap.new(),
+        subjects: [],
+    }
+    let resources: crucible.ir.StrMap<DeclRef> = crucible.ir.StrMap.new()
+    for file in 0..m.parsed.len() {
+        let own = is_own_file(m, file)
+        for at in 0..m.parsed[file].file.items.len() {
+            match m.parsed[file].file.items[at].decl {
+                .Operation(op) => {
+                    if own && op.attachment is .Some(attachment) {
+                        let _ = world.roles.insert(op.name.name.clone(), attachment.role.name.clone())
+                    }
+                }
+                .Resource(resource) => {
+                    let name = resource.name.name.clone()
+                    let ids: Vec<str> = [e.name.name.clone() for e in resource.entries if e.kind == .Id]
+                    let _ = world.identifiers.insert(name.clone(), ids)
+                    let parent: Option<str> = match resource.parent {
+                        .Some(p) => .Some(p.name.clone()),
+                        .None => .None,
+                    }
+                    let _ = world.parents.insert(name.clone(), parent)
+                    if own {
+                        let _ = resources.insert(name, DeclRef { file, item: at })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_subjects(mut world, m, resources)
+    world
+}
+
+/// The resource `name` is in, if any.
+priv fn parent_resource(world: RuleWorld, name: str) -> Option<str> {
+    match world.parents.get(name) {
+        .Some(parent) => parent.to_owned(),
+        .None => .None,
+    }
+}
+
+/// A resource's identifiers and properties, and the identifiers it inherits from the
+/// resources it is in.
+priv fn rule_resource_members(world: RuleWorld, resource: Resource) -> Vec<str> {
+    let members: Vec<str> = [e.name.name.clone() for e in resource.entries]
+    let seen: Vec<str> = [resource.name.name.clone()]
+    let current = parent_resource(world, resource.name.name)
+    while current is .Some(parent) {
+        if seen.contains(parent) {
+            break
+        }
+        if world.identifiers.get(parent) is .Some(ids) {
+            for i in 0..ids.len() {
+                members.push(ids[i].clone())
+            }
+        }
+        current = parent_resource(world, parent)
+        seen.push(parent.clone())
+    }
+    members
+}
+
+/// One operation's use of a structure as its input or output.
+priv struct CarriedBy {
+    side: Side
+    operation: str
+}
+
+/// Which operations carry each structure, and how each of its members is bound.
+priv struct Carriers {
+    io: crucible.ir.IdMap<Vec<CarriedBy>>
+    bound: crucible.ir.IdMap<Vec<str>>
+}
+
+priv fn carry_side(mut c: Carriers, id: crucible.ir.ShapeId, side: Side, operation: str, bindings: crucible.ir.Bindings) {
+    let uses: Vec<CarriedBy> = match c.io.get(id) {
+        .Some(known) => known.to_owned(),
+        .None => [],
+    }
+    uses.push(CarriedBy { side, operation: operation.clone() })
+    let _ = c.io.insert(id.clone(), uses)
+    if side == .Input {
+        for b in bindings.query {
+            bind_member(mut c, id, b.member, "query")
+        }
+    }
+    for b in bindings.headers {
+        bind_member(mut c, id, b.member, "header")
+    }
+    if bindings.payload is .Some(p) {
+        bind_member(mut c, id, p.member, "payload")
+    }
+}
+
+priv fn bind_member(mut c: Carriers, id: crucible.ir.ShapeId, member: str, how: str) {
+    let at = id.with_member(member)
+    let known: Vec<str> = match c.bound.get(at) {
+        .Some(found) => found.to_owned(),
+        .None => [],
+    }
+    known.push(how.clone())
+    let _ = c.bound.insert(at, known)
+}
+
+/// A shape's members with the names a rule calls them.
+priv fn rule_members(shape: crucible.ir.Shape) -> Vec<(str, crucible.ir.Member)> {
+    match shape {
+        .Structure(s) | .Union(s) => [(x.name.clone(), x.clone()) for x in s.members],
+        .List(l) => [("member", l.member.clone())],
+        .Map(e) => [("key", e.key.clone()), ("value", e.value.clone())],
+        _ => [],
+    }
+}
+
+priv fn collect_subjects(mut world: RuleWorld, m: RuleInputs, resources: crucible.ir.StrMap<DeclRef>) {
+    let service = m.service
+    if service.id.ns == m.package {
+        world.subjects.push(Subject {
+            entity: .Service,
+            name: service.id.name.clone(),
+            display: service.id.name.clone(),
+            aliases: [],
+            id: service.id.clone(),
+            declared: .None,
+        })
+    }
+    for entry in resources.entries {
+        let item = m.parsed[entry.value.file].file.items[entry.value.item]
+        let .Resource(resource) = item.decl else { continue }
+        world.subjects.push(Subject {
+            entity: .Resource {
+                documented: says_something(item.doc),
+                internal: item.is_internal(),
+                members: rule_resource_members(world, resource),
+            },
+            name: entry.key.clone(),
+            display: entry.key.clone(),
+            aliases: [],
+            id: crucible.ir.ShapeId.new(m.package, entry.key),
+            declared: .Some(Location { file: entry.value.file, span: item.span }),
+        })
+    }
+    let carriers = Carriers { io: crucible.ir.IdMap.new(), bound: crucible.ir.IdMap.new() }
+    for i in 0..service.operations.len() {
+        let op = service.operations[i]
+        if op.id.ns != m.package {
+            continue
+        }
+        if op.input is .Some(input) {
+            carry_side(mut carriers, input, .Input, op.id.name, op.request)
+        }
+        if op.output is .Some(output) {
+            carry_side(mut carriers, output, .Output, op.id.name, op.response)
+        }
+        world.subjects.push(Subject {
+            entity: .Operation(i),
+            name: op.id.name.clone(),
+            display: op.id.name.clone(),
+            aliases: [],
+            id: op.id.clone(),
+            declared: .None,
+        })
+    }
+    for i in 0..service.shapes.entries.len() {
+        if service.shapes.entries[i].key.ns == m.package {
+            shape_subjects(mut world, m, carriers, i)
+        }
+    }
+    // Shapes nothing reaches were never lowered: they are subjects for `referenced`,
+    // `documented` and their name and kind alone.
+    let referenced = referenced_names(m)
+    for file in 0..m.parsed.len() {
+        if !is_own_file(m, file) {
+            continue
+        }
+        for item in m.parsed[file].file.items {
+            let .Some(shape) = declared_shape(item.decl) else { continue }
+            let id = crucible.ir.ShapeId.new(m.package, shape.name)
+            if service.shapes.get(id).is_some() {
+                continue
+            }
+            world.subjects.push(Subject {
+                entity: .Shape { at: .None, class: shape.class, documented: says_something(item.doc), referenced: referenced.contains(shape.name) },
+                display: shape.name.clone(),
+                name: shape.name.clone(),
+                aliases: [],
+                id,
+                declared: .Some(Location { file, span: item.span }),
+            })
+        }
+    }
+}
+
+/// The lowered shape at `i` and its members.
+priv fn shape_subjects(mut world: RuleWorld, m: RuleInputs, carriers: Carriers, i: u64) {
+    let id = m.service.shapes.entries[i].key.clone()
+    let shape = m.service.shapes.entries[i].value
+    let .Some(class) = class_of(shape) else { return }
+    world.subjects.push(Subject {
+        entity: .Shape { at: .Some(i), class, documented: docs_say(shape.docs()), referenced: true },
+        name: id.name.clone(),
+        display: id.name.clone(),
+        aliases: [],
+        id: id.clone(),
+        declared: .None,
+    })
+    let sides: Vec<Side> = []
+    let aliases: Vec<str> = [id.name.clone()]
+    if carriers.io.get(id) is .Some(uses) {
+        for j in 0..uses.len() {
+            sides.push(uses[j].side)
+            aliases.push(uses[j].operation.clone())
+        }
+    }
+    for (name, member) in rule_members(shape) {
+        let member_id = id.with_member(name)
+        let bindings: Vec<str> = match carriers.bound.get(member_id) {
+            .Some(found) => found.to_owned(),
+            .None => [],
+        }
+        // An error structure carries its own header and payload bindings; no operation's
+        // request or response holds them.
+        if shape is .Structure(s) && s.error is .Some(error) {
+            for b in error.headers {
+                if b.member == name && !bindings.contains("header") {
+                    bindings.push("header")
+                }
+            }
+            if error.payload is .Some(p) {
+                if p.member == name {
+                    bindings.push("payload")
+                }
+            }
+        }
+        world.subjects.push(Subject {
+            entity: .Member { member: member.clone(), sides: sides.clone(), template: m.template_members.contains(member_id), bindings },
+            name: name.clone(),
+            display: "${id.name}.${name}",
+            aliases: aliases.clone(),
+            id: member_id,
+            declared: .None,
+        })
+    }
+}
+
+/// The names of the package's declared shapes something reaches: what operations reach
+/// (already lowered), what resources and metadata name, and whatever those reach in turn,
+/// including through `include`.
+priv fn referenced_names(m: RuleInputs) -> crucible.ir.StrSet {
+    let members: crucible.ir.StrMap<Vec<str>> = crucible.ir.StrMap.new()
+    for file in 0..m.parsed.len() {
+        if !is_own_file(m, file) {
+            continue
+        }
+        for item in m.parsed[file].file.items {
+            if declared_shape(item.decl) is .Some(shape) {
+                let _ = members.insert(shape.name.clone(), names_in(item.decl))
+            }
+        }
+    }
+    let pending: Vec<str> = []
+    for i in 0..m.service.shapes.entries.len() {
+        if m.service.shapes.entries[i].key.ns == m.package {
+            pending.push(m.service.shapes.entries[i].key.name.clone())
+        }
+    }
+    for id in m.named_types.items {
+        if id.ns == m.package {
+            pending.push(id.name.clone())
+        }
+    }
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let at: u64 = 0
+    while pending.get_cloned(at) is .Some(name) {
+        at += 1
+        if !seen.insert(name.clone()) {
+            continue
+        }
+        if members.get(name) is .Some(named) {
+            for i in 0..named.len() {
+                pending.push(named[i].clone())
+            }
+        }
+    }
+    seen
+}
+
+/// Whether `resource` is `ancestor` or below it.
+priv fn is_within(world: RuleWorld, resource: str, ancestor: str) -> bool {
+    let current: Option<str> = .Some(resource.clone())
+    // A cycle is reported by resource checking; do not follow it forever.
+    let seen: Vec<str> = []
+    while current is .Some(name) {
+        if name == ancestor {
+            return true
+        }
+        if seen.contains(name) {
+            return false
+        }
+        current = parent_resource(world, name)
+        seen.push(name.clone())
+    }
+    false
+}
+
+/// A declared type: its name and what it is.
+priv struct DeclaredShape {
+    name: str
+    class: ShapeClass
+}
+
+priv fn declared_shape(decl: Decl) -> Option<DeclaredShape> {
+    let class: ShapeClass = match decl {
+        .Structure(_) => .Structure,
+        .Union(_) => .Union,
+        .Error(_) => .Error,
+        .Enum(e) => if e.base.is_some() { .IntEnum } else { .StringEnum },
+        .List(_) => .List,
+        .Map(_) => .Map,
+        .Scalar(s) => match scalar_class(s.kind.name) {
+            .Some(c) => c,
+            .None => return .None,
+        },
+        _ => return .None,
+    }
+    let .Some(name) = decl_name(decl) else { return .None }
+    .Some(DeclaredShape { name: name.name.clone(), class })
+}
+
+priv fn member_type_name(member: Member, mut out: Vec<str>) {
+    match member.kind {
+        .Field { ty, .. } => {
+            if ty is .Some(t) {
+                out.push(t.name.name.clone())
+            }
+        }
+        .Include(name) => out.push(name.name.clone()),
+        _ => {}
+    }
+}
+
+/// The type names a declaration's members, items or values name.
+priv fn names_in(decl: Decl) -> Vec<str> {
+    let out: Vec<str> = []
+    match decl {
+        .Structure(s) => {
+            for x in s.members {
+                member_type_name(x, mut out)
+            }
+        }
+        .Union(u) => {
+            for x in u.members {
+                member_type_name(x, mut out)
+            }
+        }
+        .Error(e) => {
+            for entry in e.entries {
+                if entry is .Member(x) {
+                    member_type_name(x, mut out)
+                }
+            }
+        }
+        .List(l) => out.push(l.member.name.clone()),
+        .Map(e) => {
+            out.push(e.key.name.clone())
+            out.push(e.value.name.clone())
+        }
+        _ => {}
+    }
+    out
+}

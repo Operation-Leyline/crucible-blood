@@ -1,0 +1,1008 @@
+/// The older releases a package serves, each the current model projected back to it, and every
+/// problem found building them (Rust `guard/versions.rs`).
+///
+/// The chain is built newest first. For the migration `r_i -> r_i+1`, each step's newer side
+/// resolves in the projection of `r_i+1` (the current model for the newest), its older side in
+/// frozen `r_i`; undo builds the projection of `r_i`; every step is checked again against the
+/// two projections, so what a step names on its older side survives; and the projection is
+/// compared with its frozen release by the guard's own comparison. Names an older release still
+/// uses are refused where they are reused. Every problem is collected, with its place in the
+/// source.
+namespace crucible.lang
+
+/// A problem, and the finding of the projection check it reports, if it does.
+priv struct VersionItem {
+    item: FileDiagnostic
+    rule: str
+    shape: str
+}
+
+/// The older releases a package serves, oldest first, and every problem found building and
+/// checking them.
+pub struct ServedVersions {
+    /// Each older release, the steps that take it to the next and its frozen model.
+    pub versions: Vec<crucible.ir.ApiVersion>
+    priv items: Vec<VersionItem>
+}
+
+/// No older releases and no problems.
+pub fn ServedVersions.none() -> ServedVersions {
+    ServedVersions { versions: [], items: [] }
+}
+
+/// The versions of a chain that does not load.
+priv fn broken_versions(problem: str) -> ServedVersions {
+    ServedVersions { versions: [], items: [VersionItem { item: package_problem(problem), rule: "", shape: "" }] }
+}
+
+/// Every problem found, errors and warnings, each at its place.
+pub fn ServedVersions.diagnostics(v: ServedVersions) -> Vec<FileDiagnostic> {
+    [i.item.clone() for i in v.items]
+}
+
+/// Whether the versions fail the build.
+pub fn ServedVersions.has_errors(v: ServedVersions) -> bool {
+    for i in v.items {
+        if i.item.diagnostic.is_error() {
+            return true
+        }
+    }
+    false
+}
+
+/// Every problem, one per line, for a build log.
+pub fn ServedVersions.render(v: ServedVersions, sources: SourceTable) -> str {
+    render_log(v.diagnostics(), sources)
+}
+
+/// Leaves out what `guard` reports already: the same problem at the same place (an operation
+/// the newest migration drops, a step of that migration), and a finding of the projection check
+/// the guard reports as an undeclared error. For the baseline a missing step is both. A finding
+/// the guard's settings make a warning stays: the check runs at error.
+priv fn without_guard(mut v: ServedVersions, guard: Guard) {
+    let undeclared = crucible.ir.StrSet.new()
+    for f in guard.undeclared {
+        if f.severity == .Error {
+            let _ = undeclared.insert(finding_key(f.rule, f.shape))
+        }
+    }
+    let kept: Vec<VersionItem> = []
+    for i in v.items {
+        let known = guard.problems.contains(i.item) || undeclared.contains(finding_key(i.rule, i.shape))
+        if !known {
+            kept.push(i.clone())
+        }
+    }
+    v.items = kept
+}
+
+/// Leaves out the package-level problem `problem`.
+priv fn without_problem(mut v: ServedVersions, problem: str) {
+    let kept: Vec<VersionItem> = [i.clone() for i in v.items if i.item.file.is_some() || i.item.diagnostic.message != problem]
+    v.items = kept
+}
+
+/// Whether `item` is new: one problem found two ways is shown once.
+priv fn push_version_item(mut v: ServedVersions, item: FileDiagnostic, rule: str, shape: str) -> bool {
+    for i in v.items {
+        if i.item == item {
+            return false
+        }
+    }
+    v.items.push(VersionItem { item: item.clone(), rule: rule.clone(), shape: shape.clone() })
+    true
+}
+
+/// The key of a finding: rules never hold a space.
+priv fn finding_key(rule: str, shape: str) -> str {
+    "${rule} ${shape}"
+}
+
+/// What building the releases has found so far.
+priv struct VersionBuild {
+    out: ServedVersions
+    /// The findings shown so far, by rule and id, newest release first.
+    shown: crucible.ir.StrSet
+    /// The shapes and operations whose differences a diagnostic already explains, at its
+    /// release and every older one, which a projection starts from: an operation dropped
+    /// without `remove operation`, what a colliding step would restore, what a step that no
+    /// longer resolves names.
+    explained: crucible.ir.IdSet
+}
+
+/// The older versions the current model still serves, oldest first: the chain of migrations
+/// back from the service's version, each release the current model projected back to it, checked
+/// against its frozen self. The manifest's exceptions apply to every release, its settings to
+/// none.
+priv fn serve_versions(h: History) -> ServedVersions needs { CompatibilityPolicy } {
+    let b = VersionBuild { out: ServedVersions.none(), shown: crucible.ir.StrSet.new(), explained: crucible.ir.IdSet.new() }
+    let newest_first: Vec<crucible.ir.ApiVersion> = []
+    let newer = h.current.clone()
+    for at in 0..h.links.len() {
+        let version = build_version(h, at, newer, mut b)
+        newer = version.service.view().to_owned()
+        newest_first.push(version)
+    }
+    let versions: Vec<crucible.ir.ApiVersion> = []
+    for i in 0..newest_first.len() {
+        versions.push(newest_first[newest_first.len() - 1 - i].clone())
+    }
+    // The checks above keep their own diagnostics. After a valid chain, the IR reconciles
+    // documentation roles on the actual served models.
+    if !b.out.has_errors() {
+        let refused: Vec<crucible.ir.Diagnostic> = try {
+            crucible.ir.reconcile_error_reason_projections(h.current, mut versions)?
+            []
+        } catch {
+            crucible.ir.VersionsRefused { diagnostics } => diagnostics.items.clone(),
+        }
+        for problem in refused {
+            let _ = push_version_item(mut b.out, package_problem(problem.text()), "", "")
+        }
+    }
+    b.out.versions = versions
+    b.out
+}
+
+/// A checked step, lowered, with its source.
+priv struct LoweredStep {
+    step: Step
+    lowered: crucible.ir.VersionStep
+}
+
+/// A step whose newer side the newer projection no longer has, though the release it was
+/// written for did: what removed it since is named, and the projection check decides whether
+/// the step is inert.
+priv struct LostStep {
+    step: Step
+    lowered: crucible.ir.VersionStep
+    gone: Vec<crucible.ir.ShapeId>
+    exceptions: Vec<CompatibilityException>
+    /// A shape the step names that is gone since, renamed or removed: its findings are the
+    /// step's, whatever member.
+    missing: Option<crucible.ir.ShapeId>
+}
+
+/// Whether a finding at `id` is about what the step names on its older side.
+priv fn lost_owns(lost: LostStep, id: crucible.ir.ShapeId) -> bool {
+    let older = crucible.ir.version_named(lost.lowered).older
+    let root = id.root()
+    for n in older {
+        if n == id || n.root() == id {
+            return true
+        }
+    }
+    let .Some(missing) = lost.missing else { return false }
+    if root == missing {
+        return true
+    }
+    for n in older {
+        if n.root() == root {
+            return true
+        }
+    }
+    false
+}
+
+/// The release link `at` comes from.
+priv fn release_name(h: History, at: u64) -> str {
+    h.links[at].migration.from.value.clone()
+}
+
+/// The release link `at` serves, by name.
+priv fn served_name(h: History, at: u64) -> str {
+    h.links[at].migration.version.value.clone()
+}
+
+/// How messages name the projection being built.
+priv fn projection_label(h: History, at: u64) -> str {
+    "release \"${release_name(h, at)}\" as the current model sees it"
+}
+
+/// How messages name the model the migration's newer side resolves in. The newest migration's
+/// is the current model.
+priv fn newer_label(h: History, at: u64) -> str {
+    if at == 0 { "the current model" } else { "release \"${served_name(h, at)}\" as the current model sees it" }
+}
+
+priv fn older_label(h: History, at: u64) -> str {
+    if at == 0 { "the baseline" } else { "release \"${release_name(h, at)}\"" }
+}
+
+priv fn version_error(h: History, at: u64, mut b: VersionBuild, span: Span, message: str) {
+    let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(h.links[at].file), diagnostic: Diagnostic.error(span, message) }, "", "")
+}
+
+priv fn version_warning(h: History, at: u64, mut b: VersionBuild, span: Span, message: str) {
+    let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(h.links[at].file), diagnostic: Diagnostic.warning(span, message) }, "", "")
+}
+
+/// `message` at the current model's declaration of `id`, else at `otherwise`.
+priv fn error_at_declaration(h: History, at: u64, mut b: VersionBuild, id: crucible.ir.ShapeId, otherwise: Span, message: str) {
+    match declared_at(h, id) {
+        .Some(place) => {
+            let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(place.file), diagnostic: Diagnostic.error(place.span, message) }, "", "")
+        }
+        .None => version_error(h, at, mut b, otherwise, message),
+    }
+}
+
+priv fn is_explained(b: VersionBuild, id: crucible.ir.ShapeId) -> bool {
+    b.explained.contains(id.root())
+}
+
+/// The steps of one migration, sorted by how they resolve.
+priv struct ReleaseSteps {
+    steps: Vec<LoweredStep>
+    lost: Vec<LostStep>
+    /// The steps, by index, that would restore a name twice, and those undo could not do.
+    collided: Vec<bool>
+    broken: Vec<bool>
+    sunset: Option<str>
+    sunset_docs: Option<str>
+}
+
+/// The version of link `at`'s release, `newer` being the projection of the release after it or
+/// the current model.
+priv fn build_version(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild) -> crucible.ir.ApiVersion needs { CompatibilityPolicy } {
+    let link = h.links[at]
+    let frozen = link.old
+    // An operation dropped without `remove operation`. What a refused drop takes from this
+    // projection and the older ones is that refusal's.
+    let retired: Vec<crucible.ir.ShapeId> = []
+    for drop in dropped_operations(h, at) {
+        if drop.excepted {
+            retired.push(drop.operation.clone())
+        } else if operation_index_by_id(frozen, drop.operation) is .Some(i) {
+            let _ = b.explained.insert(drop.operation.clone())
+            for id in operation_io(frozen.operations[i]) {
+                let _ = b.explained.insert(id.clone())
+            }
+        }
+        let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(link.file), diagnostic: drop.diagnostic.clone() }, "", "")
+    }
+    let found = resolve_steps(h, at, newer, mut b)
+    find_collisions(h, at, newer, mut b, mut found)
+
+    // A step that would restore a name twice is left out of the undo: its collision is the
+    // problem to report.
+    let kept: Vec<crucible.ir.VersionStep> = []
+    for i in 0..found.steps.len() {
+        if !found.collided[i] {
+            kept.push(found.steps[i].lowered.clone())
+        }
+    }
+    let version = crucible.ir.ApiVersion {
+        name: release_name(h, at),
+        service: Box.new(frozen.clone()),
+        release: Box.new(frozen.clone()),
+        steps: kept,
+        sunset: found.sunset.clone(),
+        sunset_docs: found.sunset_docs.clone(),
+        docs: link.docs.clone(),
+        retired,
+    }
+    let errors = crucible.ir.Diagnostics.new()
+    let warnings = crucible.ir.Diagnostics.new()
+    let (projection, restored) = crucible.ir.undo_restoring(newer, version, mut errors, mut warnings)
+    version.steps = [s.lowered.clone() for s in found.steps]
+    // The release is served from its projection, so what was added since reaches it; `release`
+    // stays frozen.
+    version.service = Box.new(projection.clone())
+    // What the reference dates and documents as the release had it.
+    version.restored = restored
+
+    // What undo could not do, at the step that asked for it.
+    let from = link.migration.from.span
+    for problem in errors.items {
+        match step_naming(found.steps, problem.shape) {
+            .Some(i) => {
+                if !found.collided[i] {
+                    found.broken[i] = true
+                    version_error(h, at, mut b, step_span(found.steps[i].step), problem.message)
+                }
+            }
+            .None => version_error(h, at, mut b, from, problem.message),
+        }
+    }
+    // The IR's own checks: a collision without a message of its own still fails. A colliding
+    // step is left out of the undo, so what remains is the projection's own; what a diagnostic
+    // above explains is not reported twice.
+    let problems = crucible.ir.Diagnostics.new()
+    crucible.ir.validate_service(projection, mut problems)
+    for problem in problems.items {
+        if !is_explained(b, problem.shape) {
+            error_at_declaration(h, at, mut b, problem.shape, from, "${projection_label(h, at)}: ${problem.message}")
+        }
+    }
+    check_readded(h, at, mut b, found, projection)
+    warn_examples(h, at, newer, mut b, projection, warnings)
+    check_survivors(h, at, newer, mut b, found, projection)
+    check_projection(h, at, mut b, found, projection)
+    version
+}
+
+/// Each step, its newer side resolved in the newer projection. A step that resolved in the
+/// releases it was written for and no longer does is sorted by why.
+priv fn resolve_steps(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild) -> ReleaseSteps needs { CompatibilityPolicy } {
+    let link = h.links[at]
+    let ns = h.compiled.r#namespace.clone()
+    let context = step_context(ns, link.old, newer, link.migration, older_label(h, at), newer_label(h, at))
+    let written = step_context(ns, link.old, served_release(h, at), link.migration, older_label(h, at), "release \"${served_name(h, at)}\"")
+    let out = ReleaseSteps { steps: [], lost: [], collided: [], broken: [], sunset: .None, sunset_docs: .None }
+    for step in link.migration.steps {
+        // A sunset is the release's, not a conversion: it and its documentation go on the
+        // version. Roles and scopes are not versioned: a binding means the same at every
+        // version the server serves, so their steps declare a change to the guard and convert
+        // nothing.
+        match step.kind {
+            .Sunset(date) => {
+                out.sunset = .Some(date.value.clone())
+                out.sunset_docs = doc_text(step.doc)
+                continue
+            }
+            .RemoveRole(_) | .RemoveScope(_) | .NarrowRole(_) => continue,
+            _ => {}
+        }
+        let problems: Vec<Diagnostic> = []
+        match lower_step(context, link.old, newer, step) {
+            .Ok(made) => {
+                if made is .Some(lowered) {
+                    out.steps.push(LoweredStep { step: step.clone(), lowered })
+                }
+                continue
+            }
+            .Err(found) => problems = found,
+        }
+        if at > 0 {
+            match lower_step(written, link.old, served_release(h, at), step) {
+                // It held when it was written: a name it restores is taken since, or something
+                // it names is gone or undone since.
+                .Ok(made) => {
+                    if made is .Some(lowered) {
+                        let held = LoweredStep { step: step.clone(), lowered }
+                        if !step_collisions(h, at, newer, held).found.is_empty() {
+                            out.steps.push(held)
+                        } else if lost_step(h, at, newer, mut b, held, problems) is .Some(lost) {
+                            out.lost.push(lost)
+                        }
+                    }
+                    continue
+                }
+                // Wrong as written, against the releases it joins.
+                .Err(found) => problems = found,
+            }
+        }
+        for p in problems {
+            let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(link.file), diagnostic: p.clone() }, "", "")
+        }
+    }
+    for _ in 0..out.steps.len() {
+        out.collided.push(false)
+        out.broken.push(false)
+    }
+    out
+}
+
+/// Names the release still uses, reused since, at the new declaration. What the projection
+/// check finds where the step would restore is the collision's, here and at older releases.
+priv fn find_collisions(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild, mut found: ReleaseSteps) {
+    for i in 0..found.steps.len() {
+        let step = found.steps[i].clone()
+        let collisions = step_collisions(h, at, newer, step)
+        if collisions.found.is_empty() {
+            continue
+        }
+        found.collided[i] = true
+        found.broken[i] = true
+        for root in collisions.roots.items {
+            let _ = b.explained.insert(root.clone())
+        }
+        for c in collisions.found {
+            error_at_declaration(h, at, mut b, c.id, step_span(step.step), c.message)
+        }
+    }
+}
+
+/// What each step names on its older side survives.
+priv fn check_survivors(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild, found: ReleaseSteps, projection: crucible.ir.Service) needs { CompatibilityPolicy } {
+    let again = step_context(h.compiled.r#namespace, projection, newer, h.links[at].migration, projection_label(h, at), newer_label(h, at))
+    for i in 0..found.steps.len() {
+        if found.broken[i] {
+            continue
+        }
+        if checked_step(again, projection, newer, found.steps[i].step.kind) is .Err(problems) {
+            for p in problems {
+                version_error(h, at, mut b, p.span, "${p.message}; what a step names on its older side must survive while release \"${release_name(h, at)}\" is supported: keep it, `@deprecated`, until that release is dropped")
+            }
+        }
+    }
+}
+
+/// A step that held against the release it was written for and does not against the newer
+/// projection: its newer side is gone since, or the newer projection has undone what it changed
+/// (a no-op, inert with a warning). `.None` once it is reported; a step that fails for another
+/// reason since reports `problems`.
+priv fn lost_step(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild, step: LoweredStep, problems: Vec<Diagnostic>) -> Option<LostStep> {
+    let gone: Vec<crucible.ir.ShapeId> = [id.clone() for id in crucible.ir.version_named(step.lowered).newer if !crucible.ir.version_has(newer, id)]
+    if gone.is_empty() {
+        match undone_since(h, at, newer, step.lowered) {
+            .Some(why) => version_warning(h, at, mut b, step_span(step.step), "`${step_text(h, at, step.step)}` is inert: ${why} in ${newer_label(h, at)}, so the step converts nothing at release \"${release_name(h, at)}\""),
+            .None => {
+                for p in problems {
+                    let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(h.links[at].file), diagnostic: p.clone() }, "", "")
+                }
+            }
+        }
+        return .None
+    }
+    let exceptions: Vec<CompatibilityException> = []
+    for e in h.exceptions {
+        let about = false
+        for id in gone {
+            if e.shape == id.text() || e.shape == id.root().text() {
+                about = true
+            }
+        }
+        if about {
+            exceptions.push(e.clone())
+        }
+    }
+    // Shape identity is the shape id: a shape renamed since is recorded nowhere, so nothing can
+    // name its new id for the step. An operation gone since was retired, which the check judges.
+    let missing: Option<crucible.ir.ShapeId> = .None
+    for id in gone {
+        let root = id.root()
+        if missing.is_none() && !crucible.ir.version_has(newer, root) && served_release(h, at).shapes.contains(root) {
+            missing = .Some(root)
+        }
+    }
+    .Some(LostStep { step: step.step.clone(), lowered: step.lowered.clone(), gone, exceptions, missing })
+}
+
+/// Why a step the newer projection rejects changes nothing at its release: what it declared
+/// changed back since, so the newer side is the release's again (a member made optional again,
+/// a type or route restored). `.None` for any other failure.
+priv fn undone_since(h: History, at: u64, newer: crucible.ir.Service, step: crucible.ir.VersionStep) -> Option<str> {
+    let frozen = h.links[at].old
+    match step {
+        .Require { old, new, member, from, .. } => optional_again(frozen, newer, old, new, member, from),
+        .Hooked { hook, .. } => match hook {
+            .Require { old, new, member, from } => optional_again(frozen, newer, old, new, member, from),
+            .Retype { old, new, member, from, .. } => {
+                let .Some(then) = find_member(frozen, old, if from.is_empty() { member } else { from }) else { return .None }
+                let .Some(now) = find_member(newer, new, member) else { return .None }
+                if then.target == now.target { .Some("`${new.name}.${member}` has its older type again") } else { .None }
+            }
+            _ => .None,
+        },
+        .Move { operation, .. } => {
+            let .Some(i) = operation_index_by_id(frozen, operation) else { return .None }
+            let .Some(j) = operation_index_by_id(newer, operation) else { return .None }
+            let then = frozen.operations[i]
+            let now = newer.operations[j]
+            if then.method == now.method && then.uri == now.uri { .Some("${operation.name} has its older route again") } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn optional_again(frozen: crucible.ir.Service, newer: crucible.ir.Service, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, member: str, from: str) -> Option<str> {
+    let .Some(then) = find_member(frozen, old, if from.is_empty() { member } else { from }) else { return .None }
+    let .Some(now) = find_member(newer, new, member) else { return .None }
+    if now.optional_on_server() && then.optional_on_server() { .Some("`${new.name}.${member}` is optional again") } else { .None }
+}
+
+/// A name the release still uses that the newer model gives to something else, by the new
+/// declaration's id.
+priv struct Collision {
+    id: crucible.ir.ShapeId
+    message: str
+}
+
+/// A step's collisions, and the shapes it would restore, whose differences they explain.
+priv struct Collisions {
+    found: Vec<Collision>
+    roots: crucible.ir.IdSet
+}
+
+priv fn step_collisions(h: History, at: u64, newer: crucible.ir.Service, step: LoweredStep) -> Collisions {
+    let name = release_name(h, at)
+    let text = step_text(h, at, step.step)
+    let to = served_name(h, at)
+    let frozen = h.links[at].old
+    let found: Vec<Collision> = []
+    // An operation named as the removed one brings its own input and output names with it: that
+    // collision says it for them.
+    let own_shapes: Vec<crucible.ir.ShapeId> = []
+    match step.lowered {
+        .Rename { new, from, to: now, .. } => {
+            let older = new.with_member(from)
+            if crucible.ir.version_has(newer, older) {
+                found.push(Collision {
+                    id: older,
+                    message: "`${new.name}.${from}` is the older name of `${new.name}.${now}`, which release \"${name}\" still uses (`${text}` in the migration to \"${to}\"): `${from}` in that release's messages would name both; give the new member another name while \"${name}\" is supported",
+                })
+            }
+        }
+        .Hooked { hook, .. } => {
+            if hook is .RemoveOperation { operation } {
+                let was = operation_index_by_id(frozen, operation)
+                if operation_index_by_id(newer, operation).is_some() {
+                    if was is .Some(i) {
+                        own_shapes = operation_io(frozen.operations[i])
+                    }
+                    found.push(Collision {
+                        id: operation.clone(),
+                        message: "${operation.name} names an operation release \"${name}\" still serves as removed (`${text}` in the migration to \"${to}\"): that release would hold two operations named ${operation.name}; give the new one another name while \"${name}\" is supported",
+                    })
+                }
+                if was is .Some(i) {
+                    route_collisions(h, at, newer, operation, frozen.operations[i].method, frozen.operations[i].uri, text, mut found)
+                }
+            }
+        }
+        .Move { operation, old_method, old_uri, .. } => route_collisions(h, at, newer, operation, old_method, old_uri, text, mut found),
+        _ => {}
+    }
+    let restored = restored_ids(h, at, newer, step.lowered, text)
+    for c in restored.found {
+        if !own_shapes.contains(c.id) {
+            found.push(c.clone())
+        }
+    }
+    let named = crucible.ir.version_named(step.lowered)
+    let roots = restored.roots.clone()
+    for id in named.older {
+        let _ = roots.insert(id.root())
+    }
+    for id in named.newer {
+        let _ = roots.insert(id.root())
+    }
+    for c in found {
+        let _ = roots.insert(c.id.root())
+    }
+    Collisions { found, roots }
+}
+
+/// The operations of the newer model routed where `operation` was at the release: an older
+/// request would reach two.
+priv fn route_collisions(h: History, at: u64, newer: crucible.ir.Service, operation: crucible.ir.ShapeId, method: str, uri: crucible.ir.Uri, text: str, mut found: Vec<Collision>) {
+    let name = release_name(h, at)
+    for op in newer.operations {
+        if op.id != operation && crucible.ir.same_route(op.method, op.uri, method, uri) {
+            found.push(Collision {
+                id: op.id.clone(),
+                message: "${op.id.name} is routed at `${method} \"${uri.text()}\"`, where release \"${name}\" still routes ${operation.name} (`${text}` in the migration to \"${served_name(h, at)}\"): an older request would reach both; route it elsewhere while \"${name}\" is supported",
+            })
+        }
+    }
+}
+
+/// The ids a definition `step` restores, or reaches from what it restores, which the newer model
+/// declared again as a different shape since the release after this one dropped them: the
+/// restored definition and the new one would share an id. Only those ids: one that never left is
+/// the current shape at every release. The roots are every shape the step copies from the
+/// release.
+priv fn restored_ids(h: History, at: u64, newer: crucible.ir.Service, step: crucible.ir.VersionStep, text: str) -> Collisions {
+    let frozen = h.links[at].old
+    // What undo copies from the release whole, as `undo` does: each one is a candidate as much
+    // as what it reaches.
+    let copied: Vec<crucible.ir.ShapeId> = []
+    let reached: Vec<crucible.ir.ShapeId> = []
+    if step is .Hooked { hook, .. } {
+        match hook {
+            .Reshape { old, .. } => copied.push(old.clone()),
+            .RemoveOperation { operation } => {
+                if operation_index_by_id(frozen, operation) is .Some(i) {
+                    copied = operation_io(frozen.operations[i])
+                    for e in frozen.operations[i].errors {
+                        if !newer.shapes.contains(e) {
+                            copied.push(e.clone())
+                        }
+                    }
+                }
+            }
+            .Retype { old, member, from, .. } => {
+                if find_member(frozen, old, if from.is_empty() { member } else { from }) is .Some(target) {
+                    reached.push(target.target.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    for id in copied {
+        reached.push(id.clone())
+    }
+    let seen = crucible.ir.IdSet.new()
+    while (try copied.pop()).ok() is .Some(id) {
+        if !seen.insert(id.clone()) {
+            continue
+        }
+        let .Some(shape) = frozen.shapes.get(id) else { continue }
+        for target in shape.member_targets() {
+            if newer.shapes.contains(target) {
+                reached.push(target.clone())
+            } else {
+                copied.push(target.clone())
+            }
+        }
+    }
+    let name = release_name(h, at)
+    let found: Vec<Collision> = []
+    let checked = crucible.ir.IdSet.new()
+    for id in reached {
+        if id.is_prelude() || !checked.insert(id.clone()) || served_release(h, at).shapes.contains(id) {
+            continue
+        }
+        let .Some(then) = frozen.shapes.get(id) else { continue }
+        let .Some(now) = newer.shapes.get(id) else { continue }
+        if shape_contract(then) != shape_contract(now) {
+            found.push(Collision {
+                id: id.clone(),
+                message: "${id.name} is declared again as a different shape, but release \"${name}\" still has the ${id.name} that `${text}` restores there: the two would share the id; give the new shape another name while \"${name}\" is supported",
+            })
+        }
+    }
+    Collisions { found, roots: seen }
+}
+
+/// A member the release had, which the next release dropped and the newer model declares again.
+/// It would be the older member at this release, out of its place in the release's line.
+priv fn check_readded(h: History, at: u64, mut b: VersionBuild, found: ReleaseSteps, projection: crucible.ir.Service) {
+    let frozen = h.links[at].old
+    // A member renamed is not removed; one whose rename is lost since has its own diagnostic.
+    let renamed = crucible.ir.IdSet.new()
+    // What a reshape or a removal restores whole, which nothing added since reaches.
+    let whole = crucible.ir.IdSet.new()
+    for s in found.steps {
+        if s.lowered is .Rename { old, from, .. } {
+            let _ = renamed.insert(old.with_member(from))
+        }
+        if s.lowered is .Hooked { hook, .. } {
+            match hook {
+                .Reshape { old, .. } => {
+                    let _ = whole.insert(old.clone())
+                }
+                .RemoveOperation { operation } => {
+                    if operation_index_by_id(frozen, operation) is .Some(i) {
+                        for id in operation_io(frozen.operations[i]) {
+                            let _ = whole.insert(id.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for l in found.lost {
+        if l.lowered is .Rename { old, from, .. } {
+            let _ = renamed.insert(old.with_member(from))
+        }
+    }
+    let name = release_name(h, at)
+    for entry in frozen.shapes.entries {
+        let id = entry.key.clone()
+        let aggregate = match entry.value {
+            .Structure(_) | .Union(_) => true,
+            _ => false,
+        }
+        if !aggregate || whole.contains(id) || !served_release(h, at).shapes.contains(id) {
+            continue
+        }
+        for m in entry.value.members() {
+            let member = id.with_member(m.name)
+            if renamed.contains(member) || crucible.ir.version_has(served_release(h, at), member) {
+                continue
+            }
+            if !crucible.ir.version_has(projection, member) || !crucible.ir.version_has(h.current, member) {
+                continue
+            }
+            error_at_declaration(h, at, mut b, member, h.links[at].migration.from.span, "`${id.name}.${m.name}` is added again, but release \"${name}\" still has the `${m.name}` the migration to \"${served_name(h, at)}\" removed: the two would share a name, and the new one would sit out of place in that release's line; give it another name while \"${name}\" is supported")
+            let _ = b.explained.insert(id.clone())
+        }
+    }
+}
+
+/// The title of the operation's example a warning is about.
+priv fn warned_title(service: crucible.ir.Service, warning: crucible.ir.Diagnostic) -> Option<str> {
+    for op in service.operations {
+        if op.id != warning.shape {
+            continue
+        }
+        for example in op.examples {
+            if warning.message.starts_with("example ${rust_debug(example.title)} does not hold") {
+                return .Some(example.title.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The examples the projection left out, each a warning at the example.
+priv fn warn_examples(h: History, at: u64, newer: crucible.ir.Service, mut b: VersionBuild, projection: crucible.ir.Service, warnings: crucible.ir.Diagnostics) {
+    for warning in warnings.items {
+        let title = warned_title(newer, warning)
+        if title.is_none() {
+            title = warned_title(h.links[at].old, warning)
+        }
+        if title.is_none() {
+            title = warned_title(projection, warning)
+        }
+        let place: Option<Location> = match title {
+            .Some(t) => example_at(h, warning.shape, t),
+            .None => .None,
+        }
+        if place.is_none() {
+            place = declared_at(h, warning.shape)
+        }
+        match place {
+            .Some(found) => {
+                let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(found.file), diagnostic: Diagnostic.warning(found.span, warning.message) }, "", "")
+            }
+            .None => version_warning(h, at, mut b, h.links[at].migration.from.span, warning.message),
+        }
+    }
+}
+
+/// The findings about one lost step's older side.
+priv struct LostFindings {
+    open: Vec<CompatibilityFinding>
+    excepted: bool
+}
+
+/// The projection compared with its frozen release, every rule at error, with the manifest's
+/// exceptions. A finding is an undo gap or a break the package neither declared nor excepted, at
+/// the step that names what it is about, else at the migration.
+priv fn check_projection(h: History, at: u64, mut b: VersionBuild, found: ReleaseSteps, projection: crucible.ir.Service) needs { CompatibilityPolicy } {
+    let frozen = h.links[at].old
+    let owned: Vec<LostFindings> = [LostFindings { open: [], excepted: false } for _ in found.lost]
+    let rest: Vec<CompatibilityFinding> = []
+    for f in CompatibilityPolicy.diff_strict(frozen, projection) {
+        // An authorization change is reported, never refused: the guard says so where it was
+        // made.
+        if f.severity != .Error {
+            continue
+        }
+        let owner: Option<u64> = .None
+        if crucible.ir.ShapeId.try_parse(f.shape) is .Some(id) {
+            // Roles and scopes are not versioned: every release is served the current
+            // catalogue, which the guard compares with the baseline, so no projection restores
+            // the release's.
+            if is_explained(b, id) || is_catalogue(frozen, f.rule, id) {
+                continue
+            }
+            for i in 0..found.lost.len() {
+                if owner.is_none() && lost_owns(found.lost[i], id) {
+                    owner = .Some(i)
+                }
+            }
+        }
+        match owner {
+            .Some(i) => {
+                if f.excepted {
+                    owned[i].excepted = true
+                } else {
+                    owned[i].open.push(f.clone())
+                }
+            }
+            .None => {
+                if !f.excepted {
+                    rest.push(f.clone())
+                }
+            }
+        }
+    }
+    for i in 0..found.lost.len() {
+        report_lost(h, at, mut b, found.lost[i], owned[i].open, owned[i].excepted)
+    }
+    for f in rest {
+        if b.shown.insert(finding_key(f.rule, f.shape)) {
+            report_gap(h, at, mut b, found.steps, f)
+        }
+    }
+}
+
+/// A finding no lost step owns, at the step that names what it is about.
+priv fn report_gap(h: History, at: u64, mut b: VersionBuild, steps: Vec<LoweredStep>, f: CompatibilityFinding) {
+    let span = h.links[at].migration.from.span
+    let addition = false
+    if crucible.ir.ShapeId.try_parse(f.shape) is .Some(id) {
+        addition = !crucible.ir.version_has(h.links[at].old, id)
+        if step_naming(steps, id) is .Some(i) {
+            span = step_span(steps[i].step)
+        }
+    }
+    // An addition is no step's to declare: it is excepted, or not made.
+    let remedy = if addition {
+        "no step declares an addition: except `${f.rule}` for ${f.shape} in the manifest while release \"${release_name(h, at)}\" is supported"
+    } else {
+        "declare it with a step in the migration to \"${served_name(h, at)}\" if one converts this change, or except `${f.rule}` for ${f.shape} in the manifest"
+    }
+    let message = "${capitalized(projection_label(h, at))} is not its frozen release: [${f.rule}] ${f.shape}: ${f.message}; ${remedy}"
+    let _ = push_version_item(mut b.out, FileDiagnostic { file: .Some(h.links[at].file), diagnostic: Diagnostic.error(span, message) }, f.rule, f.shape)
+}
+
+/// A step whose newer side is gone since. Its older side is still the release's, so the release
+/// would lose it unseen, unless the manifest excepts that too: then the step is inert. A shape
+/// renamed since is named as such.
+priv fn report_lost(h: History, at: u64, mut b: VersionBuild, lost: LostStep, open: Vec<CompatibilityFinding>, excepted: bool) {
+    let gone = std.text.join([id.text() for id in lost.gone], ", ")
+    let removed = if lost.exceptions.is_empty() {
+        "removed since"
+    } else {
+        let reasons: Vec<str> = ["`${e.rule}` (${e.reason})" for e in lost.exceptions]
+        "removed under the exception for ${std.text.join(reasons, ", ")}"
+    }
+    let text = step_text(h, at, lost.step)
+    let name = release_name(h, at)
+    let span = step_span(lost.step)
+    let label = newer_label(h, at)
+    if open.is_empty() {
+        let older = if excepted { ", and release \"${name}\"'s side of it is excepted too" } else { "" }
+        version_warning(h, at, mut b, span, "`${text}` is inert: ${label} no longer has ${gone}, ${removed}${older}, so the step converts nothing at release \"${name}\"")
+        return
+    }
+    let shapes = crucible.ir.StrSet.new()
+    let rules = crucible.ir.StrSet.new()
+    for f in open {
+        let _ = b.shown.insert(finding_key(f.rule, f.shape))
+        let _ = shapes.insert(f.shape.clone())
+        let _ = rules.insert("`${f.rule}`")
+    }
+    // What the step names is explained at the older releases too.
+    for id in crucible.ir.version_named(lost.lowered).older {
+        let _ = b.explained.insert(id.root())
+    }
+    for id in lost.gone {
+        let _ = b.explained.insert(id.root())
+    }
+    let older = std.text.join(shapes.items, ", ")
+    let excepting = "except ${std.text.join(rules.items, ", ")} for ${older} too, which leaves the step inert"
+    let message = match lost.missing {
+        .Some(missing) => "`${text}` names ${missing.text()}, which ${label} does not have: a shape renamed or removed since a step named it is not the shape the step converts, and nothing records its new id, so release \"${name}\" would lose ${older} unseen; keep ${missing.name} while release \"${name}\" is supported, or ${excepting}",
+        .None => "`${text}`: ${label} no longer has ${gone}, ${removed}, but release \"${name}\" still has ${older}, which its clients would lose unseen; ${excepting}, or keep ${gone} while release \"${name}\" is supported",
+    }
+    version_error(h, at, mut b, span, message)
+}
+
+/// The step whose subjects or named ids are `id`: a finding no step names exactly is the
+/// migration's.
+priv fn step_naming(steps: Vec<LoweredStep>, id: crucible.ir.ShapeId) -> Option<u64> {
+    for i in 0..steps.len() {
+        let named = crucible.ir.version_named(steps[i].lowered)
+        if crucible.ir.version_subjects(steps[i].lowered).contains(id) || named.older.contains(id) || named.newer.contains(id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Where the package's own files declare `id`: its name, in the file that declares it. `.None`
+/// for a dependency's declaration, which the package cannot change and an editor does not show.
+priv fn declared_at(h: History, id: crucible.ir.ShapeId) -> Option<Location> {
+    let found: Option<Location> = match h.compiled.source_map.get(id) {
+        .Some(at) => .Some(at.to_owned()),
+        .None => .None,
+    }
+    let .Some(place) = found else { return .None }
+    if place.file >= h.own || place.file >= h.compiled.parsed.len() {
+        return .None
+    }
+    let .Some(file) = h.compiled.sources.files.get_view(place.file) else { return .None }
+    let name = id.member.clone() ?? id.name.clone()
+    for token in h.compiled.parsed[place.file].tokens {
+        let inside = token.span.start >= place.span.start && token.span.end <= place.span.end
+        if inside && token.kind == .Ident && token.span.text(file.text) == name {
+            return .Some(Location { file: place.file, span: token.span })
+        }
+    }
+    .Some(place)
+}
+
+/// Where the operation declares its example `title`, in the package's own files.
+priv fn example_at(h: History, operation: crucible.ir.ShapeId, title: str) -> Option<Location> {
+    for file in 0..std.num.min(h.own, h.compiled.parsed.len()) {
+        for item in h.compiled.parsed[file].file.items {
+            let .Operation(op) = item.decl else { continue }
+            if op.name.name != operation.name {
+                continue
+            }
+            for entry in op.entries {
+                if entry is .Example(example) {
+                    if example.title.value == title {
+                        return .Some(Location { file, span: example.title.span })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A step as written, on one line, for messages.
+priv fn step_text(h: History, at: u64, step: Step) -> str {
+    match h.compiled.sources.files.get_view(h.links[at].file) {
+        .Some(file) => std.text.join(std.text.split_whitespace(step.span.text(file.text)), " "),
+        .None => "",
+    }
+}
+
+/// Whether `rule` at `id` is about `release`'s role catalogue: a role rule, or the SDK constant
+/// of one of its roles or scopes.
+priv fn is_catalogue(release: crucible.ir.Service, rule: str, id: crucible.ir.ShapeId) -> bool needs { CompatibilityPolicy } {
+    if rule == "compatibility.role" || rule == "compatibility.scope" || rule == "compatibility.role-widened" {
+        return true
+    }
+    rule == "compatibility.sdk" && id.member.is_none()
+        && (release.role(id.name).is_some() || release.scope(id.name).is_some())
+        && CompatibilityPolicy.role_id(release, id.name) == id
+}
+
+/// Where a diagnostic about a step goes: the path or name it starts with.
+priv fn step_span(step: Step) -> Span {
+    match step.kind {
+        .Rename { path, .. } => path.span,
+        .Require { path, .. } => path.span,
+        .Add { path, .. } => path.span,
+        .Reshape { path, .. } => path.span,
+        .Retype { path, .. } => path.span,
+        .Behavior(path) => path.span,
+        .Move { operation, .. } => operation.span,
+        .RemoveOperation(name) => name.span,
+        .RemoveRole(name) => name.span,
+        .RemoveScope(name) => name.span,
+        .NarrowRole(name) => name.span,
+        .Sunset(date) => date.span,
+    }
+}
+
+/// A shape as its wire and SDK contract has it, as text: documentation, notes, raw traits and
+/// the documentation-only error reason are left out, and whether lowering met it as an input,
+/// so two definitions that differ only there are the same shape.
+priv fn shape_contract(shape: crucible.ir.Shape) -> str {
+    let plain = match shape {
+        .Structure(s) => {
+            let met = s.clone()
+            met.input = false
+            crucible.ir.Shape.Structure(met)
+        }
+        .Union(s) => {
+            let met = s.clone()
+            met.input = false
+            crucible.ir.Shape.Union(met)
+        }
+        _ => shape.clone(),
+    }
+    let w = crucible.ir.JsonWriter.new(false)
+    crucible.ir.write_shape_json(mut w, plain)
+    let text = w.finish()
+    let value: std.json.Value = (try std.json.Value.parse(text)).ok() ?? json_text(text)
+    crucible.ir.json_compact(contract_value(value, 0))
+}
+
+/// `value` without documentation at any depth.
+priv fn contract_value(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > MAX_DEPTH {
+        return value.clone()
+    }
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(contract_value(items[i], depth + 1))
+            }
+            json_list(out)
+        }
+        .Object { keys, values } => {
+            let out = JsonObject.new()
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                if !word_in(["docs", "notes", "traits", "reason_member"], keys[i]) {
+                    let _ = out.insert(keys[i], contract_value(values[i], depth + 1))
+                }
+            }
+            out.into_value()
+        }
+        _ => value.clone(),
+    }
+}

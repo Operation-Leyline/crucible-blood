@@ -1,0 +1,187 @@
+/// Lowering a checked migration step to the IR's version steps, its paths resolved on both
+/// sides (Rust `guard.rs`, `Context::lower`).
+namespace crucible.lang
+
+/// The operations whose input, output or errors reach `shape` in `service`.
+priv fn operations_reaching(service: crucible.ir.Service, shape: crucible.ir.ShapeId) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    // Every shape from which `shape` is reached, found once for all the operations.
+    let users: crucible.ir.IdMap<Vec<crucible.ir.ShapeId>> = crucible.ir.IdMap.new()
+    for entry in service.shapes.entries {
+        for target in entry.value.member_targets() {
+            let known: Vec<crucible.ir.ShapeId> = match users.get(target) {
+                .Some(found) => found.to_owned(),
+                .None => [],
+            }
+            known.push(entry.key.clone())
+            let _ = users.insert(target.clone(), known)
+        }
+    }
+    let reaching = crucible.ir.IdSet.new()
+    let pending: Vec<crucible.ir.ShapeId> = [shape.clone()]
+    let next: u64 = 0
+    while pending.get_cloned(next) is .Some(id) {
+        next += 1
+        if !reaching.insert(id.clone()) {
+            continue
+        }
+        if users.get(id) is .Some(found) {
+            for i in 0..found.len() {
+                pending.push(found[i].clone())
+            }
+        }
+    }
+    for op in service.operations {
+        let starts = operation_io(op)
+        for e in op.errors {
+            starts.push(e.clone())
+        }
+        let hit = false
+        for id in starts {
+            if reaching.contains(id) {
+                hit = true
+            }
+        }
+        if hit {
+            out.push(op.id.clone())
+        }
+    }
+    out
+}
+
+/// The id of the operation `name`, or the id it would have.
+priv fn operation_id(c: StepContext, service: crucible.ir.Service, name: str) -> crucible.ir.ShapeId {
+    match operation_index(service, name) {
+        .Some(at) => service.operations[at].id.clone(),
+        .None => crucible.ir.ShapeId.new(c.ns, name),
+    }
+}
+
+/// An operation's error by name, else the shape of that name.
+priv fn operation_error(c: StepContext, service: crucible.ir.Service, operation: str, name: str) -> crucible.ir.ShapeId {
+    let found: Option<crucible.ir.ShapeId> = match operation_index(service, operation) {
+        .Some(at) => error_named(service.operations[at], name),
+        .None => .None,
+    }
+    found ?? named_shape(c.ns, service, name)
+}
+
+/// A step, checked, then lowered with its paths resolved, both its sides and its
+/// documentation; or every problem the check found. The caller handles the steps no version
+/// converts, for which this answers `.Ok(.None)`.
+priv fn lower_step(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, step: Step) -> Result<Option<crucible.ir.VersionStep>, Vec<Diagnostic>> needs { CompatibilityPolicy } {
+    match checked_step(c, old, new, step.kind) {
+        .Err(problems) => .Err(problems),
+        .Ok(_) => match (try lowered_step(c, old, new, step)) {
+            .Ok(made) => .Ok(made),
+            .Err(problem) => .Err([problem.diagnostic]),
+        },
+    }
+}
+
+/// The member's older name, or nothing when it kept its name.
+priv fn renamed_from(c: StepContext, shape: crucible.ir.ShapeId, member: str) -> str {
+    let was = older_name(c, shape, member)
+    if was == member { "" } else { was }
+}
+
+priv fn lowered_step(c: StepContext, old: crucible.ir.Service, new: crucible.ir.Service, step: Step) -> Option<crucible.ir.VersionStep> fails { StepProblem } {
+    let docs = doc_text(step.doc)
+    match step.kind {
+        .Rename { path, to } => {
+            let sides = step_sides(c, old, new, path)?
+            .Some(.Rename { old: sides.old.shape, new: sides.new.shape, from: sides.old.member ?? "", to: to.name.clone(), docs })
+        }
+        .Require { path, how } => {
+            let sides = step_sides(c, old, new, path)?
+            let member = sides.new.member ?? ""
+            let from = renamed_from(c, sides.new.shape, member)
+            match how {
+                .Default(value) => {
+                    let .Some(target) = structure_member(new, sides.new.shape, member) else { return .None }
+                    // Model literals accept epoch seconds and model member names; conversions
+                    // inject protocol document values.
+                    let default = new.wire_example(target, require_default(new, target, value).json, .None)
+                    .Some(.Require { old: sides.old.shape, new: sides.new.shape, member, from, default, docs })
+                }
+                .Hook(hook) => {
+                    // `Op.input.m` or `Shape.m`: every operation it reaches.
+                    let operations = operations_reaching(new, sides.new.shape)
+                    .Some(.Hooked {
+                        kind: "require",
+                        operations,
+                        hook: .Require { old: sides.old.shape, new: sides.new.shape, member, from },
+                        is_async: hook.is_async,
+                        docs,
+                    })
+                }
+            }
+        }
+        .Add { path, name, downgrade, mapping } => {
+            let operation = part_at(path, 0)
+            if name is .Some(error) {
+                return .Some(.AddError {
+                    operation: operation_id(c, new, operation),
+                    error: operation_error(c, new, operation, error.name),
+                    downgrade: operation_error(c, old, operation, downgrade.name),
+                    members: [crucible.ir.MemberPair { downgrade: f.to.name.clone(), new: f.from.name.clone() } for f in mapping],
+                    docs,
+                })
+            }
+            let sides = step_sides(c, old, new, path)?
+            .Some(.AddEnumValue { old: sides.old.shape, new: sides.new.shape, value: sides.new.member ?? "", downgrade: downgrade.name.clone(), docs })
+        }
+        .Move { operation, .. } => {
+            let .Some(at) = operation_index(old, operation.name) else { return .None }
+            .Some(.Move {
+                operation: operation_id(c, new, operation.name),
+                old_method: old.operations[at].method.clone(),
+                old_uri: old.operations[at].uri.clone(),
+                docs,
+            })
+        }
+        .Reshape { path, members, into, hook } => {
+            let sides = step_sides(c, old, new, path)?
+            let operations = operations_reaching(new, sides.new.shape)
+            .Some(.Hooked {
+                kind: "reshape",
+                operations,
+                hook: .Reshape { old: sides.old.shape, new: sides.new.shape, members: [m.name.clone() for m in members], into: into.name.clone() },
+                is_async: hook.is_async,
+                docs,
+            })
+        }
+        .Retype { path, hook, .. } => {
+            let sides = step_sides(c, old, new, path)?
+            let member = sides.new.member ?? ""
+            let from = renamed_from(c, sides.new.shape, member)
+            let operations = operations_reaching(new, sides.new.shape)
+            let is_async = match hook {
+                .Some(h) => h.is_async,
+                .None => false,
+            }
+            .Some(.Hooked {
+                kind: "retype",
+                operations,
+                hook: .Retype { old: sides.old.shape, new: sides.new.shape, member, from, by: if hook.is_some() { .Hook } else { .Conversion } },
+                is_async,
+                docs,
+            })
+        }
+        .RemoveOperation(name) => {
+            let operation = operation_id(c, old, name.name)
+            .Some(.Hooked {
+                kind: "remove operation",
+                operations: [operation.clone()],
+                hook: .RemoveOperation { operation },
+                // A handler may always do I/O.
+                is_async: true,
+                docs,
+            })
+        }
+        .Behavior(path) => .Some(.Behavior { operation: operation_id(c, new, part_at(path, 0)), name: part_at(path, 1), docs }),
+        // Declarations of what changed in authorization, and the release's sunset: no version
+        // of the API converts them.
+        .RemoveRole(_) | .RemoveScope(_) | .NarrowRole(_) | .Sunset(_) => .None,
+    }
+}

@@ -1,0 +1,462 @@
+/// The compatibility guard and declared migrations: a package against the snapshot of its last
+/// release (Rust `guard.rs`). A breaking change compiles only when the migration from that
+/// release declares it, and each declared step must match a change that happened, so the
+/// migration and the model cannot drift apart.
+namespace crucible.lang
+
+/// What the guard found for one package.
+pub struct Guard {
+    /// The frozen release's version: its file's name.
+    pub version: str
+    /// Breaking changes no migration declares, as the checker reports them; excepted and `off`
+    /// findings are left out.
+    pub undeclared: Vec<CompatibilityFinding>
+    /// How many findings the migration declared.
+    pub declared: u64
+    /// Problems with the migration itself, each at its step.
+    pub problems: Vec<FileDiagnostic>
+}
+
+/// Whether the guard fails the build.
+pub fn Guard.has_errors(g: Guard) -> bool {
+    for f in g.undeclared {
+        if f.severity == .Error {
+            return true
+        }
+    }
+    crucible.lang.has_errors(g.problems)
+}
+
+/// Every undeclared finding and problem, one per line, for a build log.
+pub fn Guard.render(g: Guard, sources: SourceTable) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in g.undeclared {
+        let severity = if f.severity == .Error { "error" } else { "warning" }
+        out.push_str("${severity}[${f.rule}] ${f.shape}: ${f.message}\n")
+    }
+    if !g.undeclared.is_empty() {
+        out.push_str("declare these in `migration \"<new version>\" from \"${g.version}\" { .. }`, or freeze a new baseline\n")
+    }
+    out.push_str(render_log(g.problems, sources))
+    out.to_str() ?? ""
+}
+
+/// Each diagnostic as a build log shows it, at its line of its file; a problem with the
+/// package, not with a line of it, on a line of its own.
+priv fn render_log(items: Vec<FileDiagnostic>, sources: SourceTable) -> str {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        let located = match item.file {
+            .Some(at) => at < sources.len(),
+            .None => false,
+        }
+        if located {
+            out.push_str(sources.render_one("", item))
+        } else {
+            let severity = if item.diagnostic.is_error() { "error" } else { "warning" }
+            out.push_str("${severity}: ${item.diagnostic.message}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The releases read so far: the guard and the versions share one reading of each.
+priv struct ReleaseReader {
+    store: ReleaseStore
+    read: crucible.ir.StrMap<crucible.ir.Service>
+}
+
+priv fn read_release(mut r: ReleaseReader, name: str) -> Result<crucible.ir.Service, str> {
+    if r.read.get(name) is .Some(known) {
+        return .Ok(known.to_owned())
+    }
+    match load_release(r.store, name) {
+        .Ok(service) => {
+            let _ = r.read.insert(name.clone(), service.clone())
+            .Ok(service)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// One migration of the chain, with its `from` release.
+priv struct Link {
+    /// The source file that declares it.
+    file: u64
+    migration: Migration
+    docs: Option<str>
+    /// Its `from` release, frozen.
+    old: crucible.ir.Service
+}
+
+/// A compiled package beside its frozen releases: the current model, and the chain of
+/// migrations back from its version, newest first. Each migration serves the `from` release of
+/// the one before it, and the first the current model.
+priv struct History {
+    compiled: Compiled
+    /// How many of the compiled files are the package's own.
+    own: u64
+    current: crucible.ir.Service
+    exceptions: Vec<CompatibilityException>
+    links: Vec<Link>
+}
+
+/// The release link `at` serves.
+priv fn served_release(h: History, at: u64) -> view crucible.ir.Service from { h } {
+    if at == 0 {
+        return h.current
+    }
+    h.links[at - 1].old
+}
+
+/// A migration declared in the package's own files.
+priv struct DeclaredMigration {
+    file: u64
+    migration: Migration
+    docs: Option<str>
+}
+
+priv fn declared_migrations(compiled: Compiled, own: u64) -> Vec<DeclaredMigration> {
+    let out: Vec<DeclaredMigration> = []
+    for file in 0..std.num.min(own, compiled.parsed.len()) {
+        for item in compiled.parsed[file].file.items {
+            if item.decl is .Migration(m) {
+                out.push(DeclaredMigration { file, migration: m.clone(), docs: doc_text(item.doc) })
+            }
+        }
+    }
+    out
+}
+
+/// The chain of migrations back from the service's version, newest first, each `from` a
+/// release frozen beside the baseline (`releases/<version>.json`).
+priv fn release_chain(migrations: Vec<DeclaredMigration>, version: str, mut releases: ReleaseReader) -> Result<Vec<Link>, str> {
+    let out: Vec<Link> = []
+    let seen = crucible.ir.StrSet.new()
+    let wanted = version.clone()
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..migrations.len() {
+            if found.is_none() && migrations[i].migration.version.value == wanted {
+                found = .Some(i)
+            }
+        }
+        let .Some(at) = found else { break }
+        let m = migrations[at].migration.clone()
+        let name = m.from.value.clone()
+        if !seen.insert(name.clone()) {
+            return .Err("the migrations from \"${name}\" form a cycle")
+        }
+        let file = match release_file_name(name) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        let path = store_path(releases.store, file)
+        if !store_has(releases.store, file) {
+            return .Err("release \"${name}\", which the migration to \"${m.version.value}\" comes from, is not frozen at ${path}; freeze it with `crucible freeze` (`--from <git ref>` for a past release)")
+        }
+        let old = match read_release(mut releases, file) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        // The chain follows releases by name: a release frozen under another version's name
+        // would serve one version's contract as another's.
+        if old.version != name {
+            return .Err("the frozen release ${path} declares version \"${old.version}\"; its file must be named for it")
+        }
+        wanted = old.version.clone()
+        out.push(Link { file: migrations[at].file, migration: m, docs: migrations[at].docs.clone(), old })
+    }
+    .Ok(out)
+}
+
+/// An operation a migration drops without `remove operation`.
+priv struct DroppedOperation {
+    operation: crucible.ir.ShapeId
+    /// A `compatibility.operation` exception in the manifest accepts it.
+    excepted: bool
+    /// At the migration's `from`: an error, or a warning when excepted.
+    diagnostic: Diagnostic
+}
+
+/// The operations link `at`'s `from` release has, which the release it serves does not, and
+/// which no `remove operation` step keeps serving. Nothing would answer them at `from` and
+/// before, so each is refused unless the manifest excepts `compatibility.operation` for it:
+/// then the older releases stop serving it, which a warning says. The manifest's exceptions
+/// apply to every migration, as frozen releases do not record them; its settings do not.
+priv fn dropped_operations(h: History, at: u64) -> Vec<DroppedOperation> {
+    let removed = crucible.ir.StrSet.new()
+    for step in h.links[at].migration.steps {
+        if step.kind is .RemoveOperation(name) {
+            let _ = removed.insert(name.name.clone())
+        }
+    }
+    let kept = crucible.ir.IdSet.from_vec([op.id.clone() for op in served_release(h, at).operations])
+    let from = h.links[at].migration.from.clone()
+    let to = h.links[at].migration.version.value.clone()
+    let out: Vec<DroppedOperation> = []
+    for op in h.links[at].old.operations {
+        if kept.contains(op.id) || removed.contains(op.id.name) {
+            continue
+        }
+        let name = op.id.name.clone()
+        let id = op.id.text()
+        let excepted = false
+        for e in h.exceptions {
+            if e.rule == "compatibility.operation" && e.shape == id {
+                excepted = true
+            }
+        }
+        let gone = "${name} is not in \"${to}\" and this migration has no `remove operation ${name}`"
+        let diagnostic = if excepted {
+            Diagnostic.warning(from.span, "${gone}; under the exception for `compatibility.operation`, \"${from.value}\" and the releases before it no longer serve it")
+        } else {
+            Diagnostic.error(from.span, "${gone}, so nothing would serve it at \"${from.value}\"; declare `remove operation ${name}` and its handler, or except `compatibility.operation` for ${id} to stop serving it there and before")
+        }
+        out.push(DroppedOperation { operation: op.id.clone(), excepted, diagnostic })
+    }
+    out
+}
+
+/// The release a baseline's path names: its file's name without the extension.
+priv fn release_stem(file: str) -> str {
+    match (try file.rfind(".")).ok() {
+        .Some(at) => if at == 0 { file.clone() } else { slice_text(file, 0, at) },
+        .None => file.clone(),
+    }
+}
+
+/// The path's last part.
+priv fn file_leaf(path: str) -> str {
+    match (try path.rfind("/")).ok() {
+        .Some(at) => slice_text(path, at + 1, path.len()),
+        .None => path.clone(),
+    }
+}
+
+priv fn package_problem(message: str) -> FileDiagnostic {
+    FileDiagnostic { file: .None, diagnostic: Diagnostic.error(Span.zero(), message) }
+}
+
+/// The guard, given the package's history, or why its baseline does not load. `linked` is
+/// whether the chain loaded: one that did not is `serve_versions`' to report.
+priv fn run_guard(h: History, linked: bool, baseline: str, mut releases: ReleaseReader) -> Result<Guard, str> needs { CompatibilityPolicy } {
+    let file = file_leaf(baseline)
+    let version = release_stem(file)
+    let old = match read_release(mut releases, file) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let problems: Vec<FileDiagnostic> = []
+    // A release is named by its service's version, so migrations can name it.
+    if old.version != version {
+        problems.push(package_problem("the baseline is frozen as \"${version}\" but its service declares version \"${old.version}\"; name the release file after the version"))
+    }
+    let covers: Vec<Cover> = []
+    // An operation a migration drops without `remove operation` is refused at the migration, or
+    // not served at older releases when an exception accepts the drop, in every migration of
+    // the chain: the diff below sees only the newest.
+    if linked {
+        for at in 0..h.links.len() {
+            for drop in dropped_operations(h, at) {
+                // The refusal at the migration says what the undeclared finding would.
+                if !drop.excepted && h.links[at].migration.from.value == version {
+                    covers.push(cover_exact(drop.operation, ["compatibility.operation"]))
+                }
+                problems.push(FileDiagnostic { file: .Some(h.links[at].file), diagnostic: drop.diagnostic.clone() })
+            }
+        }
+    }
+    // The migration from the baseline's version declares this release's breaking changes; older
+    // ones are history the runtime still serves.
+    let from_baseline: Vec<DeclaredMigration> = [m.clone() for m in declared_migrations(h.compiled, h.own) if m.migration.from.value == version]
+    // Each enum value change no step declares, by enum, for its finding.
+    let unexplained: crucible.ir.IdMap<Vec<str>> = crucible.ir.IdMap.new()
+    // A member the migration renames is compared with its new self, so the rename declares its
+    // name and nothing else about it.
+    let renames: crucible.ir.IdMap<crucible.ir.ShapeId> = crucible.ir.IdMap.new()
+    for i in 1..from_baseline.len() {
+        problems.push(FileDiagnostic {
+            file: .Some(from_baseline[i].file),
+            diagnostic: Diagnostic.error(from_baseline[i].migration.from.span, "a second migration from \"${version}\"; one release has one migration"),
+        })
+    }
+    if from_baseline.get_view(0) is .Some(declared) {
+        let at = declared.file
+        let migration = declared.migration.clone()
+        let context = step_context(h.compiled.r#namespace, old, h.current, migration, "the baseline", "the current model")
+        for step in migration.steps {
+            match checked_step(context, old, h.current, step.kind) {
+                .Ok(found) => {
+                    for cover in found {
+                        covers.push(cover.clone())
+                    }
+                }
+                .Err(found) => {
+                    for diagnostic in found {
+                        problems.push(FileDiagnostic { file: .Some(at), diagnostic: diagnostic.clone() })
+                    }
+                }
+            }
+        }
+        pagination_covers(context, old, h.current, mut covers)
+        renames = context.renames.clone()
+        unexplained = context.unexplained.clone()
+        let span = migration.version.span
+        // A migration's versions must name the release it serves.
+        if migration.version.value.trim().is_empty() || migration.version.value == migration.from.value {
+            problems.push(FileDiagnostic { file: .Some(at), diagnostic: Diagnostic.error(span, "a migration names the new version it serves, different from the one it comes from") })
+        }
+        if migration.version.value != h.current.version {
+            problems.push(FileDiagnostic { file: .Some(at), diagnostic: Diagnostic.error(span, "the migration from \"${version}\" serves the next release, which is the service's version \"${h.current.version}\"") })
+        }
+    } else if h.current.version != old.version {
+        // A release with no migration would drop out of the chain of releases the server
+        // serves, and its clients, which name it, with it. One that breaks nothing declares an
+        // empty migration.
+        let now = h.current.version.clone()
+        problems.push(package_problem("the service's version is \"${now}\" but no migration comes from the baseline \"${version}\"; declare `migration \"${now}\" from \"${version}\" {}`, empty when nothing breaks"))
+    }
+    let retypes: crucible.ir.IdMap<crucible.ir.ShapeId> = crucible.ir.IdMap.new()
+    for cover in covers {
+        if cover.at is .HookedRetype { old: before, new: after } {
+            let _ = retypes.insert(before.clone(), after.clone())
+        }
+    }
+    let undeclared: Vec<CompatibilityFinding> = []
+    // A role or scope value an earlier release retired, reused now: every frozen release
+    // counts, supported or not, since a binding stored under the value outlives its release.
+    // No step declares it.
+    match all_releases(mut releases) {
+        .Ok(frozen) => {
+            for f in CompatibilityPolicy.reused_values(frozen, old, h.current) {
+                if !f.excepted && f.severity != .Off {
+                    undeclared.push(f.clone())
+                }
+            }
+        }
+        .Err(problem) => problems.push(package_problem(problem)),
+    }
+    let declared: u64 = 0
+    for f in CompatibilityPolicy.diff_migrated(old, h.current, renames, retypes) {
+        if f.excepted || f.severity == .Off {
+            continue
+        }
+        let id = crucible.ir.ShapeId.try_parse(f.shape)
+        if is_covered(covers, id, f.rule) {
+            declared += 1
+            continue
+        }
+        let finding = f.clone()
+        if id is .Some(shape) {
+            if f.rule == "compatibility.enum" && unexplained.contains(shape) {
+                if unexplained.get(shape) is .Some(values) {
+                    finding.message = "${f.message}; no step declares: ${std.text.join(values, ", ")}"
+                }
+            }
+        }
+        undeclared.push(finding)
+    }
+    .Ok(Guard { version, undeclared, declared, problems })
+}
+
+priv fn is_covered(covers: Vec<Cover>, id: Option<crucible.ir.ShapeId>, rule: str) -> bool {
+    let .Some(shape) = id else { return false }
+    for cover in covers {
+        if cover_holds(cover, shape, rule) {
+            return true
+        }
+    }
+    false
+}
+
+/// Every release the lock records.
+priv fn all_releases(mut releases: ReleaseReader) -> Result<Vec<crucible.ir.Service>, str> {
+    let locked = match read_lock(releases.store) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<crucible.ir.Service> = []
+    for l in locked {
+        match read_release(mut releases, l.name) {
+            .Ok(s) => out.push(s),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(out)
+}
+
+/// What a build checks against a package's frozen releases: the guard against the baseline and
+/// the older releases it serves, read once.
+pub struct ReleaseCheck {
+    /// The guard, when the manifest names a baseline; `.Err` when the baseline does not load.
+    pub guard: Option<Result<Guard, str>>
+    /// The versions, without what the guard reports already.
+    pub versions: ServedVersions
+}
+
+/// Whether anything fails the build.
+pub fn ReleaseCheck.has_errors(c: ReleaseCheck) -> bool {
+    match c.guard {
+        .Some(.Err(_)) => true,
+        .Some(.Ok(guard)) => guard.has_errors() || c.versions.has_errors(),
+        .None => c.versions.has_errors(),
+    }
+}
+
+/// Every finding and problem, the guard's first, for a build log.
+pub fn ReleaseCheck.render(c: ReleaseCheck, sources: SourceTable) -> str {
+    let versions = c.versions.render(sources)
+    match c.guard {
+        .Some(.Err(problem)) => "error: ${problem}\n${versions}",
+        .Some(.Ok(guard)) => "${guard.render(sources)}${versions}",
+        .None => versions,
+    }
+}
+
+/// The build's error for the package at `dir`, when it fails: every problem the guard and the
+/// versions found, so one run lists all.
+pub fn ReleaseCheck.failure(c: ReleaseCheck, dir: str, sources: SourceTable) -> Option<str> {
+    if !c.has_errors() {
+        return .None
+    }
+    let what = match c.guard {
+        .Some(.Err(_)) => "cannot load its baseline",
+        .Some(.Ok(guard)) => if guard.has_errors() { "breaks compatibility with its baseline ${guard.version}" } else { "does not serve its older releases" },
+        .None => "does not serve its older releases",
+    }
+    .Some("${dir} ${what}:\n${c.render(sources)}")
+}
+
+/// The guard and the versions for `compiled`, a package that compiled, on one chain of
+/// releases, as every build runs them. A package without a baseline passes.
+pub fn check_releases(package: Package, compiled: Compiled) -> ReleaseCheck needs { CompatibilityPolicy } {
+    let nothing = ReleaseCheck { guard: .None, versions: ServedVersions.none() }
+    let .Some(service) = compiled.service else { return nothing }
+    let .Some(baseline) = package.baseline else { return nothing }
+    let store = match package.releases {
+        .Some(found) => found.clone(),
+        .None => ReleaseStore.empty(""),
+    }
+    let releases = ReleaseReader { store, read: crucible.ir.StrMap.new() }
+    let own = package.files.len()
+    let chained = release_chain(declared_migrations(compiled, own), service.version, mut releases)
+    let links: Vec<Link> = []
+    let broken: Option<str> = .None
+    match chained {
+        .Ok(found) => links = found,
+        .Err(problem) => broken = .Some(problem),
+    }
+    let h = History { compiled: compiled.clone(), own, current: service.clone(), exceptions: CompatibilityPolicy.exceptions(), links }
+    let guard = run_guard(h, broken.is_none(), baseline, mut releases)
+    let versions = match broken {
+        .None => serve_versions(h),
+        .Some(problem) => broken_versions(problem),
+    }
+    match guard {
+        .Ok(found) => without_guard(mut versions, found),
+        // A baseline that does not load stops the chain too.
+        .Err(problem) => without_problem(mut versions, problem),
+    }
+    ReleaseCheck { guard: .Some(guard), versions }
+}

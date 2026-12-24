@@ -1,0 +1,121 @@
+/// The host over real sockets, against a small Runtime API on the loopback address.
+namespace crucible.lambda
+
+/// The address the environment gives, or why it gives none.
+priv fn address_of(text: str) -> str needs { std.sys.Env.TestControl, RuntimeLink } {
+    std.sys.Env.Test.set("AWS_LAMBDA_RUNTIME_API", text)
+    try { RuntimeLink.authority()? } catch { LinkError { message } => message }
+}
+
+test "the Runtime API's address is checked when it is needed" {
+    provide { std.sys.Net.Live, std.sys.Env.Test, RuntimeLink.Live } {
+        let unset: str = try { RuntimeLink.authority()? } catch { LinkError { message } => message }
+        assert unset == "AWS_LAMBDA_RUNTIME_API is not set: only the Lambda runtime starts this host"
+        assert address_of("127.0.0.1:9001") == "127.0.0.1:9001"
+        assert address_of("169.254.100.1:9001") == "169.254.100.1:9001"
+        assert address_of("localhost:9001") == "127.0.0.1:9001"
+        for bad in ["", "127.0.0.1", "127.0.0.1:99999", "example.com:80", "http://127.0.0.1:9001"] {
+            assert address_of(bad) == "AWS_LAMBDA_RUNTIME_API is `$bad`, which is not an IP address and a port"
+        }
+        assert address_of("127.0.0.1:0") == "AWS_LAMBDA_RUNTIME_API is `127.0.0.1:0`, which names no port"
+        let closed: str = try {
+            RuntimeLink.send("x")?
+            "sent"
+        } catch { LinkError { message } => message }
+        assert closed == "there is no connection to the Runtime API"
+    }
+}
+
+/// Whether `text` holds a whole request.
+priv fn is_whole(text: str) -> bool {
+    let parts: Vec<str> = text.split("\r\n\r\n")
+    if parts.len() < 2u64 {
+        return false
+    }
+    let head: str = parts.get_cloned(0u64) ?? ""
+    if head.contains("Transfer-Encoding: chunked") {
+        return text.ends_with("\r\n0\r\n\r\n")
+    }
+    let length: u64 = 0u64
+    for line in head.split("\r\n") {
+        if line.starts_with("Content-Length: ") {
+            length = std.num.parse_u64(line.replace("Content-Length: ", "")) ?? 0u64
+        }
+    }
+    text.len() >= head.len() + 4u64 + length
+}
+
+/// Serves `events` as the Runtime API does, and returns what was posted to it.
+priv fn serve_runtime(raw: i32, events: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let listener: std.os.Fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let out: Vec<str> = []
+    let handed: u64 = 0u64
+    let problem: str = try {
+        while handed < events.len() || out.len() < handed {
+            let peer: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let open: bool = true
+            while open {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                while open && !is_whole(text_of(rx.view_of())) {
+                    open = std.sys.Net.recv_upto(peer, mut rx, 65536u64)? > 0u64
+                }
+                let text: str = text_of(rx.view_of())
+                if open && text.starts_with("GET ") {
+                    let .Some(event) = events.get_cloned(handed) else { break }
+                    handed += 1u64
+                    std.sys.Net.send(peer, reply_text("200 OK", "Lambda-Runtime-Aws-Request-Id: inv-$handed\r\nLambda-Runtime-Deadline-Ms: 0\r\n", event))?
+                } else if open {
+                    out.push(text)
+                    std.sys.Net.send(peer, reply_text("202 Accepted", "", "{}"))?
+                }
+            }
+        }
+        ""
+    } catch { std.sys.IoError { kind, .. } => kind.message() }
+    if !problem.is_empty() {
+        out.push("failed: $problem")
+    }
+    out
+}
+
+priv bundle LiveHost = {
+    std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, Logged, Notes, LambdaContext.Memory, OneChannel, Service, RuntimeLink.Live, LambdaRunner.Aws,
+}
+
+/// Runs the host against `events`, and returns what it posted.
+priv fn live_run(events: Vec<str>, mode: str) -> Vec<str> needs { std.tasks.Tasks, std.sys.Net, std.sys.Env.TestControl, crucible.server.LambdaRunner } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { backlog: 16i32 })?
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+    std.sys.Env.Test.set("AWS_LAMBDA_RUNTIME_API", "127.0.0.1:$port")
+    let raw: i32 = std.os.into_raw(move listener)
+    scope {
+        let runtime = fork { serve_runtime(raw, events) }
+        let ended: str = try {
+            crucible.server.LambdaRunner.run(mode == "streaming")?
+            "returned"
+        } catch { crucible.server.HostError { message } => message }
+        let posts: Vec<str> = match std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move runtime) {
+            .Ok(done) => done,
+            .Err(_) => [],
+        }
+        posts.push(ended)
+        posts
+    }
+}
+
+test "the host answers over sockets until the Runtime API goes" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, LiveHost } {
+        let events: Vec<str> = ["{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"paris\"}}", "nonsense", http_api_event("GET", "/cities/rome", URL_DOMAIN, "")]
+        let whole: Vec<str> = live_run(events, "buffered")?
+        assert whole.len() == 4u64
+        assert (whole.get_cloned(0u64) ?? "").ends_with("{\"output\":{\"name\":\"paris\"}}")
+        assert (whole.get_cloned(1u64) ?? "").starts_with("POST /2018-06-01/runtime/invocation/inv-2/error ")
+        assert (whole.get_cloned(2u64) ?? "").contains("\"statusCode\":200")
+        assert (whole.get_cloned(3u64) ?? "").starts_with("the Lambda host stopped: ")
+        let streams: Vec<str> = live_run([http_api_event("GET", "/watch", URL_DOMAIN, "")], "streaming")?
+        assert (streams.get_cloned(0u64) ?? "").contains("data: {\"tick\":\"1\"}")
+    }
+}
