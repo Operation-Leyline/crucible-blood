@@ -18,10 +18,11 @@ widen them, and an attribute may not return a sensitive or write-only member.
 |---|---|
 | `bindings.blood` | The bindings document and its reader |
 | `decode.blood` | Strict JSON reading, shared with the CDK options and the Terraform binding |
-| `plan.blood` | `Plan`, `resolve` and its checks, `unsupported_channels` |
+| `plan.blood` | `Plan`, `resolve` and its checks |
 | `reach.blood` | Whether a value can hold a sensitive or write-only member |
 
-`resolve` collects every problem. The shape walks use an explicit stack, so a model's depth costs
+A channel needs no binding: the targets provision it from the model alone. `resolve` collects every
+problem. The shape walks use an explicit stack, so a model's depth costs
 no call stack.
 
 ## Differences from Rust Crucible 0.10.1
