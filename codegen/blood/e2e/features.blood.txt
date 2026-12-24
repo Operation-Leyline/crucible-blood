@@ -1,0 +1,168 @@
+/// Streams, older releases and channels, generated and run.
+namespace e2e
+
+pub layer Feed: streams.WatchOp, streams.PublishOp, streams.ReadOp {
+    fn watch(_ctx: crucible.server.RequestContext) -> std.json.Value {
+        crucible.wire.json_number("2")
+    }
+    fn watch_next(_request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> streams.WatchNext {
+        if cursor.position == 0 { return .Item(.Update(streams.Update { text: "half" })) }
+        if cursor.position == 1 { return .Item(.Ready("done")) }
+        .End
+    }
+    fn publish(_ctx: crucible.server.RequestContext, input: streams.PublishInput) -> std.json.Value fails { streams.WorkFailed } {
+        if input.topic == "off" { fail streams.WorkFailed { message: "the feed is off" } }
+        crucible.wire.json_str(input.topic)
+    }
+    fn publish_next(_request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> streams.PublishNext fails { streams.WorkFailed } {
+        if cursor.position == 0 { return .Item(.Ready(crucible.wire.json_as_str(cursor.state) ?? "")) }
+        fail streams.WorkFailed { message: "broke off" }
+    }
+    fn read(_ctx: crucible.server.RequestContext) -> streams.ReadOutput {
+        streams.ReadOutput { value: "v" }
+    }
+}
+
+bundle Exchange = { std.sys.Clock.Test, std.sys.Random.Fixed, crucible.server.Core, crucible.server.App.JsonProtocol, crucible.server.ChannelHub.Memory, std.Log.Null, std.sys.Net.Live, crucible.server.HttpExchange }
+
+test "a generated server streams what a generated client reads" {
+    let answers: std.Vec<str> = []
+    provide { Feed, streams.Dispatcher, Exchange } {
+        let server = http.TestServer.new()?
+        answers.push(server.get("/events").body_text()?)
+        answers.push(server.call(http.TestReq.post("/events").body_json("{\"topic\":\"boats\"}")).body_text()?)
+        let refused = server.call(http.TestReq.post("/events").body_json("{\"topic\":\"\"}"))
+        assert refused.status == 400
+        assert refused.body_text()?.contains("topic")
+        assert server.call(http.TestReq.post("/events").body_json("{\"topic\":\"off\"}")).status == 503
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient, std.sys.Clock.Test, std.sys.Random.Fixed, crucible.client.Defaults } {
+        for i in 0..answers.len() {
+            let body = answers[i]
+            let headers = http.ClientHeaders.new()
+            headers.append("content-type", "text/event-stream; charset=utf-8; crucible-stream=1")?
+            http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(if i == 0 { http.Method.Get } else { http.Method.Post }), matcher: .Any, reply: http.StubReply.Ok { status: 200, headers, body: std.bytes.of_str(body) } })
+        }
+        let client = streams_sdk.StreamsClient.new(crucible.client.ClientConfig.new("http://s.test"))
+        let events = client.watch()?
+        defer events.close()
+        let seen: std.Vec<str> = []
+        while events.next()? is .Some(event) {
+            seen.push(match event {
+                .Update(update) => "update ${update.text}"
+                .Ready(text) => "ready $text"
+                .UnknownValue { name, .. } => name.clone()
+            })
+        }
+        assert seen == ["update half", "ready done"]
+        assert events.is_done()
+        let broken = client.publish(streams_sdk.PublishInput { topic: "boats" })?
+        defer broken.close()
+        assert broken.next()? == .Some(.Ready("boats"))
+        let end = try {
+            let _ = broken.next()?
+            "none"
+        } catch {
+            streams_sdk.WorkFailed { message } => message
+            streams_sdk.ValidationError { message } => "invalid $message"
+            e => e.text()
+        }
+        assert end == "broke off"
+    }
+}
+
+pub layer Items: shop.GetItemOp, shop.v3.Migration {
+    fn get_item(ctx: crucible.server.RequestContext, input: shop.GetItemInput) -> shop.GetItemOutput {
+        assert shop.versions.ApiVersion.of(ctx).name() != ""
+        shop.GetItemOutput { third: input.id.len().to_i32(), kind: "HUGE" }
+    }
+    fn downgrade_get_item_output_kind(value: str) -> shop.v3.Kind {
+        shop.v3.Kind.parse(value) ?? .Small
+    }
+    fn downgrade_get_item_output_third(value: i32) -> str {
+        "n$value"
+    }
+}
+
+test "older releases get the shapes they know" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, Items, shop.Dispatcher, crucible.server.Core, crucible.server.App.With(crucible.server.AppConfig { custom_rejections: true }),
+        crucible.server.ChannelHub.Memory, std.Log.Null, std.sys.Net.Live, crucible.server.HttpExchange,
+    } {
+        let server = http.TestServer.new()?
+        let bodies: std.Vec<str> = []
+        for release in ["v4", "v3", "v2", "v1"] {
+            bodies.push(server.call(http.TestReq.get("/items/abc").header("crucible-version", release)).body_text()?)
+        }
+        assert bodies == [
+            "{\"third\":3,\"kind\":\"HUGE\"}",
+            "{\"third\":\"n3\",\"kind\":\"HUGE\"}",
+            "{\"kind\":\"HUGE\",\"second\":\"n3\"}",
+            "{\"kind\":\"LARGE\",\"first\":\"n3\"}",
+        ]
+    }
+}
+
+priv struct Frames {
+    pub left: std.Vec<crucible.client.SocketEvent>
+}
+
+pub layer Socket: crucible.client.ChannelSockets {
+    let left: std.sync.Shared<std.sync.Mutex<Frames>> = std.sync.Shared.new_mutex<Frames>(Frames { left: frames() })
+    fn connect(url: str, headers: http.ClientHeaders, _timeout_ms: u64) -> u64 fails { crucible.client.ChannelError } {
+        if url != "ws://r.test/runner/socket" { fail crucible.client.ChannelError.Invalid { message: url.clone() } }
+        if headers.get("authorization") is .None { fail crucible.client.ChannelError.Invalid { message: "anonymous" } }
+        1
+    }
+    fn next(_socket: u64, _wait_ns: u64) -> std.Option<crucible.client.SocketEvent> {
+        std.sync.Shared.with_mutex<Frames, std.Option<crucible.client.SocketEvent>>(left, |mut s: Frames| -> std.Option<crucible.client.SocketEvent> {
+            try { .Some(s.left.remove(0)?) } catch { std.NotFound { .. } => .None }
+        })
+    }
+    fn send_text(_socket: u64, text: str) fails { crucible.client.ChannelError } {
+        if text != "{\"hello\":{\"name\":\"r1\"}}" { fail crucible.client.ChannelError.Transport { message: text.clone() } }
+    }
+    fn ping(_socket: u64) {
+        ()
+    }
+    fn close(_socket: u64) {
+        ()
+    }
+}
+
+test "a generated channel client types and checks its messages" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Socket, crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("t")), crucible.client.Cancellation.Never } {
+        let config = runner_service_sdk.RunnerChannelClient.config(crucible.client.ClientConfig.new("http://r.test"))?
+        let channel = runner_service_sdk.RunnerChannelClient.connect(move config)?
+        defer channel.close()
+        channel.send(.Hello(runner_service_sdk.Hello { name: "r1" }))?
+        let refused = try {
+            channel.send(.Hello(runner_service_sdk.Hello { name: "" }))?
+            "sent"
+        } catch { e => e.text() }
+        assert refused == "invalid message: hello/name: length must be between 1 and 64, inclusive"
+        let seen: std.Vec<str> = []
+        for _ in 0..5 {
+            let .Some(event) = channel.recv() else { break }
+            seen.push(match event {
+                .Message(message) => "$message"
+                .Invalid { .. } => "invalid"
+                .Disconnected { .. } => "disconnected"
+                .Reconnected => "reconnected"
+                .Closed { .. } => "closed"
+            })
+        }
+        assert seen == ["RunnerEvent.Offer(job-1)", "invalid", "RunnerEvent.UnknownValue(..)", "invalid", "RunnerEvent.Notice(Notice { text: bye })"]
+    }
+}
+
+priv fn frames() -> std.Vec<crucible.client.SocketEvent> {
+    [
+        .Text { text: "{\"offer\":\"job-1\"}" },
+        .Text { text: "{\"offer\":\"\"}" },
+        .Text { text: "{\"later\":{\"a\":1}}" },
+        .Text { text: "nonsense" },
+        .Text { text: "{\"notice\":{\"text\":\"bye\"}}" },
+    ]
+}
+

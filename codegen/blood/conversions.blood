@@ -1,0 +1,680 @@
+/// How one operation crosses from an API version to the next: every step of the migration that
+/// bears on it, as the transforms `crucible.server` runs on its JSON (Rust `versions.rs`).
+namespace crucible.codegen.blood
+
+/// One conversion of a JSON value at a place, whose steps are spelled as the generated code
+/// spells them.
+priv struct Item {
+    pub at: Vec<str>
+    pub text: str
+    /// A hook owns everything inside its place.
+    pub hook: bool = false
+    /// Adds one member, reading the older value as it arrived, so it runs before the rest.
+    pub fill: bool = false
+}
+
+/// Every value a migration changes in one enum or union, one way: a value is looked up once, and
+/// one step never rewrites what another wrote.
+priv struct Table {
+    pub up: bool
+    pub shape: crucible.ir.ShapeId
+    pub pairs: Vec<(str, str)>
+}
+
+/// One operation on both sides of one migration.
+priv struct Edge {
+    pub old: crucible.ir.Service
+    pub new: crucible.ir.Service
+    pub before: crucible.ir.Operation
+    pub after: crucible.ir.Operation
+    pub step: u64
+    pub version: str
+    pub next: str
+    pub streams: bool
+}
+
+/// What the operation's crossing is made of.
+priv struct Plan {
+    pub upgrade: Vec<Item> = []
+    pub downgrade: Vec<Item> = []
+    pub errors: Vec<str> = []
+    pub values: Vec<Table> = []
+    pub tags: Vec<Table> = []
+    pub refused: Option<str> = .None
+}
+
+/// The body of the function that describes the crossing, and whether it changes nothing.
+priv fn conversion(service: crucible.ir.Service, mut h: History, step: u64, id: crucible.ir.ShapeId, mut diagnostics: crucible.ir.Diagnostics) -> (str, bool) {
+    let old = h.contracts[step].service.clone()
+    let new = h.contracts[step + 1].service.clone()
+    let .Some(before) = old.operation(id) else { return ("", true) }
+    let .Some(after) = new.operation(id) else { return ("", true) }
+    let e = Edge {
+        before: before.to_owned(), after: after.to_owned(), step,
+        version: h.names[step].clone(), next: h.names[step + 1].clone(), streams: !before.response_mode.is_unary(),
+        old: old.clone(), new: new.clone(),
+    }
+    let plan = Plan {}
+    if e.before.response_mode != e.after.response_mode {
+        diagnostics.push(id, "response cardinality changed between unary and streaming in API versions ${e.version} and ${e.next}; give the new operation a distinct name and keep a handler for the older operation")
+        plan.refused = .Some("response cardinality changed")
+    }
+    let steps = service.versions[step].steps.clone()
+    for position in 0..steps.len() {
+        match steps[position] {
+            .Rename { old, new, from, to, .. } => rename_step(e, mut h, mut plan, position, old, new, from, to, mut diagnostics)
+            .Require { old, new, member, default, .. } => require_step(e, mut h, mut plan, position, old, new, member, default, mut diagnostics)
+            .AddEnumValue { old, new, value, downgrade, .. } => enum_step(e, mut h, mut plan, position, old, new, value, downgrade, mut diagnostics)
+            .AddError { operation, error, downgrade, members, .. } => if operation == id { error_step(service, e, h, mut plan, error, downgrade, members, mut diagnostics) }
+            .Hooked { kind, hook, .. } => match hook {
+                .Reshape { old, new, .. } => reshape_step(e, mut h, mut plan, position, old, new, mut diagnostics)
+                .Retype { old, new, member, from, by } => {
+                    if by == .Conversion {
+                        diagnostics.push(id, "a `$kind` step without `by hook` needs a declared `conversion`, which is not generated yet; add `by hook` to the step")
+                        plan.refused = .Some("a conversion is not generated yet")
+                    } else {
+                        retype_step(e, mut h, mut plan, position, old, new, member, from, mut diagnostics)
+                    }
+                }
+                .Require { old, new, member, .. } => fill_step(e, mut h, mut plan, position, old, new, member, mut diagnostics)
+                .RemoveOperation { .. } => {}
+            }
+            .Move { .. } | .Behavior { .. } => {}
+        }
+    }
+    place_tables(e, mut plan, mut diagnostics)
+    plan_text(plan)
+}
+
+/// `plan` as the conversion the runtime applies.
+priv fn plan_text(plan: Plan) -> (str, bool) {
+    if plan.refused is .Some(reason) {
+        return ("    crucible.server.Conversion { refused: .Some(${literal(reason)}) }\n", false)
+    }
+    if plan.upgrade.is_empty() && plan.downgrade.is_empty() && plan.errors.is_empty() { return ("", true) }
+    let out: str = "    crucible.server.Conversion {\n"
+    push_part(mut out, "upgrade", ordered(plan.upgrade))
+    push_part(mut out, "downgrade", ordered(plan.downgrade))
+    push_part(mut out, "errors", plan.errors)
+    out.push("    }\n")
+    (out, false)
+}
+
+priv fn push_part(mut out: str, name: str, items: Vec<str>) {
+    if items.is_empty() { return }
+    out.push("        $name: [\n")
+    for item in items { out.push("            $item,\n") }
+    out.push("        ]\n")
+}
+
+/// The transforms in the order they run. A hook owns everything inside its place, so what it
+/// covers is dropped. Fills run first, outermost first, on the value as it arrived; then the
+/// rest, deepest places first, so renaming a member never moves a place still to be converted.
+priv fn ordered(items: Vec<Item>) -> Vec<str> {
+    let kept: Vec<Item> = []
+    for item in items {
+        let covered = false
+        for owner in items {
+            if owner.hook && begins_with(item.at, owner.at) && (item.at.len() > owner.at.len() || !item.hook) { covered = true }
+        }
+        if !covered { kept.push(item.clone()) }
+    }
+    kept.sort_by { a, b =>
+        if a.fill != b.fill {
+            if a.fill { .Less } else { .Greater }
+        } else if a.fill {
+            a.at.len().cmp(b.at.len())
+        } else {
+            b.at.len().cmp(a.at.len())
+        }
+    }
+    [item.text.clone() for item in kept]
+}
+
+priv fn begins_with(path: Vec<str>, start: Vec<str>) -> bool {
+    if path.len() < start.len() { return false }
+    for i in 0..start.len() {
+        if path[i] != start[i] { return false }
+    }
+    true
+}
+
+// ---- The steps -----------------------------------------------------------
+
+/// Whether a step on `old` and `new` bears on this operation: a value of it reaches the shape on
+/// either side, map keys included.
+priv fn concerns(e: Edge, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId) -> bool {
+    touches(e.old, e.before, old) || touches(e.new, e.after, new)
+}
+
+priv fn touches(service: crucible.ir.Service, op: crucible.ir.Operation, shape: crucible.ir.ShapeId) -> bool {
+    let roots: Vec<crucible.ir.ShapeId> = [id.clone() for id in op.errors]
+    if op.input is .Some(id) { roots.push(id.clone()) }
+    if op.output is .Some(id) { roots.push(id.clone()) }
+    let seen = crucible.ir.IdSet.new()
+    for root in roots {
+        if holds(service, root, shape, mut seen) { return true }
+    }
+    false
+}
+
+/// A step whose subject its release does not have. Lowering checks every step against these two
+/// models, so only an edited IR gets here; skipping the step would serve the older version wrong
+/// without a word.
+priv fn unresolved(e: Edge, mut h: History, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, subject: crucible.ir.ShapeId, release: str, text: str, mut diagnostics: crucible.ir.Diagnostics) {
+    if e.old.shape(old).is_none() && e.new.shape(new).is_none() {
+        if h.orphans.insert("${e.step} $position") {
+            diagnostics.push(subject, "`$text`, in the migration from API version ${e.version}, names ${subject.text()}, which neither API version ${e.version} nor ${e.next} has; no operation is converted across it")
+        }
+    } else if concerns(e, old, new) {
+        diagnostics.push(subject, "`$text`, in the migration from API version ${e.version}, names ${subject.text()}, which API version $release does not have; ${e.before.id.name} is not converted across it")
+    }
+}
+
+/// Reports `what` where it sits inside an error, whose members only an error downgrade maps.
+priv fn inside_error(e: Edge, shape: crucible.ir.ShapeId, what: str, mut diagnostics: crucible.ir.Diagnostics) {
+    for error in e.after.errors {
+        if !places(e, e.new, .Some(error.clone()), shape, mut diagnostics).is_empty() || keyed_by(e.new, .Some(error.clone()), shape) {
+            diagnostics.push(shape, "$what inside error ${error.text()} is not converted for API version ${e.version} yet")
+        }
+    }
+}
+
+priv fn add_pair(mut tables: Vec<Table>, up: bool, shape: crucible.ir.ShapeId, from: str, to: str) {
+    for i in 0..tables.len() {
+        if tables[i].up == up && tables[i].shape == shape {
+            tables[i].pairs.push((from.clone(), to.clone()))
+            return
+        }
+    }
+    tables.push(Table { up, shape: shape.clone(), pairs: [(from.clone(), to.clone())] })
+}
+
+priv fn rename_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, from: str, to: str, mut diagnostics: crucible.ir.Diagnostics) {
+    let text = "rename ${old.name}.$from -> $to"
+    // An enum value renamed: a value maps to the next version's on the way in and back on the
+    // way out. An unchanged one converts nothing.
+    if enum_wire(e.old, old, from) is .Some(before) {
+        if enum_wire(e.new, new, to) is .Some(after) {
+            if concerns(e, old, new) { rename_value(e, mut plan, old, new, to, text, (before, after), mut diagnostics) }
+            return
+        }
+    }
+    let was = member_wire(e.old, old, from)
+    let now = member_wire(e.new, new, to)
+    if was is .Some(older) {
+        if now is .Some(newer) {
+            for at in places(e, e.old, e.before.input, old, mut diagnostics) {
+                plan.upgrade.push(rename_item(at, older, newer))
+            }
+            if e.streams && is_union(e.new, new) {
+                add_pair(mut plan.tags, false, new, newer, older)
+            } else {
+                for at in places(e, e.new, e.after.output, new, mut diagnostics) {
+                    plan.downgrade.push(rename_item(at, newer, older))
+                }
+            }
+            inside_error(e, new, "a member renamed", mut diagnostics)
+            return
+        }
+    }
+    if was.is_none() && enum_wire(e.old, old, from).is_none() {
+        unresolved(e, mut h, position, old, new, old.with_member(from), e.version, text, mut diagnostics)
+    } else if now.is_none() && enum_wire(e.new, new, to).is_none() {
+        unresolved(e, mut h, position, old, new, new.with_member(to), e.next, text, mut diagnostics)
+    } else if concerns(e, old, new) {
+        // Both sides are there, but one is a structure's member and the other an enum's value.
+        diagnostics.push(new.with_member(to), "`$text`, in the migration from API version ${e.version}, names ${shape_kind(e.old, old)} in API version ${e.version} and ${shape_kind(e.new, new)} in API version ${e.next}; ${e.before.id.name} is not converted across it")
+    }
+}
+
+priv fn rename_item(at: Vec<str>, from: str, to: str) -> Item {
+    Item { text: "crucible.server.Transform.Rename { at: ${path_text(at)}, from: ${literal(from)}, to: ${literal(to)} }", at: at.clone() }
+}
+
+priv fn rename_value(e: Edge, mut plan: Plan, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, to: str, text: str, values: (str, str), mut diagnostics: crucible.ir.Diagnostics) {
+    let (before, after) = values
+    let was_text = is_string_enum(e.old, old)
+    let is_text = is_string_enum(e.new, new)
+    if was_text != is_text {
+        // `1` and `"1"` read the same as text, but not as JSON.
+        diagnostics.push(new.with_member(to), "`$text`, in the migration from API version ${e.version}, renames between a string enum and an integer one, whose values differ in JSON type; ${e.before.id.name} is not converted across it")
+        return
+    }
+    if before == after { return }
+    if !was_text {
+        // An intEnum's number is what older clients send.
+        diagnostics.push(new.with_member(to), "`$text`, in the migration from API version ${e.version}, changes an intEnum value's number, which is not converted for ${e.before.id.name} yet")
+        return
+    }
+    if keyed_by(e.old, e.before.input, old) {
+        diagnostics.push(old, "${old.name} keys a map in ${e.before.id.text()}'s input; map keys are not converted for API version ${e.version} yet")
+    }
+    if keyed_by(e.new, e.after.output, new) {
+        diagnostics.push(new, "${new.name} keys a map in ${e.before.id.text()}'s output; map keys are not converted for API version ${e.version} yet")
+    }
+    inside_error(e, new, "a renamed enum value", mut diagnostics)
+    add_pair(mut plan.values, true, old, before, after)
+    add_pair(mut plan.values, false, new, after, before)
+}
+
+priv fn require_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, member: str, default: std.json.Value, mut diagnostics: crucible.ir.Diagnostics) {
+    let .Some(wire) = member_wire(e.new, new, member) else {
+        unresolved(e, mut h, position, old, new, new.with_member(member), e.next, "require ${new.name}.$member default ..", mut diagnostics)
+        return
+    }
+    for at in places(e, e.old, e.before.input, old, mut diagnostics) {
+        plan.upgrade.push(Item { text: "crucible.server.Transform.Default { at: ${path_text(at)}, member: ${literal(wire)}, value: ${literal(crucible.ir.json_compact(default))} }", at: at.clone() })
+    }
+}
+
+priv fn enum_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, value: str, downgrade: str, mut diagnostics: crucible.ir.Diagnostics) {
+    if is_union(e.new, new) {
+        if !concerns(e, old, new) { return }
+        if e.streams {
+            if member_wire(e.new, new, value) is .Some(from) {
+                if member_wire(e.old, old, downgrade) is .Some(to) {
+                    inside_error(e, new, "an added union variant", mut diagnostics)
+                    add_pair(mut plan.tags, false, new, from, to)
+                    return
+                }
+            }
+        }
+    }
+    if !is_string_enum(e.new, new) {
+        diagnostics.push(new, "`add ${new.name}.$value downgrade ..` on a union or intEnum is not converted for API version ${e.version} yet")
+        return
+    }
+    // The value is the next version's; the downgrade, this one's.
+    let text = "add ${new.name}.$value downgrade $downgrade"
+    let .Some(from) = enum_wire(e.new, new, value) else {
+        unresolved(e, mut h, position, old, new, new.with_member(value), e.next, text, mut diagnostics)
+        return
+    }
+    let older: Option<str> = if is_string_enum(e.old, old) { enum_wire(e.old, old, downgrade) } else { .None }
+    let .Some(to) = older else {
+        unresolved(e, mut h, position, old, new, old.with_member(downgrade), e.version, text, mut diagnostics)
+        return
+    }
+    if keyed_by(e.new, e.after.output, new) {
+        diagnostics.push(new, "${new.name} keys a map in ${e.before.id.text()}'s output; map keys are not converted for API version ${e.version} yet")
+    }
+    inside_error(e, new, "an added enum value", mut diagnostics)
+    add_pair(mut plan.values, false, new, from, to)
+}
+
+priv fn error_step(service: crucible.ir.Service, e: Edge, h: History, mut plan: Plan, error: crucible.ir.ShapeId, downgrade: crucible.ir.ShapeId, members: Vec<crucible.ir.MemberPair>, mut diagnostics: crucible.ir.Diagnostics) {
+    let name = e.before.id.name.clone()
+    if !e.streams {
+        for later in e.step + 1..h.names.len() {
+            if h.contracts[later].service.operation(e.before.id).is_none() {
+                // A legacy handler answers with its release's errors, which the current model
+                // may not declare.
+                diagnostics.push(error, "an error downgrade on $name, which a later version removes, is not converted yet")
+                return
+            }
+        }
+    }
+    // A unary error keeps its current-model representation. A stream may map again at the next
+    // edge, using that release's own error types and the names the mapping declares.
+    let source = if e.streams { e.new.clone() } else { service.clone() }
+    let target = if e.streams { e.old.clone() } else { service.clone() }
+    if source.shape(error).is_none() {
+        let release = if e.streams { e.next.clone() } else { "the current model" }
+        diagnostics.push(error, "`add $name.errors ${error.name} downgrade ${downgrade.name}`, in the migration from API version ${e.version}, names ${error.text()}, which $release does not have; $name is not converted across it")
+        return
+    }
+    let older_shape = structure_of(target, .Some(downgrade.clone()))
+    let .Some(older) = older_shape else {
+        let release = if e.streams { e.version.clone() } else { "the current model" }
+        diagnostics.push(downgrade, "error ${downgrade.text()}, which older clients get in place of ${error.text()}, is not in $release")
+        return
+    }
+    let pairs: Vec<str> = []
+    let filled: Vec<str> = []
+    for pair in members {
+        filled.push(pair.downgrade.clone())
+        let to = older.member(pair.downgrade)
+        let from = member_named(source, error, pair.new)
+        if to is .Some(wanted) {
+            if from is .Some(given) {
+                if wanted.required_without_default() && !given.required && given.default.is_none() {
+                    diagnostics.push(downgrade, "${downgrade.name} requires `${pair.downgrade}`, but `${pair.new}` is optional on ${error.name}; an error without it could not reach older clients")
+                }
+                pairs.push("crucible.server.Swap { from: ${literal(given.name)}, to: ${literal(wanted.name)} }")
+                continue
+            }
+        }
+        let models = if e.streams { "the API models have" } else { "the current model has" }
+        diagnostics.push(downgrade, "$models no `${pair.downgrade}` on ${downgrade.name} or no `${pair.new}` on ${error.name}, which the step from API version ${e.version} maps")
+    }
+    let unfilled: Vec<str> = []
+    for m in older.members {
+        if m.required_without_default() && !filled.contains(m.name) { unfilled.push(m.name.clone()) }
+    }
+    if !unfilled.is_empty() {
+        diagnostics.push(downgrade, "${downgrade.name} now requires `${std.text.join(unfilled, "`, `")}`, which the step from API version ${e.version} does not fill; older clients could not be sent it")
+    }
+    let ns = if e.streams { h.contracts[e.step].ns.clone() } else { h.contracts[h.contracts.len() - 1].ns.clone() }
+    let mapped = if pairs.is_empty() { "" } else { ", members: [${std.text.join(pairs, ", ")}]" }
+    plan.errors.push("crucible.server.ErrorDowngrade { from: ${literal(wire_code(source, error))}, to: $ns.${type_name(downgrade.name)}.info()$mapped }")
+}
+
+/// A member that stands for a whole value of `shape`.
+priv fn whole(shape: crucible.ir.ShapeId) -> crucible.ir.Member {
+    crucible.ir.Member { name: "value", target: shape.clone(), required: true }
+}
+
+priv fn hook_item(at: Vec<str>, hook: str) -> Item {
+    Item { text: "crucible.server.Transform.Hook { at: ${path_text(at)}, hook: ${literal(hook)} }", at: at.clone(), hook: true }
+}
+
+priv fn reshape_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, mut diagnostics: crucible.ir.Diagnostics) {
+    let text = "reshape ${old.name}"
+    if structure_of(e.old, .Some(old.clone())).is_none() {
+        unresolved(e, mut h, position, old, new, old, e.version, text, mut diagnostics)
+        return
+    }
+    if structure_of(e.new, .Some(new.clone())).is_none() {
+        unresolved(e, mut h, position, old, new, new, e.next, text, mut diagnostics)
+        return
+    }
+    let name = plain_snake(old.name)
+    let ups = places(e, e.old, e.before.input, old, mut diagnostics)
+    if !ups.is_empty() {
+        let hook = hook_method(mut h, e.step, "upgrade_$name", "`$text`: an older request's value, as the next version reads it.", (e.step, whole(old)), (e.step + 1, whole(new)), e.before.id, mut diagnostics)
+        for at in ups { plan.upgrade.push(hook_item(at, hook)) }
+    }
+    let downs = places(e, e.new, e.after.output, new, mut diagnostics)
+    if !downs.is_empty() {
+        let hook = hook_method(mut h, e.step, "downgrade_$name", "`$text`: a response's value, as this version's clients read it.", (e.step + 1, whole(new)), (e.step, whole(old)), e.before.id, mut diagnostics)
+        for at in downs { plan.downgrade.push(hook_item(at, hook)) }
+    }
+    inside_error(e, new, "a reshaped structure", mut diagnostics)
+}
+
+priv fn retype_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, member: str, from: str, mut diagnostics: crucible.ir.Diagnostics) {
+    // A member the same migration renamed had its old name in the older version.
+    let was = if from.is_empty() { member.clone() } else { from.clone() }
+    let text = "retype ${new.name}.$member by hook"
+    let .Some(older) = member_named(e.old, old, was) else {
+        unresolved(e, mut h, position, old, new, old.with_member(was), e.version, text, mut diagnostics)
+        return
+    }
+    let .Some(newer) = member_named(e.new, new, member) else {
+        unresolved(e, mut h, position, old, new, new.with_member(member), e.next, text, mut diagnostics)
+        return
+    }
+    let name = "${plain_snake(old.name)}_${plain_snake(member)}"
+    let docs = "`retype ${old.name}.$member`"
+    let ups = places(e, e.old, e.before.input, old, mut diagnostics)
+    if !ups.is_empty() {
+        let hook = hook_method(mut h, e.step, "upgrade_$name", "$docs: an older request's value, as the next version reads it.", (e.step, older.clone()), (e.step + 1, newer.clone()), e.before.id, mut diagnostics)
+        for at in ups { plan.upgrade.push(hook_item(inside(at, older.name), hook)) }
+    }
+    let downs = places(e, e.new, e.after.output, new, mut diagnostics)
+    if !downs.is_empty() {
+        let hook = hook_method(mut h, e.step, "downgrade_$name", "$docs: a response's value, as this version's clients read it.", (e.step + 1, newer.clone()), (e.step, older.clone()), e.before.id, mut diagnostics)
+        for at in downs { plan.downgrade.push(hook_item(inside(at, newer.name), hook)) }
+    }
+    inside_error(e, new, "a retyped member", mut diagnostics)
+}
+
+/// A required member an older request could not send, from the service's hook. The compiler
+/// refuses one that a `rename` or `retype` of the same migration also names: the fill runs first
+/// and writes the next version's value.
+priv fn fill_step(e: Edge, mut h: History, mut plan: Plan, position: u64, old: crucible.ir.ShapeId, new: crucible.ir.ShapeId, member: str, mut diagnostics: crucible.ir.Diagnostics) {
+    let .Some(newer) = member_named(e.new, new, member) else {
+        unresolved(e, mut h, position, old, new, new.with_member(member), e.next, "require ${new.name}.$member by hook", mut diagnostics)
+        return
+    }
+    let ups = places(e, e.old, e.before.input, old, mut diagnostics)
+    if ups.is_empty() { return }
+    let method = "require_${plain_snake(old.name)}_${plain_snake(member)}"
+    let docs = "`require ${old.name}.$member by hook`: the value an older request could not send, from the rest of it."
+    let hook = hook_method(mut h, e.step, method, docs, (e.step, whole(old)), (e.step + 1, newer.clone()), e.before.id, mut diagnostics)
+    for at in ups {
+        plan.upgrade.push(Item { text: "crucible.server.Transform.Fill { at: ${path_text(at)}, member: ${literal(newer.name)}, hook: ${literal(hook)} }", at: at.clone(), fill: true })
+    }
+}
+
+/// The value and tag tables, at every place their shapes sit.
+priv fn place_tables(e: Edge, mut plan: Plan, mut diagnostics: crucible.ir.Diagnostics) {
+    plan.tags.sort_by { a, b => a.shape.text().cmp(b.shape.text()) }
+    for table in plan.tags.clone() {
+        let pairs = settled(table)
+        if conflicting(pairs) is .Some(_) {
+            diagnostics.push(table.shape, "the migration from API version ${e.version} maps one stream union tag to multiple older tags")
+            continue
+        }
+        for at in places(e, e.new, e.after.output, table.shape, mut diagnostics) {
+            plan.downgrade.push(Item { text: "crucible.server.Transform.MapVariant { at: ${path_text(at)}, tags: ${swaps(pairs)} }", at: at.clone() })
+        }
+    }
+    plan.values.sort_by { a, b => if a.up != b.up { if a.up { .Greater } else { .Less } } else { a.shape.text().cmp(b.shape.text()) } }
+    for table in plan.values.clone() {
+        let pairs = settled(table)
+        // The compiler refuses steps that send one value two ways; only an edited IR gets here.
+        if conflicting(pairs) is .Some(i) {
+            let (value, first) = pairs[i].clone()
+            let (_, second) = pairs[i + 1].clone()
+            diagnostics.push(table.shape, "the migration from API version ${e.version} maps ${if table.up { "the older" } else { "the newer" }} value `$value` of ${table.shape.name} both to `$first` and to `$second`; ${e.before.id.name} is not converted across it")
+            continue
+        }
+        let ats = if table.up { places(e, e.old, e.before.input, table.shape, mut diagnostics) } else { places(e, e.new, e.after.output, table.shape, mut diagnostics) }
+        for at in ats {
+            let item = Item { text: "crucible.server.Transform.Map { at: ${path_text(at)}, values: ${swaps(pairs)} }", at: at.clone() }
+            if table.up { plan.upgrade.push(item) } else { plan.downgrade.push(item) }
+        }
+    }
+}
+
+/// A table's pairs in order, each once.
+priv fn settled(table: Table) -> Vec<(str, str)> {
+    let pairs = table.pairs.clone()
+    pairs.sort()
+    let out: Vec<(str, str)> = []
+    for pair in pairs {
+        if !out.contains(pair) { out.push(pair.clone()) }
+    }
+    out
+}
+
+/// The first pair whose value the next one also maps.
+priv fn conflicting(pairs: Vec<(str, str)>) -> Option<u64> {
+    for i in 1..pairs.len() {
+        let (before, _) = pairs[i - 1].clone()
+        let (after, _) = pairs[i].clone()
+        if before == after { return .Some(i - 1) }
+    }
+    .None
+}
+
+priv fn swaps(pairs: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (from, to) in pairs { out.push("crucible.server.Swap { from: ${literal(from)}, to: ${literal(to)} }") }
+    "[${std.text.join(out, ", ")}]"
+}
+
+// ---- Places --------------------------------------------------------------
+
+priv fn field_step(name: str) -> str {
+    ".Field { name: ${literal(name)} }"
+}
+
+priv fn inside(at: Vec<str>, member: str) -> Vec<str> {
+    let out = at.clone()
+    out.push(field_step(member))
+    out
+}
+
+priv fn path_text(at: Vec<str>) -> str {
+    "[${std.text.join(at, ", ")}]"
+}
+
+/// Every place `target` sits in a value of `root`. A place inside a recursive shape has no
+/// finite path; it is reported.
+priv fn places(e: Edge, service: crucible.ir.Service, root: Option<crucible.ir.ShapeId>, target: crucible.ir.ShapeId, mut diagnostics: crucible.ir.Diagnostics) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(id) = root else { return out }
+    let stack: Vec<crucible.ir.ShapeId> = []
+    let path: Vec<str> = []
+    if walk(service, id, target, holders(service, id, target), mut stack, mut path, mut out) {
+        diagnostics.push(target, "${target.text()} sits inside a recursive shape of ${e.before.id.text()}; converting it between API versions is not supported yet")
+    }
+    out
+}
+
+/// The shapes of a value of `root` that can hold a `target`, itself included.
+priv fn holders(service: crucible.ir.Service, root: crucible.ir.ShapeId, target: crucible.ir.ShapeId) -> crucible.ir.IdSet {
+    let reached = crucible.ir.IdSet.new()
+    let order: Vec<crucible.ir.ShapeId> = []
+    let stack: Vec<crucible.ir.ShapeId> = [root.clone()]
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if !reached.insert(id.clone()) { continue }
+        order.push(id.clone())
+        if service.shape(id) is .Some(shape) {
+            for t in shape.member_targets() { stack.push(t.clone()) }
+        }
+    }
+    // Members come after what holds them, for the most part, so few passes are needed.
+    order.reverse()
+    let out = crucible.ir.IdSet.new()
+    if reached.contains(target) { out.insert(target.clone()) }
+    let changed = !out.is_empty()
+    while changed {
+        changed = false
+        for id in order {
+            if out.contains(id) { continue }
+            let .Some(shape) = service.shape(id) else { continue }
+            for t in shape.member_targets() {
+                if out.contains(t) {
+                    out.insert(id.clone())
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Adds the places of `target` in `shape`, and gives whether one sits in a recursive shape. Only
+/// `holding` shapes are entered: a model whose shapes share parts has far more paths than places.
+priv fn walk(service: crucible.ir.Service, shape: crucible.ir.ShapeId, target: crucible.ir.ShapeId, holding: crucible.ir.IdSet, mut stack: Vec<crucible.ir.ShapeId>, mut path: Vec<str>, mut out: Vec<Vec<str>>) -> bool {
+    if !holding.contains(shape) { return false }
+    if shape == target { out.push(path.clone()) }
+    if stack.contains(shape) || stack.len() > MAX_DEPTH { return true }
+    let .Some(definition) = service.shape(shape) else { return false }
+    let children: Vec<(str, crucible.ir.ShapeId)> = []
+    match definition {
+        .Structure(s) | .Union(s) => {
+            for m in s.members { children.push((field_step(m.name), m.target.clone())) }
+        }
+        .List(list) => children.push((".Items", list.member.target.clone()))
+        .Map(map) => children.push((".Values", map.value.target.clone()))
+        _ => {}
+    }
+    let recursive = false
+    stack.push(shape.clone())
+    for (step, child) in children {
+        path.push(step.clone())
+        if walk(service, child, target, holding, mut stack, mut path, mut out) { recursive = true }
+        path.truncate(path.len() - 1)
+    }
+    stack.truncate(stack.len() - 1)
+    recursive
+}
+
+/// Whether a value of `root` can hold a `target`.
+priv fn holds(service: crucible.ir.Service, root: crucible.ir.ShapeId, target: crucible.ir.ShapeId, mut seen: crucible.ir.IdSet) -> bool {
+    let stack: Vec<crucible.ir.ShapeId> = [root.clone()]
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if id == target { return true }
+        if !seen.insert(id.clone()) { continue }
+        if service.shape(id) is .Some(shape) {
+            for t in shape.member_targets() { stack.push(t.clone()) }
+        }
+    }
+    false
+}
+
+/// Whether a map reachable from `root` is keyed by `target`.
+priv fn keyed_by(service: crucible.ir.Service, root: Option<crucible.ir.ShapeId>, target: crucible.ir.ShapeId) -> bool {
+    let .Some(first) = root else { return false }
+    let stack: Vec<crucible.ir.ShapeId> = [first.clone()]
+    let seen = crucible.ir.IdSet.new()
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(shape) = service.shape(id) else { continue }
+        if shape is .Map(map) {
+            if map.key.target == target { return true }
+        }
+        for t in shape.member_targets() { stack.push(t.clone()) }
+    }
+    false
+}
+
+// ---- Names on the wire ---------------------------------------------------
+
+priv fn is_union(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .Union(_)
+}
+
+priv fn is_string_enum(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    shape is .Enum(_)
+}
+
+/// Member `name` of structure or union `id`.
+priv fn member_named(service: crucible.ir.Service, id: crucible.ir.ShapeId, name: str) -> Option<crucible.ir.Member> {
+    let .Some(shape) = service.shape(id) else { return .None }
+    let members = match shape {
+        .Structure(s) | .Union(s) => s.members.clone()
+        _ => return .None
+    }
+    for m in members {
+        if m.name == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn member_wire(service: crucible.ir.Service, id: crucible.ir.ShapeId, name: str) -> Option<str> {
+    let .Some(m) = member_named(service, id, name) else { return .None }
+    .Some(m.name.clone())
+}
+
+/// The wire value of an enum's or intEnum's value `name`, as text.
+priv fn enum_wire(service: crucible.ir.Service, id: crucible.ir.ShapeId, name: str) -> Option<str> {
+    let .Some(shape) = service.shape(id) else { return .None }
+    match shape {
+        .Enum(e) => {
+            for v in e.values {
+                if v.name == name { return .Some(v.value.clone()) }
+            }
+        }
+        .IntEnum(e) => {
+            for v in e.values {
+                if v.name == name { return .Some("${v.value}") }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// What `id` is, for a message.
+priv fn shape_kind(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> str {
+    let .Some(shape) = service.shape(id) else { return "a member" }
+    match shape {
+        .Structure(_) => "a structure member"
+        .Union(_) => "a union member"
+        .Enum(_) => "an enum value"
+        .IntEnum(_) => "an intEnum value"
+        _ => "a member"
+    }
+}

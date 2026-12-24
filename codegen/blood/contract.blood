@@ -1,0 +1,566 @@
+/// What the emitters share about one contract of a service: its current model, or an older
+/// release beside it. Every fact is settled here once, in shape-id order, so the text each
+/// emitter writes is the same on every run.
+namespace crucible.codegen.blood
+
+/// The deepest chain of shapes a walk follows.
+priv const MAX_DEPTH: u64 = 128
+
+/// A value a validator needs prepared: a compiled `@pattern`, or an exact decimal bound.
+@derive(Eq)
+priv struct Rule {
+    pub name: str
+    /// The translated pattern for the engine, or the bound's number text.
+    pub text: str
+    pub is_pattern: bool
+}
+
+/// One contract and the facts about its shapes.
+pub struct Contract {
+    pub service: crucible.ir.Service
+    /// The namespace its declarations live in.
+    pub ns: str
+    /// The service's own namespace: `ns`, or what an older release's is inside.
+    pub root: str
+    pub client: bool
+    /// Structures that refuse members they do not define.
+    pub strict: crucible.ir.IdSet
+    /// Members whose value is boxed, as `shape$member`.
+    pub boxed: crucible.ir.IdSet
+    /// Maps read from a request, which are `std.SecureMap`s.
+    pub secure: crucible.ir.IdSet
+    /// Shapes a secure map is in: reading one takes the map key, and none has equality.
+    pub keyed: crucible.ir.IdSet
+    /// Shapes whose JSON may not exist: a float that is not finite, a year no timestamp spells.
+    pub fallible: crucible.ir.IdSet
+    /// Shapes whose values copy.
+    pub copyable: crucible.ir.IdSet
+    /// Shapes something validates.
+    pub validated: crucible.ir.IdSet
+    /// Shapes with a constraint in them.
+    pub checked: crucible.ir.IdSet
+    /// Shapes whose validator uses a prepared `Rule`.
+    pub ruled: crucible.ir.IdSet
+    /// Lists some member holds to unique items.
+    pub unique: crucible.ir.IdSet
+    /// Enums that key a secure map.
+    pub map_keys: crucible.ir.IdSet
+    pub rules: Vec<Rule>
+    /// Each collection's name in the helpers that read and write it.
+    pub helpers: crucible.ir.IdMap<str>
+    /// Each aggregate's node in the redaction table.
+    pub nodes: crucible.ir.IdMap<u64>
+}
+
+/// The model as a client's types have it: an idempotency token may always be left out, for the
+/// transport to fill.
+priv fn client_model(service: crucible.ir.Service) -> crucible.ir.Service {
+    let out = service.clone()
+    for i in 0..out.shapes.entries.len() {
+        let .Structure(s) = service.shapes.entries[i].value else { continue }
+        if s.members.find_index({ m => m.idempotency_token && m.required }).is_none() { continue }
+        let shape = s.clone()
+        for j in 0..shape.members.len() {
+            if shape.members[j].idempotency_token { shape.members[j].required = false }
+        }
+        out.shapes.entries[i].value = .Structure(shape)
+    }
+    out
+}
+
+/// Describes `service`. `lenient` shapes never refuse an unknown member.
+priv fn contract(model: crucible.ir.Service, root: str, ns: str, client: bool, strict_inputs: bool, lenient: crucible.ir.IdSet) -> Contract {
+    let service = if client { client_model(model) } else { model.clone() }
+    let inputs = reachable(service, input_roots(service))
+    let secure = crucible.ir.IdSet.new()
+    if !client {
+        for id in inputs.items {
+            if service.shape(id) is .Some(shape) {
+                if shape is .Map(_) { secure.insert(id.clone()) }
+            }
+        }
+    }
+    let map_keys = crucible.ir.IdSet.new()
+    for id in secure.items {
+        let .Some(shape) = service.shape(id) else { continue }
+        let .Map(map) = shape else { continue }
+        if is_enum(service, map.key.target) { map_keys.insert(map.key.target.clone()) }
+    }
+    let unique = unique_lists(service)
+    let direct = crucible.ir.IdSet.new()
+    let ruled = crucible.ir.IdSet.new()
+    let rules: Vec<Rule> = []
+    let validated = validated_shapes(service, inputs, client)
+    for e in service.shapes.entries {
+        for m in e.value.members() {
+            if !directly_checked(service, m) { continue }
+            direct.insert(e.key.clone())
+            let found = member_rules(service, m)
+            if found.is_empty() { continue }
+            ruled.insert(e.key.clone())
+            if !validated.contains(e.key) { continue }
+            for r in found { let _ = rule_name(mut rules, r) }
+        }
+    }
+    let helpers: crucible.ir.IdMap<str> = crucible.ir.IdMap.new()
+    let taken = crucible.ir.StrSet.new()
+    let nodes: crucible.ir.IdMap<u64> = crucible.ir.IdMap.new()
+    for e in service.shapes.entries {
+        match e.value {
+            .List(_) | .Map(_) => {
+                helpers.insert(e.key.clone(), allocate(mut taken, plain_snake(e.key.name)))
+                nodes.insert(e.key.clone(), nodes.len() + 2)
+            }
+            .Structure(_) | .Union(_) => { nodes.insert(e.key.clone(), nodes.len() + 2) }
+            _ => {}
+        }
+    }
+    Contract {
+        ns: ns.clone()
+        root: root.clone()
+        client
+        strict: strict_shapes(service, if strict_inputs { inputs } else { crucible.ir.IdSet.new() }, lenient, client)
+        boxed: boxed_members(service)
+        keyed: containing(service, secure)
+        secure
+        fallible: containing(service, unwritable(service, unique))
+        copyable: copyable_shapes(service, client)
+        checked: containing(service, direct)
+        ruled: containing(service, ruled)
+        validated
+        unique
+        map_keys
+        rules
+        helpers
+        nodes
+        service
+    }
+}
+
+priv fn input_roots(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let roots: Vec<crucible.ir.ShapeId> = []
+    for op in service.operations {
+        if op.input is .Some(id) { roots.push(id.clone()) }
+    }
+    for c in service.channels { roots.push(c.client_message.clone()) }
+    roots
+}
+
+/// What a server validates (its inputs, the items it streams and both directions of a channel),
+/// or a client (a channel's messages).
+priv fn validated_shapes(service: crucible.ir.Service, inputs: crucible.ir.IdSet, client: bool) -> crucible.ir.IdSet {
+    let roots: Vec<crucible.ir.ShapeId> = []
+    for c in service.channels {
+        roots.push(c.client_message.clone())
+        roots.push(c.server_message.clone())
+    }
+    if !client {
+        for op in service.operations {
+            if op.response_mode.is_unary() { continue }
+            if op.output is .Some(id) { roots.push(id.clone()) }
+        }
+    }
+    let out = reachable(service, roots)
+    if !client {
+        for id in inputs.items { out.insert(id.clone()) }
+    }
+    out
+}
+
+/// Every shape `roots` reach, themselves included.
+priv fn reachable(service: crucible.ir.Service, roots: Vec<crucible.ir.ShapeId>) -> crucible.ir.IdSet {
+    let reached = crucible.ir.IdSet.new()
+    let stack = roots.clone()
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if !reached.insert(id.clone()) { continue }
+        let .Some(shape) = service.shape(id) else { continue }
+        for t in shape.member_targets() { stack.push(t.clone()) }
+    }
+    reached
+}
+
+/// Every shape an output or an error reaches.
+priv fn output_reachable(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    let roots: Vec<crucible.ir.ShapeId> = []
+    for op in service.operations {
+        if op.output is .Some(id) { roots.push(id.clone()) }
+        for e in op.errors { roots.push(e.clone()) }
+    }
+    reachable(service, roots)
+}
+
+/// `seed` and every shape with one of them somewhere inside it.
+priv fn containing(service: crucible.ir.Service, seed: crucible.ir.IdSet) -> crucible.ir.IdSet {
+    let out = seed.clone()
+    let changed = !out.is_empty()
+    while changed {
+        changed = false
+        for e in service.shapes.entries {
+            if out.contains(e.key) { continue }
+            let holds = false
+            for t in e.value.member_targets() {
+                if out.contains(t) { holds = true }
+            }
+            if holds {
+                out.insert(e.key.clone())
+                changed = true
+            }
+        }
+    }
+    out
+}
+
+priv fn strict_shapes(service: crucible.ir.Service, inputs: crucible.ir.IdSet, lenient: crucible.ir.IdSet, client: bool) -> crucible.ir.IdSet {
+    let out = crucible.ir.IdSet.new()
+    // A client reads what a newer service sends.
+    if client { return out }
+    for e in service.shapes.entries {
+        if e.value is .Structure(s) {
+            if (s.strict || inputs.contains(e.key)) && !lenient.contains(e.key) { out.insert(e.key.clone()) }
+        }
+    }
+    out
+}
+
+/// Lists whose items some member requires to differ.
+priv fn unique_lists(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    let out = crucible.ir.IdSet.new()
+    for e in service.shapes.entries {
+        for m in e.value.members() {
+            if m.constraints.unique_items { out.insert(m.target.clone()) }
+        }
+    }
+    out
+}
+
+/// The shapes a value of which may have no JSON of its own.
+priv fn unwritable(service: crucible.ir.Service, unique: crucible.ir.IdSet) -> crucible.ir.IdSet {
+    let out = unique.clone()
+    for e in service.shapes.entries {
+        if e.value is .Simple(s) {
+            if s.kind is .Float | .Double | .Timestamp { out.insert(e.key.clone()) }
+        }
+    }
+    out
+}
+
+/// Members whose value is boxed: a structure or union that reaches its own shape again without
+/// passing through a list or a map.
+priv fn boxed_members(service: crucible.ir.Service) -> crucible.ir.IdSet {
+    let out = crucible.ir.IdSet.new()
+    for group in service.recursive_groups {
+        for id in group.shapes {
+            let .Some(shape) = service.shape(id) else { continue }
+            if !(shape is .Structure(_) | .Union(_)) { continue }
+            for m in shape.members() {
+                let seen = crucible.ir.IdSet.new()
+                if reaches_inline(service, m.target, id, mut seen) { out.insert(id.with_member(m.name)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn reaches_inline(service: crucible.ir.Service, from: crucible.ir.ShapeId, to: crucible.ir.ShapeId, mut seen: crucible.ir.IdSet) -> bool {
+    let stack: Vec<crucible.ir.ShapeId> = [from.clone()]
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if id == to { return true }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(shape) = service.shape(id) else { continue }
+        if shape is .Structure(_) | .Union(_) {
+            for t in shape.member_targets() { stack.push(t.clone()) }
+        }
+    }
+    false
+}
+
+/// The bytes past which a value moves instead of copying, as `blood lint` has it.
+priv const MAX_COPY: u64 = 64
+
+/// How much room a value takes. `spare` when it has a bit pattern an `Option` can use for `.None`.
+@derive(Copy)
+priv struct Space {
+    pub size: u64
+    pub align: u64
+    pub spare: bool
+}
+
+/// A value too large to copy.
+priv const WIDE: Space = Space { size: 1024, align: 8, spare: false }
+
+priv fn Space.optional(s: Space) -> Space {
+    if s.spare { s } else { Space { size: s.size + s.align, align: s.align, spare: false } }
+}
+
+priv fn member_space(sizes: crucible.ir.IdMap<Space>, id: crucible.ir.ShapeId) -> Space {
+    let .Some(space) = sizes.get(id) else { return WIDE }
+    space.to_owned()
+}
+
+priv fn simple_space(shape: crucible.ir.Shape, client: bool) -> Space {
+    match shape {
+        .Simple(s) => match s.kind {
+            .Boolean => Space { size: 1, align: 1, spare: true }
+            .Byte => Space { size: 1, align: 1, spare: false }
+            .Short => Space { size: 2, align: 2, spare: false }
+            .Integer | .Float => Space { size: 4, align: 4, spare: false }
+            .Long | .Double => Space { size: 8, align: 8, spare: false }
+            .Timestamp => Space { size: 16, align: 8, spare: false }
+            _ => WIDE
+        }
+        .Enum(_) => Space { size: 1, align: 1, spare: true }
+        .IntEnum(_) => if client { Space { size: 8, align: 4, spare: false } } else { Space { size: 1, align: 1, spare: true } }
+        _ => WIDE
+    }
+}
+
+/// Shapes whose Blood type copies: numbers, booleans, timestamps, closed enums, and the small
+/// structures and unions made only of them.
+priv fn copyable_shapes(service: crucible.ir.Service, client: bool) -> crucible.ir.IdSet {
+    let out = crucible.ir.IdSet.new()
+    let sizes: crucible.ir.IdMap<Space> = crucible.ir.IdMap.new()
+    for e in service.shapes.entries {
+        let copies = match e.value {
+            .Simple(s) => s.kind is .Boolean | .Byte | .Short | .Integer | .Long | .Float | .Double | .Timestamp
+            .Enum(_) => !client
+            .IntEnum(_) => true
+            _ => false
+        }
+        if copies {
+            out.insert(e.key.clone())
+            sizes.insert(e.key.clone(), simple_space(e.value, client))
+        }
+    }
+    // A recursive shape is boxed or in a collection, so it never joins.
+    let changed = true
+    while changed {
+        changed = false
+        for e in service.shapes.entries {
+            if out.contains(e.key) { continue }
+            let members = match e.value {
+                .Structure(s) => s.members.clone()
+                // An open union keeps an unknown arm's JSON.
+                .Union(s) => if client { continue } else { s.members.clone() }
+                _ => continue
+            }
+            let copies = true
+            let space = Space { size: 0, align: 1, spare: false }
+            for m in members {
+                let unit = is_unit(service, m.target)
+                if m.clearable || (!unit && !out.contains(m.target)) {
+                    copies = false
+                    break
+                }
+                let item = if unit { Space { size: 0, align: 1, spare: false } } else { member_space(sizes, m.target) }
+                if e.value is .Union(_) {
+                    if item.size > space.size { space.size = item.size }
+                } else {
+                    let held = if presence(m) == .Required { item } else { item.optional() }
+                    // The compiler orders fields by alignment, so padding falls only at the end.
+                    space.size += held.size
+                }
+                if item.align > space.align { space.align = item.align }
+            }
+            if !copies { continue }
+            // A union's tag takes one more slot.
+            if e.value is .Union(_) { space.size += space.align }
+            space.size = (space.size + space.align - 1) / space.align * space.align
+            if space.size > MAX_COPY { continue }
+            sizes.insert(e.key.clone(), space)
+            out.insert(e.key.clone())
+            changed = true
+        }
+    }
+    out
+}
+
+/// Whether the member's own value, rather than one inside it, has a constraint to check.
+priv fn directly_checked(service: crucible.ir.Service, member: crucible.ir.Member) -> bool {
+    let c = member.constraints
+    let .Some(shape) = service.shape(member.target) else { return false }
+    match shape {
+        .Simple(s) => match s.kind {
+            .String => c.length.is_some() || c.pattern.is_some()
+            .Blob => c.length.is_some()
+            .Byte | .Short | .Integer | .Long | .Float | .Double | .BigInteger | .BigDecimal => c.range.is_some()
+            _ => false
+        }
+        .List(_) | .Map(_) => c.length.is_some()
+        _ => false
+    }
+}
+
+/// What the member's own check needs prepared.
+priv fn member_rules(service: crucible.ir.Service, member: crucible.ir.Member) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let .Some(kind) = simple_kind(service, member.target) else { return out }
+    match kind {
+        .String => {
+            // `check_patterns` reports the ones that do not translate.
+            let translated = member.constraints.rust_pattern() catch { crucible.ir.PatternError { .. } => .None }
+            if translated is .Some(text) { out.push(Rule { name: "", text: text.clone(), is_pattern: true }) }
+        }
+        .BigInteger | .BigDecimal => {
+            if member.constraints.range is .Some(range) {
+                if range.min is .Some(n) { out.push(Rule { name: "", text: n.text.clone(), is_pattern: false }) }
+                if range.max is .Some(n) { out.push(Rule { name: "", text: n.text.clone(), is_pattern: false }) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The name of the prepared value `rule` is, adding it when it is new.
+priv fn rule_name(mut rules: Vec<Rule>, rule: Rule) -> str {
+    let same: u64 = 0
+    for r in rules {
+        if r.is_pattern != rule.is_pattern { continue }
+        if r.text == rule.text { return r.name.clone() }
+        same += 1
+    }
+    let name = if rule.is_pattern { "pattern_$same" } else { "bound_$same" }
+    rules.push(Rule { name: name.clone(), text: rule.text.clone(), is_pattern: rule.is_pattern })
+    name
+}
+
+/// Where the prepared `text` is in the generated `ValidationRules`.
+pub fn Contract.rule(c: Contract, text: str, is_pattern: bool) -> str {
+    for r in c.rules {
+        if r.text == text && r.is_pattern == is_pattern { return "rules.${r.name}" }
+    }
+    "rules"
+}
+
+/// The simple kind of a target, if it is a simple shape.
+priv fn simple_kind(service: crucible.ir.Service, target: crucible.ir.ShapeId) -> Option<crucible.ir.SimpleKind> {
+    let .Some(shape) = service.shape(target) else { return .None }
+    if shape is .Simple(s) { .Some(s.kind) } else { .None }
+}
+
+priv fn is_enum(service: crucible.ir.Service, target: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(target) else { return false }
+    shape is .Enum(_)
+}
+
+priv fn is_unit(service: crucible.ir.Service, target: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(target) else { return false }
+    shape is .Unit { .. }
+}
+
+/// The structure `id` names, if it names one.
+priv fn structure_of(service: crucible.ir.Service, id: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.StructureShape> {
+    let .Some(known) = id else { return .None }
+    let .Some(shape) = service.shape(known) else { return .None }
+    if shape is .Structure(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Every error the service can answer, by name.
+priv fn error_shapes(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    for e in service.shapes.entries {
+        if e.value is .Structure(s) {
+            if s.error.is_some() { out.push(e.key.clone()) }
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Shapes with a declaration of their own, by name. The prelude's are Blood's own types.
+priv fn declared_shapes(service: crucible.ir.Service) -> Vec<crucible.ir.ShapeId> {
+    let out: Vec<crucible.ir.ShapeId> = []
+    for e in service.shapes.entries {
+        if e.key.is_prelude() { continue }
+        out.push(e.key.clone())
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// The Blood type of a target.
+pub fn Contract.type_of(c: Contract, target: crucible.ir.ShapeId) -> str {
+    type_at(c, target, "", 0)
+}
+
+/// The type as code in another namespace names it.
+pub fn Contract.full_type_of(c: Contract, target: crucible.ir.ShapeId) -> str {
+    type_at(c, target, "${c.ns}.", 0)
+}
+
+priv fn type_at(c: Contract, target: crucible.ir.ShapeId, prefix: str, depth: u64) -> str {
+    let named = "$prefix${type_name(target.name)}"
+    let .Some(shape) = c.service.shape(target) else { return named }
+    if depth > MAX_DEPTH { return named }
+    match shape {
+        .Unit { .. } => "()"
+        .Simple(s) => builtin(s.kind)
+        .List(list) => {
+            let item = type_at(c, list.member.target, prefix, depth + 1)
+            if list.sparse { "std.Vec<std.Option<$item>>" } else { "std.Vec<$item>" }
+        }
+        .Map(map) => {
+            let key = type_at(c, map.key.target, prefix, depth + 1)
+            let item = type_at(c, map.value.target, prefix, depth + 1)
+            let kind = if c.secure.contains(target) { "std.SecureMap" } else { "std.BTreeMap" }
+            if map.sparse { "$kind<$key, std.Option<$item>>" } else { "$kind<$key, $item>" }
+        }
+        _ => named
+    }
+}
+
+/// The Blood type of a simple kind.
+priv fn builtin(kind: crucible.ir.SimpleKind) -> str {
+    match kind {
+        .Boolean => "bool"
+        .String => "str"
+        .Byte => "i8"
+        .Short => "i16"
+        .Integer => "i32"
+        .Long => "i64"
+        .Float => "f32"
+        .Double => "f64"
+        .BigInteger => "crucible.wire.BigInteger"
+        .BigDecimal => "crucible.compat_pure.BigDecimal"
+        .Timestamp => "crucible.wire.Timestamp"
+        .Document => "std.json.Value"
+        .Blob => "crucible.wire.Blob"
+    }
+}
+
+/// How a member's field holds its value.
+@derive(Copy, Eq)
+priv enum Presence {
+    /// Always there: required, or filled from its default.
+    Required
+    Optional
+    /// An explicit null means something of its own.
+    Clearable
+}
+
+priv fn presence(member: crucible.ir.Member) -> Presence {
+    if member.clearable { .Clearable } else if member.optional_on_server() { .Optional } else { .Required }
+}
+
+pub fn Contract.is_boxed(c: Contract, owner: crucible.ir.ShapeId, member: crucible.ir.Member) -> bool {
+    c.boxed.contains(owner.with_member(member.name))
+}
+
+/// The type of the field `member` becomes.
+pub fn Contract.field_type(c: Contract, owner: crucible.ir.ShapeId, member: crucible.ir.Member) -> str {
+    let inner = c.type_of(member.target)
+    if c.is_boxed(owner, member) { inner = "std.Box<$inner>" }
+    match presence(member) {
+        .Required => inner
+        .Optional => "std.Option<$inner>"
+        .Clearable => "crucible.wire.Field<$inner>"
+    }
+}
+
+/// The node of the redaction table a value of `member` is logged by.
+pub fn Contract.redaction(c: Contract, member: crucible.ir.Member) -> u64 {
+    if c.service.sensitive(member) { return 1 }
+    if c.nodes.get(member.target) is .Some(node) { node.to_owned() } else { 0 }
+}

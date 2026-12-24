@@ -1,0 +1,490 @@
+/// The older versions a server keeps serving: each release's namespace, the conversions between
+/// releases, and the hooks a migration asks the service for.
+namespace crucible.codegen.blood
+
+/// The shop as each release froze it.
+const SHOP_V1: str = r##"
+service Shop {
+    version "v1"
+    protocol json
+    operations [GetItem]
+    errors [ValidationException]
+}
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: string }
+    output {
+        label: string
+        size: Size
+    }
+}
+enum Size { SMALL, LARGE }
+"##
+
+const SHOP_V2: str = r##"
+service Shop {
+    version "v2"
+    protocol json
+    operations [GetItem]
+    errors [ValidationException]
+}
+readonly operation GetItem {
+    http GET "/items/{id}"
+    input { id: string }
+    output {
+        title: string
+        size: Size
+    }
+}
+enum Size { SMALL, LARGE, HUGE }
+"##
+
+priv fn shape(name: str) -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.new("example.test", name)
+}
+
+/// The shop at `v2`, still serving `v1` across `steps`.
+priv fn shop(steps: Vec<crucible.ir.VersionStep>) -> crucible.ir.Service {
+    served(lowered("$SHOP_V1$VALIDATION_ERROR"), lowered("$SHOP_V2$VALIDATION_ERROR"), steps)
+}
+
+/// `latest`, still serving `old` as `v1` across `steps`.
+priv fn served(old: crucible.ir.Service, latest: crucible.ir.Service, steps: Vec<crucible.ir.VersionStep>) -> crucible.ir.Service {
+    let current = latest.clone()
+    current.versions = [crucible.ir.ApiVersion {
+        name: "v1"
+        service: Box.new(old.clone())
+        release: Box.new(old.clone())
+        steps: steps.clone()
+        sunset: .Some("2027-01-31")
+    }]
+    current
+}
+
+priv fn renamed() -> crucible.ir.VersionStep {
+    .Rename { old: shape("GetItemOutput"), new: shape("GetItemOutput"), from: "label", to: "title", docs: .None }
+}
+
+priv fn added() -> crucible.ir.VersionStep {
+    .AddEnumValue { old: shape("Size"), new: shape("Size"), value: "HUGE", downgrade: "LARGE", docs: .None }
+}
+
+test "an older release is a namespace of its own types" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    let v1 = within_namespace(text, "shop.v1")
+    assert declaration(v1, "pub struct GetItemOutput {") == r##"pub struct GetItemOutput {
+    pub label: str
+    pub size: Size
+}"##
+    assert declaration(v1, "pub enum Size {") == r##"pub enum Size {
+    Small
+    Large
+}"##
+    assert declaration(within_namespace(text, "shop"), "pub struct GetItemOutput {").contains("pub title: str")
+}
+
+test "steps the framework can take become transforms" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    assert declaration(within_namespace(text, "shop.v1"), "priv fn get_item_crossing(") == r##"priv fn get_item_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        downgrade: [
+            crucible.server.Transform.Map { at: [.Field { name: "size" }], values: [crucible.server.Swap { from: "HUGE", to: "LARGE" }] },
+            crucible.server.Transform.Rename { at: [], from: "title", to: "label" },
+        ]
+    }
+}"##
+    assert !text.contains("pub service Migration {")
+}
+
+test "every release is routed, and says when it ends" {
+    let text = server_text(shop([renamed(), added()]), server_options())?
+    assert missing(declaration(text, "pub layer Dispatcher:"), [
+        "b.add_operation(1, get_item_operation())?",
+        "b.older_release(\"v1\", .Some(\"2027-01-31\"))?",
+        "b.add_older(\"v1\", 2, 1, shop.v1.get_item_operation(), [shop.v1.get_item_crossing()])",
+    ]) == ""
+    let names = within_namespace(text, "shop.versions")
+    assert declaration(names, "pub enum ApiVersion {") == r##"pub enum ApiVersion {
+    V1
+    V2
+}"##
+}
+
+test "a step only the service can take is a method of its migration" {
+    let step = crucible.ir.VersionStep.Hooked {
+        kind: "retype"
+        operations: [shape("GetItem")]
+        hook: .Retype { old: shape("GetItemOutput"), new: shape("GetItemOutput"), member: "size", from: "size", by: .Hook }
+        is_async: false
+        docs: .Some("Sizes were fewer.")
+    }
+    let text = server_text(shop([renamed(), step]), server_options())?
+    let v1 = within_namespace(text, "shop.v1")
+    assert declaration(v1, "pub service Migration {") == r##"pub service Migration {
+    /// `retype GetItemOutput.size`: a response's value, as this version's clients read it.
+    ///
+    /// Needed by `GetItem`.
+    fn downgrade_get_item_output_size(value: shop.Size) -> shop.v1.Size fails { crucible.server.OpError }
+}"##
+    assert declaration(v1, "priv fn get_item_crossing(") == r##"priv fn get_item_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        downgrade: [
+            crucible.server.Transform.Hook { at: [.Field { name: "size" }], hook: "v1.downgrade_get_item_output_size" },
+            crucible.server.Transform.Rename { at: [], from: "title", to: "label" },
+        ]
+    }
+}"##
+    assert declaration(text, "pub layer Dispatcher:").contains("shop.v1.Migration")
+}
+
+test "an operation nobody serves any more is refused" {
+    let service = shop([renamed(), added()])
+    let extra = lowered("${SHOP_V1.replace("[GetItem]", "[GetItem, Drop]")}operation Drop { http POST \"/drop\" }$VALIDATION_ERROR")
+    service.versions[0].service = Box.new(extra.clone())
+    service.versions[0].release = Box.new(extra)
+    assert refusal(service, server_options()) == "example.test#Drop: Drop is not in API version v2, and the migration from v1 neither removes it with `remove operation Drop` nor retires it; nothing serves it at v1 or before"
+}
+
+test "an operation the current version removed is served by its own handler" {
+    let old = lowered("${SHOP_V1.replace("[GetItem]", "[GetItem, Drop]")}operation Drop { http POST \"/drop\" }$VALIDATION_ERROR")
+    let step = crucible.ir.VersionStep.Hooked {
+        kind: "remove operation"
+        operations: [shape("Drop")]
+        hook: .RemoveOperation { operation: shape("Drop") }
+        is_async: false
+        docs: .None
+    }
+    let text = server_text(served(old, lowered("$SHOP_V2$VALIDATION_ERROR"), [renamed(), added(), step]), server_options())?
+    assert declaration(within_namespace(text, "shop.v1"), "pub service DropOp {").contains("fn drop(ctx: crucible.server.RequestContext) fails {")
+    assert !within_namespace(text, "shop").contains("DropOp {")
+    let dispatcher = declaration(text, "pub layer Dispatcher:")
+    // 1 is the current GetItem; the removed operation has an id and a route of its own.
+    assert missing(dispatcher, [
+        "b.add_operation(1, get_item_operation())?",
+        "b.add_legacy(2, shop.v1.drop_operation())",
+        "b.add_older(\"v1\", 3, 2, shop.v1.drop_operation(), [])",
+        "2 => shop.v1.serve_drop(ctx, req)",
+    ]) == ""
+}
+
+/// A shop whose `v1` could drop a shelf, with the permission as `v1` named it.
+const SHELVES_V1: str = r##"
+service Shelves {
+    version "v1"
+    protocol json
+    auth bearer
+    notFound Missing
+    resources [Shelf]
+    errors [ValidationException]
+}
+error Missing {
+    status 404
+    message: string
+}
+resource Shelf {
+    id shelfId: string
+    permission read = "shelf:read"
+    permission drop = "shelf:drop"
+}
+readonly operation GetShelf on Shelf {
+    http GET "/shelves/{shelfId}"
+    requires read
+    input { $shelfId }
+}
+"##
+
+const DROP_SHELF: str = r##"
+idempotent operation DropShelf on Shelf {
+    http DELETE "/shelves/{shelfId}"
+    requires drop
+    input { $shelfId }
+}
+"##
+
+/// The shelves at `v2`, without `DropShelf`; `drop` is what is left of its permission.
+priv fn shelves(drop: str) -> crucible.ir.Service {
+    let latest = SHELVES_V1.replace("\"v1\"", "\"v2\"").replace("    permission drop = \"shelf:drop\"\n", drop)
+    let step = crucible.ir.VersionStep.Hooked {
+        kind: "remove operation"
+        operations: [shape("DropShelf")]
+        hook: .RemoveOperation { operation: shape("DropShelf") }
+        is_async: false
+        docs: .None
+    }
+    served(lowered("$SHELVES_V1$DROP_SHELF$VALIDATION_ERROR"), lowered("$latest$VALIDATION_ERROR"), [step])
+}
+
+test "a removed operation is authorized by the permission the current model has for it" {
+    // The current model calls the permission `remove`; its value is what principals hold.
+    let text = server_text(shelves("    permission remove = \"shelf:drop\"\n"), server_options())?
+    let v1 = within_namespace(text, "shelves.v1")
+    assert declaration(v1, "priv fn drop_shelf_checks(") == r##"priv fn drop_shelf_checks(value: std.json.Value) -> std.Option<std.Vec<crucible.wire.Check>> {
+    let input: DropShelfInput = DropShelfInput.from_json(value) catch { crucible.wire.DecodeError { .. } => return .None }
+    let out: std.Vec<crucible.wire.Check> = []
+    out.push(crucible.wire.Check.declared(0, shelves.permissions.shelf__remove(), crucible.wire.ResourceRef.new(shelves.permissions.shelf_resource(), [input.shelf_id.clone()])))
+    .Some(out)
+}"##
+    assert declaration(v1, "pub fn drop_shelf_operation(").contains("permission: shelves.permissions.shelf__remove()")
+    // A converted operation is authorized by the current requirements alone.
+    assert !v1.contains("get_shelf_checks(")
+}
+
+test "a removed operation whose permission is gone is refused" {
+    assert refusal(shelves(""), server_options()) == "example.test#DropShelf: release `v1` serves `DropShelf` with a legacy handler, which requires `shelf:drop` on `shelf`, which the current model no longer declares"
+}
+
+/// Orders as each release froze them: `v2` counts them, names the address's country, and can
+/// refuse one.
+const ORDERS_V1: str = r##"
+service Orders {
+    version "v1"
+    protocol json
+    operations [PutOrder]
+    errors [ValidationException]
+}
+operation PutOrder {
+    http POST "/orders"
+    input {
+        item: string
+        ship: Address
+    }
+    output { ship: Address }
+}
+structure Address { line: string }
+"##
+
+const ORDERS_V2: str = r##"
+service Orders {
+    version "v2"
+    protocol json
+    operations [PutOrder]
+    errors [ValidationException]
+}
+operation PutOrder {
+    http POST "/orders"
+    input {
+        item: string
+        count: integer
+        ship: Address
+    }
+    output { ship: Address }
+    errors [SoldOut]
+}
+structure Address {
+    line: string
+    country: string
+}
+error SoldOut {
+    status 409
+    reason: string
+    note?: string
+}
+"##
+
+priv fn orders(steps: Vec<crucible.ir.VersionStep>) -> crucible.ir.Service {
+    served(lowered("$ORDERS_V1$VALIDATION_ERROR"), lowered("$ORDERS_V2$VALIDATION_ERROR"), steps)
+}
+
+priv fn hooked(kind: str, hook: crucible.ir.Hook) -> crucible.ir.VersionStep {
+    .Hooked { kind: kind.clone(), operations: [shape("PutOrder")], hook: hook.clone(), is_async: false, docs: .None }
+}
+
+priv fn reshaped() -> crucible.ir.VersionStep {
+    hooked("reshape", .Reshape { old: shape("Address"), new: shape("Address"), members: ["line"], into: "country" })
+}
+
+/// How `PutOrder` crosses from `v1`.
+priv fn order_crossing(steps: Vec<crucible.ir.VersionStep>) -> str fails { crucible.codegen.CodegenError } {
+    declaration(within_namespace(server_text(orders(steps), server_options())?, "orders.v1"), "priv fn put_order_crossing(")
+}
+
+/// An error an older client never saw, answered as the validation error it knows.
+priv fn sold_out(new: str) -> crucible.ir.VersionStep {
+    .AddError {
+        operation: shape("PutOrder")
+        error: shape("SoldOut")
+        downgrade: shape("ValidationException")
+        members: [crucible.ir.MemberPair { downgrade: "message", new: new.clone() }]
+        docs: .None
+    }
+}
+
+test "a required member an older request lacks gets its default" {
+    let step = crucible.ir.VersionStep.Require { old: shape("PutOrderInput"), new: shape("PutOrderInput"), member: "count", from: "", default: std.json.Value.parse("1")?, docs: .None }
+    assert order_crossing([step])? == r##"priv fn put_order_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        upgrade: [
+            crucible.server.Transform.Default { at: [], member: "count", value: "1" },
+        ]
+    }
+}"##
+}
+
+test "a required member the service must work out is filled before anything else" {
+    let step = hooked("require", .Require { old: shape("PutOrderInput"), new: shape("PutOrderInput"), member: "count", from: "" })
+    let crossing = order_crossing([reshaped(), step.clone()])?
+    assert crossing == r##"priv fn put_order_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        upgrade: [
+            crucible.server.Transform.Fill { at: [], member: "count", hook: "v1.require_put_order_input_count" },
+            crucible.server.Transform.Hook { at: [.Field { name: "ship" }], hook: "v1.upgrade_address" },
+        ]
+        downgrade: [
+            crucible.server.Transform.Hook { at: [.Field { name: "ship" }], hook: "v1.downgrade_address" },
+        ]
+    }
+}"##
+    let text = server_text(orders([reshaped(), step]), server_options())?
+    assert declaration(within_namespace(text, "orders.v1"), "pub service Migration {") == r##"pub service Migration {
+    /// `reshape Address`: a response's value, as this version's clients read it.
+    ///
+    /// Needed by `PutOrder`.
+    fn downgrade_address(value: orders.Address) -> orders.v1.Address fails { crucible.server.OpError }
+
+    /// `require PutOrderInput.count by hook`: the value an older request could not send, from the rest of it.
+    ///
+    /// Needed by `PutOrder`.
+    fn require_put_order_input_count(value: orders.v1.PutOrderInput) -> i32 fails { crucible.server.OpError }
+
+    /// `reshape Address`: an older request's value, as the next version reads it.
+    ///
+    /// Needed by `PutOrder`.
+    fn upgrade_address(value: orders.v1.Address) -> orders.Address fails { crucible.server.OpError }
+}"##
+}
+
+test "a newer error reaches an older client as one it knows" {
+    assert order_crossing([sold_out("reason")])? == r##"priv fn put_order_crossing() -> crucible.server.Conversion {
+    crucible.server.Conversion {
+        errors: [
+            crucible.server.ErrorDowngrade { from: "SoldOut", to: orders.ValidationException.info(), members: [crucible.server.Swap { from: "reason", to: "message" }] },
+        ]
+    }
+}"##
+    // The older error's message is required, so it cannot come from an optional member.
+    assert refusal(orders([sold_out("note")]), server_options()) == "example.test#ValidationException: ValidationException requires `message`, but `note` is optional on SoldOut; an error without it could not reach older clients"
+    assert refusal(orders([sold_out("absent")]), server_options()).contains("or no `absent` on SoldOut, which the step from API version v1 maps")
+}
+
+test "a newer error an older client cannot be sent is refused" {
+    // The older error gained a member the step says nothing of.
+    let gained = orders([sold_out("reason")])
+    let id = shape("ValidationException")
+    if gained.shape(id) is .Some(found) {
+        if found.to_owned() is .Structure(known) {
+            let changed = known.clone()
+            let code = changed.members[0].clone()
+            code.name = "code"
+            changed.members.push(code)
+            gained.shapes.insert(id, .Structure(changed))
+        }
+    }
+    assert refusal(gained, server_options()) == "example.test#ValidationException: ValidationException now requires `code`, which the step from API version v1 does not fill; older clients could not be sent it"
+
+    let unknown = crucible.ir.VersionStep.AddError { operation: shape("PutOrder"), error: shape("Gone"), downgrade: shape("ValidationException"), members: [], docs: .None }
+    assert refusal(orders([unknown]), server_options()) == "example.test#Gone: `add PutOrder.errors Gone downgrade ValidationException`, in the migration from API version v1, names example.test#Gone, which the current model does not have; PutOrder is not converted across it"
+    let nowhere = crucible.ir.VersionStep.AddError { operation: shape("PutOrder"), error: shape("SoldOut"), downgrade: shape("Gone"), members: [], docs: .None }
+    assert refusal(orders([nowhere]), server_options()) == "example.test#Gone: error example.test#Gone, which older clients get in place of example.test#SoldOut, is not in the current model"
+}
+
+test "an error downgrade on an operation a later version removes is refused" {
+    let service = orders([sold_out("reason")])
+    let current = lowered("${ORDERS_V2.replace("[PutOrder]", "[Ping]").replace("\"v2\"", "\"v3\"")}operation Ping { http POST \"/ping\" }$VALIDATION_ERROR")
+    let middle = lowered("$ORDERS_V2$VALIDATION_ERROR")
+    let removed = hooked("remove operation", .RemoveOperation { operation: shape("PutOrder") })
+    current.versions = [
+        service.versions[0].clone(),
+        crucible.ir.ApiVersion { name: "v2", service: Box.new(middle.clone()), release: Box.new(middle), steps: [removed] },
+    ]
+    assert refusal(current, server_options()) == "example.test#SoldOut: an error downgrade on PutOrder, which a later version removes, is not converted yet"
+}
+
+test "a crossing nothing can convert is refused" {
+    let step = hooked("retype", .Retype { old: shape("Address"), new: shape("Address"), member: "line", from: "line", by: .Conversion })
+    assert refusal(orders([step]), server_options()) == "example.test#PutOrder: a `retype` step without `by hook` needs a declared `conversion`, which is not generated yet; add `by hook` to the step"
+    let streaming = SHOP_V2.replace("    output {\n        title: string\n        size: Size\n    }\n", "    output stream Event\n")
+    let current = lowered("${streaming}union Event { size: Size }\n$VALIDATION_ERROR")
+    assert refusal(served(lowered("$SHOP_V1$VALIDATION_ERROR"), current, []), server_options()).contains("example.test#GetItem: response cardinality changed between unary and streaming in API versions v1 and v2;")
+}
+
+test "two releases with one Blood name are refused" {
+    let service = shop([renamed(), added()])
+    service.versions[0].name = "2026-09-04"
+    service.version = "2026_09_04"
+    assert refusal(service, server_options()) == "example.test#Shop: API version \"2026_09_04\" has the same Blood name, V2026_09_04, as another"
+    service.versions[0].name = "v 1"
+    assert refusal(service, server_options()) == "example.test#Shop: API version \"v 1\" travels in a header: use visible ASCII without spaces"
+}
+
+test "an older release's patterns must compile too" {
+    let service = shop([renamed(), added()])
+    let old = patterned(lowered("$SHOP_V1$VALIDATION_ERROR"), "GetItemInput", "(?<=a)b")
+    service.versions[0].service = Box.new(old.clone())
+    service.versions[0].release = Box.new(old)
+    assert refusal(service, server_options()) == "example.test#GetItemInput$$id: @pattern \"(?<=a)b\" does not compile faithfully for Blood's regex package: it uses syntax the engine reads differently, in API version v1"
+}
+
+test "a release whose shape has the name of its migration is refused" {
+    let old = lowered("${ORDERS_V1.replace("Address", "Migration")}$VALIDATION_ERROR")
+    let latest = lowered("${ORDERS_V2.replace("Address", "Migration")}$VALIDATION_ERROR")
+    let step = hooked("reshape", .Reshape { old: shape("Migration"), new: shape("Migration"), members: ["line"], into: "country" })
+    assert refusal(served(old, latest, [step]), server_options()).contains("release `v1` declares `Migration`, the name of the service its migration's hooks generate;")
+}
+
+test "a client is one release's alone" {
+    let text = client_text(shop([renamed(), added()]), client_options())?
+    assert !text.contains("shop_sdk.v1")
+    assert text.contains("api_version: .Some(\"v2\")")
+}
+
+test "an operation missing from an older release's projection is refused" {
+    let service = shop([renamed(), added()])
+    let projected = service.versions[0].service.view().to_owned()
+    projected.operations = []
+    service.versions[0].service = Box.new(projected)
+    assert refusal(service, server_options()) == "example.test#GetItem: GetItem is in the current model but not in API version v1 as it sees it; nothing serves it at v1"
+}
+
+test "a server is not generated from an SDK line" {
+    let service = crucible.ir.line(shop([renamed(), added()]), "v1")?
+    assert refusal(service, server_options()) == "example.test#Shop: this model is release \"v1\" as the current model sees it, an SDK line: a server serves every release from the current model, so generate it without an API version"
+}
+
+test "a hook runs on the older release's types" {
+    let text = server_text(orders([reshaped(), hooked("require", .Require { old: shape("PutOrderInput"), new: shape("PutOrderInput"), member: "count", from: "" })]), server_options())?
+    assert missing(declaration(text, "pub layer Dispatcher:"), ["\"v1.upgrade_address\" => ", "\"v1.require_put_order_input_count\" => "]) == ""
+    let v1 = within_namespace(text, "orders.v1")
+    assert declaration(v1, "priv fn run_upgrade_address(") == r##"priv fn run_upgrade_address(value: std.json.Value) -> std.Result<std.json.Value, crucible.server.Failure> needs { Migration } {
+    try {
+        let input: orders.v1.Address = orders.v1.take_upgrade_address(value)?
+        .Ok(orders.give_upgrade_address(Migration.upgrade_address(input)?))
+    } catch {
+        crucible.server.OpError { failure } => .Err(failure)
+        crucible.wire.DecodeError { message, .. } => .Err(crucible.server.Failure.internal("migration hook upgrade_address: $message"))
+    }
+}"##
+    assert declaration(v1, "priv fn take_upgrade_address(") == "priv fn take_upgrade_address(value: std.json.Value) -> Address fails { crucible.wire.DecodeError } {\n    Address.from_json(value)?\n}"
+    assert declaration(within_namespace(text, "orders"), "priv fn give_upgrade_address(") == "priv fn give_upgrade_address(value: Address) -> std.json.Value {\n    value.to_json()\n}"
+}
+
+test "a handler reads the version a request is served at" {
+    let names = within_namespace(server_text(shop([renamed(), added()]), server_options())?, "shop.versions")
+    assert names.contains("pub const CURRENT: ApiVersion = ApiVersion.V2\n")
+    assert declaration(names, "pub fn ApiVersion.name(") == "pub fn ApiVersion.name(value: ApiVersion) -> str {\n    match value {\n        .V1 => \"v1\"\n        .V2 => \"v2\"\n    }\n}"
+    assert declaration(names, "pub fn ApiVersion.of(") == r##"pub fn ApiVersion.of(ctx: crucible.server.RequestContext) -> ApiVersion {
+    let std.Option.Some(name) = ctx.api_version.clone() else { return CURRENT }
+    match name {
+        "v1" => ApiVersion.V1
+        _ => CURRENT
+    }
+}"##
+}
+
+test "strict inputs tolerate what an older release's answers share with its requests" {
+    let opts = server_options()
+    opts.server.strict_inputs = true
+    let v1 = within_namespace(server_text(orders([reshaped(), hooked("require", .Require { old: shape("PutOrderInput"), new: shape("PutOrderInput"), member: "count", from: "" })]), opts)?, "orders.v1")
+    assert declaration(v1, "pub fn PutOrderInput.from_json(").contains("members.check([\"item\", \"ship\"], true)?")
+    // `Address` is also in the output, where a newer release's answer may have members `v1` lacks.
+    assert declaration(v1, "pub fn Address.from_json(").contains("members.check([\"line\"], false)?")
+}

@@ -1,0 +1,182 @@
+/// Which modelled errors the framework answers a rejected request, a failure of its own or an
+/// unknown operation with (Rust `errors.rs`). The runtime fills them by member name, so what is
+/// settled here is that it can.
+namespace crucible.codegen.blood
+
+/// Whether the member's enum has `standard` exactly as the runtime writes it: another casing
+/// (`CANNOT_PARSE`) would answer with a value the model does not have.
+priv fn enum_has(service: crucible.ir.Service, member: crucible.ir.Member, standard: str) -> bool {
+    let .Some(shape) = service.shape(member.target) else { return false }
+    let .Enum(values) = shape else { return false }
+    for v in values.values {
+        if v.value == standard { return true }
+    }
+    false
+}
+
+/// What an error is being filled for.
+@derive(Copy, Eq)
+priv enum Answer {
+    Rejection
+    Internal
+    Unknown
+}
+
+/// Whether every required member of error `id` is one the framework knows.
+priv fn fillable(service: crucible.ir.Service, id: crucible.ir.ShapeId, answer: Answer) -> bool {
+    let .Some(shape) = structure_of(service, .Some(id.clone())) else { return false }
+    for m in shape.members {
+        // The runtime writes an optional `reason` too.
+        let reasoned = m.name == "reason" && answer != .Internal && is_enum(service, m.target)
+        if !m.required_without_default() && !reasoned { continue }
+        let text = simple_kind(service, m.target) == .Some(.String)
+        let known = match m.name {
+            "message" | "requestId" => text
+            "reason" => match answer {
+                .Rejection => enum_has(service, m, "cannotParse") && enum_has(service, m, "fieldValidationFailed")
+                .Unknown => enum_has(service, m, "unknownOperation")
+                .Internal => false
+            }
+            "fieldList" => answer == .Rejection && lists_fields(service, m)
+            _ => false
+        }
+        if !known { return false }
+    }
+    true
+}
+
+/// Whether the member is a list of structures the framework can fill with a `path` and a
+/// `message`.
+priv fn lists_fields(service: crucible.ir.Service, member: crucible.ir.Member) -> bool {
+    let .Some(shape) = service.shape(member.target) else { return false }
+    let .List(list) = shape else { return false }
+    let .Some(item) = structure_of(service, .Some(list.member.target.clone())) else { return false }
+    for m in item.members {
+        let known = m.name == "path" || m.name == "name" || m.name == "message"
+        if m.required_without_default() && !known { return false }
+    }
+    true
+}
+
+/// The errors whose name or fault picks them, when exactly one does.
+priv fn only_error(service: crucible.ir.Service, picks: (crucible.ir.ShapeId, crucible.ir.ErrorInfo) -> bool) -> Option<crucible.ir.ShapeId> {
+    let found: Option<crucible.ir.ShapeId> = .None
+    for id in error_shapes(service) {
+        let .Some(shape) = structure_of(service, .Some(id.clone())) else { continue }
+        let .Some(error) = shape.error else { continue }
+        if !picks(id, error) { continue }
+        if found.is_some() { return .None }
+        found = .Some(id.clone())
+    }
+    found
+}
+
+/// Whether `configured` names an error the service reaches, saying so when it does not.
+priv fn configured_error(service: crucible.ir.Service, configured: Option<crucible.ir.ShapeId>, what: str, mut diagnostics: crucible.ir.Diagnostics) -> bool {
+    let .Some(id) = configured else { return true }
+    if structure_of(service, .Some(id.clone())) is .Some(s) {
+        if s.error.is_some() { return true }
+    }
+    diagnostics.push(id, "the configured $what is not an @error structure the service reaches")
+    false
+}
+
+/// The errors the framework answers with, and what is wrong with the configured ones.
+priv fn answered_errors(service: crucible.ir.Service, opts: crucible.codegen.ServerOptions, mut diagnostics: crucible.ir.Diagnostics) -> AnsweredErrors {
+    let out = AnsweredErrors {}
+    let validation_ok = configured_error(service, opts.validation_error, "validation error", mut diagnostics)
+    let internal_ok = configured_error(service, opts.internal_error, "internal error", mut diagnostics)
+    let unknown_ok = configured_error(service, opts.unknown_operation_error, "unknown-operation error", mut diagnostics)
+    let validation = opts.validation_error.clone()
+    if validation.is_none() { validation = only_error(service, { id, _ => id.name.contains("Validation") }) }
+    let rejects = false
+    if validation is .Some(id) {
+        rejects = fillable(service, id, .Rejection)
+        if rejects { out.reject = .Some(wire_code(service, id)) }
+        if !rejects && validation_ok && opts.validation_error.is_some() {
+            let recovery = if opts.require_rejection {
+                "leave it unset, call `.custom_rejections()`, and answer Dispatcher.reject instead"
+            } else {
+                "leave it unset and answer Dispatcher.reject instead"
+            }
+            diagnostics.push(id, "the configured validation error has required members crucible cannot fill; $recovery")
+        }
+    }
+    if opts.require_rejection && !rejects && opts.validation_error.is_none() {
+        diagnostics.push(service.id, "the service needs a fillable validation error before it can start; add `use crucible.errors#ValidationException` and `errors: [ValidationException]` to the service, or name a declared error in the validation-error option; services that answer Dispatcher.reject themselves can turn require-rejection off")
+    }
+    let internal = opts.internal_error.clone()
+    if internal.is_none() { internal = only_error(service, { _, error => error.fault == .Server && error.status == 500 }) }
+    if internal is .Some(id) {
+        if fillable(service, id, .Internal) {
+            out.internal = .Some(wire_code(service, id))
+        } else if opts.internal_error.is_some() && internal_ok {
+            diagnostics.push(id, "the configured internal error has required members besides `message`")
+        }
+    }
+    let unknown: Option<crucible.ir.ShapeId> = opts.unknown_operation_error.clone()
+    if unknown.is_none() {
+        let shared = crucible.ir.ShapeId.new("crucible.errors", "UnknownOperationException")
+        if structure_of(service, .Some(shared.clone())) is .Some(s) {
+            if s.error.is_some() { unknown = .Some(shared) }
+        }
+    }
+    if unknown is .Some(id) {
+        if structure_of(service, .Some(id.clone())) is .Some(s) {
+            if s.error is .Some(error) {
+                if error.fault != .Client || error.status != 404 {
+                    diagnostics.push(id, "the unknown-operation error must be a client error with HTTP status 404")
+                }
+            }
+        }
+        if fillable(service, id, .Internal) {
+            out.unknown = .Some(wire_code(service, id))
+        } else if unknown_ok {
+            diagnostics.push(id, "the unknown-operation error has required members besides `message` and `requestId`")
+        }
+        return out
+    }
+    // Without one of its own, the validation error answers when its `reason` can say so.
+    if validation is .Some(id) {
+        if structure_of(service, .Some(id.clone())) is .Some(s) {
+            if s.member("reason") is .Some(reason) {
+                if enum_has(service, reason, "unknownOperation") && fillable(service, id, .Unknown) { out.unknown = .Some(wire_code(service, id)) }
+            }
+        }
+    }
+    out
+}
+
+/// Every `@pattern` must translate, and compile, for the engine validators run on. `release` ends
+/// the message of an older release's model, and is empty for the current one.
+priv fn check_patterns(service: crucible.ir.Service, release: str, mut diagnostics: crucible.ir.Diagnostics) {
+    for e in service.shapes.entries {
+        match e.value {
+            .Structure(s) | .Union(s) => {
+                for m in s.members { check_pattern(e.key.with_member(m.name), m, release, mut diagnostics) }
+            }
+            .List(l) => check_pattern(e.key.with_member("member"), l.member, release, mut diagnostics)
+            .Map(m) => {
+                check_pattern(e.key.with_member("key"), m.key, release, mut diagnostics)
+                check_pattern(e.key.with_member("value"), m.value, release, mut diagnostics)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_pattern(id: crucible.ir.ShapeId, member: crucible.ir.Member, release: str, mut diagnostics: crucible.ir.Diagnostics) {
+    let .Some(pattern) = member.constraints.pattern else { return }
+    let problem: Option<str> = try {
+        if member.constraints.rust_pattern()? is .Some(translated) {
+            let _ = regex.Matcher.compile(translated, regex.CompileOptions {})?
+        }
+        .None
+    } catch {
+        crucible.ir.PatternError { .. } => .Some("it uses syntax the engine reads differently")
+        regex.Refused { .. } => .Some("the engine refuses it")
+    }
+    if problem is .Some(reason) {
+        diagnostics.push(id, "@pattern ${literal(pattern)} does not compile faithfully for Blood's regex package: $reason$release")
+    }
+}

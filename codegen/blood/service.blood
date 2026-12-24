@@ -1,0 +1,157 @@
+/// One file of server bindings (Rust `lib.rs`): the current contract, its permissions and roles,
+/// every older release still served, and the dispatcher over them all.
+namespace crucible.codegen.blood
+
+/// The server bindings of `service`, as the text of `crucible_service.blood`.
+priv fn server_file(service: crucible.ir.Service, opts: crucible.codegen.ServerOptions) -> str fails { crucible.codegen.CodegenError } {
+    if crucible.ir.is_line(service) {
+        fail crucible.codegen.CodegenError.at(service.id, "this model is release \"${service.version}\" as the current model sees it, an SDK line: a server serves every release from the current model, so generate it without an API version")
+    }
+    let diagnostics = crucible.ir.Diagnostics.new()
+    check_type_names(service, mut diagnostics)
+    check_patterns(service, "", mut diagnostics)
+    let root = service_namespace(service)
+    let c = contract(service, root, root, false, opts.strict_inputs, crucible.ir.IdSet.new())
+    check_operation_names(c, mut diagnostics)
+    let d = Dispatch {}
+
+    let w = crucible.codegen.common.CodeWriter.new("    ")
+    let answered = answered_errors(service, opts, mut diagnostics)
+    emit_models(c, mut w, mut diagnostics)
+    emit_errors(c, mut w)
+    let taken = crucible.ir.StrSet.new()
+    for op in service.operations {
+        emit_operation(c, mut w, op, opts.mcp, mut diagnostics)
+        emit_obligations(c, mut w, op, mut taken, mut diagnostics)
+        let id = d.take_id()
+        d.routes.push("b.add_operation($id, ${descriptor_name(op)}())?")
+        d.check_input(c, op, id)
+        d.serve(c, op, id)
+    }
+    if !service.channels.is_empty() { emit_message_text(mut w) }
+    for channel in service.channels {
+        emit_channel(c, mut w, channel, mut d, mut diagnostics)
+        emit_obligations(c, mut w, connect_operation(channel), mut taken, mut diagnostics)
+    }
+    emit_redactions(c, mut w)
+    if opts.mcp { emit_mcp_tools(service, c.strict, mut w, mut diagnostics) }
+    emit_service_info(c, mut w, answered, opts.mcp)
+    if opts.explorer is .Some(audience) { emit_explorer(service, audience, mut w, mut diagnostics) }
+
+    let older = emit_versions(c, opts, mut w, mut d, mut diagnostics)
+    emit_dispatcher(c, mut w, d)
+
+    let out = crucible.codegen.common.model_banner(service)
+    out.push(server_header(service, root, "${w.text()}$older".contains("regex.Matcher")))
+    push_namespace(mut out, root, w.text())
+    if !service.permissions.is_empty() {
+        let p = crucible.codegen.common.CodeWriter.new("    ")
+        emit_permissions(c, mut p, mut diagnostics)
+        push_namespace(mut out, "$root.permissions", p.text())
+    }
+    if declares_roles(service) {
+        let r = crucible.codegen.common.CodeWriter.new("    ")
+        emit_roles(c, mut r, mut diagnostics)
+        push_namespace(mut out, "$root.roles", r.text())
+    }
+    out.push(older)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+    "${crucible.codegen.common.trim_end(out)}\n"
+}
+
+/// What the file is and what the package it is in needs.
+priv fn server_header(service: crucible.ir.Service, root: str, patterns: bool) -> str {
+    let out = "// The package this file is in depends on `crucible.wire`, `crucible.compat_pure` and\n// `crucible.server`"
+    if patterns { out.push(", and on the toolchain's `regex`") }
+    out.push(". An application implements each contract service, installs `$root.Dispatcher`\n// beside them, and serves it with a host of `crucible.server` or `crucible.lambda`.\n\n")
+    out
+}
+
+/// `text` in namespace `ns`, after the helpers it calls.
+priv fn push_namespace(mut out: str, ns: str, text: str) {
+    out.push("namespace $ns\n\n")
+    out.push(helpers(text))
+    out.push(crucible.codegen.common.trim_end(text))
+    out.push("\n\n")
+}
+
+/// The support functions `text` calls, declared beside it. They are written only where they are
+/// used, so a small model's file stays small.
+priv fn helpers(text: str) -> str {
+    let w = crucible.codegen.common.CodeWriter.new("    ")
+    if text.contains("finite_f32_json(") {
+        w.line("/// A `float`'s JSON number: the shortest text that reads back as it.")
+        w.open("priv fn finite_f32_json(value: f32) -> std.json.Value fails { crucible.wire.DecodeError } {")
+        w.open("if !value.is_finite() {")
+        w.line("fail crucible.wire.DecodeError.data(\"a number that is not finite has no JSON\")")
+        w.close("}")
+        w.line("crucible.wire.json_number(crucible.wire.f32_text(value))")
+        w.close("}")
+        w.blank()
+    }
+    if text.contains("finite_f64_json(") {
+        w.line("/// A `double`'s JSON number.")
+        w.open("priv fn finite_f64_json(value: f64) -> std.json.Value fails { crucible.wire.DecodeError } {")
+        w.line("let text: str = crucible.wire.f64_json(value) ?? fail crucible.wire.DecodeError.data(\"a number that is not finite has no JSON\")")
+        w.line("crucible.wire.json_number(text)")
+        w.close("}")
+        w.blank()
+    }
+    if text.contains("integer_decimal(") {
+        w.line("/// A big integer as the decimal its bounds are compared with.")
+        w.open("priv fn integer_decimal(value: crucible.wire.BigInteger) -> crucible.compat_pure.BigDecimal {")
+        w.line("// A scale of zero is always in range.")
+        w.open("crucible.compat_pure.BigDecimal.from_parts(value.value, 0) catch {")
+        for variant in ["Malformed", "ScaleOverflow", "InexactScale", "TooLarge"] {
+            w.line("crucible.compat_pure.BigDecimalError.$variant => crucible.compat_pure.BigDecimal.zero()")
+        }
+        w.close("}")
+        w.close("}")
+        w.blank()
+    }
+    if text.contains("wide_integer(") {
+        w.line("/// A bound past 64 bits.")
+        w.open("priv fn wide_integer(text: str) -> std.Option<std.bigint.BigInt> {")
+        w.line("let bound: std.bigint.BigInt = std.bigint.BigInt.parse(text) catch { std.Malformed { .. } => return .None }")
+        w.line(".Some(bound)")
+        w.close("}")
+        w.blank()
+    }
+    if text.contains("unwritten(") {
+        w.line("/// A value of the service's own that has no JSON: only its place is logged.")
+        w.open("priv fn unwritten(name: str, error: crucible.wire.DecodeError) -> crucible.server.Failure {")
+        w.line("crucible.server.Failure.internal(\"$$name: the value does not encode: $${error.message}\")")
+        w.close("}")
+        w.blank()
+    }
+    w.text()
+}
+
+/// `explorer()`: the embedded API explorer's configuration, for local development.
+priv fn emit_explorer(service: crucible.ir.Service, audience: crucible.ir.Audience, mut w: crucible.codegen.common.CodeWriter, mut diagnostics: crucible.ir.Diagnostics) {
+    let described: Option<crucible.codegen.common.Description> = try {
+        .Some(crucible.codegen.common.describe_for_explorer(crucible.ir.project(service, audience)?)?)
+    } catch {
+        crucible.ir.AudienceRefused { diagnostics: found } => {
+            for d in found.items { diagnostics.push(d.shape, d.message) }
+            .None
+        }
+        crucible.codegen.common.DescribeRefused { diagnostics: found } => {
+            for d in found.items { diagnostics.push(d.shape, d.message) }
+            .None
+        }
+    }
+    let .Some(description) = described else { return }
+    let text = description.to_json()
+    // Read as data, so a key such as `__proto__` has no object-literal meaning.
+    let script = "globalThis.CRUCIBLE_DESCRIPTION = JSON.parse(${crucible.ir.json_compact(.Str { value: text.clone() })});\n"
+    w.line("/// The API explorer over this contract, for `AppConfig.explorer`. Only this machine is let in")
+    w.line("/// until the caller says otherwise.")
+    w.open("pub fn explorer() -> crucible.server.Explorer {")
+    w.open("crucible.server.Explorer {")
+    w.line("description_json: ${literal(text)}")
+    w.line("description_script: ${literal(script)}")
+    w.close("}")
+    w.close("}")
+    w.blank()
+}
