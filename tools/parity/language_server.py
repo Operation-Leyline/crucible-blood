@@ -7,6 +7,7 @@ output, and the diagnostics published for a file are its contents.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import queue
 import random
@@ -59,7 +60,7 @@ FORMAT = {"tabSize": 4, "insertSpaces": True}
 
 
 class Stopped(Exception):
-    """The server ended, or did not answer in time."""
+    """The server ended."""
 
 
 class Server:
@@ -69,7 +70,8 @@ class Server:
         self.diagnostics: dict[str, list[dict]] = {}
         self.requests: list[dict] = []
         self.sent = 0
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def read(self) -> None:
         stream = self.process.stdout
@@ -98,17 +100,19 @@ class Server:
     def ask(self, method: str, params: Any) -> Any:
         self.sent += 1
         self.send({"id": self.sent, "method": method, "params": params})
-        while True:
-            message = self.next(PATIENCE)
+        until = time.monotonic() + PATIENCE
+        while (left := until - time.monotonic()) > 0:
+            try:
+                message = self.next(left)
+            except queue.Empty:
+                break
             if "method" not in message and message.get("id") == self.sent:
                 return message.get("result", message.get("error"))
+        raise TimeoutError(f"{self.process.args[0]} did not answer {method} in {PATIENCE} s")
 
     def next(self, timeout: float) -> dict:
         """The next message, noted if it is not an answer."""
-        try:
-            message = self.messages.get(timeout=timeout)
-        except queue.Empty:
-            raise Stopped("did not answer") from None
+        message = self.messages.get(timeout=timeout)
         if message is None:
             raise Stopped(f"stopped with exit code {self.end()}")
         if message.get("method") == "textDocument/publishDiagnostics":
@@ -120,9 +124,12 @@ class Server:
         return message
 
     def drain(self) -> bool:
-        """Notes what has arrived, and says whether anything had."""
+        """Notes what has arrived, and says whether anything had. That the server has ended is left
+        for the next question to find, which writes it down."""
         arrived = False
-        while not self.messages.empty():
+        for _ in range(self.messages.qsize()):
+            if self.messages.queue[0] is None:
+                break
             self.next(0)
             arrived = True
         return arrived
@@ -146,7 +153,10 @@ class Server:
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait()
-        self.process.stdin.close()
+        self.reader.join()
+        self.process.stdout.close()
+        with contextlib.suppress(BrokenPipeError):  # What a server that ended had not read.
+            self.process.stdin.close()
 
 
 class Session:
@@ -187,10 +197,13 @@ class Session:
     def settle(self) -> None:
         """Waits for the work the servers do while nobody asks them anything: until both have been
         idle and silent for a while."""
-        quiet = time.monotonic()
+        quiet = started = time.monotonic()
         while time.monotonic() - quiet < QUIET:
-            if any([server.drain() or server.is_busy() for server in self.servers]):
+            restless = [str(server.process.args[0]) for server in self.servers if server.drain() or server.is_busy()]
+            if restless:
                 quiet = time.monotonic()
+                if quiet - started > PATIENCE:
+                    raise TimeoutError(f"{' and '.join(restless)} never came to rest in {PATIENCE} s")
             time.sleep(0.01)
 
     def finish(self) -> None:
@@ -299,6 +312,8 @@ def hold_session(case: Case, model: Path, draw: random.Random, binaries: list[Pa
         session.finish()
     except Stopped:
         pass
+    except TimeoutError as why:
+        return Verdict(case, "fail", f"the case did not run: {why}")
     finally:
         for server in servers:
             server.close()
@@ -329,7 +344,7 @@ def format_model(case: Case, model: Path, draw: random.Random, server: Path, blo
         ran = subprocess.run([str(blood), "fmt", str(roots[1])], capture_output=True, timeout=PATIENCE)
         sides = [Outcome([0], [], [], read_tree(roots[0])), Outcome([ran.returncode], [], [], read_tree(roots[1]))]
         return verdict(case, *sides, started)
-    except (Stopped, subprocess.SubprocessError) as why:
+    except (Stopped, TimeoutError, subprocess.SubprocessError) as why:
         return Verdict(case, "fail", f"the case did not run: {why}")
     finally:
         rust.close()

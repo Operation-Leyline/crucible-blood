@@ -2,8 +2,10 @@
 
 import contextlib
 import io
+import random
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -126,6 +128,59 @@ class Mutations(unittest.TestCase):
         self.assertEqual(language_server.applied("a\n🦀b\n", [{"range": place, "newText": "c"}]), "a\n🦀c\n")
         whole = {"start": {"line": 0, "character": 0}, "end": {"line": 9, "character": 0}}
         self.assertEqual(language_server.applied("a\nb", [{"range": whole, "newText": "c\n"}]), "c\n")
+
+
+# A language server that answers nothing to everything, but for what {when} does.
+SERVER = """#!/usr/bin/env python3
+import json, sys, time
+def send(message):
+    body = json.dumps(message).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+while header := sys.stdin.buffer.readline():
+    sys.stdin.buffer.readline()
+    asked = json.loads(sys.stdin.buffer.read(int(header.split(b":")[1])))
+    method = asked["method"]
+    {when}
+    if "id" in asked:
+        send({"id": asked["id"], "result": None})
+    if method == "exit":
+        sys.exit(0)
+"""
+
+
+class Sessions(unittest.TestCase):
+    def held(self, when: str) -> Verdict:
+        """A session of a server that behaves with one that also does `when`."""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(language_server, "PATIENCE", 1.0):
+            root = Path(directory)
+            (root / "model").mkdir()
+            (root / "model/crucible.toml").write_text(mutations.MANIFEST)
+            (root / "model/a.cru").write_text("struct A {\n a: string\n}\n")
+            for name, does in [("good", "pass"), ("odd", when)]:
+                (root / name).write_text(SERVER.replace("{when}", does))
+                (root / name).chmod(0o755)
+            servers = [root / "good", root / "odd"]
+            return language_server.hold_session(Case("sessions", "x", []), root / "model", random.Random(1), servers, root, Counter())
+
+    def test_equal_servers_pass(self):
+        self.assertEqual(self.held("pass").status, "pass")
+
+    def test_a_server_that_ends_between_questions_fails(self):
+        for method in ["initialized", "textDocument/didOpen", "textDocument/didChange"]:
+            verdict = self.held(f'if method == "{method}": sys.exit(3)')
+            self.assertEqual(verdict.status, "fail", method)
+            self.assertIn("the server stopped with exit code 3", verdict.detail)
+
+    def test_a_server_that_does_not_answer_or_never_rests_fails(self):
+        for when, why in [
+            ('if method == "textDocument/documentSymbol": continue', "did not answer textDocument/documentSymbol"),
+            ('while method == "initialized": pass', "never came to rest"),
+            ('while method == "initialized": send({"method": "window/logMessage"}); time.sleep(0.02)', "never came to rest"),
+        ]:
+            verdict = self.held(when)
+            self.assertEqual(verdict.status, "fail", when)
+            self.assertIn(why, verdict.detail)
 
 
 if __name__ == "__main__":
