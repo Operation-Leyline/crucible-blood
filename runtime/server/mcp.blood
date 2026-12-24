@@ -4,10 +4,29 @@ namespace crucible.server
 
 priv const MCP_VERSIONS: [str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
-/// The MCP endpoint's configuration.
+/// The MCP endpoint's configuration. No operation is a tool until one of the `allow_` members or
+/// `tools` names it; the service's `CustomTools` always are.
 @derive(std.Eq, std.Show)
 pub struct McpConfig {
     pub path: str = "/mcp"
+    /// Expose every generated tool.
+    pub allow_all_external: bool = false
+    /// Expose the operations the model marks with `@mcp`.
+    pub allow_annotated: bool = false
+    /// Operations to expose, by their modelled names.
+    pub allow_operations: Vec<str> = []
+    /// Operations never to expose, whatever allows them.
+    pub deny_operations: Vec<str> = []
+    /// Operations to expose with settings of their own.
+    pub tools: Vec<ToolOverrides> = []
+    /// The largest JSON-RPC request read. `AppConfig.body_limit` holds beside it.
+    pub max_request_bytes: u64 = 1048576u64
+    /// The largest tool output sent, counted as JSON before and after it is projected.
+    pub max_output_bytes: u64 = 1048576u64
+    /// The hosts a request may name, port included. Unset, any.
+    pub allowed_hosts: Option<Vec<str>> = .None
+    /// Answer browsers' preflights, and let the pages of permitted origins read responses.
+    pub cors: Option<McpCors> = .None
     /// The browser origins let in. A request with any other `origin` is refused.
     pub allowed_origins: Vec<str> = []
     pub any_origin: bool = false
@@ -58,6 +77,8 @@ pub fn AuthorizationServerMetadata.cognito(issuer: str, domain: str) -> Authoriz
 priv struct McpEndpoint {
     config: McpConfig
     tools: crucible.wire.ToolRegistry
+    /// What each registered tool is to a caller, in the order of `tools`.
+    exposed: Vec<ExposedTool>
     discovery: Option<McpDiscovery>
     /// The authorization server metadata's path and document.
     metadata: Option<McpDocument>
@@ -73,6 +94,7 @@ priv struct McpDocument {
 priv struct McpDiscovery {
     document: McpDocument
     metadata_url: str
+    /// What the endpoint itself asks for, without its tools' own scopes.
     scopes: str
 }
 
@@ -107,10 +129,11 @@ priv fn mcp_refusal(reason: str) -> BuildError {
     BuildError.Prepare { reason: reason.clone() }
 }
 
-priv fn build_mcp(service: crucible.wire.ServiceInfo, config: McpConfig) -> McpEndpoint fails { BuildError } {
+priv fn build_mcp(service: crucible.wire.ServiceInfo, config: McpConfig, custom: Vec<CustomTool>) -> McpEndpoint fails { BuildError } {
     if !config.path.starts_with("/") || config.path.contains("?") || config.path.contains("#") {
         fail mcp_refusal("MCP path must be an absolute URL path")
     }
+    check_mcp_cors(config)?
     let settled: McpConfig = config.clone()
     if settled.server_name.is_empty() {
         settled.server_name = service.id.clone()
@@ -128,17 +151,26 @@ priv fn build_mcp(service: crucible.wire.ServiceInfo, config: McpConfig) -> McpE
         metadata = .Some(document)
         issuer = .Some(server.issuer.clone())
     }
-    let .Some(descriptors) = service.mcp_tools else {
+    if service.mcp_tools.is_none() && custom.is_empty() {
         fail mcp_refusal("MCP descriptors were not generated; enable MCP for the service's bindings")
     }
-    let tools: crucible.wire.ToolRegistry = try { crucible.wire.ToolRegistry.new(descriptors)? } catch {
+    let modelled: Vec<crucible.wire.ToolDescriptor> = select_tools(config, service.mcp_tools ?? [])?
+    let own: Vec<crucible.wire.ToolDescriptor> = custom_descriptors(custom)?
+    let tools: crucible.wire.ToolRegistry = try { crucible.wire.ToolRegistry.with_custom(modelled, own)? } catch {
         crucible.wire.SchemaError { message } => fail mcp_refusal(message),
     }
+    let exposed: Vec<ExposedTool> = exposed_tools(tools, custom)
+    let scopes: Vec<str> = []
+    for tool in exposed {
+        if tool.scope is .Some(scope) {
+            scopes.push(scope.clone())
+        }
+    }
     let discovery: Option<McpDiscovery> = match config.authorization {
-        .Some(authorization) => .Some(build_discovery(authorization, issuer, config.path)?),
+        .Some(authorization) => .Some(build_discovery(authorization, issuer, config.path, scopes)?),
         .None => .None,
     }
-    for d in descriptors {
+    for d in modelled {
         let served: bool = match service.operation(d.operation) {
             .Some(op) => !op.internal,
             .None => false,
@@ -147,7 +179,7 @@ priv fn build_mcp(service: crucible.wire.ServiceInfo, config: McpConfig) -> McpE
             fail mcp_refusal("MCP tool ${d.name} targets an unavailable or internal operation")
         }
     }
-    McpEndpoint { config: settled, tools, discovery, metadata }
+    McpEndpoint { config: settled, tools, exposed, discovery, metadata }
 }
 
 /// The URL when it is an https one naming a host.
@@ -211,7 +243,7 @@ priv fn json_strings(items: Vec<str>) -> std.json.Value {
     crucible.wire.list_from(move out)
 }
 
-priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, endpoint: str) -> McpDiscovery fails { BuildError } {
+priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, endpoint: str, tool_scopes: Vec<str>) -> McpDiscovery fails { BuildError } {
     let canonical: bool = match https_url(authorization.resource) {
         .Some(url) => url.userinfo.is_empty() && url.query.is_none() && url.fragment.is_none() && url.path == endpoint && url.text == authorization.resource,
         .None => false,
@@ -236,6 +268,10 @@ priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, en
         }
     }
     let scopes: Vec<str> = sorted_unique(authorization.required_scopes)
+    let supported: Vec<str> = scopes.clone()
+    for scope in tool_scopes {
+        supported.push(scope.clone())
+    }
     let joined: str = ""
     for scope in scopes {
         if !scope_is_valid(scope) {
@@ -249,7 +285,7 @@ priv fn build_discovery(authorization: McpAuthorization, issuer: Option<str>, en
     let b = std.json.object()
     b.push("resource", crucible.wire.json_str(authorization.resource))
     b.push("authorization_servers", json_strings(servers))
-    b.push("scopes_supported", json_strings(scopes))
+    b.push("scopes_supported", json_strings(sorted_unique(supported)))
     b.push("bearer_methods_supported", json_strings(["header"]))
     let path = "/.well-known/oauth-protected-resource$endpoint"
     // The resource is `origin` then `endpoint`, checked above.
@@ -299,36 +335,53 @@ priv fn method_refused(allow: str) -> ServerResponse {
     ServerResponse.new(405u16).with_header("allow", allow)
 }
 
+/// A public document with no credentials, which browser clients may read.
+priv fn metadata_answer(method: str, document: McpDocument) -> ServerResponse {
+    if method != "GET" && method != "HEAD" {
+        return method_refused("GET, HEAD")
+    }
+    ServerResponse.json(200u16, document.body)
+        .with_header("cache-control", "public, max-age=3600")
+        .with_header("access-control-allow-origin", "*")
+}
+
 /// What the endpoint answers before the request reaches the pipeline; `.None` lets it in.
 priv fn admit_mcp(spec: ServiceSpec, ctx: RequestContext, head: RequestHead) -> Option<ServerResponse> needs { EndpointGuard } {
     let .Some(mcp) = spec.mcp else { return .None }
-    let reads: bool = head.method == "GET" || head.method == "HEAD"
     if mcp.discovery is .Some(discovery) {
         if head.path == discovery.document.path {
-            if !reads {
-                return .Some(method_refused("GET, HEAD"))
-            }
-            return .Some(ServerResponse.json(200u16, discovery.document.body))
+            return .Some(metadata_answer(head.method, discovery.document))
         }
     }
     if mcp.metadata is .Some(document) {
         if head.path == document.path {
-            if !reads {
-                return .Some(method_refused("GET, HEAD"))
-            }
-            // A public document with no credentials, which browser clients may read.
-            let response = ServerResponse.json(200u16, document.body)
-            response.headers.push("cache-control", "public, max-age=3600")
-            response.headers.push("access-control-allow-origin", "*")
-            return .Some(response)
+            return .Some(metadata_answer(head.method, document))
         }
     }
+    if mcp.config.allowed_hosts is .Some(hosts) {
+        if !mcp_host_allowed(hosts, head.headers) {
+            return .Some(ServerResponse.new(403u16))
+        }
+    }
+    let origins: Vec<str> = head.headers.get_all("origin")
     if !mcp.config.any_origin {
-        let origins: Vec<str> = head.headers.get_all("origin")
         for origin in origins {
             if !mcp.config.allowed_origins.contains(origin) {
                 return .Some(ServerResponse.new(403u16))
             }
+        }
+    }
+    if mcp.config.cors is .Some(cors) {
+        let asks: bool = head.method == "OPTIONS"
+        if origins.len() > 1u64 || asks && origins.is_empty() {
+            return .Some(ServerResponse.new(403u16))
+        }
+        // From here on the page may read the answer, a refusal's challenge above all.
+        for origin in origins {
+            ctx.state.with { mut s => s.mcp_origin = .Some(origin.clone()) }
+        }
+        if asks {
+            return .Some(mcp_preflight(cors, head.headers))
         }
     }
     match EndpointGuard.admit("mcp", head) {
@@ -385,16 +438,35 @@ priv fn rpc_error(id: std.json.Value, code: i32, message: str) -> ServerResponse
     rpc_envelope(id, "error", b.finish())
 }
 
-/// Reads the JSON-RPC message: a tool call selects its operation, anything else is answered
-/// here.
-priv fn identify_mcp(spec: ServiceSpec, ctx: RequestContext, table: Vec<ServedOperation>, req: ServerRequest) -> Identified {
+/// The largest envelope the endpoint reads. No operation's own limit raises it.
+priv fn mcp_body_limit(spec: ServiceSpec, mcp: McpEndpoint) -> u64 {
+    std.num.min(spec.config.body_limit, mcp.config.max_request_bytes)
+}
+
+/// The request as the pipeline sees it: a body over the endpoint's limit is dropped before any
+/// middleware could read it, and its length kept for the refusal.
+priv fn bounded_mcp(spec: ServiceSpec, req: ServerRequest) -> ServerRequest {
+    let .Some(mcp) = spec.mcp else { return req.clone() }
+    let length: u64 = req.body_length()
+    if length <= mcp_body_limit(spec, mcp) {
+        return req.clone()
+    }
+    let out: ServerRequest = ServerRequest { head: req.head.clone(), meta: req.meta.clone() }
+    out.meta.declared_length = length
+    out
+}
+
+/// Reads the JSON-RPC message: a call of a generated tool selects its operation, anything else is
+/// answered here.
+priv fn identify_mcp(spec: ServiceSpec, ctx: RequestContext, table: Vec<ServedOperation>, req: ServerRequest) -> Identified needs { ToolAccessPolicy, CustomTools, std.sys.Clock } {
     let .Some(mcp) = spec.mcp else { return Identified.Failed { failure: unknown_operation() } }
-    if req.body_length() > spec.config.body_limit {
-        return Identified.Failed { failure: Failure.rejected(body_too_large(spec.config.body_limit)) }
+    let limit: u64 = mcp_body_limit(spec, mcp)
+    if req.body_length() > limit {
+        return Identified.Failed { failure: Failure.rejected(body_too_large(limit)) }
     }
     let null: std.json.Value = std.json.Value.Null
     let .Some(message) = crucible.wire.parse_json_opt(req.body.view_of()) else {
-        return Identified.Answered { response: rpc_error(null, jsonrpc.ERR_PARSE_ERROR, "Parse error") }
+        return answered(rpc_error(null, jsonrpc.ERR_PARSE_ERROR, "Parse error"))
     }
     let sent_id: Option<std.json.Value> = crucible.wire.json_get(message, "id")
     let method: Option<str> = json_text_member(message, "method")
@@ -403,53 +475,71 @@ priv fn identify_mcp(spec: ServiceSpec, ctx: RequestContext, table: Vec<ServedOp
         .None => true,
     }
     if json_text_member(message, "jsonrpc") != .Some(jsonrpc.VERSION) || method.is_none() || !id_ok {
-        return Identified.Answered { response: rpc_error(null, jsonrpc.ERR_INVALID_REQUEST, "Invalid Request") }
+        return answered(rpc_error(null, jsonrpc.ERR_INVALID_REQUEST, "Invalid Request"))
     }
     // A notification has no response, whatever its method.
-    let .Some(id) = sent_id else { return Identified.Answered { response: ServerResponse.new(202u16) } }
+    let .Some(id) = sent_id else { return answered(ServerResponse.new(202u16)) }
     let params: std.json.Value = crucible.wire.json_get(message, "params") ?? std.json.object().finish()
     if !json_is_object(params) {
-        return Identified.Answered { response: rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params") }
+        return answered(rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params"))
     }
     let response: ServerResponse = match method ?? "" {
         "initialize" => mcp_initialize(mcp, id, params),
         "ping" => rpc_result(id, std.json.object().finish()),
         "tools/list" => {
-            if crucible.wire.json_get(params, "cursor").is_some() {
+            let listed: ServerResponse = if crucible.wire.json_get(params, "cursor").is_some() {
                 rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "tools/list pagination is not supported")
             } else {
-                rpc_result(id, mcp.tools.list)
+                rpc_result(id, listed_tools(mcp, ctx))
             }
+            // Which tools a caller sees is between it and the service.
+            listed.with_header("cache-control", "private, no-store")
         }
-        "tools/call" => {
-            if select_tool(mcp, ctx, table, id, params, req) is .Some(chosen) {
-                return chosen
-            }
-            rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "Unknown tool or invalid arguments")
-        }
+        "tools/call" => return select_tool(mcp, ctx, table, id, params, req),
         _ => rpc_error(id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found"),
     }
-    Identified.Answered { response }
+    answered(response)
 }
 
-priv fn select_tool(mcp: McpEndpoint, ctx: RequestContext, table: Vec<ServedOperation>, id: std.json.Value, params: std.json.Value, req: ServerRequest) -> Option<Identified> {
-    let .Some(name) = json_text_member(params, "name") else { return .None }
-    let .Some(tool) = mcp.tools.descriptor(name) else { return .None }
+/// Chooses the tool a call names. One that is not exposed and one the policy hides are equally
+/// unknown, before anything is said of its scope or its arguments.
+priv fn select_tool(mcp: McpEndpoint, ctx: RequestContext, table: Vec<ServedOperation>, id: std.json.Value, params: std.json.Value, req: ServerRequest) -> Identified needs { ToolAccessPolicy, CustomTools, std.sys.Clock } {
+    let unknown: ServerResponse = rpc_error(id, jsonrpc.ERR_INVALID_PARAMS, "Unknown tool")
+    let .Some(name) = json_text_member(params, "name") else { return answered(unknown) }
+    let .Some(tool) = exposed_tool(mcp, name) else { return answered(unknown) }
     let arguments: std.json.Value = crucible.wire.json_get(params, "arguments") ?? std.json.object().finish()
-    if !json_is_object(arguments) {
-        return .None
+    let operation: Option<u64> = if tool.summary.operation is .Some(target) { index_of(table, target) } else { .None }
+    let custom: bool = tool.summary.operation.is_none()
+    if !custom && (!json_is_object(arguments) || operation.is_none()) {
+        return answered(unknown)
     }
-    let .Some(index) = index_of(table, tool.operation) else { return .None }
-    let call = McpCall { id: id.clone(), tool: tool.name.clone() }
+    if !tool_is_visible(tool.summary, ctx) {
+        return answered(unknown)
+    }
+    let called = McpToolCall { name: name.clone(), custom }
+    ctx.state.with { mut s => s.tool = .Some(called.clone()) }
+    if tool.scope is .Some(scope) {
+        let held: bool = match ctx.principal() {
+            .Some(principal) => principal.scopes.contains(scope),
+            .None => false,
+        }
+        if !held {
+            return answered(insufficient_scope(mcp, scope))
+        }
+    }
+    let .Some(index) = operation else { return call_custom(mcp, ctx, tool, id, arguments) }
+    let call = McpCall { id: id.clone(), tool: name.clone() }
     ctx.state.with { mut s => s.mcp = .Some(call.clone()) }
-    let empty: ServerRequest = ServerRequest { head: req.head.clone(), meta: req.meta.clone() }
+    // The envelope's length stands in for the input's, so the operation's own limit holds too.
+    let bare: ServerRequest = ServerRequest { head: req.head.clone(), meta: req.meta.clone() }
+    bare.meta.declared_length = req.body_length()
     // The arguments are checked against the tool's schema once the operation middleware has
     // let the call through.
-    let chosen: OperationCall = match mcp.tools.arguments(tool.name, arguments) {
-        .Ok(input) => OperationCall { request: empty, input: .Some(input) },
-        .Err(message) => OperationCall { request: empty, rejection: .Some(crucible.wire.Rejection.malformed("", message)) },
+    let chosen: OperationCall = match mcp.tools.arguments(name, arguments) {
+        .Ok(input) => OperationCall { request: bare, input: .Some(input) },
+        .Err(message) => OperationCall { request: bare, rejection: .Some(crucible.wire.Rejection.malformed("", message)) },
     }
-    .Some(Identified.Chosen { index, call: chosen })
+    Identified.Chosen { index, call: chosen }
 }
 
 /// A string or an integer: JSON-RPC's other ids (null, fractions) are refused.
@@ -521,18 +611,40 @@ priv fn tool_content(text: str, is_error: bool, structured: Option<std.json.Valu
     b.finish()
 }
 
+/// A successful call, with its output both as a value and as text.
+priv fn tool_success(id: std.json.Value, output: std.json.Value, text: str) -> Written {
+    written(rpc_result(id, tool_content(text, false, .Some(output.clone()))))
+}
+
+priv fn output_too_large(id: std.json.Value, limit: u64) -> Written {
+    let said: str = "Tool output exceeds the byte limit. Request fewer results or narrow the query."
+    Written { response: rpc_result(id, tool_content(said, true, .None)), broken: .Some("MCP tool output exceeds $limit bytes") }
+}
+
+priv fn invalid_output(id: std.json.Value, why: str) -> Written {
+    Written { response: rpc_error(id, jsonrpc.ERR_INTERNAL_ERROR, "Output does not conform to outputSchema"), broken: .Some(why.clone()) }
+}
+
+/// A failure of the service's own, whose cause only the log has.
+priv fn internal_rpc_error(id: std.json.Value, cause: str) -> Written {
+    Written { response: rpc_error(id, jsonrpc.ERR_INTERNAL_ERROR, "Internal error"), broken: .Some(cause.clone()) }
+}
+
 priv fn write_mcp_output(spec: ServiceSpec, ctx: RequestContext, op: ServedOperation, value: std.json.Value) -> Written {
     let .Some(mcp) = spec.mcp else { return broken_response("no MCP endpoint is configured") }
     let .Some(call) = current_call(ctx) else { return broken_response("missing MCP call") }
+    let limit: u64 = mcp.config.max_output_bytes
+    // Measured before it is checked, and again as it is sent: projecting can change the length.
+    if op.descriptor.has_output && crucible.wire.canonical_json(value).len() > limit {
+        return output_too_large(call.id, limit)
+    }
     let output: std.json.Value = if op.descriptor.has_output { value.clone() } else { std.json.object().finish() }
     match mcp.tools.output(call.tool, output) {
         .Ok(checked) => {
             let text: str = crucible.wire.canonical_json(checked)
-            written(rpc_result(call.id, tool_content(text, false, .Some(checked))))
+            if text.len() > limit { output_too_large(call.id, limit) } else { tool_success(call.id, checked, text) }
         }
-        .Err(why) => {
-            Written { response: rpc_error(call.id, jsonrpc.ERR_INTERNAL_ERROR, "Output does not conform to outputSchema"), broken: .Some(why) }
-        }
+        .Err(why) => invalid_output(call.id, why),
     }
 }
 
@@ -543,7 +655,10 @@ priv fn write_mcp_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<Ser
     let refused: bool = match resolution {
         .Framework { error } => error == crucible.wire.FrameworkError.Unauthenticated || error == crucible.wire.FrameworkError.Forbidden,
         .Refused { refusal: _ } => true,
-        _ => false,
+        // The service may answer a missing credential with an error of its own.
+        .Modelled { error: _ } => credential_refused(ctx),
+        .Internal { error: _ } => credential_refused(ctx),
+        .Rejected { rejection: _ } => false,
     }
     let .Some(call) = current_call(ctx) else { return json_answer_error(answer) }
     if refused || op.is_none() {
@@ -554,7 +669,7 @@ priv fn write_mcp_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<Ser
         .Rejected { rejection } => written(rpc_error(call.id, jsonrpc.ERR_INVALID_PARAMS, rejection.summary())),
         .Modelled { error } => {
             let .Some(tool) = mcp.tools.descriptor(call.tool) else {
-                return written(rpc_error(call.id, jsonrpc.ERR_INTERNAL_ERROR, "Internal error"))
+                return internal_rpc_error(call.id, "Missing modeled MCP descriptor")
             }
             for external in tool.errors {
                 if external.name != error.info.name {
@@ -566,7 +681,7 @@ priv fn write_mcp_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<Ser
                 }
                 return written(rpc_result(call.id, tool_error(external.name, message)))
             }
-            written(rpc_error(call.id, jsonrpc.ERR_INTERNAL_ERROR, "Internal error"))
+            internal_rpc_error(call.id, "Modeled error is not exposed by MCP")
         }
         .Framework { error } => {
             match error {
@@ -577,24 +692,46 @@ priv fn write_mcp_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<Ser
                     response.headers.set("cache-control", "no-store")
                     written(response)
                 }
-                _ => written(rpc_error(call.id, jsonrpc.ERR_INTERNAL_ERROR, "Internal error")),
+                _ => internal_rpc_error(call.id, "Unexpected MCP operation outcome"),
             }
         }
-        _ => written(rpc_error(call.id, jsonrpc.ERR_INTERNAL_ERROR, "Internal error")),
+        .Internal { error } => internal_rpc_error(call.id, error.error.chain()),
+        .Refused { refusal: _ } => json_answer_error(answer),
     }
 }
 
-priv fn tool_error(name: str, message: str) -> std.json.Value {
+priv fn tool_error_text(name: str, message: str) -> str {
     let b = std.json.object()
     b.push("name", crucible.wire.json_str(name))
     b.push("message", crucible.wire.json_str(message))
-    tool_content(crucible.wire.canonical_json(b.finish()), true, .None)
+    crucible.wire.canonical_json(b.finish())
+}
+
+priv fn tool_error(name: str, message: str) -> std.json.Value {
+    tool_content(tool_error_text(name, message), true, .None)
+}
+
+/// The headers that depend on how the request was admitted: what a refused client does next, and
+/// whether a page may read the response.
+priv fn decorate_mcp(spec: ServiceSpec, ctx: RequestContext, mut response: ServerResponse) {
+    let .Some(mcp) = spec.mcp else { return }
+    if mcp.discovery is .Some(discovery) {
+        point_to_metadata(discovery, mut response)
+    } else if response.status == 401u16 && !response.headers.contains("www-authenticate") {
+        // A custom tool has no operation whose scheme would name the challenge.
+        if ctx.mcp_tool() is .Some(call) {
+            if call.custom {
+                response.headers.push("www-authenticate", "Bearer")
+            }
+        }
+    }
+    if ctx.state.with({ mut s => s.mcp_origin.clone() }) is .Some(origin) {
+        expose_to_origin(origin, mut response)
+    }
 }
 
 /// Points a refused client at the endpoint's protected-resource metadata (RFC 9728).
-priv fn decorate_mcp(spec: ServiceSpec, mut response: ServerResponse) {
-    let .Some(mcp) = spec.mcp else { return }
-    let .Some(discovery) = mcp.discovery else { return }
+priv fn point_to_metadata(discovery: McpDiscovery, mut response: ServerResponse) {
     if response.status != 401u16 && response.status != 403u16 {
         return
     }

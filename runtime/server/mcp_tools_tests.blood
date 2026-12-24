@@ -1,0 +1,386 @@
+/// Which tools an endpoint serves and to whom: exposure, scopes, visibility and size limits.
+namespace crucible.server
+
+priv const ANY_OBJECT: str = "{\"type\":\"object\"}"
+priv const PHOTO_SCOPE: str = "weather/photos:write"
+
+priv fn weather_tool(operation: str, input: str, output: str, read_only: bool) -> crucible.wire.ToolDescriptor {
+    let tool: crucible.wire.ToolDescriptor = crucible.wire.ToolDescriptor.new(operation, operation, input)
+    tool.output_schema = .Some(output.clone())
+    tool.read_only = read_only
+    tool.destructive = !read_only
+    tool
+}
+
+/// The tools a generator would emit for the weather model. One is marked `@mcp`, renamed, and
+/// asks for a scope.
+priv fn weather_tools() -> Vec<crucible.wire.ToolDescriptor> {
+    let city: str = "{\"type\":\"object\",\"properties\":{\"cityId\":{\"type\":\"string\"}},\"required\":[\"cityId\"],\"additionalProperties\":false}"
+    let named: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
+    let get_city = weather_tool("GetCity", city, "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", true)
+    get_city.errors = [crucible.wire.ToolError { name: "NotFoundError", message_member: .Some("message") }]
+    let photo = weather_tool("PutPhoto", ANY_OBJECT, ANY_OBJECT, false)
+    photo.name = "put_city_photo"
+    photo.annotated = true
+    photo.title = .Some("Store City Photo")
+    photo.destructive = false
+    photo.open_world = .Some(false)
+    photo.required_scope = .Some(PHOTO_SCOPE)
+    [
+        get_city,
+        weather_tool("CreateCity", named, "{\"type\":\"object\",\"properties\":{\"cityId\":{\"type\":\"string\"}}}", false),
+        weather_tool("ListCities", ANY_OBJECT, ANY_OBJECT, true),
+        photo,
+        weather_tool("Raise", ANY_OBJECT, ANY_OBJECT, false),
+        weather_tool("Status", ANY_OBJECT, ANY_OBJECT, true),
+    ]
+}
+
+/// The weather service with those tools.
+priv layer Dispatcher.Toolbox: Dispatcher needs { Dispatcher } {
+    fn service() -> crucible.wire.ServiceInfo {
+        let service: crucible.wire.ServiceInfo = Dispatcher.service()
+        service.mcp_tools = .Some(weather_tools())
+        service
+    }
+
+    ..
+}
+
+/// The service beneath its stages, for tests that choose who is let in and what is shown.
+priv bundle ToolModel = { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, Dispatcher.Toolbox, ExceptionTranslator.None, VersionResolver.None }
+
+priv bundle ToolHost = { ToolModel, EndpointGuard.None, Stages }
+
+priv fn serving(mcp: McpConfig) -> AppConfig {
+    AppConfig { mcp: .Some(mcp.clone()) }
+}
+
+priv fn every_tool() -> McpConfig {
+    McpConfig { allow_all_external: true }
+}
+
+priv fn call_tool(name: str, arguments: str) -> ServerResponse needs { App } {
+    rpc("tools/call", "{\"name\":\"$name\",\"arguments\":$arguments}")
+}
+
+/// The names `tools/list` gives, in its order.
+priv fn listed(response: ServerResponse) -> str {
+    let document: std.json.Value = json_of(response.body_text())
+    let result: std.json.Value = crucible.wire.json_get(document, "result") ?? std.json.Value.Null
+    let .Some(.List { items }) = crucible.wire.json_get(result, "tools") else { return "no list" }
+    let names: Vec<str> = []
+    for i in 0u64..items.len() {
+        names.push(json_text_member(items.get(i), "name") ?? "?")
+    }
+    join_names(names)
+}
+
+priv fn is_unknown(response: ServerResponse) -> bool {
+    response.status == 200u16 && response.body_text() == "{\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"},\"id\":7,\"jsonrpc\":\"2.0\"}"
+}
+
+/// Why the service does not start, or `started`.
+priv fn start_problem(config: AppConfig) -> str needs { Dispatcher, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Core, App.With(config.clone()) } {
+            "started"
+        }
+    } catch { e => e.text() }
+}
+
+test "no operation is a tool until the service says so, and a denial wins" {
+    provide { ToolHost, App.With(serving(McpConfig {})) } {
+        assert rpc("tools/list", "{}").body_text() == "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[]}}"
+        for name in ["GetCity", "put_city_photo"] {
+            assert is_unknown(call_tool(name, "{\"cityId\":\"paris\"}"))
+        }
+    }
+    let config = McpConfig {
+        deny_operations: ["ListCities"],
+        allow_operations: ["ListCities", "Status", "CreateCity"],
+        tools: [ToolOverrides { operation: "GetCity" }],
+        allow_annotated: true,
+    }
+    provide { ToolHost, App.With(serving(config.filter(weather_tools(), { d => d.read_only }))) } {
+        assert listed(rpc("tools/list", "{}")) == "GetCity, Status"
+        for name in ["ListCities", "CreateCity", "put_city_photo", "Raise"] {
+            assert is_unknown(call_tool(name, "{}"))
+        }
+        assert call_tool("GetCity", "{\"cityId\":\"paris\"}").body_text().contains("\"isError\":false")
+    }
+}
+
+test "a choice of tools that cannot be served stops the service from starting" {
+    let cases: Vec<(McpConfig, str)> = [
+        (McpConfig { allow_operations: ["Missing", "GetCity"] }, "MCP operations [\"Missing\"] unavailable in MCP_TOOLS (unknown, internal, @sender or ServerStream)"),
+        // An operation is named as the model has it, not by its tool's name.
+        (McpConfig { allow_operations: ["put_city_photo"] }, "MCP operations [\"put_city_photo\"] unavailable"),
+        (McpConfig { tools: [ToolOverrides { operation: "GetCity", name: .Some("bad name") }] }, "invalid MCP tool name \"bad name\""),
+        (McpConfig { tools: [ToolOverrides { operation: "GetCity", required_scope: .Some("two scopes") }] }, "invalid MCP OAuth scope for GetCity"),
+        (McpConfig { allow_all_external: true, tools: [ToolOverrides { operation: "GetCity", name: .Some("Status") }] }, "duplicate MCP tool Status"),
+        (McpConfig { cors: .Some(McpCors { allow_headers: ["bad header"] }) }, "MCP CORS: `bad header` is not a header name"),
+        (McpConfig { tools: [ToolOverrides { operation: "GetCity" }] }, "started"),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, Dispatcher.Toolbox } {
+        for (config, want) in cases {
+            assert start_problem(serving(config)).contains(want)
+        }
+    }
+}
+
+/// A model whose bindings were generated without its tools.
+priv layer Dispatcher.NoTools: Dispatcher needs { Dispatcher } {
+    fn service() -> crucible.wire.ServiceInfo {
+        let service: crucible.wire.ServiceInfo = Dispatcher.service()
+        service.mcp_tools = .None
+        service
+    }
+
+    ..
+}
+
+priv bundle NoToolsModel = { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, Dispatcher.NoTools, ExceptionTranslator.None, VersionResolver.None }
+
+test "the endpoint needs generated tools" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, WeatherModel, Dispatcher.NoTools } {
+        assert start_problem(serving(every_tool())).contains("MCP descriptors were not generated")
+    }
+}
+
+test "overrides change how a tool is shown, and a caller-supplied path serves it" {
+    let config = McpConfig {
+        path: "/agents/mcp",
+        any_origin: true,
+        allow_annotated: true,
+        tools: [ToolOverrides { operation: "GetCity", name: .Some("Lookup"), title: .Some("Find city"), destructive: .Some(true), open_world: .Some(true) }],
+    }
+    provide { ToolHost, App.With(serving(config)) } {
+        let list = ServerRequest.new("POST", "/agents/mcp").with_json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}")
+        let answer: ServerResponse = App.handle(list.with_header("origin", "https://any.example"))
+        assert listed(answer) == "Lookup, put_city_photo"
+        assert answer.headers.get("cache-control") == .Some("private, no-store")
+        let text: str = answer.body_text()
+        assert text.contains("{\"annotations\":{\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":true,\"readOnlyHint\":true},\"description\":\"\",")
+        assert text.contains("\"title\":\"Find city\"")
+        assert text.contains("{\"annotations\":{\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false,\"readOnlyHint\":false}")
+        assert text.contains("\"title\":\"Store City Photo\"")
+        // The usual path is the service's own again.
+        assert !rpc("ping", "{}").body_text().contains("jsonrpc")
+    }
+}
+
+test "a tool asks for its scope even where nothing authenticates" {
+    provide { ToolHost, App.With(serving(McpConfig { allow_annotated: true })) } {
+        assert listed(rpc("tools/list", "{}")) == "put_city_photo"
+        let refused: ServerResponse = call_tool("put_city_photo", "{}")
+        assert refused.status == 403u16
+        assert refused.headers.get("www-authenticate") == .Some("Bearer error=\"insufficient_scope\", scope=\"$PHOTO_SCOPE\"")
+        assert refused.body_text() == ""
+    }
+}
+
+/// Lets everyone in as one person, holding the scopes of a token.
+priv layer EndpointGuard.Holder: EndpointGuard {
+    fn guards(endpoint: str) -> bool {
+        endpoint == "mcp"
+    }
+
+    fn admit(_endpoint: str, head: RequestHead) -> EndpointAdmission {
+        let scopes: Vec<str> = []
+        for scope in (head.headers.get("x-scopes") ?? "").split(" ") {
+            scopes.push(scope.clone())
+        }
+        EndpointAdmission.AdmitAs { principal: Principal { id: "person", issuer: "https://issuer.example", scopes } }
+    }
+}
+
+priv fn holding(scopes: str, method: str, params: str) -> ServerResponse needs { App } {
+    App.handle(rpc_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}").with_header("x-scopes", scopes))
+}
+
+test "discovery and step-up name only the scopes of exposed tools" {
+    let resource = McpAuthorization {
+        resource: "https://api.example/mcp",
+        authorization_servers: ["https://issuer.example"],
+        required_scopes: ["weather/read", "weather/mcp"],
+    }
+    let config = McpConfig {
+        authorization: .Some(resource),
+        allow_annotated: true,
+        tools: [
+            ToolOverrides { operation: "Status", required_scope: .Some("weather/read") },
+            ToolOverrides { operation: "GetCity", required_scope: .Some("cities/read") },
+            ToolOverrides { operation: "ListCities", required_scope: .Some("denied") },
+        ],
+        deny_operations: ["ListCities"],
+    }
+    provide { ToolModel, EndpointGuard.Holder, Stages, App.With(serving(config)) } {
+        let metadata: ServerResponse = App.handle(ServerRequest.new("GET", "/.well-known/oauth-protected-resource/mcp"))
+        assert metadata.body_text().contains("\"scopes_supported\":[\"cities/read\",\"weather/mcp\",\"weather/photos:write\",\"weather/read\"]")
+        assert metadata.headers.get("cache-control") == .Some("public, max-age=3600")
+        assert metadata.headers.get("access-control-allow-origin") == .Some("*")
+        assert metadata.headers.get("content-type") == .Some("application/json")
+        assert App.handle(ServerRequest.new("DELETE", "/.well-known/oauth-protected-resource/mcp")).headers.get("allow") == .Some("GET, HEAD")
+        let held: str = "weather/mcp weather/read"
+        // A known caller sees only the tools its token opens.
+        assert listed(holding(held, "tools/list", "{}")) == "Status"
+        assert listed(holding("$held cities/read", "tools/list", "{}")) == "GetCity, Status"
+        for (name, scope) in [("put_city_photo", PHOTO_SCOPE), ("GetCity", "cities/read")] {
+            let refused: ServerResponse = holding(held, "tools/call", "{\"name\":\"$name\"}")
+            assert refused.status == 403u16
+            assert refused.headers.get("www-authenticate") == .Some("Bearer error=\"insufficient_scope\", scope=\"weather/mcp weather/read $scope\", resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\"")
+            assert refused.body_text() == ""
+        }
+        // A scope the endpoint already asks for is not named twice.
+        let bare: ServerResponse = holding("weather/mcp", "tools/call", "{\"name\":\"Status\"}")
+        assert (bare.headers.get("www-authenticate") ?? "").contains("scope=\"weather/mcp weather/read\",")
+        assert holding("$held cities/read", "tools/call", "{\"name\":\"GetCity\",\"arguments\":{\"cityId\":\"paris\"}}").body_text().contains("\"isError\":false")
+    }
+}
+
+/// Shows `Lookup` alone, and answers short: what it does not decide is hidden.
+priv layer ToolAccessPolicy.Lookup: ToolAccessPolicy {
+    fn restricts() -> bool {
+        true
+    }
+
+    fn visible_tools(_ctx: RequestContext, tools: Vec<ToolSummary>) -> Vec<bool> {
+        let names: Vec<str> = []
+        for tool in tools {
+            names.push("${tool.name}/${tool.operation ?? "-"}/${tool.read_only}/${tool.destructive}")
+        }
+        match join_names(names) {
+            "Lookup/GetCity/true/true, Status/Status/true/false, put_city_photo/PutPhoto/false/false" => [true, false],
+            "Lookup/GetCity/true/true" => [true],
+            "Status/Status/true/false" => [false],
+            _ => [],
+        }
+    }
+}
+
+priv fn hidden_tools() -> McpConfig {
+    McpConfig {
+        allow_annotated: true,
+        allow_operations: ["Status"],
+        tools: [ToolOverrides { operation: "GetCity", name: .Some("Lookup"), destructive: .Some(true) }],
+    }
+}
+
+test "a visibility policy is asked once for a list, and hides before a scope is named" {
+    provide { ToolModel, EndpointGuard.None, ToolAccessPolicy.Lookup, CustomTools.None, ToolStages, App.With(serving(hidden_tools())) } {
+        assert listed(rpc("tools/list", "{}")) == "Lookup"
+        for name in ["GetCity", "Status", "put_city_photo"] {
+            assert is_unknown(call_tool(name, "{}"))
+        }
+        assert call_tool("Lookup", "{\"cityId\":\"atlantis\"}").body_text().contains("\"isError\":true")
+    }
+}
+
+test "a policy the endpoint would not ask stops the service from starting" {
+    provide { ToolModel, EndpointGuard.None, Stages } {
+        let why: str = try {
+            provide { ToolAccessPolicy.Lookup, App.With(serving(hidden_tools())) } {
+                "started"
+            }
+        } catch { e => e.text() }
+        assert why.contains("the MCP endpoint would not ask the ToolAccessPolicy")
+        // Without an endpoint there is nothing to ask.
+        let idle: str = try {
+            provide { ToolAccessPolicy.Lookup, App.JsonProtocol } {
+                "started"
+            }
+        } catch { e => e.text() }
+        assert idle == "started"
+    }
+}
+
+/// Says how long a body is by the time a transport middleware could read it.
+priv layer Middleware.Reads: Middleware needs { Middleware } {
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        ctx.set_response_header("x-read", "${req.body.len()}")
+        Middleware.handle(spec, mut ctx, req)
+    }
+
+    ..
+}
+
+test "the envelope limit holds before a middleware reads, and no operation raises it" {
+    let ping: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+    let tight = serving(McpConfig { allow_all_external: true, max_request_bytes: ping.len() })
+    tight.body_limits = [BodyLimit { scope: Scope.Every, bytes: 9000000u64 }]
+    provide { ToolHost, Middleware.Reads, App.With(tight) } {
+        let fits: ServerResponse = App.handle(rpc_request(ping))
+        assert fits.status == 200u16
+        assert fits.headers.get("x-read") == .Some("${ping.len()}")
+        let over: ServerResponse = App.handle(rpc_request("$ping "))
+        assert over.status == 400u16
+        assert over.headers.get("x-read") == .Some("0")
+        assert over.body_text().contains("larger than ${ping.len()} bytes")
+        assert !over.body_text().contains("jsonrpc")
+    }
+    provide { ToolHost, Middleware.Reads, App.With(serving(every_tool())) } {
+        let over: ServerResponse = App.handle(rpc_request(" ".repeat(1048577u64)))
+        assert over.headers.get("x-read") == .Some("0")
+        assert over.body_text().contains("larger than 1048576 bytes")
+    }
+    // The service's own limit still holds when it is the lower one.
+    let small = serving(every_tool())
+    small.body_limit = 1u64
+    provide { ToolHost, App.With(small) } {
+        assert rpc("ping", "{}").body_text().contains("larger than 1 bytes")
+    }
+}
+
+test "a chosen tool obeys its operation's own body limit" {
+    let config = serving(every_tool())
+    config.body_limits = [BodyLimit { scope: Scope.Only { names: ["Status"] }, bytes: 1u64 }]
+    provide { ToolHost, App.With(config) } {
+        assert listed(rpc("tools/list", "{}")).contains("Status")
+        let refused: ServerResponse = call_tool("Status", "{}")
+        assert refused.status == 200u16
+        assert refused.body_text().contains("\"code\":-32602")
+        assert refused.body_text().contains("larger than 1 bytes")
+        assert call_tool("ListCities", "{}").body_text().contains("\"isError\":false")
+    }
+}
+
+test "an output over the limit is withheld, as a value and as text" {
+    provide { ToolHost, App.With(serving(McpConfig { allow_all_external: true, max_output_bytes: 2u64 })) } {
+        assert call_tool("ListCities", "{}").body_text().contains("\"text\":\"{}\"")
+        let withheld: str = call_tool("GetCity", "{\"cityId\":\"paris\"}").body_text()
+        assert withheld == "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"Tool output exceeds the byte limit. Request fewer results or narrow the query.\",\"type\":\"text\"}],\"isError\":true}}"
+    }
+}
+
+/// Refuses every operation, as an authentication of the service's own might.
+priv layer OperationAwareMiddleware.Refuses(with_challenge: bool): OperationAwareMiddleware needs { OperationAwareMiddleware } {
+    fn handle(_spec: ServiceSpec, _op: ServedOperation, mut ctx: RequestContext, _call: OperationCall) -> WireOutput {
+        let forbidden: bool = ctx.head.headers.contains("x-forbidden")
+        if with_challenge {
+            let refusal: AuthRefusal = AuthRefusal { status: if forbidden { 403u16 } else { 401u16 } }
+            refusal.headers.push("www-authenticate", "Bearer realm=\"weather\"")
+            return WireOutput.Failed { failure: Failure.Refused { refusal } }
+        }
+        WireOutput.Failed { failure: Failure.Framework { error: if forbidden { crucible.wire.FrameworkError.Forbidden } else { crucible.wire.FrameworkError.Unauthenticated } } }
+    }
+
+    ..
+}
+
+test "an operation's authentication refusals stay HTTP answers" {
+    let call: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"CreateCity\",\"arguments\":{\"name\":\"Oslo\"}}}")
+    for with_challenge in [true, false] {
+        provide { ToolHost, OperationAwareMiddleware.Refuses(with_challenge), App.With(serving(every_tool())) } {
+            for (request, status) in [(call.clone(), 401u16), (call.clone().with_header("x-forbidden", "1"), 403u16)] {
+                let refused: ServerResponse = App.handle(request)
+                assert refused.status == status
+                assert !refused.body_text().contains("jsonrpc")
+                if with_challenge {
+                    assert refused.headers.get("www-authenticate") == .Some("Bearer realm=\"weather\"")
+                    assert refused.body_text() == ""
+                }
+            }
+        }
+    }
+}

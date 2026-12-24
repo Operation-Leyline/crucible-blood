@@ -1,0 +1,323 @@
+/// The service's own MCP tools: what they answer, what of a failure leaves the service, and what
+/// the log and metrics say of a call.
+namespace crucible.server
+
+/// Answers as the arguments ask.
+priv layer CustomTools.Describe(tools: Vec<CustomTool>): CustomTools needs { std.sys.Clock.TestControl } {
+    fn tools() -> Vec<CustomTool> {
+        tools.clone()
+    }
+
+    fn call(name: str, ctx: RequestContext, arguments: std.json.Value) -> std.json.Value fails { ToolCallError } {
+        assert ctx.is_mcp() && ctx.mcp_tool() == .Some(McpToolCall { name: name.clone(), custom: true })
+        assert !ctx.request_id.is_empty()
+        match json_text_member(arguments, "mode") ?? "" {
+            "slow" => {
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                std.json.object().finish()
+            }
+            "internal" => fail ToolCallError.Internal { error: crucible.wire.Error.new("the store broke").caused_by(crucible.wire.Error.new("private cause")) },
+            "invalid" => fail ToolCallError.InvalidArguments { detail: "private argument" },
+            "tool" => fail ToolCallError.Tool { name: "Missing", message: "No graph" },
+            "conflict" => fail ToolCallError.Refusal { error: crucible.wire.FrameworkError.Conflict { message: "private conflict" } },
+            "401" => fail ToolCallError.Refusal { error: crucible.wire.FrameworkError.Unauthenticated },
+            "403" => fail ToolCallError.Refusal { error: crucible.wire.FrameworkError.Forbidden },
+            "bad" => json_of("{\"indexes\":\"private output\"}"),
+            _ => {
+                let b = std.json.object()
+                b.push("graph", crucible.wire.json_get(arguments, "graph") ?? std.json.Value.Null)
+                b.push("indexes", json_of("[\"by_name\"]"))
+                b.push("caller", if ctx.caller() is .Some(who) { crucible.wire.json_str(who) } else { std.json.Value.Null })
+                b.finish()
+            }
+        }
+    }
+}
+
+priv fn describe_tool(name: str) -> CustomTool {
+    CustomTool {
+        name: name.clone(),
+        description: "Graph metadata and indexes",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"labels\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}}}}",
+        output_schema: .Some("{\"type\":\"object\",\"required\":[\"indexes\"],\"properties\":{\"indexes\":{\"type\":\"array\"}}}"),
+        title: .Some("Describe graph"),
+        read_only: true,
+        idempotent: true,
+        open_world: .Some(false),
+    }
+}
+
+priv fn describe(arguments: str) -> ServerResponse needs { App } {
+    call_tool("describe", arguments)
+}
+
+priv layer LogSink.Json: LogSink needs { Kept } {
+    fn write(r: LogRecord) {
+        Kept.add("log ${crucible.wire.json_text(r.json())}")
+    }
+}
+
+priv layer Recorder.Tools: Recorder needs { Kept } {
+    fn record(r: RequestRecord) {
+        let tool: str = if r.mcp_tool is .Some(call) { "${call.name}/${call.custom}" } else { "-" }
+        Kept.add("metric ${r.operation ?? "none"} $tool ${r.class} ${r.error ?? "-"} ${r.status}")
+    }
+}
+
+/// The log's lines, then the metrics', in the order they were written.
+priv fn kept(kind: str) -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for line in Kept.lines() {
+        if line.starts_with("$kind ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "a service without generated tools serves its own" {
+    provide {
+        KeptLines, LogSink.Json, Recorder.Tools, NoToolsModel, EndpointGuard.None, ToolAccessPolicy.None, CustomTools.Describe([describe_tool("describe")]), ToolStages,
+        Middleware.ServiceLog(LogOptions { policy: LogPolicy.everything() }), Middleware.Metrics, App.With(serving(McpConfig {})),
+    } {
+        let list: ServerResponse = rpc("tools/list", "{}")
+        assert list.headers.get("cache-control") == .Some("private, no-store")
+        assert list.body_text().contains("{\"annotations\":{\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false,\"readOnlyHint\":true},\"description\":\"Graph metadata and indexes\",")
+        assert list.body_text().contains("\"title\":\"Describe graph\"")
+        // Nothing is projected away: `graph` is in no schema.
+        let made: str = describe("{\"graph\":\"private graph\"}").body_text()
+        assert made.contains("\"structuredContent\":{\"caller\":null,\"graph\":\"private graph\",\"indexes\":[\"by_name\"]}")
+        assert made.contains("\"text\":\"{\\\"caller\\\":null,\\\"graph\\\":\\\"private graph\\\",\\\"indexes\\\":[\\\"by_name\\\"]}\"")
+        for mode in ["bad", "internal"] {
+            assert describe("{\"mode\":\"$mode\"}").body_text().contains("\"code\":-32603")
+        }
+        let logs: Vec<str> = kept("log")
+        assert logs.len() == 4u64
+        let called: str = logs.get_cloned(1u64) ?? ""
+        assert called.contains("\"operation\":\"mcp\",\"mcpTool\":{\"name\":\"describe\",\"custom\":true},\"status\":200,\"outcome\":\"success\"")
+        assert !called.contains("private")
+        let bad: str = logs.get_cloned(2u64) ?? ""
+        assert bad.contains("\"outcome\":\"fault\"") && bad.contains("\"error\":\"InternalFailure\"")
+        assert bad.contains("does not satisfy the schema's `type`") && !bad.contains("private output")
+        assert (logs.get_cloned(3u64) ?? "").contains("private cause")
+        assert kept("metric") == [
+            "metric none - success - 200",
+            "metric none describe/true success - 200",
+            "metric none describe/true fault InternalFailure 200",
+            "metric none describe/true fault InternalFailure 200",
+        ]
+    }
+}
+
+test "a custom tool that cannot be served stops the service from starting" {
+    let array_input = describe_tool("x")
+    array_input.input_schema = "{\"type\":\"array\"}"
+    let bad_output = describe_tool("x")
+    bad_output.output_schema = .Some("{\"type\":\"object\",\"required\":4}")
+    let two_scopes = describe_tool("x")
+    two_scopes.required_scope = .Some("two scopes")
+    let get_city = McpConfig { allow_operations: ["GetCity"] }
+    let cases: Vec<(McpConfig, Vec<CustomTool>, str)> = [
+        (McpConfig {}, [describe_tool("describe"), describe_tool("describe")], "duplicate MCP tool describe"),
+        (get_city, [describe_tool("GetCity")], "duplicate MCP tool GetCity"),
+        (McpConfig {}, [describe_tool("bad name")], "invalid MCP tool name"),
+        (McpConfig {}, [two_scopes], "invalid MCP OAuth scope for x"),
+        (McpConfig {}, [array_input], "MCP inputSchema must have type object"),
+        (McpConfig {}, [bad_output], "required"),
+    ]
+    provide { ToolModel, EndpointGuard.None } {
+        for (config, tools, want) in cases {
+            let why: str = try {
+                provide { ToolAccessPolicy.None, CustomTools.Describe(tools.clone()), ToolStages, App.With(serving(config)) } {
+                    "started"
+                }
+            } catch { e => e.text() }
+            assert why.contains(want)
+        }
+        let misplaced: str = try {
+            provide { Stages, App.With(serving(McpConfig {})) } {
+                provide { CustomTools.Describe([describe_tool("describe")]), App.With(serving(McpConfig {})) } {
+                    "started"
+                }
+            }
+        } catch { e => e.text() }
+        assert misplaced.contains("the MCP endpoint would not find the CustomTools")
+    }
+}
+
+test "a custom tool's failure says no more than it means to" {
+    provide { ToolModel, EndpointGuard.None, ToolAccessPolicy.None, CustomTools.Describe([describe_tool("describe")]), ToolStages, App.With(serving(McpConfig { allow_operations: ["GetCity"] })) } {
+        assert listed(rpc("tools/list", "{}")) == "GetCity, describe"
+        let cases: Vec<(str, str)> = [
+            ("{\"labels\":{\"private key\":\"private value\"}}", "\"code\":-32602,\"message\":\"/labels/[key] does not satisfy the schema's `type`\""),
+            ("[]", "\"code\":-32602"),
+            ("{\"mode\":\"invalid\"}", "\"code\":-32602,\"message\":\"Invalid arguments\""),
+            ("{\"mode\":\"bad\"}", "\"code\":-32603,\"message\":\"Output does not conform to outputSchema\""),
+            ("{\"mode\":\"internal\"}", "\"code\":-32603,\"message\":\"Internal error\""),
+            ("{\"mode\":\"tool\"}", "\"result\":{\"content\":[{\"text\":\"{\\\"message\\\":\\\"No graph\\\",\\\"name\\\":\\\"Missing\\\"}\",\"type\":\"text\"}],\"isError\":true}"),
+        ]
+        for (arguments, want) in cases {
+            let said: str = describe(arguments).body_text()
+            assert said.contains(want)
+            assert !said.contains("private")
+        }
+        // No operation and no metadata names a scheme, and a client still learns what to send.
+        let refused: ServerResponse = describe("{\"mode\":\"401\"}")
+        assert refused.status == 401u16
+        assert refused.headers.get("www-authenticate") == .Some("Bearer")
+        assert describe("{\"mode\":\"403\"}").status == 403u16
+    }
+}
+
+/// `describe` for callers holding its scope, behind opaque tokens and a browser's page.
+priv fn guarded_describe() -> CustomTool {
+    let tool: CustomTool = describe_tool("describe")
+    tool.required_scope = .Some("weather/graph")
+    tool
+}
+
+priv layer GraphTokens: crucible.auth.BearerTokenVerifier {
+    fn verify(token: str, _resource: str, _h: crucible.wire.Headers) -> crucible.auth.AuthenticateResult {
+        let alice = crucible.auth.Principal.new("alice", "https://issuer.example", crucible.auth.TokenKind.Access)
+        match token {
+            "full" => crucible.auth.AuthenticateResult.Authenticated(alice.with_scopes(["weather/mcp", "weather/read", "weather/graph"])),
+            "limited" => crucible.auth.AuthenticateResult.Authenticated(alice.with_scopes(["weather/mcp", "weather/read"])),
+            _ => crucible.auth.AuthenticateResult.Refused,
+        }
+    }
+}
+
+priv fn as_agent(token: str, method: str, params: str) -> ServerResponse needs { App } {
+    let request: ServerRequest = rpc_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}")
+    App.handle(request.with_header("host", "api.example:443").with_header("origin", PAGE).with_header("authorization", "Bearer $token"))
+}
+
+test "a custom tool is found, stepped up to and called as a generated one is" {
+    let admission = agent_admission()?
+    let config = agent_config(admission)
+    config.request_timeout_ms = .Some(1000u64)
+    provide {
+        std.Log.Null, ToolModel, GraphTokens, EndpointGuard.OpaqueTokens(admission), ToolAccessPolicy.None,
+        CustomTools.Describe([guarded_describe()]), ToolStages, App.With(config),
+    } {
+        assert App.handle(ServerRequest.new("GET", "/.well-known/oauth-protected-resource/mcp")).body_text().contains("\"scopes_supported\":[\"weather/graph\",\"weather/mcp\",\"weather/read\"]")
+        assert as_agent("none", "tools/list", "{}").status == 401u16
+        assert listed(as_agent("limited", "tools/list", "{}")) == ""
+        assert listed(as_agent("full", "tools/list", "{}")) == "describe"
+        let short: ServerResponse = as_agent("limited", "tools/call", "{\"name\":\"describe\"}")
+        assert short.status == 403u16
+        let challenge: str = short.headers.get("www-authenticate") ?? ""
+        assert challenge.starts_with("Bearer error=\"insufficient_scope\", scope=\"weather/mcp weather/read weather/graph\", resource_metadata=")
+        let made: ServerResponse = as_agent("full", "tools/call", "{\"name\":\"describe\"}")
+        assert readable_by_page(made)
+        assert made.body_text().contains("\"caller\":\"alice\"")
+        for (mode, status) in [("401", 401u16), ("403", 403u16)] {
+            let refused: ServerResponse = as_agent("full", "tools/call", "{\"name\":\"describe\",\"arguments\":{\"mode\":\"$mode\"}}")
+            assert refused.status == status
+            assert (refused.headers.get("www-authenticate") ?? "").contains("resource_metadata")
+        }
+        // A tool that outlives the request's time is the service's failure, still readable.
+        let late: ServerResponse = as_agent("full", "tools/call", "{\"name\":\"describe\",\"arguments\":{\"mode\":\"slow\"}}")
+        assert late.status == 500u16
+        assert late.headers.get("x-crucible-error") == .Some("InternalFailure")
+        assert readable_by_page(late)
+    }
+}
+
+/// Shows generated tools only.
+priv layer ToolAccessPolicy.Generated: ToolAccessPolicy {
+    fn restricts() -> bool {
+        true
+    }
+
+    fn visible_tools(_ctx: RequestContext, tools: Vec<ToolSummary>) -> Vec<bool> {
+        let out: Vec<bool> = []
+        for tool in tools {
+            out.push(tool.operation.is_some())
+        }
+        out
+    }
+}
+
+test "a hidden custom tool is unknown, whatever its scope and arguments" {
+    let admission = agent_admission()?
+    let config = agent_config(admission)
+    provide {
+        std.Log.Null, ToolModel, GraphTokens, EndpointGuard.OpaqueTokens(admission), ToolAccessPolicy.Generated,
+        CustomTools.Describe([guarded_describe()]), ToolStages, App.With(config),
+    } {
+        assert listed(as_agent("full", "tools/list", "{}")) == ""
+        for token in ["full", "limited"] {
+            assert is_unknown(as_agent(token, "tools/call", "{\"name\":\"describe\",\"arguments\":{\"labels\":{\"s\":\"bad\"}}}"))
+        }
+    }
+}
+
+test "a custom output is measured before it is checked, by the tool's own limit first" {
+    let own = describe_tool("describe")
+    own.max_output_bytes = .Some(8u64)
+    let loose = CustomTool { name: "describe", input_schema: ANY_OBJECT, max_output_bytes: .Some(256u64) }
+    let cases: Vec<(McpConfig, CustomTool)> = [(McpConfig { max_output_bytes: 8u64 }, describe_tool("describe")), (McpConfig {}, own)]
+    provide { ToolModel, EndpointGuard.None } {
+        for (config, tool) in cases {
+            provide { ToolAccessPolicy.None, CustomTools.Describe([tool.clone()]), ToolStages, App.With(serving(config)) } {
+                for arguments in ["{\"graph\":\"private graph\"}", "{\"mode\":\"bad\"}", "{\"mode\":\"tool\"}"] {
+                    let said: str = describe(arguments).body_text()
+                    assert said.contains("\"isError\":true") && said.contains("exceeds the byte limit")
+                    for secret in ["private", "Missing", "No graph"] {
+                        assert !said.contains(secret)
+                    }
+                }
+            }
+        }
+        provide { ToolAccessPolicy.None, CustomTools.Describe([loose]), ToolStages, App.With(serving(McpConfig { max_output_bytes: 2u64 })) } {
+            let list: str = rpc("tools/list", "{}").body_text()
+            // With no hints a tool is taken to change things.
+            assert list.contains("{\"annotations\":{\"destructiveHint\":true,\"idempotentHint\":false,\"readOnlyHint\":false}")
+            assert !list.contains("outputSchema") && !list.contains("title")
+            assert describe("{}").body_text().contains("\"isError\":false")
+        }
+    }
+}
+
+/// Fails before any handler runs.
+priv layer OperationAwareMiddleware.Broken: OperationAwareMiddleware needs { OperationAwareMiddleware } {
+    fn handle(_spec: ServiceSpec, _op: ServedOperation, mut _ctx: RequestContext, _call: OperationCall) -> WireOutput {
+        WireOutput.Failed { failure: Failure.internal("private modeled cause") }
+    }
+
+    ..
+}
+
+test "the log of failures and the metrics count RPC errors as the service's faults" {
+    provide {
+        KeptLines, LogSink.Json, Recorder.Tools, ToolModel, EndpointGuard.None, ToolAccessPolicy.None,
+        CustomTools.Describe([describe_tool("describe")]), ToolStages, OperationAwareMiddleware.Broken,
+        Middleware.ServiceLog(LogOptions {}), Middleware.Metrics, App.With(serving(McpConfig { allow_operations: ["GetCity"] })),
+    } {
+        for mode in ["internal", "conflict"] {
+            assert describe("{\"mode\":\"$mode\"}").body_text().contains("{\"code\":-32603,\"message\":\"Internal error\"}")
+        }
+        assert call_tool("GetCity", "{\"cityId\":\"paris\"}").body_text().contains("{\"code\":-32603,\"message\":\"Internal error\"}")
+        // An answer that is not a failure is not logged.
+        assert describe("{}").status == 200u16
+        let logs: Vec<str> = kept("log")
+        assert logs.len() == 3u64
+        for (at, tool, cause) in [
+            (0u64, "\"mcpTool\":{\"name\":\"describe\",\"custom\":true}", "private cause"),
+            (1u64, "\"mcpTool\":{\"name\":\"describe\",\"custom\":true}", "\"cause\":\"Invalid MCP refusal: ConflictException\""),
+            (2u64, "\"operation\":\"GetCity\",\"mcpTool\":{\"name\":\"GetCity\",\"custom\":false}", "private modeled cause"),
+        ] {
+            let line: str = logs.get_cloned(at) ?? ""
+            assert line.contains("\"outcome\":\"fault\"") && line.contains("\"error\":\"InternalFailure\"") && line.contains("\"status\":200")
+            assert line.contains(tool)
+            assert line.contains(cause)
+        }
+        assert kept("metric") == [
+            "metric none describe/true fault InternalFailure 200",
+            "metric none describe/true fault InternalFailure 200",
+            "metric GetCity GetCity/false fault InternalFailure 200",
+            "metric none describe/true success - 200",
+        ]
+    }
+}
