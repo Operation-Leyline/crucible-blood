@@ -88,4 +88,6 @@ ones are deleted and handwritten ones are never touched.
 - Blood is a client language, after Rust's fourteen. An `[sdk.blood]` table is accepted.
 - `crucible generate` names have aliases (`typescript`, `py`, ...). Records always use the name.
 - A TOML date in `package_json` becomes its text. Rust writes `{"$__toml_private_datetime": ...}`.
+- A raw request whose text body starts with `@` uses curl's `--data-raw`. Rust writes
+  `--data-binary`, with which curl would upload the file the text names.
 - A TOML syntax error can be worded differently, since each reader has its own parser.
