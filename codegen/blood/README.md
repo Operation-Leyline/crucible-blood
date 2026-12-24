@@ -18,6 +18,36 @@ channel is a `<Name>Channel`, and a migration whose steps the framework cannot t
 each older release have a namespace of their own (`library.permissions`, `library.roles`,
 `library.v1`). Maps read from a request are `std.SecureMap`s under a random key.
 
+A program hosts the service with the layers it runs on. `Cities` is the application's layer with
+the handlers of the Weather model, whose operations declare `auth bearer`:
+
+```blood
+/// Access tokens of the service's Cognito user pool.
+priv fn authenticators(seed: crucible.auth.CacheSeed) -> crucible.auth.AuthenticatorChain fails { crucible.auth.AuthError } {
+    let chain = crucible.auth.AuthenticatorChain.new()
+    errdefer crucible.auth.AuthenticatorChain.close(move chain)
+    let tokens = crucible.auth.IssuerConfig.cognito_access("eu-west-1", "eu-west-1_Weather", ["forecast-web"])
+    let jwt = crucible.auth.JwtAuthenticator.new(tokens, seed)?
+    chain.add_jwt(move jwt)
+    move chain
+}
+
+pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucible.server.BuildError, regex.Refused, std.os.Errno } {
+    let seed = provide { std.sys.Random.Live } { crucible.auth.CacheSeed.random()? }
+    provide {
+        http.Client.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}),
+        crucible.auth.AuthHost, crucible.auth.ApiKeyStore.Memory, crucible.server.ChannelHub.Memory,
+        Cities, weather.Dispatcher, crucible.server.Core, crucible.server.OperationAwareMiddleware.Authenticate(authenticators(seed)?),
+        crucible.server.App.JsonProtocol, crucible.server.HttpHost, crucible.server.LambdaRunner.None,
+    } {
+        crucible.server.host_from_env()?
+    }
+}
+```
+
+A service whose model declares authentication does not start without `Authenticate` in the same
+`provide` as `Core`. This one takes no API keys, so the store for them is the empty in-memory one.
+
 **Client.** `<Service>Client` has a method for each operation, with `_with_options`, `_response` and
 `_pages` variants; streams are `<Name>Stream` and channels `<Name>Client`. Enums, unions,
 permissions and roles are open, so a value from a newer service is kept rather than refused. A
@@ -37,4 +67,5 @@ python3 codegen/blood/e2e/verify.py --rust-repo <crucible checkout> --all   # an
 python3 codegen/blood/e2e/verify.py --rust-repo <crucible checkout> --update-golden   # rewrite golden_files_tests.blood
 ```
 
-It works in a temporary workspace and only reads the checkout.
+It works in a temporary workspace and only reads the checkout. The hosting program above is checked
+and linted with the rest.
