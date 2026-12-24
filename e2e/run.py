@@ -191,10 +191,16 @@ def rust_changes(rust_repo):
     serve = rust_function(client, "async fn serve() -> String {")
     client = replaced(client, serve, 'async fn serve() -> String {\n    live::endpoint("weather")\n}\n')
     client = replaced(client, "use weather_service::MemoryCities;\n", "\nmod live;\n")
+    channels = read("weather-client/tests/channels.rs")
+    channels = replaced(channels, rust_function(channels, "struct Server {"), open(f"{HERE}/rust/hub.rs").read().split("\n\n", 1)[1])
+    channels = replaced(channels, rust_function(channels, "async fn serve() -> Server {\n    let hub"), "mod live;\n")
+    channels = replaced(channels, "use weather_service::runner::{self, Hub, RunnerChannelSender, RunnerEvent as ServerEvent};\n", "")
+    channels = replaced(channels, "use crucible_server_runtime_rust::Crucible;\n", "")
     return {
         "weather-service/examples/e2e_server.rs": open(f"{HERE}/rust/server.rs").read(),
         "weather-client/tests/live/mod.rs": live,
         "weather-client/tests/live_client.rs": client,
+        "weather-client/tests/live_channels.rs": channels,
     }
 
 
@@ -375,6 +381,7 @@ def blood_tests(run, pairing, target, **env):
 
 def rust_to_blood(run):
     cargo_tests(run, "Rust client -> Blood weather service", "weather-client", "live_client", run.blood_server())
+    cargo_tests(run, "Rust channel client -> Blood runner service", "weather-client", "live_channels", run.blood_server())
 
 
 def ts_to_blood(run):

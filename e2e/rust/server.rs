@@ -22,6 +22,55 @@ mod shop_model {
     }
 }
 
+/// The runner service, which tells tests of another process what its hub saw and pushes for them:
+/// `/hub/log`, `/hub/open`, `/hub/connections` and `/hub/offer/{id}`, as the Blood one does.
+fn runner() -> Crucible {
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use crucible_server_runtime_rust::channels::SendError;
+    use weather_service::runner::{Hub, RunnerChannelSender, RunnerEvent, builder};
+
+    let hub = Arc::new(Hub::default());
+    let built: Arc<std::sync::OnceLock<Crucible>> = Arc::default();
+    let (seen, own) = (hub.clone(), built.clone());
+    let report = move |request: Request<Body>, next: Next| {
+        let (hub, service) = (seen.clone(), own.clone());
+        async move {
+            let path = request.uri().path().to_owned();
+            let Some(asked) = path.strip_prefix("/hub/") else {
+                return next.run(request).await;
+            };
+            let service = service.get().expect("built");
+            let text = match asked {
+                "log" => hub.log().join("\n"),
+                "open" => hub.open_ids().join("\n"),
+                "connections" => service.connections().len().to_string(),
+                offer => {
+                    let id = offer.strip_prefix("offer/").expect("a known question");
+                    let body = axum::body::to_bytes(request.into_body(), 4096).await;
+                    let text = String::from_utf8(body.expect("a body").to_vec()).expect("text");
+                    let sender = RunnerChannelSender::new(service.pusher());
+                    match sender.send(id, &RunnerEvent::Offer(text)).await {
+                        Ok(()) => "sent".to_owned(),
+                        Err(SendError::Closed) => "closed".to_owned(),
+                        Err(error) => error.to_string(),
+                    }
+                }
+            };
+            let answer: Response = text.into_response();
+            answer
+        }
+    };
+    let service = builder(hub)
+        .tower_layer(axum::middleware::from_fn(report))
+        .build()
+        .expect("the runner service builds");
+    let _ = built.set(service.clone());
+    service
+}
+
 fn service(name: &str) -> Crucible {
     match name {
         "weather" => {
@@ -34,9 +83,7 @@ fn service(name: &str) -> Crucible {
                 .unwrap()
         }
         "shop" => shop_model::service(Unversioned::Required),
-        "runner" => weather_service::runner::service(Arc::new(
-            weather_service::runner::Hub::default(),
-        )),
+        "runner" => runner(),
         _ => panic!("no service {name}"),
     }
 }

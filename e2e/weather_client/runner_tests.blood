@@ -1,0 +1,94 @@
+/// The runner channel's client over a live WebSocket. One test, in the order of its parts: the
+/// service's log is one record of them all.
+namespace weather_client
+
+/// What the runner service tells the tests about itself, or does for them.
+priv fn hub(question: str, body: str) -> str needs { http.Client, std.sys.Env } fails { http.ClientError } {
+    let answer: http.ClientResponse = http.Client.execute(http.ClientRequest.post("${endpoint("E2E_RUNNER")}/hub/$question").with_text_body(body))?
+    assert answer.status == 200
+    answer.text() ?? ""
+}
+
+/// Asks until the hub answers `wanted`, for up to five seconds.
+priv fn eventually(question: str, wanted: str) needs { http.Client, std.sys.Clock, std.sys.Env } fails { http.ClientError } {
+    loop (left: u64 = 500) {
+        let answer: str = hub(question, "")?
+        if answer == wanted { return }
+        if left == 0 { assert answer == wanted }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue(left.saturating_sub(1))
+    }
+}
+
+priv fn channel() -> runner_service_sdk.RunnerChannelClient needs { crucible.client.ChannelRuntime, std.sys.Env } fails { crucible.client.ChannelError } {
+    runner_service_sdk.RunnerChannelClient.connect(runner_service_sdk.RunnerChannelClient.config(quick("E2E_RUNNER"))?)?
+}
+
+/// The status a connect that must fail was refused with.
+priv fn refused() -> u16 needs { crucible.client.ChannelRuntime, std.sys.Env } {
+    let opened: runner_service_sdk.RunnerChannelClient = channel() catch {
+        crucible.client.ChannelError.Refused { status } => return status
+        _ => return 0
+    }
+    opened.close()
+    1
+}
+
+priv fn hello(name: str) -> runner_service_sdk.RunnerRequest {
+    .Hello(runner_service_sdk.Hello { name: name.clone() })
+}
+
+test "the runner channel, end to end" {
+    provide { Machine, http.Client.Reactor(local()), Calls, crucible.client.ChannelSockets.Live(true, true) } {
+        // A refused connect never opens; only `connect`'s own refusal reached the service.
+        assert refused() == 401
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("unknown-token")) } { assert refused() == 401 }
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("stranger-token")) } { assert refused() == 403 }
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("banned-token")) } { assert refused() == 403 }
+        assert hub("log", "")? == "refused runner-banned"
+        assert hub("open", "")? == ""
+        assert hub("connections", "")? == "0"
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("runner-token")) } {
+            let runner = channel()?
+            defer runner.close()
+            // Messages flow both ways.
+            runner.send(hello("runner-7"))?
+            assert runner.recv_message() == .Some(.Notice(runner_service_sdk.Notice { text: "hello runner-7" }))
+            runner.send(.Keepalive("ping"))?
+            assert runner.recv_message() == .Some(.Offer("ping"))
+            // The service pushes from outside the connection.
+            let id: str = hub("open", "")?
+            assert hub("offer/$id", "job-1")? == "sent"
+            assert runner.recv_message() == .Some(.Offer("job-1"))
+            assert hub("offer/gone", "late")? == "closed"
+            // The client validates what it sends.
+            assert unsent(mut runner, hello(""))
+            assert unsent(mut runner, .Keepalive(std.text.repeat("x", 131_072)))
+            assert runner.is_connected()
+            assert hub("log", "")? == "refused runner-banned\nconnect runner-7\nmessage\nmessage"
+        }
+        // Closing cleans up on the server too.
+        eventually("connections", "0")?
+        eventually("open", "")?
+        eventually("log", "refused runner-banned\nconnect runner-7\nmessage\nmessage\ndisconnect")?
+        provide { crucible.client.TokenProvider.Fixed(crucible.client.BearerToken.new("welcome-token")) } {
+            let runner = channel()?
+            defer runner.close()
+            // Pushed by `connect`, before the socket opened.
+            assert runner.recv_message() == .Some(.Notice(runner_service_sdk.Notice { text: "welcome" }))
+            // The service closes: the client reports it and connects again.
+            runner.send(.Keepalive("close-me"))?
+            assert runner.recv() is .Some(.Disconnected { .. })
+            assert runner.recv() is .Some(.Reconnected)
+        }
+    }
+}
+
+/// Whether the client refused to send `message` itself.
+priv fn unsent(mut runner: runner_service_sdk.RunnerChannelClient, message: runner_service_sdk.RunnerRequest) -> bool needs { crucible.client.ChannelRuntime } {
+    runner.send(message) catch {
+        crucible.client.ChannelError.Message { .. } => return true
+        _ => return false
+    }
+    false
+}
