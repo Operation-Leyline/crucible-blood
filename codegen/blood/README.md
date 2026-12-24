@@ -48,6 +48,12 @@ pub fn main() fails { crucible.auth.AuthError, crucible.server.HostError, crucib
 A service whose model declares authentication does not start without `Authenticate` in the same
 `provide` as `Core`. This one takes no API keys, so the store for them is the empty in-memory one.
 
+**MCP.** With the server option `mcp`, the file also has `mcp_tools()`: a description of each
+operation of the External audience an agent can call, with what `@mcp` says of it. An operation that
+answers with a stream is left out, for a tool returns one result, and so is one a third party signs.
+
+Descriptions alone serve nothing: a host opens the endpoint with `AppConfig.mcp`.
+
 **Client.** `<Service>Client` has a method for each operation, with `_with_options`, `_response` and
 `_pages` variants; streams are `<Name>Stream` and channels `<Name>Client`. Enums, unions,
 permissions and roles are open, so a value from a newer service is kept rather than refused. A

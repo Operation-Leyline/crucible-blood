@@ -79,7 +79,7 @@ def read(path):
 
 def prepare(work):
     """The runtime, the generator and its driver, as one workspace."""
-    for folder in ("compiler", "codegen", "runtime", "apps/cli"):
+    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release"):
         shutil.copytree(f"{REPO}/{folder}", f"{work}/{folder}", ignore=shutil.ignore_patterns("*_tests.blood", "e2e"))
     for file in ("package.lock", "workspace.blood"):
         shutil.copy(f"{REPO}/{file}", work)
