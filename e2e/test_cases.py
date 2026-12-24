@@ -611,7 +611,7 @@ def callbacks():
         "CURSOR://anysphere.cursor-mcp/oauth/callback", "cursor://Anysphere.cursor-mcp/oauth/callback", "cursor://anysphere%2ecursor-mcp/oauth/callback", "cursor://anysphere.cursor-mcp:8787/oauth/callback", "cursor://user@anysphere.cursor-mcp/oauth/callback",
         "cursor://anysphere.cursor-mcp/x/../oauth/callback", "cursor://anysphere.cursor-mcp//oauth/callback", "cursor:/anysphere.cursor-mcp/oauth/callback", "cursors://anysphere.cursor-mcp/oauth/callback", "http://anysphere.cursor-mcp/oauth/callback", "vscode://anysphere.cursor-mcp/oauth/callback",
         "javascript://anysphere.cursor-mcp/oauth/callback", "example-app://sign-in/callback", "example-app://sign-in/other", "http://localhost:1/x", "http://127.0.0.1", "http://[::1]:80/", "https://localhost/", "https://127.1/", "https://example.com:443/", "https://example.com/?code=1",
-        "https://xn--bcher-kva.example/", "https://xn--dca.example/", "https://xn--0va.example/", "https://xn--igb4h.example/", "https://xn--mgba3gch31f060k.example/", "https://xn--ab-j1t.example/", "https://1.xn--5dbqzzl/", "https://a.xn--5dbqzzl/",
+        "https://xn--bcher-kva.example/", "https://xn--dca.example/", "https://xn--0va.example/", "https://xn--igb4h.example/", "https://xn--mgba3gch31f060k.example/", "https://xn--ab-j1t.example/", "https://xn--mgbb8i611i.example/", "https://xn--mgbb8i511i.example/", "https://xn--ngb073k.example/", "https://1.xn--5dbqzzl/", "https://a.xn--5dbqzzl/",
     )
     for number in range(400):
         text = draw.choice((CURSOR_APP, CURSOR_APP, CURSOR_WEB, "http://localhost:8787/callback", "https://xn--bcher-kva.example/cb"))

@@ -468,7 +468,8 @@ The server supports the grants `authorization_code` and `refresh_token`, the res
 | `grant_types` | Must include `authorization_code` when present. Other grants are ignored. Absent means `authorization_code` alone. |
 | `refresh_token` in `grant_types` | Without it the client gets no refresh token: its user signs in again when the access token ends, after `OAuthConfig.access_ttl` (five minutes). |
 | `response_types` | Must include `code` when present. |
-| `token_endpoint_auth_method` | Absent or `none`. With any other, `token_endpoint_auth_methods_supported` must include `none`. |
+| `token_endpoint_auth_method` | Absent or `none`. Another method, such as `private_key_jwt`, is accepted only when `token_endpoint_auth_methods_supported` includes `none`. A shared secret (`client_secret_basic`, `client_secret_post`) is always refused. |
+| `token_endpoint_auth_methods_supported` | Must include `none` when present. |
 | `redirect_uris` | Up to ten. One that is not allowed refuses the whole registration. |
 
 Your store must keep `refresh_allowed` of a client, a consent and a code. In records from before it existed, read it as `true`: those clients keep their refresh tokens.
