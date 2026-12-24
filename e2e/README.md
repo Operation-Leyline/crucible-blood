@@ -27,6 +27,9 @@ command to run each `blood` under.
 | `wire` | The same bytes to both servers over HTTP and WebSocket; every part of the answers compared |
 | `lambda` | The same events to both from a Lambda Runtime API; every part of the answers compared |
 
+This checkout's `crucible` generates the TypeScript clients, and every file of theirs is compared
+with the one Rust's `crucible` writes, but for the commit the generator was built from.
+
 `wire` and `lambda` compare status, every header, the body byte for byte and each frame of a
 stream or socket. What must differ (request ids, sealed tokens, today's date) is replaced by its
 kind first (`wire.settled`). A difference passes only when `wire.KNOWN` gives its reason, and a

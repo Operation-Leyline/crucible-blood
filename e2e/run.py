@@ -67,6 +67,12 @@ def put(path, data):
         f.write(data)
 
 
+def contents(root):
+    """The bytes of every file under `root`, by its path there."""
+    paths = [os.path.join(folder, file) for folder, _, files in os.walk(root) for file in files]
+    return {os.path.relpath(path, root): open(path, "rb").read() for path in paths}
+
+
 def digest(*folders):
     h = hashlib.sha256()
     for root in folders:
@@ -364,16 +370,36 @@ class Run:
         work = self.rust()
         return self.once(f"the Rust {example}", make)
 
-    def typescript(self):
+    def cli(self):
         def make():
-            root = self.rust()
+            os.makedirs(f"{WORK}/bin", exist_ok=True)
+            blood(REPO, "build", "--dev", "crucible.cli.main", "-o", f"{WORK}/bin/crucible")
+            return f"{WORK}/bin/crucible"
+
+        return self.once("the Blood crucible", make)
+
+    def typescript(self):
+        """The TypeScript tests, built with clients this checkout generates."""
+        def make():
+            root, ours = self.rust(), self.cli()
             cargo(root, "build", "--locked", "-p", "crucible-cli")
             for options in (
-                ["tests/models/weather", "--out", "e2e/generated/weather-ts", "--package-name", "@example/weather"],
-                ["e2e/weather-service/versioned", "--api-version", "v1", "--out", "e2e/generated/shop-v1-ts", "--package-name", "@example/shop-v1"],
-                ["tests/models/runner-channel", "--out", "e2e/generated/runner-ts", "--package-name", "@example/runner"],
+                ["weather", "tests/models/weather"],
+                ["shop-v1", "e2e/weather-service/versioned", "--api-version", "v1"],
+                ["runner", "tests/models/runner-channel"],
             ):
-                done(subprocess.run(["target/debug/crucible", "generate", "ts", *options], cwd=root, capture_output=True, text=True))
+                name, *options = options
+                trees = []
+                for tool, out in ((ours, f"e2e/generated/{name}-ts"), ("target/debug/crucible", f"e2e/generated-by-rust/{name}-ts")):
+                    shutil.rmtree(f"{root}/{out}", ignore_errors=True)
+                    done(subprocess.run([tool, "generate", "ts", *options, "--out", out, "--package-name", f"@example/{name}"], cwd=root, capture_output=True, text=True))
+                    files = contents(f"{root}/{out}")
+                    # The commit each generator was built from. A source build of Blood's names none.
+                    files["crucible.json"] = re.sub(rb'(?m)^  "generatorRevision": ".*",\n', b"", files["crucible.json"])
+                    trees.append(files)
+                differ = [file for file in sorted({*trees[0], *trees[1]}) if trees[0].get(file) != trees[1].get(file)]
+                same = len({*trees[0], *trees[1]}) - len(differ)
+                self.tally.add(f"files of the TypeScript client {name}: Blood's and Rust's compared", same, len(differ), "\n".join(differ))
             shutil.rmtree(f"{root}/e2e/ts/dist", ignore_errors=True)
             compiler = os.environ.get("TSC", "npx --yes -p typescript@5.9.3 tsc").split()
             done(subprocess.run([*compiler, "-p", "e2e/ts"], cwd=root, capture_output=True, text=True))
