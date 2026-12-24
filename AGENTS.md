@@ -22,10 +22,10 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood build crucible.cli.main -o /tmp/crucible
 
 # Differential parity against read-only Rust crucible checkout
-python3 tools/parity/run_parity.py --rust-repo /home/orca/projects/crucible/crucible --layer 1
+python3 tools/parity/run_parity.py --layer 1
 ```
 
-Never edit or dirty `/home/orca/projects/crucible/crucible` — it is a read-only reference.
+`tools/parity/reference.py` names the Rust commit this repository is compared with and the checkout of it. Never edit or dirty that checkout, or `/home/orca/projects/crucible/crucible`: both are read-only references.
 
 ## 2. Blood `0.0.20` Idioms & Pitfalls
 
