@@ -1,0 +1,980 @@
+/// Lowering of types by name, literals, annotations and constraint blocks (Rust `lower.rs`:
+/// `resolve_type`, `number`, `json`, `annotations`, `constraint_block`, `check_constraints`,
+/// `modifiers`).
+namespace crucible.lang
+
+/// What an annotation is written on.
+@derive(Eq)
+priv enum Position {
+    Service
+    Operation
+    /// A shape, named by its declaration keyword.
+    Shape(str)
+    Member
+    EnumValue
+}
+
+priv fn position_target(p: Position) -> str {
+    match p {
+        .Service => "service",
+        .Operation => "operation",
+        .Shape(kind) => kind.clone(),
+        .Member => "member",
+        .EnumValue => "enum value",
+    }
+}
+
+/// What a declaration's annotations contribute.
+priv struct Annotations {
+    traits: crucible.ir.IdMap<std.json.Value> = crucible.ir.IdMap { entries: [] }
+    notes: crucible.ir.DocNotes = crucible.ir.DocNotes {}
+    /// `@query` with its optional parameter name.
+    query: Option<Option<str>> = .None
+    header: Option<str> = .None
+    payload: bool = false
+    token: bool = false
+    /// `@mutability(..)`: an explicit override of the derived mutability.
+    mutability: Option<crucible.ir.Mutability> = .None
+    /// `@sender("Name", signature: member)` on an operation.
+    sender: Option<crucible.ir.Sender> = .None
+}
+
+/// What a constraint block contributes.
+priv struct ConstraintInfo {
+    constraints: crucible.ir.Constraints = crucible.ir.Constraints {}
+    traits: crucible.ir.IdMap<std.json.Value> = crucible.ir.IdMap { entries: [] }
+    format: Option<crucible.ir.TimestampFormat> = .None
+    media_type: Option<str> = .None
+}
+
+/// What a constraint would constrain.
+@derive(Copy, Eq)
+priv enum On {
+    Text
+    StringEnum
+    Blob
+    Number
+    Timestamp
+    List
+    Map
+    Other
+}
+
+priv fn on_kind(kind: crucible.ir.SimpleKind) -> On {
+    match kind {
+        .String => .Text,
+        .Blob => .Blob,
+        .Timestamp => .Timestamp,
+        .Boolean => .Other,
+        .Document => .Other,
+        _ => .Number,
+    }
+}
+
+priv const UNION_DEFAULT: str = "a union has no default: it has no value until one arm is set"
+priv const STRUCTURE_DEFAULT: str = "a structure has no default; make the member optional"
+
+priv fn resolve_type(mut lw: Lowerer, m: Model, file: u64, name: Ident) -> Option<crucible.ir.ShapeId> {
+    if prelude_type(name.name) is .Some(p) {
+        return .Some(builtin(p.name))
+    }
+    let .Some(item) = named_item(m, name.name) else {
+        lw_error(mut lw, file, name.span, "unknown type `${name.name}`")
+        return .None
+    }
+    if is_type(item.decl) {
+        return .Some(ref_id(m, name.name))
+    }
+    lw_error(mut lw, file, name.span, "`${name.name}` is a ${decl_keyword(item.decl)}, not a type")
+    .None
+}
+
+/// `text` read as a JSON number and written as `serde_json` keeps it: digits as written, an
+/// exponent as `e` with its sign.
+priv fn json_number(text: str) -> Option<std.json.Number> {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    if b.len > 0 && b[0] == '-' {
+        out.push_byte('-')
+        i = 1
+    }
+    let digits = i
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        out.push_byte(b[i])
+        i += 1
+    }
+    if i == digits || (b[digits] == '0' && i > digits + 1) {
+        return .None
+    }
+    if i == b.len {
+        // An integer is held as one, so `-0` is `0`.
+        if text == "-0" {
+            return .Some(std.json.Number { text: "0" })
+        }
+        return .Some(std.json.Number { text: text.clone() })
+    }
+    if b[i] == '.' {
+        out.push_byte('.')
+        i += 1
+        let from = i
+        while i < b.len && b[i] >= '0' && b[i] <= '9' {
+            out.push_byte(b[i])
+            i += 1
+        }
+        if i == from {
+            return .None
+        }
+    }
+    if i < b.len && (b[i] == 'e' || b[i] == 'E') {
+        out.push_byte('e')
+        i += 1
+        if i < b.len && b[i] == '-' {
+            out.push_byte('-')
+            i += 1
+        } else {
+            out.push_byte('+')
+            if i < b.len && b[i] == '+' {
+                i += 1
+            }
+        }
+        let from = i
+        while i < b.len && b[i] >= '0' && b[i] <= '9' {
+            out.push_byte(b[i])
+            i += 1
+        }
+        if i == from {
+            return .None
+        }
+    }
+    if i < b.len {
+        return .None
+    }
+    .Some(std.json.Number { text: out.to_str() ?? "" })
+}
+
+priv fn lw_number(mut lw: Lowerer, file: u64, literal: NumLit) -> Option<std.json.Number> {
+    let .Some(number) = json_number(literal.text) else {
+        lw_error(mut lw, file, literal.span, "`${literal.text}` is not a valid number")
+        return .None
+    }
+    // Downstream every number is compared exactly; an exponent past what a decimal holds could
+    // only be skipped there.
+    if crucible.ir.Decimal.parse(number).is_none() {
+        lw_error(mut lw, file, literal.span, "`${literal.text}` is out of range: its exponent is too large")
+        return .None
+    }
+    .Some(number)
+}
+
+/// The JSON a literal writes, before any enum symbol in it is resolved.
+priv fn lw_json(mut lw: Lowerer, file: u64, value: Value) -> std.json.Value {
+    match value {
+        .Str(s) => json_text(s.value),
+        .Number(n) => match lw_number(mut lw, file, n) {
+            .Some(number) => .Number { value: number },
+            .None => .Null,
+        },
+        .Ident(ident) => {
+            if ident.name == "true" { .Bool { value: true } }
+            else if ident.name == "false" { .Bool { value: false } }
+            else if ident.name == "null" { .Null }
+            else { json_text(ident.name) }
+        }
+        .List(items, _) => {
+            let out: Vec<std.json.Value> = []
+            for item in items {
+                out.push(lw_json(mut lw, file, item))
+            }
+            json_list(out)
+        }
+        .Object(fields, _) => {
+            let object = JsonObject.new()
+            for field in fields {
+                let key = field.key.text()
+                let span = match field.key {
+                    .Name(name) => name.span,
+                    .Text(text) => text.span,
+                }
+                let item = lw_json(mut lw, file, field.value)
+                if object.insert(key, item) {
+                    lw_error(mut lw, file, span, "`${key}` is given twice")
+                }
+            }
+            object.into_value()
+        }
+    }
+}
+
+// ---- annotations ---------------------------------------------------------------------
+
+/// Whether `url` may be an `@externalDocs` link: a web or mail address, with no white space,
+/// control or bidirectional character that could end a link, a line or a terminal paste in the
+/// documents that show it.
+priv fn documentation_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let web = false
+    let schemes: [str; 3] = ["http://", "https://", "mailto:"]
+    for scheme in schemes {
+        if lower.len() > scheme.len() && lower.starts_with(scheme) {
+            web = true
+        }
+    }
+    if !web {
+        return false
+    }
+    let b: [u8] = url
+    let i: u64 = 0
+    while i < b.len {
+        let (c, width) = decode_at(b, i)
+        let bad = c <= 0x20 || (c >= 0x7f && c <= 0xa0) || c == 0x1680 || (c >= 0x2000 && c <= 0x200f)
+            || c == 0x2028 || c == 0x2029 || (c >= 0x202a && c <= 0x202f) || c == 0x205f
+            || (c >= 0x2066 && c <= 0x2069) || c == 0x3000 || c == 0xfeff
+        if bad {
+            return false
+        }
+        i += if width == 0 { 1 } else { width }
+    }
+    true
+}
+
+/// The text of an annotation's only argument, when it is one unnamed string.
+priv fn single_text(a: Annotation) -> Option<str> {
+    if a.args.len() != 1 {
+        return .None
+    }
+    if a.args[0].key.is_some() {
+        return .None
+    }
+    match a.args[0].value {
+        .Str(s) => .Some(s.value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn no_args(mut lw: Lowerer, file: u64, annotation: Annotation) {
+    if !annotation.args.is_empty() {
+        lw_error(mut lw, file, annotation.span, "`@${annotation.name.name}` takes no arguments")
+    }
+}
+
+priv const SENDER_FORM: str = "`@sender` takes who sends the request and the input member that carries its signature: `@sender(\"Stripe\", signature: signature)`"
+
+priv fn annotation_deprecated(mut lw: Lowerer, file: u64, annotation: Annotation, mut out: Annotations) {
+    let message: Option<str> = .None
+    let since: Option<str> = .None
+    for arg in annotation.args {
+        let key: str = ""
+        if arg.key is .Some(.Name(k)) {
+            key = k.name.clone()
+        }
+        let text: Option<str> = match arg.value {
+            .Str(s) => .Some(s.value.clone()),
+            _ => .None,
+        }
+        if key == "message" && text.is_some() {
+            message = text
+        } else if key == "since" && text.is_some() {
+            since = text
+        } else {
+            lw_error(mut lw, file, arg.value.span(), "`@deprecated` takes `message: \"..\"` and `since: \"..\"`")
+        }
+    }
+    // Canonical key order, so the trait value does not depend on the order the arguments were
+    // written in.
+    let value = JsonObject.new()
+    if message is .Some(text) {
+        let _ = value.insert("message", json_text(text))
+    }
+    if since is .Some(text) {
+        let _ = value.insert("since", json_text(text))
+    }
+    out.traits.insert(builtin("deprecated"), value.into_value())
+    out.notes.deprecated = .Some(crucible.ir.Deprecation { message, since })
+}
+
+priv fn annotation_external_docs(mut lw: Lowerer, file: u64, annotation: Annotation, mut out: Annotations) {
+    let value = JsonObject.new()
+    for arg in annotation.args {
+        let name: Option<str> = .None
+        if arg.key is .Some(.Text(k)) {
+            name = .Some(k.value.clone())
+        }
+        let url: Option<StrLit> = match arg.value {
+            .Str(s) => .Some(s.clone()),
+            _ => .None,
+        }
+        if name is .Some(label) && url is .Some(target) {
+            if !documentation_url(target.value) {
+                lw_error(mut lw, file, target.span, "an `@externalDocs` URL is an `http`, `https` or `mailto` URL without spaces or control characters: documentation and SDK READMEs link it as written")
+            } else {
+                let _ = value.insert(label, json_text(target.value))
+                out.notes.external_docs.insert(label.clone(), target.value.clone())
+            }
+        } else {
+            lw_error(mut lw, file, arg.value.span(), "`@externalDocs` takes `\"Name\" = \"https://..\"` pairs")
+        }
+    }
+    let _ = out.traits.insert(builtin("externalDocumentation"), value.into_value())
+}
+
+priv fn annotation_sender(mut lw: Lowerer, file: u64, annotation: Annotation, position: Position, mut out: Annotations) {
+    if !(position is .Operation) {
+        lw_error(mut lw, file, annotation.span, "`@sender` applies to an operation, not to a ${position_target(position)}")
+        return
+    }
+    let name: Option<str> = .None
+    let signature: Option<str> = .None
+    let wrong = false
+    for arg in annotation.args {
+        let taken = false
+        match arg.key {
+            .None => {
+                if arg.value is .Str(text) {
+                    if name.is_none() {
+                        name = .Some(text.value.clone())
+                        taken = true
+                    }
+                }
+            }
+            .Some(.Name(key)) => {
+                if arg.value is .Ident(member) {
+                    if key.name == "signature" && signature.is_none() {
+                        signature = .Some(member.name.clone())
+                        taken = true
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !taken {
+            wrong = true
+            lw_error(mut lw, file, arg.value.span(), SENDER_FORM)
+        }
+    }
+    if name is .Some(n) && signature is .Some(s) {
+        out.sender = .Some(crucible.ir.Sender { name: n, signature: s })
+    } else if !wrong {
+        lw_error(mut lw, file, annotation.span, SENDER_FORM)
+    }
+}
+
+priv fn mutability_word(annotation: Annotation) -> Option<crucible.ir.Mutability> {
+    if annotation.args.len() != 1 || annotation.args[0].key.is_some() {
+        return .None
+    }
+    let .Ident(word) = annotation.args[0].value else { return .None }
+    if word.name == "full" { .Some(.Full) }
+    else if word.name == "create" { .Some(.Create) }
+    else if word.name == "createAndRead" { .Some(.CreateAndRead) }
+    else if word.name == "read" { .Some(.Read) }
+    else if word.name == "write" { .Some(.Write) }
+    else { .None }
+}
+
+priv fn is_member_annotation(name: str) -> bool {
+    name == "query" || name == "header" || name == "payload" || name == "token" || name == "mutability" || name == "errorReason"
+}
+
+/// The annotations of one declaration, member or value.
+priv fn lw_annotations(mut lw: Lowerer, m: Model, file: u64, annotations: Vec<Annotation>, modifiers: Vec<Ident>, position: Position) -> Annotations {
+    let out = Annotations {}
+    // The metadata annotations given, by index, for their conflicts.
+    let custom: Vec<u64> = []
+    let given: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for i in 0..annotations.len() {
+        let annotation: view Annotation = annotations[i]
+        let name = annotation.name.name.clone()
+        if !given.insert(name.clone()) {
+            lw_error(mut lw, file, annotation.span, "`@${name}` is given twice")
+        } else if is_member_annotation(name) && !(position is .Member) {
+            lw_error(mut lw, file, annotation.span, "`@${name}` applies to members only")
+        } else if annotation_built_in(mut lw, file, annotation, position, mut out) {
+            // Read above.
+        } else if annotation_metadata(mut lw, m, file, annotation, position, mut out) {
+            custom.push(i)
+        }
+    }
+    // A key may conflict with another key or with a modifier. `public` and `anonymous` are one
+    // modifier under two spellings, so a key that conflicts with either conflicts with both.
+    let present: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for a in annotations {
+        present.insert(a.name.name.clone())
+    }
+    for word in modifiers {
+        if word.name == "public" || word.name == "anonymous" {
+            present.insert("public")
+            present.insert("anonymous")
+        } else {
+            present.insert(word.name.clone())
+        }
+    }
+    for i in custom {
+        let name: view Ident = annotations[i].name
+        if named_item(m, name.name) is .Some(item) {
+            if item.decl is .Metadata(metadata) {
+                for conflict in metadata.conflicts {
+                    if present.contains(conflict.name) {
+                        lw_error(mut lw, file, name.span, "`@${name.name}` conflicts with `${conflict.name}`")
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads a built-in annotation; false when `annotation` is none.
+priv fn annotation_built_in(mut lw: Lowerer, file: u64, annotation: Annotation, position: Position, mut out: Annotations) -> bool {
+    let name = annotation.name.name.clone()
+    if name == "errorReason" {
+        no_args(mut lw, file, annotation)
+        out.traits.insert(builtin("errorReason"), json_empty())
+    } else if name == "deprecated" {
+        annotation_deprecated(mut lw, file, annotation, mut out)
+    } else if name == "since" {
+        if single_text(annotation) is .Some(text) {
+            out.traits.insert(builtin("since"), json_text(text))
+            out.notes.since = .Some(text)
+        } else {
+            lw_error(mut lw, file, annotation.span, "`@since` takes one string")
+        }
+    } else if name == "unstable" {
+        no_args(mut lw, file, annotation)
+        out.traits.insert(builtin("unstable"), json_empty())
+        out.notes.unstable = true
+    } else if name == "externalDocs" {
+        annotation_external_docs(mut lw, file, annotation, mut out)
+    } else if name == "query" {
+        if annotation.args.is_empty() {
+            out.query = .Some(.None)
+        } else if single_text(annotation) is .Some(text) {
+            out.query = .Some(.Some(text))
+        } else {
+            lw_error(mut lw, file, annotation.span, "`@query` takes an optional parameter name")
+        }
+    } else if name == "header" {
+        if single_text(annotation) is .Some(text) {
+            out.header = .Some(text)
+        } else {
+            lw_error(mut lw, file, annotation.span, "`@header` takes the header name, such as `@header(\"X-Request-Id\")`")
+        }
+    } else if name == "payload" {
+        no_args(mut lw, file, annotation)
+        out.payload = true
+    } else if name == "token" {
+        no_args(mut lw, file, annotation)
+        out.token = true
+    } else if name == "sender" {
+        annotation_sender(mut lw, file, annotation, position, mut out)
+    } else if name == "roleTypes" || name == "scopeTypes" {
+        // Read with the service's roles.
+        if position != .Shape("enum") {
+            let what = if name == "roleTypes" { "role" } else { "scope" }
+            lw_error(mut lw, file, annotation.span, "`@${name}` applies to an enum: the wire enum of the service's ${what} values")
+        }
+    } else if name == "permissionTypes" {
+        // Its arguments are read with the service's permissions.
+        if position != .Shape("enum") {
+            lw_error(mut lw, file, annotation.span, "`@permissionTypes` applies to an enum: the wire enum of resource types a grant names")
+        }
+    } else if name == "authorizationName" || name == "permissionOnly" || name == "notGrantable" || name == "aliasOf" {
+        // Read where they apply; anywhere else they are misplaced, never metadata, which
+        // cannot take a built-in's name.
+        let target = if name == "authorizationName" { "a resource that declares permissions" } else { "a `permission` entry of a resource" }
+        lw_error(mut lw, file, annotation.span, "`@${name}` applies to ${target}, not to a ${position_target(position)}")
+    } else if name == "mutability" {
+        match mutability_word(annotation) {
+            .Some(value) => {
+                out.mutability = .Some(value)
+            }
+            .None => lw_error(mut lw, file, annotation.span, "`@mutability` is one of full, create, createAndRead, read, write"),
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// The words of one metadata target, joined.
+priv fn target_words(words: Vec<Ident>) -> str {
+    let names: Vec<str> = [w.name.clone() for w in words]
+    std.text.join(names, " ")
+}
+
+/// Reads a metadata annotation; false when it adds none.
+priv fn annotation_metadata(mut lw: Lowerer, m: Model, file: u64, annotation: Annotation, position: Position, mut out: Annotations) -> bool {
+    let name = annotation.name.name.clone()
+    let target = position_target(position)
+    let .Some(item) = named_item(m, name) else {
+        lw_error(mut lw, file, annotation.name.span, "unknown annotation `@${name}`; declare it with `metadata ${name} on ${target}`")
+        return false
+    }
+    let .Metadata(metadata) = item.decl else {
+        lw_error(mut lw, file, annotation.name.span, "`${name}` is not a metadata key")
+        return false
+    }
+    let targets: Vec<str> = [target_words(words) for words in metadata.targets]
+    if !targets.contains(target) {
+        lw_error(mut lw, file, annotation.span, "`@${name}` applies to ${std.text.join(targets, ", ")}, not to a ${target}")
+        return false
+    }
+    // Source-only metadata is for the compiler and rules; the runtime never sees it. It stays
+    // in the IR until the rules have run, and `compile` removes it.
+    let value = metadata_value(mut lw, m, file, annotation, metadata)
+    out.traits.insert(ref_id(m, name), value)
+    true
+}
+
+priv fn metadata_value(mut lw: Lowerer, m: Model, file: u64, annotation: Annotation, metadata: Metadata) -> std.json.Value {
+    let name = annotation.name.name.clone()
+    let .Some(ty) = metadata.ty else {
+        if !annotation.args.is_empty() {
+            lw_error(mut lw, file, annotation.span, "`@${name}` takes no value")
+        }
+        return json_empty()
+    }
+    if annotation.args.is_empty() {
+        lw_error(mut lw, file, annotation.span, "`@${name}` needs a value")
+        return .Null
+    }
+    if annotation.args.len() == 1 && annotation.args[0].key.is_none() {
+        let arg: view Value = annotation.args[0].value
+        match ty {
+            .Enum(values) => {
+                let given: Option<str> = match arg {
+                    .Ident(ident) => .Some(ident.name.clone()),
+                    .Str(s) => .Some(s.value.clone()),
+                    _ => .None,
+                }
+                let allowed: Vec<str> = [v.name.name.clone() for v in values]
+                if given is .Some(word) {
+                    if allowed.contains(word) {
+                        return json_text(word)
+                    }
+                }
+                lw_error(mut lw, file, arg.span(), "`@${name}` is one of ${std.text.join(allowed, ", ")}")
+                return .Null
+            }
+            .Type(t) => {
+                let json = lw_json(mut lw, file, arg)
+                check_metadata_value(mut lw, m, file, arg.span(), name, t, json)
+                return json
+            }
+        }
+    }
+    let object = JsonObject.new()
+    for arg in annotation.args {
+        if arg.key is .Some(.Name(key)) {
+            let value = lw_json(mut lw, file, arg.value)
+            if object.insert(key.name, value) {
+                lw_error(mut lw, file, key.span, "`${key.name}` is given twice")
+            }
+        } else {
+            lw_error(mut lw, file, arg.value.span(), "`@${name}` takes one value or `key: value` pairs")
+        }
+    }
+    let map = object.into_value()
+    if ty is .Type(t) {
+        check_metadata_value(mut lw, m, file, annotation.span, name, t, map)
+    }
+    map
+}
+
+/// The id a type name has, declared or not.
+priv fn named_type_id(m: Model, name: str) -> crucible.ir.ShapeId {
+    match prelude_type(name) {
+        .Some(p) => builtin(p.name),
+        .None => ref_id(m, name),
+    }
+}
+
+/// A metadata value against its declared type and constraints.
+priv fn check_metadata_value(mut lw: Lowerer, m: Model, file: u64, span: Span, name: str, ty: TypeRef, value: std.json.Value) {
+    let id = named_type_id(m, ty.name.name)
+    // The type's own problems are reported with its declaration.
+    let .Some(shape) = lw.meta_shapes.get(id) else { return }
+    let constraints = match shape {
+        .Simple(s) => s.constraints.clone(),
+        _ => crucible.ir.Constraints {},
+    }
+    // Constraint problems were reported with the declaration.
+    let reported = lw.diagnostics.len()
+    let own = constraint_block(mut lw, file, ty.constraints).constraints
+    lw.diagnostics.truncate(reported)
+    if own.length.is_some() { constraints.length = own.length }
+    if own.range.is_some() { constraints.range = own.range }
+    if own.pattern.is_some() { constraints.pattern = own.pattern }
+    let problems = crucible.ir.value_problems(lw.meta_shapes, "the value of `@${name}`", id, constraints, value)
+    for problem in problems {
+        lw_error(mut lw, file, span, problem)
+    }
+}
+
+// ---- metadata declarations -----------------------------------------------------------
+
+priv const METADATA_TARGETS: [str; 12] = ["service", "resource", "operation", "structure", "union", "error", "enum", "scalar", "list", "map", "member", "enum value"]
+
+priv const BUILT_IN_ANNOTATIONS: [str; 18] = ["errorReason", "deprecated", "since", "unstable", "externalDocs", "query", "header", "payload", "token", "mutability", "sender", "permissionTypes", "authorizationName", "permissionOnly", "notGrantable", "aliasOf", "roleTypes", "scopeTypes"]
+
+/// Modifier names are valid conflict operands, not reserved metadata names: custom annotations
+/// use a distinct `@` spelling.
+priv const CONFLICT_MODIFIERS: [str; 9] = ["internal", "sensitive", "strict", "readonly", "idempotent", "anonymous", "public", "sparse", "clearable"]
+
+priv fn metadata_target_words() -> str {
+    let words: Vec<str> = [w.clone() for w in METADATA_TARGETS]
+    std.text.join(words, ", ")
+}
+
+priv fn word_in(words: [str], word: str) -> bool {
+    for w in words {
+        if w == word {
+            return true
+        }
+    }
+    false
+}
+
+/// Each metadata declaration once, rather than at every use: targets, conflicts, retention,
+/// the value type, and no shadowing of a built-in annotation, which would always win.
+priv fn check_metadata(mut lw: Lowerer, m: Model) {
+    let types: Vec<crucible.ir.ShapeId> = []
+    for d in all_decls(m) {
+        if item_at(m, d).decl is .Metadata(metadata) {
+            if check_metadata_decl(mut lw, m, d.file, metadata) is .Some(id) {
+                types.push(id)
+            }
+        }
+    }
+    // Lower the value types for checking values against, apart from the service's shapes:
+    // their problems are reported where they are declared, and a type used only by metadata
+    // adds no requirement.
+    let requirements = lw.requirements.clone()
+    let reported = lw.diagnostics.len()
+    let unplaced = lw.unplaced.clone()
+    lw.unplaced = crucible.ir.IdMap.new()
+    for id in types {
+        lw_visit(mut lw, m, id)
+    }
+    lw.diagnostics.truncate(reported)
+    lw.unplaced = unplaced
+    lw.requirements = requirements
+    lw.meta_shapes = lw.shapes.clone()
+    lw.shapes = crucible.ir.IdMap.new()
+}
+
+/// Checks one declaration; its value type, when it has one to lower.
+priv fn check_metadata_decl(mut lw: Lowerer, m: Model, file: u64, metadata: Metadata) -> Option<crucible.ir.ShapeId> {
+    let name: view Ident = metadata.name
+    if word_in(BUILT_IN_ANNOTATIONS, name.name) {
+        lw_error(mut lw, file, name.span, "`@${name.name}` is a built-in annotation; a metadata key cannot take its name")
+    }
+    let targets: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for words in metadata.targets {
+        let target = target_words(words)
+        let span = if words.get_view(0) is .Some(w) { w.span } else { name.span }
+        if !word_in(METADATA_TARGETS, target) {
+            lw_error(mut lw, file, span, "`${target}` is not a metadata target; targets are ${metadata_target_words()}")
+        } else if !targets.insert(target.clone()) {
+            lw_error(mut lw, file, span, "`${target}` is listed twice")
+        }
+    }
+    for conflict in metadata.conflicts {
+        let known = word_in(CONFLICT_MODIFIERS, conflict.name) || word_in(BUILT_IN_ANNOTATIONS, conflict.name) || is_metadata_name(m, conflict.name)
+        if conflict.name == name.name {
+            lw_error(mut lw, file, conflict.span, "a metadata key cannot conflict with itself")
+        } else if !known {
+            lw_error(mut lw, file, conflict.span, "`${conflict.name}` is not a metadata key, built-in annotation or modifier")
+        } else if conflict.name == "public" && !m.decls.contains("public") {
+            lw.diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: deprecated_public(conflict.span, "in `conflicts`") })
+        }
+    }
+    if metadata.retention is .Some(retention) {
+        if retention.name != "source" && retention.name != "runtime" {
+            lw_error(mut lw, file, retention.span, "retention is `source` or `runtime`")
+        }
+    }
+    match metadata.ty {
+        .None => .None,
+        .Some(.Enum(values)) => {
+            let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+            for value in values {
+                if !seen.insert(value.name.name.clone()) {
+                    lw_error(mut lw, file, value.name.span, "`${value.name.name}` is listed twice")
+                }
+            }
+            .None
+        }
+        .Some(.Type(ty)) => {
+            let .Some(id) = resolve_type(mut lw, m, file, ty.name) else { return .None }
+            if !is_metadata_type(m, id, true) {
+                lw_error(mut lw, file, ty.name.span, "a metadata value is a scalar, an enum or a structure of those (decision 44)")
+            }
+            let _ = constraint_block(mut lw, file, ty.constraints)
+            if prelude_type(ty.name.name) is .Some(p) {
+                check_constraints(mut lw, file, ty.constraints, on_kind(p.kind), true)
+            }
+            lw.named_types.insert(id.clone())
+            .Some(id)
+        }
+    }
+}
+
+priv fn is_metadata_name(m: Model, name: str) -> bool {
+    match named_item(m, name) {
+        .Some(item) => item.decl is .Metadata(_),
+        .None => false,
+    }
+}
+
+/// A scalar, an enum, or (at the top) a structure of those.
+priv fn is_metadata_type(m: Model, id: crucible.ir.ShapeId, top: bool) -> bool {
+    if id.is_prelude() {
+        return match prelude_kind(id.name) {
+            .Some(kind) => !(kind is .Document),
+            .None => false,
+        }
+    }
+    let .Some(item) = named_item(m, id.name) else { return false }
+    match item.decl {
+        .Scalar(s) => s.kind.name != "document",
+        .Enum(_) => true,
+        .Structure(s) => {
+            if !top {
+                return false
+            }
+            for member in s.members {
+                let ok = match member.kind {
+                    .Field { ty: .Some(ty), .. } => is_metadata_type(m, named_type_id(m, ty.name.name), false),
+                    _ => false,
+                }
+                if !ok {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---- constraints ---------------------------------------------------------------------
+
+priv fn length_end(mut lw: Lowerer, file: u64, key: str, literal: Option<NumLit>, mut value: JsonObject) -> Option<u64> {
+    let .Some(text) = literal else { return .None }
+    let .Some(number) = parse_whole(text.text) else {
+        lw_error(mut lw, file, text.span, "a length is a whole number of zero or more")
+        return .None
+    }
+    let _ = value.insert(key, json_uint(number))
+    .Some(number)
+}
+
+priv fn constraint_block(mut lw: Lowerer, file: u64, block: Vec<Constraint>) -> ConstraintInfo {
+    let info = ConstraintInfo {}
+    for constraint in block {
+        let name = constraint.name.name.clone()
+        let known = false
+        match constraint.value {
+            .Range { min, max } => {
+                if name == "length" {
+                    known = true
+                    let value = JsonObject.new()
+                    let low = length_end(mut lw, file, "min", min, mut value)
+                    let high = length_end(mut lw, file, "max", max, mut value)
+                    if low is .Some(lo) && high is .Some(hi) {
+                        if lo > hi {
+                            lw_error(mut lw, file, constraint.span, "the minimum length exceeds the maximum")
+                        }
+                    }
+                    info.constraints.length = .Some(crucible.ir.LengthBounds { min: low, max: high })
+                    info.traits.insert(builtin("length"), value.into_value())
+                } else if name == "range" {
+                    known = true
+                    let value = JsonObject.new()
+                    let low: Option<std.json.Number> = if min is .Some(n) { lw_number(mut lw, file, n) } else { .None }
+                    let high: Option<std.json.Number> = if max is .Some(n) { lw_number(mut lw, file, n) } else { .None }
+                    if low is .Some(n) {
+                        let _ = value.insert("min", .Number { value: n.clone() })
+                    }
+                    if high is .Some(n) {
+                        let _ = value.insert("max", .Number { value: n.clone() })
+                    }
+                    // Exactly, as written: in `f64` the ends of `0.30000000000000001..0.3` are
+                    // equal.
+                    if low is .Some(lo) && high is .Some(hi) {
+                        if crucible.ir.decimal_compare(lo, hi) is .Some(.Greater) {
+                            lw_error(mut lw, file, constraint.span, "the minimum exceeds the maximum")
+                        }
+                    }
+                    info.constraints.range = .Some(crucible.ir.RangeBounds { min: low, max: high })
+                    info.traits.insert(builtin("range"), value.into_value())
+                }
+            }
+            .Value(.Str(text)) => {
+                if name == "pattern" {
+                    known = true
+                    info.constraints.pattern = .Some(text.value.clone())
+                    info.traits.insert(builtin("pattern"), json_text(text.value))
+                } else if name == "mediaType" {
+                    known = true
+                    info.media_type = .Some(text.value.clone())
+                    info.traits.insert(builtin("mediaType"), json_text(text.value))
+                }
+            }
+            .Value(.Ident(format)) => {
+                if name == "format" {
+                    known = true
+                    if crucible.ir.TimestampFormat.from_wire_name(format.name) is .Some(parsed) {
+                        info.format = .Some(parsed)
+                        info.traits.insert(builtin("timestampFormat"), json_text(format.name))
+                    } else {
+                        lw_error(mut lw, file, format.span, "a timestamp format is `date-time`, `http-date` or `epoch-seconds`")
+                    }
+                }
+            }
+            .Flag => {
+                if name == "unique" {
+                    known = true
+                    info.constraints.unique_items = true
+                    info.traits.insert(builtin("uniqueItems"), json_empty())
+                }
+            }
+            _ => {}
+        }
+        if !known {
+            lw_error(mut lw, file, constraint.span, "unknown or malformed constraint `${name}`: constraints are `length a..b`, `range a..b`, `pattern \"..\"`, `unique`, `format ..` and `mediaType \"..\"`")
+        }
+    }
+    info
+}
+
+/// What kind of value a constraint would constrain at `id`.
+priv fn on_shape(lw: Lowerer, id: crucible.ir.ShapeId) -> On {
+    if lw.shapes.get(id) is .Some(shape) {
+        return match shape {
+            .Simple(simple) => on_kind(simple.kind),
+            .Enum(_) => .StringEnum,
+            .List(_) => .List,
+            .Map(_) => .Map,
+            _ => .Other,
+        }
+    }
+    if lw.pending.get(id) is .Some(pending) {
+        return match pending {
+            .List(_) => .List,
+            .Map(_) => .Map,
+            _ => .Other,
+        }
+    }
+    .Other
+}
+
+/// Each constraint applies to some kinds of value, once, and a pattern must be one the
+/// generated validators can run. `member` positions report `mediaType` themselves.
+priv fn check_constraints(mut lw: Lowerer, file: u64, block: Vec<Constraint>, on: On, member: bool) {
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for constraint in block {
+        let name = constraint.name.name.clone()
+        if !seen.insert(name.clone()) {
+            lw_error(mut lw, file, constraint.span, "`${name}` is given twice; give each constraint once")
+            continue
+        }
+        let applies = true
+        let what: str = ""
+        if name == "length" {
+            applies = on == .Text || on == .Blob || on == .List || on == .Map
+            what = "a string, blob, list or map"
+        } else if name == "range" {
+            applies = on == .Number
+            what = "a number"
+        } else if name == "pattern" {
+            applies = on == .Text
+            what = "a string"
+        } else if name == "unique" {
+            applies = on == .List
+            what = "a list"
+        } else if name == "format" {
+            applies = on == .Timestamp
+            what = "a timestamp"
+        } else if name == "mediaType" && !member {
+            applies = on == .Text || on == .Blob
+            what = "a blob or string"
+        } else {
+            continue
+        }
+        if !applies {
+            lw_error(mut lw, file, constraint.span, "`${name}` constrains ${what}, which this is not")
+        }
+        if name == "pattern" {
+            if constraint.value is .Value(.Str(pattern)) {
+                if crucible.ir.pattern_problem(pattern.value) is .Some(problem) {
+                    lw_error(mut lw, file, pattern.span, "this pattern cannot be checked: ${problem}")
+                }
+            }
+        }
+    }
+}
+
+/// A member's default, as the IR carries it: checked against the target and its constraints,
+/// and an enum value named by its symbol written as its wire value.
+priv fn default_value(mut lw: Lowerer, file: u64, span: Span, value: Value, target: crucible.ir.ShapeId, constraints: crucible.ir.Constraints) -> std.json.Value {
+    let json = lw_json(mut lw, file, value)
+    // A recursive target is still pending: its kind is all there is.
+    let refused: Option<str> = .None
+    if lw.pending.get(target) is .Some(pending) {
+        match pending {
+            .Union => {
+                refused = .Some(UNION_DEFAULT)
+            }
+            .Structure => {
+                refused = .Some(STRUCTURE_DEFAULT)
+            }
+            _ => {}
+        }
+    }
+    if refused.is_none() {
+        if lw.shapes.get(target) is .Some(shape) {
+            match shape {
+                .Simple(simple) => {
+                    if simple.kind is .Timestamp {
+                        refused = .Some("timestamp defaults are not supported by the compiler yet")
+                    }
+                }
+                .Union(_) => {
+                    refused = .Some(UNION_DEFAULT)
+                }
+                .Structure(_) => {
+                    refused = .Some(STRUCTURE_DEFAULT)
+                }
+                _ => {}
+            }
+        }
+    }
+    if refused is .Some(message) {
+        lw_error(mut lw, file, span, message)
+        return json
+    }
+    let resolved = resolve_enum_symbols(lw.shapes, target, value, json)
+    for problem in resolved.problems {
+        lw_error(mut lw, file, span, problem)
+    }
+    let problems = crucible.ir.value_problems(lw.shapes, "the default", target, constraints, resolved.json)
+    for problem in problems {
+        lw_error(mut lw, file, span, problem)
+    }
+    resolved.json
+}
+
+/// Modifiers on a declaration: each position accepts its own.
+priv fn lw_modifiers(mut lw: Lowerer, file: u64, item: Item, allowed: [str]) -> crucible.ir.StrSet {
+    let out: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for word in item.modifiers {
+        if word_in(allowed, word.name) {
+            out.insert(word.name.clone())
+        } else {
+            lw_error(mut lw, file, word.span, "`${word.name}` does not apply to a ${decl_keyword(item.decl)}")
+        }
+    }
+    out
+}

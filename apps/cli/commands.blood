@@ -1,0 +1,238 @@
+/// The commands that read a model package: `check`, `compile`, `diff`, `freeze`, `fmt` and
+/// `upgrade-guide` (Rust `crucible-cli/src/main.rs`).
+///
+/// Each prints to the `Console` and answers the message its failure ends with, if it fails.
+namespace crucible.cli
+
+/// What a command has printed: standard output, and the notes standard error carries before a
+/// failure's message.
+priv struct Console {
+    out: std.bytes.Bytes
+    notes: std.bytes.Bytes
+    /// The model's diagnostics, for `check --json`.
+    problems: Vec<std.json.Value> = []
+}
+
+/// One diagnostic of `compiled` for `check --json`: its place, if it has one, and what it says.
+priv fn problem_json(compiled: crucible.lang.Compiled, d: crucible.lang.FileDiagnostic) -> std.json.Value {
+    let out = crucible.lang.JsonObject.new()
+    if d.file is .Some(file) {
+        if compiled.sources.files.get_view(file) is .Some(source) {
+            let _ = out.insert("path", crucible.lang.json_text(source.path))
+        }
+        if compiled.sources.line_col(file, d.diagnostic.span.start) is .Some((line, column)) {
+            let _ = out.insert("line", crucible.lang.json_uint(line))
+            let _ = out.insert("column", crucible.lang.json_uint(column))
+        }
+    }
+    let severity = match d.diagnostic.severity {
+        .Error => "error",
+        .Warning => "warning",
+        .Advice => "advice",
+    }
+    let _ = out.insert("severity", crucible.lang.json_text(severity))
+    let _ = out.insert("message", crucible.lang.json_text(d.diagnostic.message))
+    out.into_value()
+}
+
+/// What `check --json` prints: whether the check passed, the model's diagnostics, the message
+/// the check failed with, and what `check` prints without it, the policy's report and the
+/// summary.
+priv fn check_json(model: str, result: Result<(), str>, report: str, move problems: Vec<std.json.Value>) -> str {
+    let out = crucible.lang.JsonObject.new()
+    let _ = out.insert("model", crucible.lang.json_text(model))
+    let _ = out.insert("ok", .Bool { value: result.is_ok() })
+    let _ = out.insert("diagnostics", crucible.lang.json_list(move problems))
+    if result is .Err(message) {
+        let _ = out.insert("error", crucible.lang.json_text(message))
+    }
+    let _ = out.insert("report", crucible.lang.json_text(report))
+    "${crucible.ir.json_pretty(out.into_value())}\n"
+}
+
+/// The model a command reads.
+priv struct Source {
+    model: str
+    service: Option<str>
+}
+
+/// The compiler's name in the snapshots it writes.
+priv fn compiler_name() -> str {
+    "crucible ${crucible.revision.VERSION}"
+}
+
+/// The error of a path that is no language package.
+priv fn not_a_package(path: str) -> str {
+    "${path} is not a Crucible language package (a directory whose crucible.toml has [model])"
+}
+
+/// A package loaded and compiled, with its service.
+priv struct Built {
+    package: crucible.lang.Package
+    compiled: crucible.lang.Compiled
+    service: crucible.ir.Service
+}
+
+/// The lines of `rendered` that are warnings or advice.
+priv fn note_lines(rendered: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in rendered.split("\n") {
+        if line.contains(": warning: ") || line.contains(": advice: ") {
+            out.push_str(line)
+            out.push_str("\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Compiles a language package straight to the IR.
+priv fn build(source: Source, mut console: Console) -> Result<Built, str> needs { std.sys.Fs } {
+    let path = source.model.clone()
+    if !is_dir(path) || !is_package(path) {
+        return .Err(not_a_package(path))
+    }
+    let package = match load_package(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let name: Option<str> = .None
+    if source.service is .Some(text) {
+        if crucible.ir.ShapeId.try_parse(text) is .Some(id) {
+            if id.ns != package.r#namespace {
+                return .Err("${path}: the package namespace is ${package.r#namespace}, so it has no service ${text}")
+            }
+            name = .Some(id.name.clone())
+        }
+    }
+    let compiled = crucible.lang.compile(package, name)
+    for d in compiled.diagnostics {
+        console.problems.push(problem_json(compiled, d))
+    }
+    let rendered = compiled.render()
+    let made = compiled.service.clone()
+    let .Some(service) = made else {
+        return .Err("${path} does not compile:\n${rendered}")
+    }
+    // Warnings and advice do not stop generation; show them all the same.
+    console.notes.push_str(note_lines(rendered))
+    .Ok(Built { package, compiled, service })
+}
+
+/// The service a build lowers: guarded against the package's baseline, with the older releases
+/// it still serves. Every problem the guard and the versions find is listed at once.
+priv fn build_guarded(source: Source, mut console: Console) -> Result<crucible.ir.Service, str> needs { std.sys.Fs } {
+    let built = match build(source, mut console) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let config = match package_policy(source.model) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let checked = check_package_releases(built.package, built.compiled, config)
+    let sources = built.compiled.sources
+    if checked.failure(source.model, sources) is .Some(failure) {
+        return .Err(failure)
+    }
+    console.notes.push_str(checked.render(sources))
+    let service = built.service.clone()
+    service.versions = checked.versions.versions.clone()
+    .Ok(service)
+}
+
+/// `crucible check`: the summary, or with `--json` the diagnostics and the outcome.
+priv fn check_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    if !has_option(m, "json") {
+        return check_model(m, mut console)
+    }
+    let quiet = Console { out: std.bytes.Bytes.new(), notes: std.bytes.Bytes.new() }
+    let result = check_model(m, mut quiet)
+    console.out.push_str(check_json(operand_at(m, 0), result, quiet.out.to_str() ?? "", quiet.problems.clone()))
+    console.notes.push_str(quiet.notes.to_str() ?? "")
+    result
+}
+
+/// `crucible check`: the model compiled, guarded and checked against its policy, then
+/// summarized. A package's manifest may carry its policy; `--config` selects another. Policy
+/// reads the model as written, not a release's view of it.
+priv fn check_model(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let source = Source { model: operand_at(m, 0), service: option_value(m, "service") }
+    let full = match build_guarded(source, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let policy = option_value(m, "config")
+    if policy.is_none() {
+        policy = policy_manifest(source.model)
+    }
+    let service = match select_release(full, option_value(m, "api-version")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let capabilities = match option_value(m, "target") {
+        .Some(target) => client_capabilities(target),
+        .None => crucible.ir.Capabilities.new(crucible.ir.Feature.all()),
+    }
+    let missing = capabilities.check(required_features(service))
+    if !missing.is_empty() {
+        return .Err(missing.text())
+    }
+    if policy is .Some(path) {
+        if check_policy(full, path, mut console) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    console.out.push_str(summary(service))
+    .Ok(())
+}
+
+/// `crucible diff`: what changed between two packages, under `--config`'s policy or the
+/// defaults. The two packages named are the comparison, so neither is guarded.
+priv fn diff_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let config = crucible.policy.Config {}
+    if option_value(m, "config") is .Some(path) {
+        match load_policy(path) {
+            .Ok(c) => config = c,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let service = option_value(m, "service")
+    let old = match build(Source { model: operand_at(m, 0), service: service.clone() }, mut console) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let new = match build(Source { model: operand_at(m, 1), service }, mut console) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    emit_report(crucible.policy.diff(old.service, new.service, config), has_option(m, "json"), mut console)
+}
+
+/// `service` as the release `--api-version` names sees it; the current model without it.
+priv fn select_release(service: crucible.ir.Service, release: Option<str>) -> Result<crucible.ir.Service, str> {
+    let .Some(wanted) = release else { return .Ok(service.clone()) }
+    try { .Ok(crucible.ir.line(service, wanted)?) } catch {
+        crucible.ir.VersionsRefused { diagnostics } => .Err("--api-version ${wanted}: ${diagnostics.text()}")
+    }
+}
+
+/// `crucible compile --json`: the package's lowered model as the release snapshot format, in
+/// full.
+priv fn compile_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    let service = match build_guarded(Source { model: operand_at(m, 0), service: option_value(m, "service") }, mut console) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    print_or_write(crucible.lang.snapshot_text(service, compiler_name()), option_value(m, "out"), mut console)
+}
+
+/// `text` on standard output, or in the file `out` names.
+priv fn print_or_write(text: str, out: Option<str>, mut console: Console) -> Result<(), str> needs { std.sys.Fs } {
+    match out {
+        .Some(path) => write_file(path, text),
+        .None => {
+            console.out.push_str(text)
+            .Ok(())
+        }
+    }
+}

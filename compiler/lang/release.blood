@@ -1,0 +1,262 @@
+/// Frozen releases: each one a snapshot of its lowered model, `releases/<version>.json`,
+/// written once by `crucible freeze` and recorded with its digest in `releases/crucible.lock`
+/// (Rust `crucible-lang/src/release.rs`).
+///
+/// A compile loads a release straight into the IR, never recompiling it, and refuses one whose
+/// file no longer matches its digest: the lock catches an accidental edit, not a deliberate
+/// one that rewrites the lock too. This package reads no files: the host loads the lock and
+/// the releases into a `ReleaseStore`, and writes what `plan_freeze` plans.
+namespace crucible.lang
+
+/// The lock beside the releases, naming each one's digest.
+pub const RELEASE_LOCK: str = "crucible.lock"
+
+/// A file the host tried to read.
+@derive(Eq)
+pub enum FileText {
+    /// Its text.
+    Text(str)
+    /// No such file.
+    Missing
+    /// Why it could not be read.
+    Unreadable(str)
+}
+
+/// A release's file, by name.
+@derive(Eq)
+pub struct ReleaseFile {
+    pub name: str
+    pub text: FileText
+}
+
+/// The releases directory as the host read it.
+@derive(Eq)
+pub struct ReleaseStore {
+    /// How messages name the directory.
+    pub dir: str
+    pub lock: FileText = .Missing
+    /// The files the lock records and the baseline.
+    pub files: Vec<ReleaseFile> = []
+}
+
+/// A store of nothing, in `dir`.
+pub fn ReleaseStore.empty(dir: str) -> ReleaseStore {
+    ReleaseStore { dir: dir.clone(), lock: .Missing, files: [] }
+}
+
+/// A digest the lock records for a release's file.
+@derive(Eq)
+priv struct LockedRelease {
+    name: str
+    digest: str
+}
+
+/// Whether the host found a file `name` in the store.
+priv fn store_has(store: ReleaseStore, name: str) -> bool {
+    for f in store.files {
+        if f.name == name && !(f.text is .Missing) {
+            return true
+        }
+    }
+    false
+}
+
+/// How messages name the file `name` in the store.
+priv fn store_path(store: ReleaseStore, name: str) -> str {
+    join_display(store.dir, name)
+}
+
+/// The file a release named `version` is frozen in, `<version>.json`, when the name is one a
+/// file can safely carry on every platform.
+pub fn release_file_name(version: str) -> Result<str, str> {
+    let b: [u8] = version
+    let safe = b.len > 0 && b[0] != '.'
+    for i in 0..b.len {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '+'
+        if !ok {
+            safe = false
+        }
+    }
+    if !safe {
+        return .Err("release \"${version}\" cannot name a file; a frozen release's version uses letters, digits, `.`, `-`, `_` and `+`, and does not start with `.`")
+    }
+    .Ok("${version}.json")
+}
+
+/// The digest of a release's text, line endings normalized: a checkout that converts them
+/// must not look like an edit.
+pub fn release_digest(text: str) -> str {
+    let normal = text.replace("\r\n", "\n")
+    "sha256:${crucible.compat_pure.sha256_hex(normal)}"
+}
+
+/// `toml`'s rendering of a syntax or type error: where, the line, and what.
+priv fn toml_error_text(text: str, d: Diagnostic) -> str {
+    let lines = LineIndex.new(text)
+    let (line, column) = lines.line_col(text, d.span.start)
+    let gutter = std.bytes.Bytes.new()
+    for _ in 0.."$line".len() {
+        gutter.push_byte(' ')
+    }
+    let pad = gutter.to_str() ?? ""
+    let start = lines.line_start(line - 1)
+    let b: [u8] = text
+    let stop = start
+    while stop < b.len && b[stop] != '\n' {
+        stop += 1
+    }
+    let marks = std.bytes.Bytes.new()
+    for _ in 1..column {
+        marks.push_byte(' ')
+    }
+    let width = if d.span.end > d.span.start { char_count(b, d.span.start, if d.span.end < stop { d.span.end } else { stop }) } else { 0 }
+    for _ in 0..(if width == 0 { 1 } else { width }) {
+        marks.push_byte('^')
+    }
+    "TOML parse error at line ${line}, column ${column}\n${pad} |\n${line} | ${slice_text(text, start, stop)}\n${pad} | ${marks.to_str() ?? ""}\n${d.message}\n"
+}
+
+/// The lock's `[releases]` table, sorted by name.
+priv fn read_lock(store: ReleaseStore) -> Result<Vec<LockedRelease>, str> {
+    let path = store_path(store, RELEASE_LOCK)
+    let text = match store.lock {
+        .Text(t) => t.clone(),
+        .Missing => return .Ok([]),
+        .Unreadable(error) => return .Err("cannot read ${path}: ${error}"),
+    }
+    let tree = match read_tree(text) {
+        .Ok(t) => t,
+        .Err(d) => return .Err("${path}: ${toml_error_text(text, d)}"),
+    }
+    let out: Vec<LockedRelease> = []
+    let .Some(at) = tree_find(tree, 0, "releases") else { return .Ok(out) }
+    let table = tree.entries[at].node
+    let value = tree.nodes[table].clone()
+    if value.kind != .Table {
+        let d = invalid_type(value, "a map", value.span) ?? Diagnostic.error(value.span, "expected a map")
+        return .Err("${path}: ${toml_error_text(text, d)}")
+    }
+    for e in sorted_entries(tree, table) {
+        let entry = tree.entries[e].clone()
+        let node = tree.nodes[entry.node].clone()
+        if node.kind != .Str {
+            let d = invalid_type(node, "a string", node.span) ?? Diagnostic.error(node.span, "expected a string")
+            return .Err("${path}: ${toml_error_text(text, d)}")
+        }
+        out.push(LockedRelease { name: entry.key.clone(), digest: node.text.clone() })
+    }
+    out.sort_by(|a, b| a.name.cmp(b.name))
+    .Ok(out)
+}
+
+priv fn locked_digest(locked: Vec<LockedRelease>, name: str) -> Option<str> {
+    for l in locked {
+        if l.name == name {
+            return .Some(l.digest.clone())
+        }
+    }
+    .None
+}
+
+/// The release `name` of the store, checked against the lock.
+pub fn load_release(store: ReleaseStore, name: str) -> Result<crucible.ir.Service, str> {
+    let path = store_path(store, name)
+    let found: FileText = .Missing
+    for f in store.files {
+        if f.name == name {
+            found = f.text.clone()
+        }
+    }
+    let text = match found {
+        .Text(t) => t.clone(),
+        .Missing => return .Err("cannot read the release ${path}: No such file or directory (os error 2)"),
+        .Unreadable(error) => return .Err("cannot read the release ${path}: ${error}"),
+    }
+    let locked = match read_lock(store) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(expected) = locked_digest(locked, name) else {
+        return .Err("${path} is not recorded in ${RELEASE_LOCK}; releases are written by `crucible freeze`")
+    }
+    if expected != release_digest(text) {
+        return .Err("${path} changed after it was frozen; a release is never edited: freeze a new one instead")
+    }
+    try { .Ok(crucible.ir.read_snapshot(text)?) } catch { crucible.ir.SnapshotError { message } => .Err("${path}: ${message}") }
+}
+
+/// What freezing a release writes.
+@derive(Eq)
+pub struct FreezePlan {
+    /// The release's file name in the store's directory.
+    pub name: str
+    pub text: str
+    /// The file exists already with this contract: only the lock is written.
+    pub written: bool
+    /// The lock, once the release is recorded.
+    pub lock_text: str
+}
+
+/// Plans freezing `service` as `<version>.json`. An existing release is never overwritten; one
+/// written by a freeze that stopped before recording it is recorded, if unchanged. The store
+/// holds the release's file if there is one.
+pub fn plan_freeze(store: ReleaseStore, service: crucible.ir.Service, compiler: str) -> Result<FreezePlan, str> {
+    if service.version.is_empty() {
+        return .Err("the service declares no version to name its release by")
+    }
+    let name = match release_file_name(service.version) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    // The lock is read first: a malformed one stops the freeze before it writes anything.
+    let locked = match read_lock(store) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let text = snapshot_text(service, compiler)
+    let digest = release_digest(text)
+    let recorded = locked_digest(locked, name)
+    // A release the lock records is frozen, even with its file gone: only the same contract
+    // may restore it.
+    if recorded is .Some(known) {
+        if known != digest {
+            return .Err("${name} is recorded in ${RELEASE_LOCK} with other contents; a frozen release is never overwritten")
+        }
+    }
+    let written = false
+    for f in store.files {
+        if f.name == name && !(f.text is .Missing) {
+            let same = match f.text {
+                .Text(existing) => release_digest(existing) == digest,
+                _ => false,
+            }
+            if recorded.is_some() || !same {
+                return .Err("${store_path(store, name)} exists; a frozen release is never overwritten")
+            }
+            written = true
+        }
+    }
+    if recorded.is_none() {
+        locked.push(LockedRelease { name: name.clone(), digest })
+        locked.sort_by(|a, b| a.name.cmp(b.name))
+    }
+    .Ok(FreezePlan { name, text, written, lock_text: lock_text(locked) })
+}
+
+priv fn lock_text(locked: Vec<LockedRelease>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Written by `crucible freeze`: each frozen release's digest. A release\n# is never edited; the build refuses one that no longer matches.\n\n[releases]\n")
+    for l in locked {
+        out.push_str("${toml_string(l.name)} = ${toml_string(l.digest)}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// `text` as a TOML string: literal quotes when it holds a quote or a backslash.
+priv fn toml_string(text: str) -> str {
+    if (text.contains("\"") || text.contains("\\")) && !text.contains("'") && !text.contains("\n") {
+        return "'${text}'"
+    }
+    crucible.ir.json_compact(json_text(text))
+}

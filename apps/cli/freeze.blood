@@ -1,0 +1,166 @@
+/// `crucible freeze`: a package's compiled model written as a release snapshot and recorded in
+/// the lock, from the working tree or, with `--from`, from a git commit.
+namespace crucible.cli
+
+/// What git printed for `args`, run in `package`.
+priv fn git(package: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    std.sys.arg(mut command, "-C")
+    std.sys.arg(mut command, package)
+    for a in args {
+        std.sys.arg(mut command, a)
+    }
+    let ran: Result<std.sys.Output, str> = try { .Ok(std.sys.Process.run_status(command)?) } catch {
+        std.sys.IoError { kind, path } => .Err("cannot run git: ${io_text(std.sys.IoError { kind, path })}")
+    }
+    match ran {
+        .Ok(output) => match output.status {
+            .Code { code } if code == 0 => .Ok(output.stdout.clone()),
+            _ => .Err("git ${std.text.join(args, " ")}: ${output.stderr.trim()}"),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The package's own files as they were at `reference`: what the compiler reads, manifests and
+/// model sources, each by its path in the package. Not older releases, generated output or
+/// submodules.
+priv fn package_at(package: str, reference: str) -> Result<Vec<crucible.lang.SourceFile>, str> needs { std.sys.Process } {
+    if reference.starts_with("-") {
+        return .Err("`${reference}` is not a git commit or tag")
+    }
+    // The package's path inside its repository, as git names it.
+    let prefix = match git(package, ["rev-parse", "--show-prefix"]) {
+        .Ok(text) => text.trim(),
+        .Err(e) => return .Err(e),
+    }
+    let commit = match git(package, ["rev-parse", "--verify", "${reference}^{commit}"]) {
+        .Ok(text) => text.trim(),
+        .Err(e) => return .Err(e),
+    }
+    // Full names, from the repository root: `git show` takes those.
+    let listed = match git(package, ["ls-tree", "-r", "-z", "--full-name", "--name-only", commit.clone(), "--", "."]) {
+        .Ok(text) => text,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<crucible.lang.SourceFile> = []
+    for name in listed.split("\0") {
+        if !name.starts_with(prefix) || !(name.ends_with(".cru") || name.ends_with("crucible.toml")) {
+            continue
+        }
+        match git(package, ["show", "${commit}:${name}"]) {
+            .Ok(text) => out.push(crucible.lang.SourceFile { path: crucible.lang.slice_text(name, prefix.len(), name.len()), text }),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if out.is_empty() {
+        return .Err("${package} has no files at ${reference}")
+    }
+    .Ok(out)
+}
+
+/// Where the files of a commit stand while the package loads: a file system in memory, so
+/// nothing is checked out.
+priv const CHECKOUT: str = "/package"
+
+/// The package made of `files`, taken from `reference`. Freezing needs no baseline, and one
+/// written for an older layout, or not in the tree at that commit, would not load: the manifest
+/// is read without it.
+priv fn load_checkout(files: Vec<crucible.lang.SourceFile>, reference: str) -> Result<crucible.lang.Package, str> {
+    provide { std.sys.MemFs } {
+        for f in files {
+            let text = f.text.clone()
+            if f.path == "crucible.toml" {
+                match crucible.lang.without_baseline(text) {
+                    .Ok(kept) => text = kept,
+                    .Err(e) => return .Err("crucible.toml at ${reference}: ${e}"),
+                }
+            }
+            if write_file(crucible.lang.join_display(CHECKOUT, f.path), text) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        load_package(CHECKOUT)
+    }
+}
+
+/// Writes `text` over the file at `path` in one step, so no reader sees half of it.
+priv fn replace_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: at } => .Err("cannot write ${path}: ${io_text(std.sys.IoError { kind, path: at })}")
+    }
+}
+
+/// Creates the file at `path` with `text`; one that exists is never touched, and one that could
+/// not be written in full is removed.
+priv fn create_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let written = try std.sys.Fs.write_all(fd, text)
+        std.sys.Fs.close(move fd)?
+        if written is .Err(e) {
+            let why = io_text(e)
+            if (try std.sys.Fs.remove(path)).is_err() {
+                return .Err("cannot write ${path}: ${why}; remove the part of it that was written")
+            }
+            return .Err("cannot write ${path}: ${why}")
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: at } => if kind == .Exists {
+            .Err("${path} exists; a frozen release is never overwritten")
+        } else {
+            .Err("cannot write ${path}: ${io_text(std.sys.IoError { kind, path: at })}")
+        }
+    }
+}
+
+/// `crucible freeze`: the package's release, `<version>.json`, written once and recorded with
+/// its digest in the lock beside it.
+priv fn freeze_command(m: CommandLine, mut console: Console) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let path = operand_at(m, 0)
+    let place = path.clone()
+    let package: crucible.lang.Package = if option_value(m, "from") is .Some(reference) {
+        place = "${path} at ${reference}"
+        let files = match package_at(path, reference) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        match load_checkout(files, reference) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        match load_package(path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let compiled = crucible.lang.compile(package, .None)
+    let made = compiled.service.clone()
+    let .Some(service) = made else {
+        return .Err("${place} does not compile:\n${compiled.render()}")
+    }
+    let releases = option_value(m, "out") ?? crucible.lang.join_display(path, "releases")
+    let plan = match crucible.lang.plan_freeze(load_release_store(releases), service, compiler_name()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if make_dirs(releases) is .Err(e) {
+        return .Err(e)
+    }
+    let file = crucible.lang.join_display(releases, plan.name)
+    if !plan.written {
+        if create_file(file, plan.text) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if replace_file(crucible.lang.join_display(releases, crucible.lang.RELEASE_LOCK), plan.lock_text) is .Err(e) {
+        return .Err(e)
+    }
+    console.out.push_str("froze ${package.r#namespace} ${service.version} into ${file}; point [model.baseline] path at it\n")
+    .Ok(())
+}

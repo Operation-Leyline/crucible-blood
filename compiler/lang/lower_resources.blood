@@ -1,0 +1,259 @@
+/// Lowering of resources: their lifecycles, and which members of their operations carry their
+/// entries (Rust `lower/resources.rs`).
+namespace crucible.lang
+
+/// The service's resources and its root resources.
+priv struct ServiceResources {
+    resources: crucible.ir.IdMap<crucible.ir.Resource>
+    roots: Vec<crucible.ir.ShapeId>
+}
+
+/// A member, at `path` from the input or output, that carries an entry.
+priv struct Carrier {
+    entry: str
+    kind: ResourceEntryKind
+    path: Vec<str>
+    /// The path passes through an internal member, which the external projection removes.
+    internal: bool
+    /// The top-level member, where a problem with it is reported.
+    at: crucible.ir.ShapeId
+}
+
+/// The service's resources and its root resources: every resource in `reached` (the roots
+/// `roots` lists and their descendants), with the lowered `operations` attached to it.
+priv fn lower_resources(mut lw: Lowerer, m: Model, reached: crucible.ir.StrSet, roots: Vec<Ident>, operations: Vec<crucible.ir.Operation>) -> ServiceResources {
+    let resources: crucible.ir.IdMap<crucible.ir.Resource> = crucible.ir.IdMap.new()
+    // Each resource's children, by its name.
+    let children: crucible.ir.StrMap<crucible.ir.IdSet> = crucible.ir.StrMap.new()
+    for name in reached.items {
+        if named_resource(m, name) is .Some(r) {
+            if r.parent is .Some(parent) {
+                let id = ref_id(m, name)
+                if children.index_of(parent.name) is .Some(at) {
+                    children.entries[at].value.insert(id)
+                } else {
+                    children.insert(parent.name.clone(), crucible.ir.IdSet.from_vec([id]))
+                }
+            }
+        }
+    }
+    for d in all_decls(m) {
+        let item = item_at(m, d)
+        if item.decl is .Resource(resource) {
+            if reached.contains(resource.name.name) {
+                let nested: Vec<crucible.ir.ShapeId> = match children.get(resource.name.name) {
+                    .Some(ids) => ids.items.clone(),
+                    .None => [],
+                }
+                resources.insert(ref_id(m, resource.name.name), lower_resource(mut lw, m, item, resource, nested, operations))
+            }
+        }
+    }
+    let listed: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    for root in roots {
+        let id = ref_id(m, root.name)
+        if resources.contains(id) {
+            listed.insert(id)
+        }
+    }
+    ServiceResources { resources, roots: listed.items }
+}
+
+priv fn lower_resource(mut lw: Lowerer, m: Model, item: Item, resource: Resource, children: Vec<crucible.ir.ShapeId>, operations: Vec<crucible.ir.Operation>) -> crucible.ir.Resource {
+    let name = resource.name.name.clone()
+    let id = ref_id(m, name)
+    let properties: crucible.ir.StrMap<crucible.ir.ShapeId> = crucible.ir.StrMap.new()
+    for entry in resource.entries {
+        if entry.kind is .Property {
+            if type_id(m, entry.ty.name.name) is .Some(target) {
+                properties.insert(entry.name.name.clone(), target)
+            }
+        }
+    }
+    let identifiers: crucible.ir.StrMap<crucible.ir.ShapeId> = crucible.ir.StrMap.new()
+    for i in identifier_types(m, name) {
+        identifiers.insert(i.name.clone(), i.shape.clone())
+    }
+    let ids = resource_identifiers(m, name)
+    let order = ids.inherited.clone()
+    for own in ids.own {
+        order.push(own.clone())
+    }
+    let notes = match lw.resource_notes.get(name) {
+        .Some(n) => n.to_owned(),
+        .None => crucible.ir.DocNotes {},
+    }
+    let lifecycle = crucible.ir.ResourceLifecycle {}
+    let instance: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    let collection: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    let bindings: crucible.ir.IdMap<crucible.ir.ResourceOperationBindings> = crucible.ir.IdMap.new()
+    for operation in operations {
+        let bound = match operation.resource {
+            .Some(target) => target == id,
+            .None => false,
+        }
+        if bound {
+            let known = attach_operation(m, operation.id, mut lifecycle, mut instance, mut collection)
+            if known {
+                bindings.insert(operation.id.clone(), operation_bindings(mut lw, operation, name))
+            }
+        }
+    }
+    crucible.ir.Resource {
+        internal: item.is_internal(),
+        id,
+        identifiers,
+        identifier_order: order,
+        properties,
+        resources: children.clone(),
+        lifecycle,
+        operations: instance.items,
+        collection_operations: collection.items,
+        bindings,
+        traits: crucible.ir.IdMap.new(),
+        // The doc's links were checked with the resource.
+        docs: doc_text(item.doc),
+        notes,
+    }
+}
+
+/// Records what `operation` is to its resource; false when its role is none, which
+/// `check_role` reports. A second holder of a role is reported by `check_resources`.
+priv fn attach_operation(m: Model, operation: crucible.ir.ShapeId, mut lifecycle: crucible.ir.ResourceLifecycle, mut instance: crucible.ir.IdSet, mut collection: crucible.ir.IdSet) -> bool {
+    let .Some(d) = decl_ref(m, operation.name) else { return false }
+    let .Some(source) = operation_at(m, d) else { return false }
+    let .Some(attachment) = source.attachment else { return false }
+    let role = attachment.role.name.clone()
+    let id: Option<crucible.ir.ShapeId> = .Some(operation.clone())
+    if role == "creates" {
+        if lifecycle.create.is_none() { lifecycle.create = id }
+    } else if role == "puts" {
+        if lifecycle.put.is_none() { lifecycle.put = id }
+    } else if role == "reads" {
+        if lifecycle.read.is_none() { lifecycle.read = id }
+    } else if role == "updates" {
+        if lifecycle.update.is_none() { lifecycle.update = id }
+    } else if role == "deletes" {
+        if lifecycle.delete.is_none() { lifecycle.delete = id }
+    } else if role == "lists" {
+        if lifecycle.list.is_none() { lifecycle.list = id }
+    } else if role == "on" {
+        if attachment.collection {
+            collection.insert(operation.clone())
+        } else {
+            instance.insert(operation.clone())
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Which of `operation`'s members carry `resource`'s entries. An input binds by its own
+/// elisions only, since a view typed member of an input binds nothing; an output also through
+/// members typed by a view, a list or map of which binds per element.
+priv fn operation_bindings(mut lw: Lowerer, operation: crucible.ir.Operation, resource: str) -> crucible.ir.ResourceOperationBindings {
+    let out = crucible.ir.ResourceOperationBindings {}
+    if operation.input is .Some(shape) {
+        out.input = member_entry_bindings(mut lw, shape, resource, false)
+    }
+    if operation.output is .Some(shape) {
+        out.output = member_entry_bindings(mut lw, shape, resource, true)
+    }
+    out
+}
+
+/// The members of a lowered structure, or none.
+priv fn structure_members(lw: Lowerer, shape: crucible.ir.ShapeId) -> Vec<crucible.ir.Member> {
+    match lw.shapes.get(shape) {
+        .Some(.Structure(s)) => s.members.clone(),
+        _ => [],
+    }
+}
+
+/// Every member of `shape` that carries one of `resource`'s entries, in member order, as a
+/// path from `shape`: its own members, then, with `nested`, the members of a structure a
+/// member is typed by.
+priv fn entry_carriers(lw: Lowerer, shape: crucible.ir.ShapeId, resource: str, nested: bool) -> Vec<Carrier> {
+    let out: Vec<Carrier> = []
+    let members = structure_members(lw, shape)
+    if lw.carried.get(shape) is .Some(carried) {
+        for member in members {
+            for i in 0..carried.len() {
+                let c: view CarriedEntry = carried[i]
+                if c.member == member.name && c.resource == resource {
+                    out.push(Carrier { entry: c.entry.clone(), kind: c.kind, path: [member.name.clone()], internal: member.internal, at: shape.with_member(member.name) })
+                }
+            }
+        }
+    }
+    if !nested {
+        return out
+    }
+    for member in members {
+        for inner in entry_carriers(lw, member.target, resource, false) {
+            let path: Vec<str> = [member.name.clone()]
+            for part in inner.path {
+                path.push(part.clone())
+            }
+            out.push(Carrier { entry: inner.entry.clone(), kind: inner.kind, path, internal: member.internal || inner.internal, at: shape.with_member(member.name) })
+        }
+    }
+    out
+}
+
+/// The bindings of `shape`'s members for `resource` (`entry_carriers`), and of the elements of
+/// its list and map members with `nested`. An entry several members carry binds at the first
+/// public one, which the external projection keeps; the others are reported.
+priv fn member_entry_bindings(mut lw: Lowerer, shape: crucible.ir.ShapeId, resource: str, nested: bool) -> crucible.ir.ResourceMemberBindings {
+    let out = crucible.ir.ResourceMemberBindings {}
+    // Carriers by entry; a property sorts before an identifier of its name.
+    let by_entry: crucible.ir.StrMap<Vec<Carrier>> = crucible.ir.StrMap.new()
+    for carrier in entry_carriers(lw, shape, resource, nested) {
+        let key = "${carrier.entry} ${if carrier.kind is .Id { "1" } else { "0" }}"
+        if by_entry.index_of(key) is .Some(at) {
+            by_entry.entries[at].value.push(carrier.clone())
+        } else {
+            by_entry.insert(key, [carrier.clone()])
+        }
+    }
+    for e in by_entry.entries {
+        let chosen: u64 = 0
+        let i = e.value.len()
+        while i > 0 {
+            i -= 1
+            if !e.value[i].internal {
+                chosen = i
+            }
+        }
+        let entry = e.value[chosen].entry.clone()
+        let path = std.text.join(e.value[chosen].path, ".")
+        for index in 0..e.value.len() {
+            if index != chosen {
+                lw_warning_at(mut lw, e.value[index].at, "`${path}` and `${std.text.join(e.value[index].path, ".")}` both carry `${resource}`'s `${entry}`, which the resource binds once, at `${path}`; make the other a plain member")
+            }
+        }
+        if e.value[chosen].kind is .Id {
+            out.identifiers.insert(entry, e.value[chosen].path.clone())
+        } else {
+            out.properties.insert(entry, e.value[chosen].path.clone())
+        }
+    }
+    if !nested {
+        return out
+    }
+    for member in structure_members(lw, shape) {
+        let element: Option<crucible.ir.ShapeId> = match lw.shapes.get(member.target) {
+            .Some(.List(list)) => .Some(list.member.target.clone()),
+            .Some(.Map(map)) => .Some(map.value.target.clone()),
+            _ => .None,
+        }
+        if element is .Some(target) {
+            let inner = member_entry_bindings(mut lw, target, resource, false)
+            if !inner.identifiers.is_empty() || !inner.properties.is_empty() {
+                out.collections.insert(member.name.clone(), inner)
+            }
+        }
+    }
+    out
+}

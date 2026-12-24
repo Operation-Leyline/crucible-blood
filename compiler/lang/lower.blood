@@ -1,15 +1,7 @@
 /// Compiling a package: gathering its files, its dependencies' and the bundled packages it
-/// imports (Rust `compile::compile` up to lowering), parsing each, and the lowering hook.
-///
-/// Lowering into `crucible.ir` is the next stage (Wave 2). Until it lands, `lower` reports
-/// one package-level error, so no caller mistakes a front-end pass for a compiled service:
-/// unsupported work produces a diagnostic, never a silent skip. The hook keeps its shape —
-/// a `Prepared` package in, diagnostics out — so Wave 2 adds the `crucible.ir` service beside
-/// the diagnostics without changing callers.
+/// imports, parsing each, resolving names across them, checking the model, and lowering one
+/// service to `crucible.ir` (Rust `compile.rs`).
 namespace crucible.lang
-
-/// The message `lower` reports until lowering into `crucible.ir` lands.
-pub const LOWERING_PENDING: str = "lowering into `crucible.ir` is not implemented yet: this build checks syntax and the manifest only"
 
 /// A package ready to compile: the manifest's `[model]` table with its files read by the host.
 pub struct Package {
@@ -25,6 +17,8 @@ pub struct Package {
     pub dependencies: Vec<DependencyPackage>,
     /// The frozen release's path (`[model.baseline]`), when there is one.
     pub baseline: Option<str>,
+    /// The frozen releases beside the baseline, as the host read them.
+    pub releases: Option<ReleaseStore>,
 }
 
 /// A dependency of a `Package`: its namespace, files and imports. (Its own dependencies are
@@ -45,6 +39,7 @@ pub fn Package.new(ns: str, files: Vec<SourceFile>) -> Package {
         exports: [],
         dependencies: [],
         baseline: .None,
+        releases: .None,
     }
 }
 
@@ -115,27 +110,126 @@ pub fn prepare(package: Package) -> Prepared {
     Prepared { r#namespace: package.r#namespace.clone(), sources, namespaces, parsed, diagnostics }
 }
 
-/// What lowering reports for a prepared package. Wave 2 adds the lowered `crucible.ir`
-/// service here.
-pub struct Lowered {
+/// The result of compiling a package.
+pub struct Compiled {
+    pub r#namespace: str,
+    /// Every file compiled: the package's own, then its dependencies', then the bundled ones.
+    pub sources: SourceTable,
+    /// The namespace of each file.
+    pub namespaces: Vec<str>,
+    pub parsed: Vec<Parsed>,
+    /// Present when the package compiled without an error.
+    pub service: Option<crucible.ir.Service>,
+    /// When it did not, what lowering still made of it. Never generate from it.
+    pub best_effort: Option<crucible.ir.Service>,
+    /// Where the service, its operations, shapes and members are declared, by id.
+    pub source_map: crucible.ir.IdMap<Location>,
     pub diagnostics: Vec<FileDiagnostic>,
 }
 
-/// The lowering hook: semantic checks and lowering of `prepared` into `crucible.ir`. Not
-/// implemented yet; it reports `LOWERING_PENDING` as a package-level error.
-pub fn lower(prepared: Prepared) -> Lowered {
-    let _ = prepared.parsed.len()
-    Lowered {
-        diagnostics: [FileDiagnostic { file: .None, diagnostic: Diagnostic.error(Span.zero(), LOWERING_PENDING) }],
+/// Whether any diagnostic is an error, which withholds the service.
+pub fn Compiled.has_errors(c: Compiled) -> bool {
+    crucible.lang.has_errors(c.diagnostics)
+}
+
+/// Every diagnostic, rendered with file, line, column and the source line.
+pub fn Compiled.render(c: Compiled) -> str {
+    c.sources.render(c.r#namespace, c.diagnostics)
+}
+
+/// Whether `d` is in a file with syntax errors, whose tree has placeholders where the source
+/// is broken.
+priv fn in_broken_file(d: FileDiagnostic, broken: Vec<bool>) -> bool {
+    match d.file {
+        .Some(file) => broken.get_cloned(file) ?? false,
+        .None => false,
     }
 }
 
-/// Every diagnostic of a compilation: the prepared package's, then lowering's.
-pub fn compile_diagnostics(package: Package) -> Vec<FileDiagnostic> {
+/// Compiles `package` and lowers `service` (or its only service).
+///
+/// Every file is checked: a syntax error or an unknown import does not hide the problems in
+/// the rest of the package. Semantic diagnostics inside a file with syntax errors are dropped.
+pub fn compile(package: Package, service: Option<str>) -> Compiled {
     let prepared = prepare(package)
-    let out = prepared.diagnostics.clone()
-    for d in lower(prepared).diagnostics {
-        out.push(d.clone())
+    let diagnostics = prepared.diagnostics.clone()
+    let broken: Vec<bool> = []
+    for p in prepared.parsed {
+        let bad = false
+        for d in p.diagnostics {
+            if d.is_error() {
+                bad = true
+            }
+        }
+        broken.push(bad)
     }
-    out
+    let lowered = lower_package(package, prepared.parsed, prepared.namespaces, service)
+    for d in lowered.diagnostics {
+        if !in_broken_file(d, broken) {
+            diagnostics.push(d.clone())
+        }
+    }
+    let model = lowered.service.clone()
+    if model is .Some(made) {
+        let finished = made.clone()
+        // Rules judge a model that compiles; they run once it does, and their accepted
+        // exceptions are recorded in the compiled model.
+        if !has_errors(diagnostics) {
+            let outcome = run_rules(RuleInputs {
+                package: package.r#namespace.clone(),
+                files: prepared.sources.files.clone(),
+                parsed: prepared.parsed.clone(),
+                namespaces: prepared.namespaces.clone(),
+                service: made.clone(),
+                source_map: lowered.source_map.clone(),
+                named_types: lowered.named_types.clone(),
+                template_members: lowered.template_members.clone(),
+            })
+            for d in outcome.diagnostics {
+                diagnostics.push(d.clone())
+            }
+            finished.exceptions = outcome.exceptions
+        }
+        // Metadata kept `retention source` is for the compiler and its rules.
+        let source_only = source_only_keys(prepared.parsed, prepared.namespaces)
+        if !source_only.is_empty() {
+            finished.retain_traits(|id| !source_only.contains(id))
+        }
+        model = .Some(finished)
+    }
+    let failed = has_errors(diagnostics)
+    Compiled {
+        r#namespace: package.r#namespace.clone(),
+        sources: prepared.sources,
+        namespaces: prepared.namespaces,
+        parsed: prepared.parsed,
+        service: if failed { .None } else { model.clone() },
+        best_effort: if failed { model } else { .None },
+        source_map: lowered.source_map,
+        diagnostics,
+    }
+}
+
+/// The IR keys of the metadata declared `retention source`.
+priv fn source_only_keys(parsed: Vec<Parsed>, namespaces: Vec<str>) -> crucible.ir.IdSet {
+    let keys: crucible.ir.IdSet = crucible.ir.IdSet.new()
+    for file in 0..parsed.len() {
+        if namespaces.get_cloned(file) is .Some(ns) {
+            for item in parsed[file].file.items {
+                if item.decl is .Metadata(metadata) {
+                    if metadata.retention is .Some(retention) {
+                        if retention.name == "source" {
+                            keys.insert(crucible.ir.ShapeId.new(ns, metadata.name.name))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Every diagnostic of a compilation.
+pub fn compile_diagnostics(package: Package) -> Vec<FileDiagnostic> {
+    compile(package, .None).diagnostics
 }

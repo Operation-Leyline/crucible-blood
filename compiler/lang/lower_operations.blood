@@ -1,0 +1,590 @@
+/// Lowering of operations (Rust `lower.rs`: `operation`, `register_bodies`).
+namespace crucible.lang
+
+/// What every operation of a service takes from it.
+priv struct ServiceDefaults {
+    /// The service's errors, which every operation can answer with.
+    errors: Vec<crucible.ir.ShapeId> = []
+    pagination: JsonObject = JsonObject {}
+    auth: Vec<crucible.ir.ShapeId> = []
+}
+
+/// An operation's clauses, by entry index, each the last of its kind.
+priv struct OperationParts {
+    http: Option<u64> = .None
+    input: Option<u64> = .None
+    output: Option<u64> = .None
+    pagination: Option<u64> = .None
+    errors: Vec<Ident> = []
+}
+
+/// The labels of a URI's path as written: `{name}` segments, `+` dropped.
+priv fn written_labels(uri: str) -> Vec<str> {
+    let path = uri.clone()
+    if split_first(uri, "?") is .Some(parts) {
+        path = parts.0.clone()
+    }
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.len() >= 2 && part.starts_with("{") && part.ends_with("}") {
+            let label = slice_text(part, 1, part.len() - 1)
+            while label.ends_with("+") {
+                label = slice_text(label, 0, label.len() - 1)
+            }
+            out.push(label)
+        }
+    }
+    out
+}
+
+/// Records an operation's bodies under their generated names, and which structures travel in
+/// HTTP requests and responses.
+priv fn register_bodies(mut lw: Lowerer, m: Model, d: DeclRef) {
+    let .Some(operation) = operation_at(m, d) else { return }
+    let labels: Vec<str> = []
+    for entry in operation.entries {
+        if entry is .Http(http) {
+            labels = written_labels(http.uri.value)
+            break
+        }
+    }
+    for i in 0..operation.entries.len() {
+        match operation.entries[i] {
+            .Body(body) => register_body(mut lw, m, d, operation.name.name, body, BodyRef { file: d.file, item: d.item, entry: i }, labels),
+            .Errors(errors, _) => {
+                for error in errors {
+                    lw.http_outputs.insert(ref_id(m, error.name))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn register_body(mut lw: Lowerer, m: Model, d: DeclRef, operation: str, body: Body, at: BodyRef, labels: Vec<str>) {
+    let input = body.kind is .Input
+    if body.stream.is_some() {
+        for word in body.modifiers {
+            if !input || word.name != "strict" {
+                lw_error(mut lw, d.file, word.span, "`${word.name}` does not apply here; only an input can be `strict`")
+            }
+        }
+        return
+    }
+    let name = body_name(m, operation, body.kind)
+    let id = own_id(m, name)
+    if lw.bodies.get(id) is .Some(found) {
+        let previous = found.body
+        if previous == at {
+            // Repeating the same operation's registration is harmless.
+            return
+        }
+        let message = "`${name}` is the generated name of more than one operation body"
+        if body_at(m, previous) is .Some(first) {
+            lw_error(mut lw, previous.file, first.span, message)
+        }
+        lw_error(mut lw, d.file, body.span, message)
+        // Keep the first body and its HTTP role for editor recovery.
+        for rejected in lw.rejected_bodies {
+            if rejected.value.body == at {
+                return
+            }
+        }
+        lw.rejected_bodies.push(crucible.ir.IdEntry { key: id, value: BodySource { body: at, labels: labels.clone() } })
+        return
+    }
+    if input {
+        lw.http_inputs.insert(id.clone())
+    } else {
+        lw.http_outputs.insert(id.clone())
+    }
+    if m.decls.contains(name) {
+        lw_error(mut lw, d.file, body.span, "`${name}` is the generated name of this body and is already declared")
+    }
+    let _ = lw.bodies.insert(id, BodySource { body: at, labels: labels.clone() })
+}
+
+priv fn operation_parts(mut lw: Lowerer, file: u64, operation: Operation) -> OperationParts {
+    let parts = OperationParts {}
+    for i in 0..operation.entries.len() {
+        match operation.entries[i] {
+            .Http(h) => {
+                if parts.http.is_some() {
+                    lw_error(mut lw, file, h.span, "an operation has one `http` clause")
+                }
+                parts.http = .Some(i)
+            }
+            .Body(body) => {
+                let input = body.kind is .Input
+                let taken = if input { parts.input.is_some() } else { parts.output.is_some() }
+                if taken {
+                    lw_error(mut lw, file, body.span, "an operation has one input and one output")
+                }
+                if input {
+                    parts.input = .Some(i)
+                } else {
+                    parts.output = .Some(i)
+                }
+            }
+            .Errors(errors, _) => {
+                for error in errors {
+                    if has_ident(parts.errors, error.name) {
+                        lw_error(mut lw, file, error.span, "`${error.name}` is listed twice")
+                    } else {
+                        parts.errors.push(error.clone())
+                    }
+                }
+            }
+            .Call(call) => {
+                if call.name.name == "paginated" {
+                    if parts.pagination.is_some() {
+                        lw_error(mut lw, file, call.span, "an operation has one `paginated` clause")
+                    }
+                    parts.pagination = .Some(i)
+                } else {
+                    lw_error(mut lw, file, call.name.span, "unknown clause `${call.name.name}`")
+                }
+            }
+            // Examples, and the clauses lowered with the service's permissions, are read later.
+            _ => {}
+        }
+    }
+    parts
+}
+
+/// The stream item type of the output at `entry`, if it is a stream.
+priv fn output_stream(operation: Operation, entry: Option<u64>) -> Option<Ident> {
+    let .Some(i) = entry else { return .None }
+    let .Some(body) = entry_body(operation.entries, i) else { return .None }
+    body.stream.clone()
+}
+
+/// An operation without `http` is refused; what it declares is still checked, so one run
+/// lists every problem.
+priv fn check_unserved(mut lw: Lowerer, m: Model, file: u64, operation: Operation, parts: OperationParts) {
+    lw_error(mut lw, file, operation.name.span, "an operation served over HTTP needs an `http METHOD \"/uri\"` clause")
+    if parts.input.is_some() {
+        lw_visit(mut lw, m, own_id(m, body_name(m, operation.name.name, .Input)))
+    }
+    if parts.output.is_some() {
+        if output_stream(operation, parts.output) is .Some(stream) {
+            if resolve_type(mut lw, m, file, stream) is .Some(id) {
+                lw_visit(mut lw, m, id)
+            }
+        } else {
+            lw_visit(mut lw, m, own_id(m, body_name(m, operation.name.name, .Output)))
+        }
+    }
+    for error in parts.errors {
+        if is_error_name(m, error.name) {
+            lw_visit(mut lw, m, ref_id(m, error.name))
+        } else {
+            lw_error(mut lw, file, error.span, "`${error.name}` is not an error")
+        }
+    }
+}
+
+priv fn is_http_method(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" || method == "OPTIONS"
+}
+
+/// Where an operation is served.
+priv struct Served {
+    method: str
+    method_span: Span
+    uri: crucible.ir.Uri
+    uri_span: Span
+    status: u16
+}
+
+priv fn lower_http(mut lw: Lowerer, file: u64, id: crucible.ir.ShapeId, http: Http, mut traits: crucible.ir.IdMap<std.json.Value>) -> Served {
+    let method = http.method.name.clone()
+    if !is_http_method(method) {
+        lw_error(mut lw, file, http.method.span, "unknown HTTP method `${method}`")
+    }
+    let uri = lw_uri(mut lw, file, http.uri.span, http.uri.value)
+    if !uri.greedy_labels.is_empty() {
+        lw_require(mut lw, id, .GreedyLabels, builtin("http"))
+    }
+    let status: u16 = 200
+    if http.status is .Some(literal) {
+        if parse_status(literal.text, 200, 299) is .Some(code) {
+            status = code
+        } else {
+            lw_error(mut lw, file, literal.span, "a success status is a 2xx HTTP status code")
+        }
+    }
+    let value = JsonObject.new()
+    let _ = value.insert("method", json_text(method))
+    let _ = value.insert("uri", json_text(http.uri.value))
+    if http.status.is_some() {
+        let _ = value.insert("code", json_uint(status.to_u64()))
+    }
+    traits.insert(builtin("http"), value.into_value())
+    Served { method, method_span: http.method.span, uri, uri_span: http.uri.span, status }
+}
+
+/// The output's id: the stream's item type, or the body's generated name.
+priv fn lower_output(mut lw: Lowerer, m: Model, file: u64, operation: Operation, parts: OperationParts, stream: Option<Ident>) -> Option<crucible.ir.ShapeId> {
+    let id: Option<crucible.ir.ShapeId> = .None
+    if stream is .Some(name) {
+        id = resolve_type(mut lw, m, file, name)
+    } else if parts.output.is_some() {
+        id = .Some(own_id(m, body_name(m, operation.name.name, .Output)))
+    }
+    id
+}
+
+/// Whether a stream's item is a structure without error metadata, or a union.
+priv fn is_stream_item(lw: Lowerer, id: crucible.ir.ShapeId) -> bool {
+    match lw.shapes.get(id) {
+        .Some(.Structure(s)) => s.error.is_none(),
+        .Some(.Union(_)) => true,
+        _ => false,
+    }
+}
+
+/// Every label names an input member, and a request without a body has no member there.
+priv fn check_request(mut lw: Lowerer, file: u64, operation: Operation, parts: OperationParts, served: Served, request: crucible.ir.Bindings) {
+    // A member the source declares but lowering dropped, say for an unknown type, already has
+    // its diagnostic; don't report it twice.
+    let written: Vec<str> = []
+    if parts.input is .Some(i) {
+        if entry_body(operation.entries, i) is .Some(body) {
+            for member in body.members {
+                if written_name(member) is .Some(name) {
+                    written.push(name)
+                }
+            }
+        }
+    }
+    for label in served.uri.labels() {
+        if !request.labels.contains(label) && !written.contains(label) {
+            lw_error(mut lw, file, served.uri_span, "URI label {${label}} matches no input member; add `${label}` (or `$$${label}`) to the input")
+        }
+    }
+    let method = served.method.clone()
+    if method == "GET" || method == "HEAD" || method == "DELETE" {
+        let carried = request.body.clone()
+        if request.payload is .Some(payload) {
+            carried.push(payload.member.clone())
+        }
+        for member in carried {
+            lw_error(mut lw, file, served.method_span, "a ${method} request has no body: bind `${member}` with `@query` or `@header`")
+        }
+    }
+}
+
+priv fn object_text(object: JsonObject, key: str) -> Option<str> {
+    match object.index_of(key) {
+        .Some(i) => crucible.ir.json_str(object.values[i]),
+        .None => .None,
+    }
+}
+
+/// The operation's pagination, its own keys over the service's defaults.
+priv fn lower_pagination(mut lw: Lowerer, file: u64, call: Call, defaults: JsonObject, mut traits: crucible.ir.IdMap<std.json.Value>) -> Option<crucible.ir.Paginated> {
+    let own = pagination_args(mut lw, file, call.args)
+    let merged = defaults.clone()
+    for i in 0..own.keys.len() {
+        let _ = merged.insert(own.keys[i], own.values[i].clone())
+    }
+    let .Some(input_token) = object_text(merged, "inputToken") else { return .None }
+    let .Some(output_token) = object_text(merged, "outputToken") else { return .None }
+    // Member paths and types are checked by the IR's validation.
+    traits.insert(builtin("paginated"), own.into_value())
+    .Some(crucible.ir.Paginated { input_token, output_token, items: object_text(merged, "items"), page_size: object_text(merged, "pageSize") })
+}
+
+/// An example, and the trait value that records it.
+priv struct LoweredExample {
+    example: crucible.ir.Example
+    raw: std.json.Value
+}
+
+priv fn lower_example(mut lw: Lowerer, m: Model, file: u64, example: Example, errors: Vec<crucible.ir.ShapeId>) -> LoweredExample {
+    let out = crucible.ir.Example { title: example.title.value.clone(), docs: lw_doc(mut lw, file, example.doc) }
+    let parts: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for part in example.parts {
+        match part {
+            .Input(value) => {
+                if once_in_example(mut lw, file, "input", value.span(), mut parts) {
+                    out.input = .Some(lw_json(mut lw, file, value))
+                }
+            }
+            .Output(value) => {
+                if once_in_example(mut lw, file, "output", value.span(), mut parts) {
+                    out.output = .Some(lw_json(mut lw, file, value))
+                }
+            }
+            .Error(name, value) => {
+                if once_in_example(mut lw, file, "error", name.span, mut parts) {
+                    let shape = ref_id(m, name.name)
+                    let content = lw_json(mut lw, file, value)
+                    if errors.contains(shape) {
+                        out.error = .Some(crucible.ir.ExampleError { shape, content })
+                    } else {
+                        // Reported here, at the name, rather than by the shared validator
+                        // against the operation.
+                        lw_error(mut lw, file, name.span, "`${name.name}` is not one of this operation's errors")
+                    }
+                }
+            }
+        }
+    }
+    let raw = JsonObject.new()
+    let _ = raw.insert("title", json_text(out.title))
+    if out.docs is .Some(docs) {
+        let _ = raw.insert("documentation", json_text(docs))
+    }
+    if out.input is .Some(input) {
+        let _ = raw.insert("input", input.clone())
+    }
+    if out.output is .Some(output) {
+        let _ = raw.insert("output", output.clone())
+    }
+    if out.error is .Some(error) {
+        let value = JsonObject.new()
+        let _ = value.insert("shapeId", json_text(error.shape.text()))
+        let _ = value.insert("content", error.content.clone())
+        let _ = raw.insert("error", value.into_value())
+    }
+    LoweredExample { example: out, raw: raw.into_value() }
+}
+
+/// Whether this is the example's first part of `kind`.
+priv fn once_in_example(mut lw: Lowerer, file: u64, kind: str, span: Span, mut parts: crucible.ir.StrSet) -> bool {
+    if parts.insert(kind.clone()) {
+        return true
+    }
+    lw_error(mut lw, file, span, "an example has one `${kind}`")
+    false
+}
+
+/// An operation's own errors, its not-found error and the service's.
+priv fn lower_errors(mut lw: Lowerer, m: Model, file: u64, parts: OperationParts, requirements: crucible.ir.Requirements, service_errors: Vec<crucible.ir.ShapeId>, own: Vec<crucible.ir.ShapeId>) -> Vec<crucible.ir.ShapeId> {
+    let errors = own.clone()
+    attach_not_found(mut lw, m, requirements, mut errors)
+    for error in service_errors {
+        if !errors.contains(error) {
+            errors.push(error.clone())
+        }
+    }
+    for error in errors {
+        lw_visit(mut lw, m, error)
+    }
+    errors
+}
+
+/// The operation's repeat safety: role and keywords together.
+priv fn check_repeat_safety(mut lw: Lowerer, file: u64, operation: Operation, served: Served, readonly: bool, idempotent: bool, says_idempotent: bool) {
+    let method = served.method.clone()
+    if readonly && says_idempotent {
+        lw_error(mut lw, file, operation.name.span, "an operation is `readonly` or `idempotent`, not both")
+    }
+    if (method == "GET" || method == "HEAD") && !readonly {
+        lw_error(mut lw, file, served.method_span, "a ${method} operation must be `readonly`")
+    } else if (method == "PUT" || method == "DELETE") && !readonly && !idempotent {
+        lw_error(mut lw, file, served.method_span, "a ${method} operation must be `idempotent`")
+    }
+}
+
+priv fn lower_operation(mut lw: Lowerer, m: Model, d: DeclRef, defaults: ServiceDefaults) -> Option<crucible.ir.Operation> {
+    let file = d.file
+    let item = item_at(m, d)
+    let .Operation(operation) = item.decl else { return .None }
+    let id = ref_id(m, operation.name.name)
+    lw_locate(mut lw, id, file, item.span)
+    let modifiers = lw_modifiers(mut lw, file, item, ["readonly", "idempotent", "anonymous", "public", "internal"])
+    // `public` is the deprecated spelling of `anonymous` (the parser warns): it said "takes no
+    // credential", which read as the opposite of `internal`.
+    let anonymous = modifiers.contains("anonymous") || modifiers.contains("public")
+    let internal = modifiers.contains("internal")
+    let annotations = lw_annotations(mut lw, m, file, item.annotations, item.modifiers, .Operation)
+    let traits = annotations.traits.clone()
+    let parts = operation_parts(mut lw, file, operation)
+    let http_entry = parts.http ?? operation.entries.len()
+    let served: Option<Served> = .None
+    if operation.entries.get_view(http_entry) is .Some(entry) {
+        if entry is .Http(http) {
+            served = .Some(lower_http(mut lw, file, id, http, mut traits))
+        }
+    }
+    let .Some(at) = served else {
+        check_unserved(mut lw, m, file, operation, parts)
+        return .None
+    }
+    let method = at.method.clone()
+
+    let role: str = ""
+    let resource: Option<crucible.ir.ShapeId> = .None
+    if operation.attachment is .Some(attachment) {
+        check_role(mut lw, m, file, operation, attachment, modifiers)
+        if !is_resource(m, attachment.resource.name) {
+            lw_error(mut lw, file, attachment.resource.span, "`${attachment.resource.name}` is not a resource")
+        }
+        role = attachment.role.name.clone()
+        resource = .Some(ref_id(m, attachment.resource.name))
+    }
+
+    let input_id: Option<crucible.ir.ShapeId> = .None
+    if parts.input.is_some() {
+        input_id = .Some(own_id(m, body_name(m, operation.name.name, .Input)))
+    }
+    let stream = output_stream(operation, parts.output)
+    let response_mode: crucible.ir.ResponseMode = .Unary
+    if stream.is_some() {
+        response_mode = .ServerStream
+        lw_require(mut lw, id, .ServerStreaming, builtin("serverStream"))
+        if method == "HEAD" || at.status == 204 || at.status == 205 {
+            lw_error(mut lw, file, operation.name.span, "a response stream needs an HTTP method and status that carry a body")
+        }
+    }
+    if parts.input is .Some(i) {
+        if entry_body(operation.entries, i) is .Some(body) {
+            if body.stream.is_some() {
+                lw_error(mut lw, file, body.span, "request streaming is not supported; use `output stream Type`")
+            }
+        }
+    }
+    let output_id = lower_output(mut lw, m, file, operation, parts, stream)
+    let request = crucible.ir.Bindings {}
+    let response = crucible.ir.Bindings {}
+    if input_id is .Some(shape) {
+        lw_visit(mut lw, m, shape)
+    }
+    if output_id is .Some(shape) {
+        lw_visit(mut lw, m, shape)
+        if stream is .Some(name) {
+            if !is_stream_item(lw, shape) {
+                lw_error(mut lw, file, name.span, "a response stream item must be a structure or union without error metadata; wrap scalar or collection values in a named event, and use terminal errors for error declarations")
+            }
+        }
+    }
+    let input_members: Vec<crucible.ir.Member> = []
+    if input_id is .Some(shape) {
+        input_members = structure_members(lw, shape)
+        request = lw_bindings(mut lw, shape, input_members, true)
+    }
+    if output_id is .Some(shape) {
+        if stream.is_none() {
+            let members = structure_members(lw, shape)
+            response = lw_bindings(mut lw, shape, members, false)
+        }
+    }
+    check_request(mut lw, file, operation, parts, at, request)
+
+    let idempotency_token: Option<str> = .None
+    for member in input_members {
+        if idempotency_token.is_none() && member.traits.contains(builtin("idempotencyToken")) {
+            idempotency_token = .Some(member.name.clone())
+        }
+    }
+    let readonly = modifiers.contains("readonly") || role == "reads" || role == "lists"
+    // `updates` implies nothing about repeating: an update need not be idempotent, and one
+    // that, say, appends a version is not safe to retry. It says `idempotent` when it is.
+    let says_idempotent = modifiers.contains("idempotent")
+    let idempotent = !readonly && (says_idempotent || role == "puts" || role == "deletes" || idempotency_token.is_some())
+    check_repeat_safety(mut lw, file, operation, at, readonly, idempotent, says_idempotent)
+    if readonly {
+        traits.insert(builtin("readonly"), json_empty())
+    }
+    if idempotent {
+        traits.insert(builtin("idempotent"), json_empty())
+    }
+
+    let own_errors: Vec<crucible.ir.ShapeId> = []
+    for error in parts.errors {
+        if is_error_name(m, error.name) {
+            own_errors.push(ref_id(m, error.name))
+        } else {
+            lw_error(mut lw, file, error.span, "`${error.name}` is not an error")
+        }
+    }
+    let requirements = operation_requirements(mut lw, m, file, id, operation)
+    let assigns = operation_assigns(mut lw, m, file, id, operation)
+    // Its clauses failed to lower, so the IR says `Undeclared` and the shared check, which
+    // reads an anonymous operation without requirements as correct, cannot tell it declared
+    // some.
+    if anonymous && lw.unlowered_requirements.contains(id) {
+        lw_error(mut lw, file, operation.name.span, "permissions.anonymous: `${operation.name.name}` is anonymous, so there is no caller to authorize; remove its requirement declarations")
+    }
+    let errors = lower_errors(mut lw, m, file, parts, requirements, defaults.errors, own_errors)
+
+    let paginated: Option<crucible.ir.Paginated> = .None
+    if parts.pagination is .Some(i) {
+        if operation.entries.get_view(i) is .Some(entry) {
+            if entry is .Call(call) {
+                paginated = lower_pagination(mut lw, file, call, defaults.pagination, mut traits)
+            }
+        }
+        if paginated.is_none() {
+            lw_error(mut lw, file, operation.name.span, "pagination needs `inputToken` and `outputToken`, on the operation or as the service default")
+        }
+    }
+
+    let examples: Vec<crucible.ir.Example> = []
+    let recorded: Vec<std.json.Value> = []
+    for entry in operation.entries {
+        if entry is .Example(example) {
+            let made = lower_example(mut lw, m, file, example, errors)
+            examples.push(made.example)
+            recorded.push(made.raw)
+        }
+    }
+    if !recorded.is_empty() {
+        traits.insert(builtin("examples"), json_list(recorded))
+    }
+
+    let docs = lw_doc(mut lw, file, item.doc)
+    let intent: Option<crucible.ir.OperationIntent> = .None
+    if docs is .Some(text) {
+        traits.insert(builtin("documentation"), json_text(text))
+        intent = crucible.ir.OperationIntent.from_markdown(text)
+    }
+    let auth: Vec<crucible.ir.ShapeId> = []
+    if anonymous {
+        traits.insert(builtin("auth"), json_list([]))
+    } else {
+        auth = defaults.auth.clone()
+    }
+    if internal {
+        traits.insert(builtin("internal"), json_empty())
+    }
+    let has_value = lw.protocol.response_has_value(output_id, response)
+    if stream.is_some() && paginated.is_some() {
+        lw_error(mut lw, file, operation.name.span, "a response stream cannot also be paginated")
+    }
+    .Some(crucible.ir.Operation {
+        response_protocol_headers: lw.protocol.operation_response_headers(response, has_value, response_mode),
+        protocol_headers: lw.protocol.request_headers(request),
+        internal,
+        id,
+        auth,
+        anonymous,
+        resource,
+        intent,
+        docs,
+        notes: annotations.notes.clone(),
+        method,
+        uri: at.uri,
+        status: at.status,
+        input: input_id,
+        output: output_id,
+        response_mode,
+        errors,
+        readonly,
+        idempotent,
+        idempotency_token,
+        paginated,
+        examples,
+        request,
+        response,
+        traits,
+        requirements,
+        sender: annotations.sender,
+        granted_by: [],
+        assignment_roles: [],
+        assigns,
+    })
+}

@@ -1,0 +1,919 @@
+/// Lowering of members: `include`, `$name`, `$*`, template members, and what each member
+/// carries (Rust `lower.rs`: `members_extended`, `members_into`, `expand_all`, `member_of`,
+/// `bound_mutability`, `check_member_bindings`).
+namespace crucible.lang
+
+/// The members gathered for one shape.
+priv struct Gathered {
+    out: Vec<crucible.ir.Member> = []
+    names: crucible.ir.StrSet = crucible.ir.StrSet { items: [] }
+    /// The structures being included, outermost first.
+    including: Vec<str> = []
+}
+
+priv fn lw_members(mut lw: Lowerer, m: Model, file: u64, members: Vec<Member>, context: MemberContext) -> Vec<crucible.ir.Member> {
+    members_extended(mut lw, m, file, members, context, .None, Span.zero())
+}
+
+/// The name a template member is written under.
+priv fn written_name(member: Member) -> Option<str> {
+    match member.kind {
+        .Field { name, .. } => .Some(name.name.clone()),
+        .Elided { name, alias, .. } => match alias {
+            .Some(a) => .Some(a.name.clone()),
+            .None => .Some(name.name.clone()),
+        },
+        _ => .None,
+    }
+}
+
+/// The shape's members, then those the role template at `template` adds. A template member the
+/// operation also writes is an error at `operation`, and the operation's wins.
+priv fn members_extended(mut lw: Lowerer, m: Model, file: u64, members: Vec<Member>, context: MemberContext, template: Option<str>, operation: Span) -> Vec<crucible.ir.Member> {
+    let g = Gathered {}
+    // A shape lowered from inside a template's members gets its own body: it neither sees nor
+    // clears the enclosing operation's blame.
+    let outer = lw.restating.clone()
+    lw.restating = .None
+    members_into(mut lw, m, file, members, context, .None, mut g)
+    if template is .Some(key) {
+        if m.extras.get(key) is .Some(extra) {
+            // An `include` has no name of its own to compare, so a member it supplies that the
+            // operation wrote is found as a duplicate: blame the operation, which restated it.
+            // A clash inside the template stays at the template.
+            lw.restating = .Some(Restating { file, span: operation, own: g.names.clone() })
+            for at in extra.bodies {
+                if body_at(m, at) is .Some(body) {
+                    for member in body.members {
+                        add_template_member(mut lw, m, file, at.file, member, context, extra.role, operation, mut g)
+                    }
+                }
+            }
+        }
+    }
+    lw.restating = outer
+    let tokens: Vec<str> = [member.name.clone() for member in g.out if member.idempotency_token]
+    if tokens.len() > 1 {
+        lw_error_at(mut lw, context.owner.with_member(tokens[1]), "`${tokens[0]}` and `${tokens[1]}` are both idempotency tokens; an input has at most one")
+    }
+    g.out
+}
+
+priv fn add_template_member(mut lw: Lowerer, m: Model, file: u64, template_file: u64, member: Member, context: MemberContext, role: str, operation: Span, mut g: Gathered) {
+    if written_name(member) is .Some(written) {
+        if g.names.contains(written) {
+            lw_error(mut lw, file, operation, "`${written}` comes from `template ${role}`: remove it from the operation, which cannot restate it")
+            return
+        }
+    }
+    let before = g.out.len()
+    let one: Vec<Member> = [member.clone()]
+    members_into(mut lw, m, template_file, one, context, .None, mut g)
+    for i in before..g.out.len() {
+        lw.template_members.insert(context.owner.with_member(g.out[i].name))
+    }
+}
+
+/// The `$name`s of a view around its `$*`.
+priv struct Star {
+    /// The entries `$*` included, by name, at their index in the members; none before it.
+    included: Option<crucible.ir.StrMap<u64>> = .None
+    /// The `$name`s written before it, which it would repeat.
+    before: crucible.ir.StrMap<Span> = crucible.ir.StrMap { entries: [] }
+}
+
+/// `at` is where an included member is reported: the `include` that brought it in, in the file
+/// being lowered.
+priv fn members_into(mut lw: Lowerer, m: Model, file: u64, members: Vec<Member>, context: MemberContext, at: Option<Location>, mut g: Gathered) {
+    let star = Star {}
+    for member in members {
+        match member.kind {
+            .All(span) => expand_all(mut lw, m, file, member, span, context, mut star, mut g),
+            .Include(name) => include_members(mut lw, m, file, member, name, context, at, mut g),
+            .Elided { name, .. } => {
+                if !context.is_view || !after_star(mut lw, file, member, name, mut star, mut g) {
+                    add_member(mut lw, m, file, member, context, at, mut g)
+                }
+            }
+            .Field { .. } => add_member(mut lw, m, file, member, context, at, mut g),
+        }
+    }
+}
+
+/// A view's `$name` against its `$*`: true when `$*` already included it, so the member only
+/// loosens it (or is an error).
+priv fn after_star(mut lw: Lowerer, file: u64, member: Member, name: Ident, mut star: Star, mut g: Gathered) -> bool {
+    let index: Option<u64> = .None
+    if star.included is .Some(included) {
+        if included.get(name.name) is .Some(found) {
+            index = .Some(found.to_owned())
+        }
+    } else {
+        if !star.before.contains(name.name) {
+            star.before.insert(name.name.clone(), member.span)
+        }
+        return false
+    }
+    let .Some(i) = index else { return false }
+    let loosens = false
+    if member.kind is .Elided { alias, optional, .. } {
+        loosens = optional && alias.is_none() && member.annotations.is_empty() && member.modifiers.is_empty() && member.doc.is_none()
+    }
+    if loosens && i < g.out.len() {
+        // Loosened for this view, where `$*` put it.
+        g.out[i].required = false
+        let _ = g.out[i].traits.remove(builtin("required"))
+    } else {
+        lw_error(mut lw, file, member.span, "`$$${name.name}` is already included by `$*`; after it, only `$$${name.name}?` names it again, to make it optional in this view")
+    }
+    true
+}
+
+priv fn include_members(mut lw: Lowerer, m: Model, file: u64, member: Member, name: Ident, context: MemberContext, at: Option<Location>, mut g: Gathered) {
+    if has_ident(member.modifiers, "clearable") {
+        lw_error(mut lw, file, member.span, "`clearable` marks an optional member, not an `include` directive")
+    }
+    if !member.annotations.is_empty() {
+        lw_error(mut lw, file, member.span, "`include` takes no annotations")
+    }
+    let .Some(d) = decl_ref(m, name.name) else {
+        lw_error(mut lw, file, name.span, "unknown structure `${name.name}`")
+        return
+    }
+    let .Structure(s) = item_at(m, d).decl else {
+        lw_error(mut lw, file, name.span, "`include` copies a structure's members; `${name.name}` is not a structure")
+        return
+    }
+    if g.including.contains(name.name) {
+        lw_error(mut lw, file, name.span, "`${name.name}` includes itself")
+        return
+    }
+    if g.including.len() >= MAX_INCLUDE_NESTING {
+        lw_error(mut lw, file, name.span, "includes nest more than ${MAX_INCLUDE_NESTING} deep")
+        return
+    }
+    let place: Option<Location> = if at.is_some() { at } else { .Some(Location { file, span: name.span }) }
+    // An included `for Resource` structure elides against its own resource, wherever it is
+    // included; the including operation's collection role does not carry over to that
+    // resource.
+    let inner = MemberContext {
+        owner: context.owner.clone(),
+        resource: context.resource.clone(),
+        also: context.also.clone(),
+        is_union: context.is_union,
+        labels: context.labels.clone(),
+        site: context.site,
+        included: true,
+        collection: context.collection,
+        role: context.role.clone(),
+        is_view: context.is_view,
+    }
+    if s.resource is .Some(own) {
+        let same = context.resource == .Some(own.name.clone())
+        // The included view's other resources stay checked; so do the including view's, when
+        // both are views of the same resource.
+        let others: Vec<str> = []
+        for other in s.also {
+            if other.name != own.name && !others.contains(other.name) {
+                others.push(other.name.clone())
+            }
+        }
+        if same {
+            for other in context.also {
+                if other != own.name && !others.contains(other) {
+                    others.push(other.clone())
+                }
+            }
+        }
+        inner.resource = .Some(own.name.clone())
+        inner.also = others
+        inner.collection = false
+        if !same {
+            inner.role = .None
+        }
+        // Its members are a representation unless they land in an input, where they bind what
+        // the operation takes; the operation's role applies only to its own resource.
+        inner.is_view = context.is_view || context.site != .Input
+    }
+    g.including.push(name.name.clone())
+    members_into(mut lw, m, d.file, s.members, inner, place, mut g)
+    g.including.truncate(g.including.len() - 1)
+}
+
+priv fn add_member(mut lw: Lowerer, m: Model, file: u64, member: Member, context: MemberContext, at: Option<Location>, mut g: Gathered) {
+    let .Some(lowered) = lw_member(mut lw, m, file, member, context) else { return }
+    if g.names.insert(lowered.name.clone()) {
+        g.out.push(lowered)
+        return
+    }
+    // The first template member to repeat a name the operation wrote is the operation's to
+    // answer for; a later one repeats the template's own member.
+    let place = at ?? Location { file, span: member.span }
+    if lw.restating is .Some(found) {
+        if found.own.contains(lowered.name) {
+            let own: crucible.ir.StrSet = crucible.ir.StrSet { items: [n.clone() for n in found.own.items if n != lowered.name] }
+            let blamed = Restating { file: found.file, span: found.span, own }
+            place = Location { file: blamed.file, span: blamed.span }
+            lw.restating = .Some(blamed)
+        }
+    }
+    lw_error(mut lw, place.file, place.span, "member `${lowered.name}` is declared twice in `${context.owner.name}`")
+}
+
+/// `$*`: the view's own identifiers under their representation names, then every property that
+/// is not `writeonly`, in declaration order, each with the property's presence. Inherited
+/// identifiers are not included; a view that shows one names it.
+priv fn expand_all(mut lw: Lowerer, m: Model, file: u64, member: Member, span: Span, context: MemberContext, mut star: Star, mut g: Gathered) {
+    if !context.is_view {
+        let message = if context.site == .Input {
+            "`$*` belongs in a `for` view: an input binds what the operation takes, not the resource's state"
+        } else {
+            "`$*` belongs in a `for` view, where it includes the resource's identifiers and readable properties"
+        }
+        lw_error(mut lw, file, span, message)
+        return
+    }
+    if star.included.is_some() {
+        lw_error(mut lw, file, span, "`$*` appears once in a view")
+        return
+    }
+    if member.doc.is_some() || !member.annotations.is_empty() || !member.modifiers.is_empty() {
+        lw_error(mut lw, file, member.span, "`$*` takes no documentation, annotations or modifiers: each member it includes keeps its entry's")
+    }
+    let included: crucible.ir.StrMap<u64> = crucible.ir.StrMap.new()
+    if context.resource is .Some(resource) {
+        if named_resource(m, resource) is .Some(own) {
+            for entry in own.entries {
+                if entry.kind is .Id {
+                    expand_entry(mut lw, m, file, span, context, star.before, entry, mut included, mut g)
+                }
+            }
+            for entry in own.entries {
+                if entry.kind is .Property && !has_ident(entry.modifiers, "writeonly") {
+                    expand_entry(mut lw, m, file, span, context, star.before, entry, mut included, mut g)
+                }
+            }
+        }
+    }
+    star.included = .Some(included)
+}
+
+priv fn expand_entry(mut lw: Lowerer, m: Model, file: u64, span: Span, context: MemberContext, before: crucible.ir.StrMap<Span>, entry: ResourceEntry, mut included: crucible.ir.StrMap<u64>, mut g: Gathered) {
+    let name = entry.name.name.clone()
+    if name.is_empty() {
+        return
+    }
+    // Of several resources, `$*` shows what they all have; a member they declare differently
+    // is reported by the member itself.
+    for other in context.also {
+        let shared = false
+        if resource_entry(m, other, name) is .Some(found) {
+            if entry_at(m, found) is .Some(theirs) {
+                shared = found.own && theirs.kind == entry.kind
+            }
+        }
+        if !shared {
+            return
+        }
+    }
+    if before.get(name) is .Some(earlier) {
+        lw_error(mut lw, file, Span { start: earlier.start, end: earlier.end }, "`$$${name}` is written before `$*`, which includes it: remove it, or loosen it with `$$${name}?` after `$*`")
+        return
+    }
+    let synthetic = Member {
+        doc: .None,
+        annotations: [],
+        modifiers: [],
+        kind: .Elided { name: Ident { name: name.clone(), span }, alias: .None, optional: false },
+        span,
+    }
+    let .Some(lowered) = lw_member(mut lw, m, file, synthetic, context) else { return }
+    if !g.names.insert(lowered.name.clone()) {
+        lw_error(mut lw, file, span, "`$*` includes `${lowered.name}`, which `${context.owner.name}` already declares")
+        return
+    }
+    included.insert(name, g.out.len())
+    g.out.push(lowered)
+}
+
+// ---- resource entries ----------------------------------------------------------------
+
+/// The `for resource` view a member type is, or the items or values of, if any.
+priv fn nested_view(m: Model, name: str, resource: str, depth: u64) -> Option<str> {
+    // Lists of lists end; a cycle of collections is reported elsewhere.
+    if depth > 8 {
+        return .None
+    }
+    let .Some(item) = named_item(m, name) else { return .None }
+    match item.decl {
+        .Structure(s) => if view_covers(s, resource) { .Some(name.clone()) } else { .None },
+        .List(list) => nested_view(m, list.member.name, resource, depth + 1),
+        .Map(map) => nested_view(m, map.value.name, resource, depth + 1),
+        _ => .None,
+    }
+}
+
+/// The ancestor of `resource` that declares a property `name`, which `resource` does not
+/// inherit: for the diagnostic of a `$name` that expects it to.
+priv fn ancestor_property(m: Model, resource: str, name: str) -> Option<str> {
+    let chain = resource_chain(m, resource)
+    for i in 1..chain.len() {
+        if item_at(m, chain[i]).decl is .Resource(r) {
+            for e in r.entries {
+                if e.kind is .Property && e.name.name == name {
+                    return .Some(r.name.name.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether an operation role's input writes the resource's state.
+priv fn is_write_role(role: str) -> bool {
+    role == "creates" || role == "puts" || role == "updates"
+}
+
+/// For a member that binds a resource entry: the checks of a write against the property's
+/// keyword, and the mutability the member carries. Views, outputs and the inputs of `creates`,
+/// `puts` and `updates` carry the property's value, and so its mutability; a filter (`@query`,
+/// or another role's input) carries none, since the infrastructure generators hide every shape
+/// holding a write-only member. An identifier is not a property and carries none.
+priv fn bound_mutability(mut lw: Lowerer, file: u64, member: Member, name: str, entry: ResourceEntry, annotations: Annotations, context: MemberContext) -> Option<crucible.ir.Mutability> {
+    let .Some(declared) = entry_mutability(entry) else { return annotations.mutability }
+    let property = entry.name.name.clone()
+    let input = context.site == .Input
+    let representation = context.is_view || context.site == .Output
+    let role = context.role.clone() ?? ""
+    let writes = input && is_write_role(role) && annotations.query.is_none()
+    // A custom collection action creates: what it binds carries the property's value, though
+    // its input is not checked.
+    let creates_unchecked = input && role == "on" && context.collection && annotations.query.is_none()
+    if representation && declared.write_only() {
+        lw_error(mut lw, file, member.span, "`${property}` is ${mutability_keyword(declared)}: a view or an output never returns it")
+    }
+    if writes {
+        if role == "updates" {
+            if declared is .Read {
+                lw_error(mut lw, file, member.span, "an `updates` input cannot bind `${property}`, which is ${mutability_keyword(declared)}: the service assigns it")
+            } else if declared is .CreateAndRead | .Create {
+                lw_error(mut lw, file, member.span, "an `updates` input cannot bind `${property}`, which is ${mutability_keyword(declared)}: it is set by `creates` or `puts` and fixed afterwards")
+            }
+        } else if declared is .Read {
+            lw_error(mut lw, file, member.span, "a `${role}` input cannot bind `${property}`, which is `readonly`: the service assigns it")
+        }
+    }
+    if annotations.mutability is .Some(explicit) {
+        if explicit != declared {
+            let at = annotation_span(member.annotations, "mutability") ?? member.span
+            lw_error(mut lw, file, at, "`@mutability(${mutability_annotation(explicit)})` disagrees with `${property}`, which is ${mutability_keyword(declared)} (`${mutability_annotation(declared)}`): `${name}` takes its mutability from the property")
+        }
+    }
+    if representation || writes || creates_unchecked { .Some(declared) } else { annotations.mutability }
+}
+
+/// The other resources of a `for A, B` view, checked: each is a resource, named once and not
+/// the first. Names that fail are reported and left out.
+priv fn view_siblings(mut lw: Lowerer, m: Model, file: u64, s: Structure, first: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for resource in s.also {
+        if !is_resource(m, resource.name) {
+            lw_error(mut lw, file, resource.span, "`${resource.name}` is not a resource")
+        } else if resource.name == first || out.contains(resource.name) {
+            lw_error(mut lw, file, resource.span, "`${resource.name}` is named twice in the view's `for`")
+        } else {
+            out.push(resource.name.clone())
+        }
+    }
+    out
+}
+
+/// The fields in which two lowerings of one view member disagree, by name. Documentation is
+/// the first resource's, so it is not compared.
+priv fn member_differences(a: crucible.ir.Member, b: crucible.ir.Member) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.clearable && !b.clearable { out.push("clearable") }
+    if a.internal != b.internal { out.push("internal") }
+    if a.sensitive != b.sensitive { out.push("sensitive") }
+    if a.name != b.name { out.push("name") }
+    if a.target != b.target { out.push("target") }
+    if a.required != b.required { out.push("required") }
+    if a.default != b.default { out.push("default") }
+    if a.wire_default != b.wire_default { out.push("wire default") }
+    if a.idempotency_token != b.idempotency_token { out.push("idempotency token") }
+    if a.mutability != b.mutability { out.push("mutability") }
+    if a.constraints != b.constraints { out.push("constraints") }
+    if a.timestamp_format != b.timestamp_format { out.push("timestamp format") }
+    if a.wire_timestamp_format != b.wire_timestamp_format { out.push("wire timestamp format") }
+    if a.notes != b.notes { out.push("notes") }
+    let ours = a.traits.clone()
+    let theirs = b.traits.clone()
+    let _ = ours.remove(builtin("documentation"))
+    let _ = theirs.remove(builtin("documentation"))
+    if ours != theirs { out.push("traits") }
+    out
+}
+
+/// A member of a view, lowered against its resource; in a `for A, B` view also against each
+/// other resource, which must give the same member.
+priv fn lw_member(mut lw: Lowerer, m: Model, file: u64, member: Member, context: MemberContext) -> Option<crucible.ir.Member> {
+    let .Some(lowered) = member_of(mut lw, m, file, member, context) else { return .None }
+    if context.also.is_empty() || !(member.kind is .Elided { .. }) {
+        return .Some(lowered)
+    }
+    let first = context.resource.clone() ?? ""
+    for other in context.also {
+        let before = lw.diagnostics.len()
+        let sibling = context.clone()
+        sibling.resource = .Some(other.clone())
+        sibling.also = []
+        let twin = member_of(mut lw, m, file, member, sibling)
+        // What was wrong with the member itself was said for the first resource; say it once.
+        let kept: Vec<FileDiagnostic> = []
+        for i in before..lw.diagnostics.len() {
+            let known = false
+            for j in 0..before {
+                if lw.diagnostics[j] == lw.diagnostics[i] {
+                    known = true
+                }
+            }
+            if !known {
+                kept.push(lw.diagnostics[i].clone())
+            }
+        }
+        lw.diagnostics.truncate(before)
+        for d in kept {
+            lw.diagnostics.push(d.clone())
+        }
+        if twin is .Some(theirs) {
+            let differing = member_differences(lowered, theirs)
+            if !differing.is_empty() {
+                let message = "`${lowered.name}` is not the same member of `${first}` and `${other}` (${std.text.join(differing, ", ")}): a view of several resources shows only what each declares identically"
+                // A view lowered for itself and again where it is included says the same thing
+                // at the same place.
+                let said = false
+                for d in lw.diagnostics {
+                    if d.file == .Some(file) && d.diagnostic.span == member.span && d.diagnostic.message == message {
+                        said = true
+                    }
+                }
+                if !said {
+                    lw_error(mut lw, file, member.span, message)
+                }
+            }
+        }
+    }
+    .Some(lowered)
+}
+
+/// Where a member's name, type and presence come from.
+priv struct MemberSource {
+    name: str
+    name_span: Span
+    ty: Option<TypeRef>
+    /// The file the type is written in.
+    ty_file: u64
+    required: bool
+    docs: Option<str>
+    bound: Option<EntryRef>
+}
+
+priv fn doc_text(doc: Option<Doc>) -> Option<str> {
+    match doc {
+        .Some(d) => .Some(d.text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn elided_source(mut lw: Lowerer, m: Model, file: u64, member: Member, name: Ident, alias: Option<Ident>, optional: bool, context: MemberContext) -> Option<MemberSource> {
+    let .Some(resource) = context.resource else {
+        lw_error(mut lw, file, name.span, "`$$${name.name}` names a resource member, but there is no resource here: use it in an operation attached to a resource or a structure declared `for Resource`")
+        return .None
+    }
+    let .Some(found) = resource_entry(m, resource, name.name) else {
+        let message = "resource `${resource}` has no identifier or property `${name.name}`"
+        if ancestor_property(m, resource, name.name) is .Some(ancestor) {
+            message = "${message}: `${name.name}` is a property of its ancestor `${ancestor}`, and a child inherits only its ancestors' identifiers"
+        }
+        lw_error(mut lw, file, name.span, message)
+        return .None
+    }
+    let .Some(entry) = entry_at(m, found) else { return .None }
+    // Views and outputs are the resource's representations: an own identifier takes its
+    // spelling there, and a property its declared presence. An input binds by entry name, and
+    // asks for what the operation needs.
+    let representation = context.is_view || context.site == .Output
+    let spelled = name.name.clone()
+    let span = name.span
+    if alias is .Some(a) {
+        spelled = a.name.clone()
+        span = a.span
+    } else if representation && found.own && entry.kind is .Id {
+        if entry.alias is .Some(a) {
+            spelled = a.name.clone()
+        }
+    }
+    .Some(MemberSource {
+        name: spelled,
+        name_span: span,
+        ty: .Some(entry.ty.clone()),
+        ty_file: found.file,
+        required: !(optional || (representation && entry.optional)),
+        docs: if member.doc.is_some() { doc_text(member.doc) } else { doc_text(entry.doc) },
+        bound: .Some(found),
+    })
+}
+
+priv fn member_source(mut lw: Lowerer, m: Model, file: u64, member: Member, context: MemberContext) -> Option<MemberSource> {
+    match member.kind {
+        .Include(_) => .None,
+        .All(_) => .None,
+        .Elided { name, alias, optional } => elided_source(mut lw, m, file, member, name, alias, optional, context),
+        .Field { name, optional, ty, default } => {
+            if optional && default.is_some() {
+                lw_error(mut lw, file, name.span, "a member is optional (`?`) or has a default (`= value`), not both")
+            }
+            if ty.is_none() && !context.is_union {
+                lw_error(mut lw, file, name.span, "member `${name.name}` needs a type")
+                return .None
+            }
+            .Some(MemberSource {
+                name: name.name.clone(),
+                name_span: name.span,
+                ty: ty.clone(),
+                ty_file: file,
+                required: !optional && default.is_none(),
+                docs: doc_text(member.doc),
+                bound: .None,
+            })
+        }
+    }
+}
+
+priv fn member_default(member: Member) -> Option<Value> {
+    match member.kind {
+        .Field { default, .. } => default.clone(),
+        _ => .None,
+    }
+}
+
+/// The hints for a member that looks like it binds a resource entry and does not.
+priv fn unbound_hints(mut lw: Lowerer, m: Model, file: u64, member: Member, source: MemberSource, target: crucible.ir.ShapeId, context: MemberContext) {
+    let .Field { ty, .. } = member.kind else { return }
+    let .Some(resource) = context.resource else { return }
+    let name = source.name.clone()
+    // A member binds a resource entry only by elision. The hint is only for a member that
+    // `$name` could replace: one of the entry's type, and not an identifier a collection
+    // operation may not bind, where `$name` would be an error.
+    if resource_entry(m, resource, name) is .Some(found) {
+        if entry_at(m, found) is .Some(entry) {
+            let same = type_id(m, entry.ty.name.name) == .Some(target.clone())
+            if same && !(context.collection && resource_identifiers(m, resource).own.contains(name)) {
+                lw_warning(mut lw, file, source.name_span, "`${name}` is a plain member and does not bind `${resource}`'s `${name}`; did you mean `$$${name}`?")
+            }
+        }
+    }
+    // A write is checked property by property: a view nested in a writing input binds nothing,
+    // and its keywords go unchecked.
+    let role = context.role.clone() ?? ""
+    if context.site == .Input && (is_write_role(role) || role == "on") {
+        if ty is .Some(t) {
+            if nested_view(m, t.name.name, resource, 0) is .Some(view_name) {
+                lw_warning(mut lw, file, source.name_span, "`${name}` is typed by `${view_name}`, a view of `${resource}`: an input binds the properties it writes with `$$name`, so their keywords are checked; a nested view's are not, and it counts as no binding")
+            }
+        }
+    }
+}
+
+/// Where `clearable` may be: on an optional, unbound member of an operation input.
+priv fn check_clearable(mut lw: Lowerer, file: u64, member: Member, name: str, required: bool, defaulted: bool, annotations: Annotations, context: MemberContext) {
+    if context.is_union {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to a union arm")
+    } else if context.site != .Input {
+        let message = match context.site {
+            .Output => "`clearable` does not apply to an output member",
+            .Error => "`clearable` does not apply to an error member",
+            _ => "`clearable` applies only to an operation input member",
+        }
+        misplaced(mut lw, file, member.span, message, context)
+    }
+    if defaulted {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to a defaulted member")
+    } else if required {
+        lw_error(mut lw, file, member.span, "`clearable` requires an optional (`?`) member")
+    }
+    if annotations.token {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to an `@token` member")
+    }
+    if annotations.header.is_some() {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to a header member")
+    }
+    if annotations.query.is_some() {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to a query member")
+    }
+    if context.labels.contains(name) {
+        lw_error(mut lw, file, member.span, "`clearable` does not apply to a path member")
+    }
+    lw_require(mut lw, context.owner.with_member(name), .Clearable, builtin("clearable"))
+}
+
+/// Whether the bounds `[min, max]` lie inside `[outer_min, outer_max]`, given how each end
+/// compares; a missing bound is unbounded.
+priv fn end_within(has_own: bool, has_outer: bool, inside: bool) -> bool {
+    if !has_outer { true } else if !has_own { false } else { inside }
+}
+
+priv fn length_within(own: crucible.ir.LengthBounds, outer: crucible.ir.LengthBounds) -> bool {
+    let low = end_within(own.min.is_some(), outer.min.is_some(), (own.min ?? 0) >= (outer.min ?? 0))
+    let high = end_within(own.max.is_some(), outer.max.is_some(), (own.max ?? 0) <= (outer.max ?? 0))
+    low && high
+}
+
+priv fn bound_decimal(n: Option<std.json.Number>) -> Option<crucible.ir.Decimal> {
+    match n {
+        .Some(number) => crucible.ir.Decimal.parse(number),
+        .None => .None,
+    }
+}
+
+priv fn range_within(own: crucible.ir.RangeBounds, outer: crucible.ir.RangeBounds) -> bool {
+    let low = match bound_decimal(outer.min) {
+        .None => true,
+        .Some(limit) => match bound_decimal(own.min) {
+            .None => false,
+            .Some(value) => !value.less(limit),
+        },
+    }
+    let high = match bound_decimal(outer.max) {
+        .None => true,
+        .Some(limit) => match bound_decimal(own.max) {
+            .None => false,
+            .Some(value) => !limit.less(value),
+        },
+    }
+    low && high
+}
+
+/// A member's constraints: each of its own replaces its type's. One that loosens it accepts
+/// what the type refuses, which is usually a mistake (a dropped bound), so it is a warning.
+priv fn merged_constraints(mut lw: Lowerer, file: u64, name: str, span: Span, target: crucible.ir.ShapeId, own: crucible.ir.Constraints) -> crucible.ir.Constraints {
+    let constraints = constraints_of(lw, target)
+    if own.length is .Some(mine) {
+        if constraints.length is .Some(theirs) {
+            if !length_within(mine, theirs) {
+                lw_warning(mut lw, file, span, "`${name}`'s `length` loosens its type's, which it replaces; give both bounds to keep the type's")
+            }
+        }
+        constraints.length = own.length
+    }
+    if own.range is .Some(mine) {
+        if constraints.range is .Some(theirs) {
+            if !range_within(mine, theirs) {
+                lw_warning(mut lw, file, span, "`${name}`'s `range` loosens its type's, which it replaces; give both bounds to keep the type's")
+            }
+        }
+        constraints.range = own.range.clone()
+    }
+    if own.pattern.is_some() {
+        constraints.pattern = own.pattern.clone()
+    }
+    constraints.unique_items = constraints.unique_items || own.unique_items
+    constraints
+}
+
+priv fn member_of(mut lw: Lowerer, m: Model, file: u64, member: Member, context: MemberContext) -> Option<crucible.ir.Member> {
+    let .Some(source) = member_source(mut lw, m, file, member, context) else { return .None }
+    let name = source.name.clone()
+    let name_span = source.name_span
+    let required = source.required && !context.is_union
+    let annotations = lw_annotations(mut lw, m, file, member.annotations, member.modifiers, .Member)
+    let mutability = annotations.mutability
+    if source.bound is .Some(found) {
+        if entry_at(m, found) is .Some(entry) {
+            mutability = bound_mutability(mut lw, file, member, name, entry, annotations, context)
+        }
+    }
+    let target = builtin("Unit")
+    let block: Vec<Constraint> = []
+    if source.ty is .Some(ty) {
+        let .Some(id) = resolve_type(mut lw, m, source.ty_file, ty.name) else { return .None }
+        target = id
+        block = ty.constraints.clone()
+    }
+    lw_visit(mut lw, m, target)
+    let own = constraint_block(mut lw, source.ty_file, block)
+    let on = on_shape(lw, target)
+    check_constraints(mut lw, source.ty_file, block, on, true)
+    check_member_bindings(mut lw, file, member, name, name_span, required, target, annotations, context)
+    let traits = annotations.traits.clone()
+    extend_traits(mut traits, own.traits)
+    if name.contains("-") {
+        lw_error(mut lw, file, name_span, "a member name is an identifier: `${name}` cannot contain `-`")
+    }
+    unbound_hints(mut lw, m, file, member, source, target, context)
+    let internal = false
+    let sensitive = false
+    let clearable = false
+    for word in member.modifiers {
+        if word.name == "internal" {
+            internal = true
+        } else if word.name == "sensitive" {
+            sensitive = true
+        } else if word.name == "clearable" {
+            clearable = true
+        } else {
+            lw_error(mut lw, file, word.span, "`${word.name}` does not apply to a member; `internal`, `sensitive` and `clearable` do")
+        }
+    }
+    let default_literal = member_default(member)
+    if clearable {
+        check_clearable(mut lw, file, member, name, required, default_literal.is_some(), annotations, context)
+    }
+    if internal {
+        traits.insert(builtin("internal"), json_empty())
+    }
+    if sensitive {
+        traits.insert(builtin("sensitive"), json_empty())
+    }
+    if annotations.query is .Some(query) {
+        traits.insert(builtin("httpQuery"), json_text(query ?? name))
+    }
+    if annotations.header is .Some(header) {
+        traits.insert(builtin("httpHeader"), json_text(header))
+    }
+    if annotations.payload {
+        traits.insert(builtin("httpPayload"), json_empty())
+    }
+    if annotations.token {
+        traits.insert(builtin("idempotencyToken"), json_empty())
+    }
+    if context.labels.contains(name) {
+        if annotations.query.is_some() || annotations.header.is_some() || annotations.payload {
+            lw_error(mut lw, file, name_span, "`${name}` binds the URI label {${name}} by name; it cannot also be a query parameter, header or payload")
+        }
+        traits.insert(builtin("httpLabel"), json_empty())
+    }
+    if required {
+        traits.insert(builtin("required"), json_empty())
+    }
+    // A doc borrowed from the resource entry is checked with the entry.
+    let _ = lw_doc(mut lw, file, member.doc)
+    if source.docs is .Some(text) {
+        traits.insert(builtin("documentation"), json_text(text))
+    }
+    let constraints = merged_constraints(mut lw, file, name, name_span, target, own.constraints)
+    let default: Option<std.json.Value> = .None
+    if default_literal is .Some(literal) {
+        let value = default_value(mut lw, file, name_span, literal, target, constraints)
+        traits.insert(builtin("default"), value.clone())
+        default = .Some(value)
+    }
+    if own.media_type.is_some() {
+        lw_error(mut lw, file, name_span, "`mediaType` belongs on a blob or string shape, not a member")
+    }
+    let format = own.format
+    if format.is_none() {
+        format = explicit_format(lw, target)
+    }
+    let wire = match format {
+        .Some(f) => f,
+        .None => lw.protocol.member_timestamp_format(traits, member_use(lw, context.owner)),
+    }
+    lw_locate(mut lw, context.owner.with_member(name), file, member.span)
+    if source.bound is .Some(found) {
+        if context.resource is .Some(resource) {
+            if entry_at(m, found) is .Some(entry) {
+                lw_carry(mut lw, context.owner, name, resource, entry)
+            }
+        }
+    }
+    .Some(crucible.ir.Member {
+        clearable,
+        internal,
+        sensitive,
+        name,
+        target,
+        required,
+        default: default.clone(),
+        wire_default: default,
+        idempotency_token: annotations.token,
+        mutability,
+        constraints,
+        timestamp_format: own.format,
+        wire_timestamp_format: wire,
+        docs: source.docs.clone(),
+        notes: annotations.notes.clone(),
+        traits,
+    })
+}
+
+/// Records which resource entry a member carries.
+priv fn lw_carry(mut lw: Lowerer, owner: crucible.ir.ShapeId, member: str, resource: str, entry: ResourceEntry) {
+    let made = CarriedEntry { member: member.clone(), resource: resource.clone(), entry: entry.name.name.clone(), kind: entry.kind }
+    if lw.carried.index_of(owner) is .Some(at) {
+        for i in 0..lw.carried.entries[at].value.len() {
+            if lw.carried.entries[at].value[i].member == member && lw.carried.entries[at].value[i].resource == resource {
+                lw.carried.entries[at].value[i] = made
+                return
+            }
+        }
+        lw.carried.entries[at].value.push(made)
+    } else {
+        let _ = lw.carried.insert(owner.clone(), [made])
+    }
+}
+
+// ---- where bindings may be -----------------------------------------------------------
+
+/// Bindings carry a member in a part of an HTTP message, so each one is valid only where that
+/// part exists, and a member has at most one.
+priv fn check_member_bindings(mut lw: Lowerer, file: u64, member: Member, name: str, name_span: Span, required: bool, target: crucible.ir.ShapeId, annotations: Annotations, context: MemberContext) {
+    if annotations.traits.contains(builtin("errorReason")) {
+        let at = annotation_span(member.annotations, "errorReason") ?? name_span
+        if context.site != .Error {
+            lw_error(mut lw, file, at, "`@errorReason` designates a member of an error only")
+        }
+        let is_enum = match lw.shapes.get(target) {
+            .Some(.Enum(_)) => true,
+            _ => false,
+        }
+        if !is_enum {
+            lw_error(mut lw, file, at, "`@errorReason` requires a string enum target")
+        }
+    }
+    let bindings: Vec<str> = []
+    if annotations.query.is_some() { bindings.push("query") }
+    if annotations.header.is_some() { bindings.push("header") }
+    if annotations.payload { bindings.push("payload") }
+    if bindings.len() > 1 {
+        let at = annotation_span(member.annotations, bindings[1]) ?? name_span
+        lw_error(mut lw, file, at, "`${name}` is bound once: `@${bindings[0]}` and `@${bindings[1]}` cannot both apply")
+    }
+    let ignored = if context.included { "`${context.owner.name}` includes it, where it would be ignored" } else { "here it would be ignored" }
+    for binding in bindings {
+        let allowed = match context.site {
+            .Input => true,
+            .Output => binding != "query",
+            .Error => binding != "query",
+            _ => false,
+        }
+        if !allowed {
+            let place = if binding == "query" { "an operation input" } else { "an operation input, output or error" }
+            let at = annotation_span(member.annotations, binding) ?? name_span
+            misplaced(mut lw, file, at, "`@${binding}` binds a member of ${place}; ${ignored}", context)
+        }
+    }
+    if annotations.token {
+        if context.site != .Input {
+            let at = annotation_span(member.annotations, "token") ?? name_span
+            misplaced(mut lw, file, at, "`@token` marks an operation input member; ${ignored}", context)
+        }
+        if required {
+            lw_error(mut lw, file, name_span, "the idempotency token `${name}` is optional (`${name}?`): a client fills it when absent")
+        }
+        if on_shape(lw, target) != .Text {
+            lw_error(mut lw, file, name_span, "an idempotency token is a string")
+        }
+    }
+}
+
+/// A binding where its part of the message does not exist. In a declared structure it waits
+/// until the package is lowered: it is an error only if something uses the structure as a type
+/// (`Site.Structure`).
+priv fn misplaced(mut lw: Lowerer, file: u64, span: Span, message: str, context: MemberContext) {
+    let problem = FileDiagnostic { file: .Some(file), diagnostic: Diagnostic.error(span, message) }
+    if context.site != .Structure {
+        lw.diagnostics.push(problem)
+    } else if lw.unplaced.index_of(context.owner) is .Some(at) {
+        lw.unplaced.entries[at].value.push(problem)
+    } else {
+        let _ = lw.unplaced.insert(context.owner.clone(), [problem])
+    }
+}
+
+priv fn add_used_types(mut used: crucible.ir.IdSet, shapes: crucible.ir.IdMap<crucible.ir.Shape>) {
+    for e in shapes.entries {
+        for target in e.value.member_targets() {
+            used.insert(target.clone())
+        }
+    }
+}
+
+/// Reports the binding problems of the declared structures something uses as a type: a
+/// member's, a collection's, a metadata value's or a resource entry's. A structure nothing
+/// uses that way is a bundle of members for `include`, and its bindings were judged where it
+/// was included.
+priv fn report_unplaced(mut lw: Lowerer) {
+    let used = lw.named_types.clone()
+    add_used_types(mut used, lw.shapes)
+    add_used_types(mut used, lw.meta_shapes)
+    for i in 0..lw.unplaced.entries.len() {
+        if used.contains(lw.unplaced.entries[i].key) {
+            let problems = lw.unplaced.entries[i].value.clone()
+            for p in problems {
+                lw.diagnostics.push(p.clone())
+            }
+        }
+    }
+    lw.unplaced = crucible.ir.IdMap.new()
+}

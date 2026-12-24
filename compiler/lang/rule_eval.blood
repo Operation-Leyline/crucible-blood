@@ -1,0 +1,526 @@
+/// Evaluating a checked condition on one subject (Rust `rules/eval.rs`). The answer is
+/// three-valued: `.None` is a fact the model does not have for this subject, such as the
+/// constraints of a shape no operation reaches, and the clause skips the subject rather than
+/// guess.
+namespace crucible.lang
+
+/// A value a path reads. Numbers are exact: two bounds past 2^53, or two fractions with more
+/// digits than `f64` keeps, do not compare equal.
+priv enum RuleValue {
+    Str(str)
+    Num(crucible.ir.Decimal)
+    Bool(bool)
+}
+
+/// What reading a path gives: a value, no value, or a fact the model lacks.
+priv enum Read {
+    Value(RuleValue)
+    Absent
+    Unknown
+}
+
+priv struct RuleEvaluator {
+    world: RuleWorld
+    meta: crucible.ir.StrMap<MetaInfo>
+    patterns: crucible.ir.StrMap<regex.Matcher>
+}
+
+priv fn eval_expr(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, expr: Expr) -> Option<bool> {
+    match expr.kind {
+        // An unknown side does not hide what the other decides.
+        .Or(parts) => {
+            let unknown = false
+            for part in parts {
+                match eval_expr(e, service, subject, part) {
+                    .Some(true) => return .Some(true),
+                    .Some(false) => {}
+                    .None => unknown = true,
+                }
+            }
+            if unknown { .None } else { .Some(false) }
+        }
+        .And(parts) => {
+            let unknown = false
+            for part in parts {
+                match eval_expr(e, service, subject, part) {
+                    .Some(false) => return .Some(false),
+                    .Some(true) => {}
+                    .None => unknown = true,
+                }
+            }
+            if unknown { .None } else { .Some(true) }
+        }
+        .Not(inner) => match eval_expr(e, service, subject, inner.view()) {
+            .Some(held) => .Some(!held),
+            .None => .None,
+        },
+        .Has(reference) => eval_has(e, service, subject, reference),
+        .HasOneOf(references) => {
+            let unknown = false
+            for reference in references {
+                match eval_has(e, service, subject, reference) {
+                    .Some(true) => return .Some(true),
+                    .Some(false) => {}
+                    .None => unknown = true,
+                }
+            }
+            if unknown { .None } else { .Some(false) }
+        }
+        .HasMember { scope, name } => eval_has_member(service, subject, scope, name.name),
+        .Addresses(resource) => match subject.entity {
+            .Operation(at) => match service.operations[at].resource {
+                .Some(bound) => .Some(is_within(e.world, bound.name, resource.name)),
+                .None => .Some(false),
+            },
+            _ => .Some(false),
+        },
+        .Flag(path) => eval_flag(e, service, subject, path),
+        .Compare { path, op, operand } => eval_compare(e, service, subject, path, op, operand),
+    }
+}
+
+/// Whether the subject is a shape no operation reaches: only its declaration is known.
+priv fn is_unlowered(subject: Subject) -> bool {
+    match subject.entity {
+        .Shape { at, .. } => at.is_none(),
+        _ => false,
+    }
+}
+
+priv fn shape_traits(shape: crucible.ir.Shape) -> crucible.ir.IdMap<std.json.Value> {
+    match shape {
+        .Unit { .. } => crucible.ir.IdMap.new(),
+        .Simple(s) => s.traits.clone(),
+        .Enum(s) => s.traits.clone(),
+        .IntEnum(s) => s.traits.clone(),
+        .List(s) => s.traits.clone(),
+        .Map(s) => s.traits.clone(),
+        .Structure(s) | .Union(s) => s.traits.clone(),
+    }
+}
+
+/// The value of the metadata key `key` on the subject.
+priv fn subject_trait(service: crucible.ir.Service, subject: Subject, key: crucible.ir.ShapeId) -> Option<std.json.Value> {
+    let traits: crucible.ir.IdMap<std.json.Value> = match subject.entity {
+        .Service => service.traits.clone(),
+        .Operation(at) => service.operations[at].traits.clone(),
+        .Shape { at, .. } => match at {
+            .Some(i) => shape_traits(service.shapes.entries[i].value),
+            .None => return .None,
+        },
+        .Member { member, .. } => member.traits.clone(),
+        .Resource { .. } => return .None,
+    }
+    match traits.get(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn shape_constraints(shape: crucible.ir.Shape) -> crucible.ir.Constraints {
+    match shape {
+        .Simple(s) => s.constraints.clone(),
+        .List(s) => s.constraints.clone(),
+        .Map(s) => s.constraints.clone(),
+        _ => crucible.ir.Constraints {},
+    }
+}
+
+/// The subject's constraints; none for a kind that carries none.
+priv fn subject_constraints(service: crucible.ir.Service, subject: Subject) -> crucible.ir.Constraints {
+    match subject.entity {
+        .Member { member, .. } => member.constraints.clone(),
+        .Shape { at, .. } => match at {
+            .Some(i) => shape_constraints(service.shapes.entries[i].value),
+            .None => crucible.ir.Constraints {},
+        },
+        _ => crucible.ir.Constraints {},
+    }
+}
+
+/// The IR key of a declared metadata key.
+priv fn meta_key(e: RuleEvaluator, name: str) -> Option<crucible.ir.ShapeId> {
+    match e.meta.get(name) {
+        .Some(info) => .Some(crucible.ir.ShapeId.new(info.ns, name)),
+        .None => .None,
+    }
+}
+
+priv fn eval_has(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, reference: Ref) -> Option<bool> {
+    if is_unlowered(subject) {
+        return .None
+    }
+    let name = reference.name.name.clone()
+    if reference.metadata {
+        return match meta_key(e, name) {
+            .Some(key) => .Some(subject_trait(service, subject, key).is_some()),
+            .None => .Some(eval_built_in(service, subject, name)),
+        }
+    }
+    let c = subject_constraints(service, subject)
+    if name == "length" {
+        .Some(c.length.is_some())
+    } else if name == "range" {
+        .Some(c.range.is_some())
+    } else {
+        .Some(name == "pattern" && c.pattern.is_some())
+    }
+}
+
+priv fn structure_has(shape: crucible.ir.Shape, name: str) -> bool {
+    match shape {
+        .Structure(s) | .Union(s) => {
+            for x in s.members {
+                if x.name == name {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `has member name`, and `input has member name` on an operation.
+priv fn eval_has_member(service: crucible.ir.Service, subject: Subject, scope: Option<Ident>, name: str) -> Option<bool> {
+    match subject.entity {
+        .Resource { members, .. } => .Some(scope.is_none() && members.contains(name)),
+        .Shape { at, .. } => {
+            if scope.is_some() {
+                return .Some(false)
+            }
+            match at {
+                .Some(i) => .Some(structure_has(service.shapes.entries[i].value, name)),
+                // Never lowered: its members were not resolved.
+                .None => .None,
+            }
+        }
+        .Operation(at) => {
+            let .Some(side) = scope else { return .Some(false) }
+            // No body, no members.
+            let .Some(id) = body_of(service.operations[at], side.name) else { return .Some(false) }
+            match service.shapes.get(id) {
+                .Some(shape) => .Some(structure_has(shape, name)),
+                .None => .None,
+            }
+        }
+        _ => .Some(false),
+    }
+}
+
+priv fn body_of(op: crucible.ir.Operation, side: str) -> Option<crucible.ir.ShapeId> {
+    if side == "input" { op.input.clone() } else { op.output.clone() }
+}
+
+/// `@token`, `@query`, `@header`, `@payload` and `@deprecated`, which the IR holds as typed
+/// fields.
+priv fn eval_built_in(service: crucible.ir.Service, subject: Subject, name: str) -> bool {
+    match subject.entity {
+        .Member { member, bindings, .. } => {
+            if name == "token" {
+                member.idempotency_token
+            } else if name == "deprecated" {
+                member.notes.deprecated.is_some()
+            } else {
+                bindings.contains(name)
+            }
+        }
+        .Operation(at) => name == "deprecated" && service.operations[at].notes.deprecated.is_some(),
+        .Shape { at, .. } => {
+            let .Some(i) = at else { return false }
+            match service.shapes.entries[i].value.notes() {
+                .Some(notes) => name == "deprecated" && notes.deprecated.is_some(),
+                .None => false,
+            }
+        }
+        .Service => name == "deprecated" && service.notes.deprecated.is_some(),
+        .Resource { .. } => false,
+    }
+}
+
+priv fn eval_flag(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, path: Path) -> Option<bool> {
+    if path.head.metadata {
+        return eval_has(e, service, subject, path.head)
+    }
+    let name = path.head.name.name.clone()
+    match subject.entity {
+        .Service => .Some(name == "documented" && docs_say(service.docs)),
+        .Resource { documented, internal, .. } => .Some((name == "documented" && documented) || (name == "internal" && internal)),
+        .Operation(at) => .Some(operation_flag(service.operations[at], name)),
+        .Shape { at, class, documented, referenced } => {
+            if name == "documented" {
+                .Some(documented)
+            } else if name == "referenced" {
+                .Some(referenced)
+            } else if name == "enum" {
+                .Some(class == .StringEnum || class == .IntEnum)
+            } else {
+                let .Some(i) = at else { return .None }
+                if name == "internal" {
+                    .Some(service.shapes.entries[i].value.internal())
+                } else {
+                    .Some(name == "sensitive" && service.shapes.entries[i].value.sensitive())
+                }
+            }
+        }
+        .Member { member, template, .. } => {
+            if name == "documented" {
+                .Some(docs_say(member.docs))
+            } else if name == "internal" {
+                .Some(member.internal)
+            } else if name == "sensitive" {
+                .Some(member.sensitive)
+            } else if name == "optional" {
+                .Some(!member.required)
+            } else if name == "required" {
+                .Some(member.required)
+            } else {
+                .Some(name == "template" && template)
+            }
+        }
+    }
+}
+
+priv fn operation_flag(op: crucible.ir.Operation, name: str) -> bool {
+    if name == "documented" {
+        docs_say(op.docs)
+    } else if name == "internal" {
+        op.internal
+    } else if name == "readonly" {
+        op.readonly
+    } else if name == "idempotent" {
+        op.idempotent
+    } else if name == "anonymous" || name == "public" {
+        op.anonymous
+    } else {
+        name == "paginated" && op.paginated.is_some()
+    }
+}
+
+priv fn read_text(text: str) -> Read {
+    .Value(.Str(text.clone()))
+}
+
+priv fn read_decimal(value: Option<crucible.ir.Decimal>) -> Read {
+    match value {
+        .Some(d) => .Value(.Num(d.clone())),
+        .None => .Absent,
+    }
+}
+
+priv fn read_length(bounds: Option<crucible.ir.LengthBounds>, which: str) -> Read {
+    let .Some(b) = bounds else { return .Absent }
+    match if which == "min" { b.min } else { b.max } {
+        .Some(n) => read_decimal(crucible.ir.Decimal.from_text("${n}")),
+        .None => .Absent,
+    }
+}
+
+priv fn read_range(bounds: Option<crucible.ir.RangeBounds>, which: str) -> Read {
+    let .Some(b) = bounds else { return .Absent }
+    match if which == "min" { b.min } else { b.max } {
+        .Some(n) => read_decimal(crucible.ir.Decimal.parse(n)),
+        .None => .Absent,
+    }
+}
+
+/// A value the metadata key `name` has on the subject, when a rule can compare it.
+priv fn read_metadata(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, name: str) -> Read {
+    let .Some(key) = meta_key(e, name) else { return .Absent }
+    let .Some(value) = subject_trait(service, subject, key) else { return .Absent }
+    match value {
+        .Str(s) => .Value(.Str(s)),
+        .Bool(b) => .Value(.Bool(b)),
+        .Number(n) => read_decimal(crucible.ir.Decimal.parse(n)),
+        _ => .Absent,
+    }
+}
+
+priv fn read_path(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, path: Path) -> Read {
+    let head = path.head.name.name.clone()
+    if path.head.metadata {
+        return if is_unlowered(subject) { .Unknown } else { read_metadata(e, service, subject, head) }
+    }
+    let rest = path_words(path)
+    let first = rest.get_cloned(0) ?? ""
+    if rest.is_empty() {
+        if head == "name" {
+            return read_text(subject.name)
+        }
+        if head == "role" {
+            return match e.world.roles.get(subject.name) {
+                .Some(role) => .Value(.Str(role.to_owned())),
+                .None => .Absent,
+            }
+        }
+        if head == "type" {
+            return match subject.entity {
+                .Member { member, .. } => read_text(member.target.name),
+                _ => .Absent,
+            }
+        }
+    }
+    if head == "http" {
+        let .Operation(at) = subject.entity else { return .Absent }
+        let op = service.operations[at]
+        return if first == "method" {
+            read_text(op.method)
+        } else if first == "uri" {
+            read_text(op.uri.text())
+        } else {
+            read_decimal(crucible.ir.Decimal.from_text("${op.status}"))
+        }
+    }
+    if head == "type" {
+        let .Member { member, .. } = subject.entity else { return .Absent }
+        let which = rest.get_cloned(1) ?? ""
+        return if first == "length" { read_length(member.constraints.length, which) } else { read_range(member.constraints.range, which) }
+    }
+    if is_unlowered(subject) {
+        return .Unknown
+    }
+    let c = subject_constraints(service, subject)
+    if head == "length" {
+        read_length(c.length, first)
+    } else if head == "range" {
+        read_range(c.range, first)
+    } else {
+        match c.pattern {
+            .Some(p) => read_text(p),
+            .None => .Absent,
+        }
+    }
+}
+
+priv fn eval_compare(e: RuleEvaluator, service: crucible.ir.Service, subject: Subject, path: Path, op: Operator, operand: Operand) -> Option<bool> {
+    if op == .Is {
+        return .Some(eval_is(service, subject, operand))
+    }
+    let head = path.head.name.name.clone()
+    if !path.head.metadata && (head == "input" || head == "output") {
+        return .Some(body_contains_sensitive(service, subject, head))
+    }
+    let .Value(value) = operand else { return .Some(false) }
+    match read_path(e, service, subject, path) {
+        .Unknown => .None,
+        // Nothing to compare: not equal to anything, equal to nothing.
+        .Absent => .Some(op == .Ne),
+        .Value(left) => .Some(compare_values(e, left, op, value)),
+    }
+}
+
+priv fn compare_values(e: RuleEvaluator, left: RuleValue, op: Operator, value: Value) -> bool {
+    if op == .Eq {
+        return rule_equals(left, value)
+    }
+    if op == .Ne {
+        return !rule_equals(left, value)
+    }
+    if op == .In {
+        let .List(items, _) = value else { return false }
+        for item in items {
+            if rule_equals(left, item) {
+                return true
+            }
+        }
+        return false
+    }
+    match left {
+        .Num(l) => {
+            let .Number(n) = value else { return false }
+            let .Some(r) = crucible.ir.Decimal.from_text(n.text) else { return false }
+            let below = l.less(r)
+            let above = r.less(l)
+            match op {
+                .Lt => below,
+                .Le => !above,
+                .Gt => above,
+                .Ge => !below,
+                _ => false,
+            }
+        }
+        .Str(l) => {
+            let .Str(r) = value else { return false }
+            match op {
+                .StartsWith => l.starts_with(r.value),
+                .EndsWith => l.ends_with(r.value),
+                .Contains => l.contains(r.value),
+                .Matches => match e.patterns.get(r.value) {
+                    .Some(m) => regex.is_match(m, l),
+                    .None => false,
+                },
+                _ => false,
+            }
+        }
+        .Bool(_) => false,
+    }
+}
+
+priv fn eval_is(service: crucible.ir.Service, subject: Subject, operand: Operand) -> bool {
+    let .Words(words) = operand else { return false }
+    let .Some(wanted) = type_is(phrase(words)) else { return false }
+    let .Member { member, .. } = subject.entity else { return false }
+    let built_in = member.target.is_prelude()
+    match wanted {
+        .InlinePrimitive => built_in && member.target.name != "Unit",
+        .Kind(kind) => {
+            // A built-in type is not among the service's shapes.
+            let class: Option<ShapeClass> = if built_in {
+                prelude_class(member.target.name)
+            } else {
+                match service.shapes.get(member.target) {
+                    .Some(shape) => class_of(shape),
+                    .None => .None,
+                }
+            }
+            match class {
+                .Some(found) => class_is(found, kind),
+                .None => false,
+            }
+        }
+    }
+}
+
+/// `input contains sensitive`: some member the operation's body reaches, through structures,
+/// unions, lists and maps, is sensitive.
+priv fn body_contains_sensitive(service: crucible.ir.Service, subject: Subject, side: str) -> bool {
+    let .Operation(at) = subject.entity else { return false }
+    let .Some(root) = body_of(service.operations[at], side) else { return false }
+    let seen = crucible.ir.IdSet.new()
+    let pending: Vec<crucible.ir.ShapeId> = [root]
+    let next: u64 = 0
+    while pending.get_cloned(next) is .Some(id) {
+        next += 1
+        if !seen.insert(id.clone()) {
+            continue
+        }
+        let .Some(shape) = service.shapes.get(id) else { continue }
+        if shape.sensitive() {
+            return true
+        }
+        for (_, member) in rule_members(shape) {
+            if service.sensitive(member) {
+                return true
+            }
+            pending.push(member.target.clone())
+        }
+    }
+    false
+}
+
+priv fn rule_equals(left: RuleValue, right: Value) -> bool {
+    match left {
+        .Str(l) => operand_word(right) == .Some(l.clone()),
+        .Num(l) => {
+            let .Number(n) = right else { return false }
+            match crucible.ir.Decimal.from_text(n.text) {
+                .Some(r) => !l.less(r) && !r.less(l),
+                .None => false,
+            }
+        }
+        .Bool(l) => {
+            let .Ident(r) = right else { return false }
+            (l && r.name == "true") || (!l && r.name == "false")
+        }
+    }
+}

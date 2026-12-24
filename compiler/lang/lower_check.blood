@@ -1,0 +1,826 @@
+/// Lowering's first pass: collecting declarations by name, and the checks of what resources
+/// declare, whether or not a service reaches them (Rust `lower.rs`: `collect`,
+/// `check_resources`, `check_lifecycle`, `check_restated_resources`, `check_role`).
+namespace crucible.lang
+
+/// The declarations of every file by name, the first of each name, with what collecting them
+/// reports and records in `lw`.
+priv fn collect_decls(mut lw: Lowerer, m: Model) -> crucible.ir.StrMap<DeclRef> {
+    let decls: crucible.ir.StrMap<DeclRef> = crucible.ir.StrMap.new()
+    for file in 0..m.parsed.len() {
+        for i in 0..m.parsed[file].file.items.len() {
+            let d = DeclRef { file, item: i }
+            let item = item_at(m, d)
+            match item.decl {
+                // Migrations are checked against the baseline by the guard, but their
+                // documentation and their steps' link into the current model like any other.
+                // An imported package's migrations describe its own releases, which its own
+                // compile checks them against.
+                .Migration(migration) => {
+                    if file < m.own_files {
+                        lw_migration_doc(mut lw, file, item.doc, migration.from.value)
+                        for step in migration.steps {
+                            lw_migration_doc(mut lw, file, step.doc, migration.from.value)
+                        }
+                    }
+                }
+                // Checked and run apart from the model (`rules`).
+                .Rule(rule) => {
+                    lw.rule_names.insert(rule.name.name.clone())
+                }
+                .Except(_) => {}
+                // Applied to the operations of its role (`templates`).
+                .Template(_) => {}
+                .Protocol(_) | .Conversion(_) => {
+                    lw_error(mut lw, file, item.span, "`${decl_keyword(item.decl)}` declarations are not supported by the compiler yet")
+                }
+                _ => collect_named(mut lw, m, d, item, mut decls)
+            }
+        }
+    }
+    decls
+}
+
+priv fn collect_named(mut lw: Lowerer, m: Model, d: DeclRef, item: Item, mut decls: crucible.ir.StrMap<DeclRef>) {
+    let .Some(name) = decl_name(item.decl) else { return }
+    if prelude_type(name.name).is_some() {
+        lw_error(mut lw, d.file, name.span, "`${name.name}` is a built-in type and cannot be declared")
+        return
+    }
+    if name.name.contains("-") {
+        lw_error(mut lw, d.file, name.span, "a name is an identifier: `${name.name}` cannot contain `-`")
+    }
+    let ns = decl_ns(m, d)
+    if is_type(item.decl) {
+        let id = crucible.ir.ShapeId.new(ns, name.name)
+        if lw.export_candidates.index_of(name.name) is .Some(at) {
+            lw.export_candidates.entries[at].value.insert(id)
+        } else {
+            lw.export_candidates.insert(name.name.clone(), crucible.ir.IdSet.from_vec([id]))
+        }
+    }
+    if decls.get(name.name) is .Some(found) {
+        let previous = DeclRef { file: found.file, item: found.item }
+        let earlier = item_at(m, previous)
+        let kind = decl_keyword(earlier.decl)
+        if decl_ns(m, previous) == ns {
+            lw_error(mut lw, d.file, name.span, "`${name.name}` is already declared as ${article(kind)} ${kind}")
+        } else {
+            // The package's own files come first, so the earlier one is the package's
+            // declaration and this one the import's: report it where the author can rename it.
+            let span = if decl_name(earlier.decl) is .Some(n) { n.span } else { earlier.span }
+            lw_error(mut lw, previous.file, span, "`${name.name}` is also declared in the imported package ${ns}; rename it")
+        }
+        return
+    }
+    let _ = decls.insert(name.name.clone(), d)
+}
+
+/// The names of `r`'s own identifiers, in declaration order.
+priv fn own_identifiers(r: Resource) -> Vec<str> {
+    [e.name.name.clone() for e in r.entries if e.kind is .Id]
+}
+
+/// `resource` and its ancestors, nearest first; a cycle (reported by `check_resources`) ends
+/// the chain.
+priv fn resource_chain(m: Model, resource: str) -> Vec<DeclRef> {
+    let out: Vec<DeclRef> = []
+    let current = resource.clone()
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    while seen.insert(current.clone()) {
+        let .Some(d) = decl_ref(m, current) else { break }
+        let .Some(r) = named_resource(m, current) else { break }
+        out.push(d)
+        let .Some(parent) = r.parent else { break }
+        current = parent.name.clone()
+    }
+    out
+}
+
+/// The identifiers of a resource: its parents', root first, and its own.
+priv struct Identifiers {
+    inherited: Vec<str>
+    own: Vec<str>
+}
+
+priv fn resource_identifiers(m: Model, resource: str) -> Identifiers {
+    let chain = resource_chain(m, resource)
+    let own: Vec<str> = []
+    let inherited: Vec<str> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if item_at(m, chain[i]).decl is .Resource(r) {
+            for id in own_identifiers(r) {
+                if i == 0 { own.push(id.clone()) } else { inherited.push(id.clone()) }
+            }
+        }
+    }
+    Identifiers { inherited, own }
+}
+
+/// What `$name` names in `resource`: one of its own identifiers or properties, or an
+/// identifier it inherits. An ancestor's properties are not inherited: a child is addressed
+/// by its parents' identifiers, not described by their state.
+priv fn resource_entry(m: Model, resource: str, name: str) -> Option<EntryRef> {
+    let chain = resource_chain(m, resource)
+    for depth in 0..chain.len() {
+        let d = chain[depth]
+        if item_at(m, d).decl is .Resource(r) {
+            for i in 0..r.entries.len() {
+                if r.entries[i].name.name == name && (depth == 0 || r.entries[i].kind is .Id) {
+                    return .Some(EntryRef { file: d.file, item: d.item, entry: i, own: depth == 0 })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `found` is one of its resource's own properties.
+priv fn is_own_property(m: Model, found: EntryRef) -> bool {
+    if !found.own {
+        return false
+    }
+    match entry_at(m, found) {
+        .Some(e) => e.kind is .Property,
+        .None => false,
+    }
+}
+
+/// Whether `s` is a `for` view that covers `resource`, as its first or one of its other
+/// resources.
+priv fn view_covers(s: Structure, resource: str) -> bool {
+    if s.resource is .Some(r) {
+        if r.name == resource {
+            return true
+        }
+    }
+    has_ident(s.also, resource)
+}
+
+/// A property's declared mutability; an identifier has none. Combinations `entry_keywords`
+/// refuses lower as their first keyword would.
+priv fn entry_mutability(entry: ResourceEntry) -> Option<crucible.ir.Mutability> {
+    if entry.kind is .Id {
+        return .None
+    }
+    let immutable = has_ident(entry.modifiers, "immutable")
+    let writeonly = has_ident(entry.modifiers, "writeonly")
+    if has_ident(entry.modifiers, "readonly") { .Some(.Read) }
+    else if immutable && writeonly { .Some(.Create) }
+    else if immutable { .Some(.CreateAndRead) }
+    else if writeonly { .Some(.Write) }
+    else { .Some(.Full) }
+}
+
+/// How the source declares a mutability on a property.
+priv fn mutability_keyword(m: crucible.ir.Mutability) -> str {
+    match m {
+        .Full => "read-write (no keyword)",
+        .Read => "`readonly`",
+        .CreateAndRead => "`immutable`",
+        .Write => "`writeonly`",
+        .Create => "`immutable writeonly`",
+    }
+}
+
+/// The `@mutability(..)` spelling of a mutability.
+priv fn mutability_annotation(m: crucible.ir.Mutability) -> str {
+    match m {
+        .Full => "full",
+        .Read => "read",
+        .CreateAndRead => "createAndRead",
+        .Write => "write",
+        .Create => "create",
+    }
+}
+
+/// Whether `name` is an annotation that becomes a declaration's documentation notes.
+priv fn is_doc_note(name: str) -> bool {
+    name == "deprecated" || name == "since" || name == "unstable" || name == "externalDocs"
+}
+
+priv fn entry_kind_word(kind: ResourceEntryKind) -> str {
+    match kind {
+        .Id => "identifier",
+        .Property => "property",
+    }
+}
+
+/// What each resource declares, checked once whether or not a service reaches it; and one
+/// operation per lifecycle role.
+priv fn check_resources(mut lw: Lowerer, m: Model) {
+    let decls = all_decls(m)
+    for d in decls {
+        let item = item_at(m, d)
+        if item.decl is .Resource(resource) {
+            check_resource(mut lw, m, d, item, resource)
+        }
+    }
+    // Each lifecycle role is held by one operation per resource.
+    let holders: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for d in decls {
+        let item = item_at(m, d)
+        if item.decl is .Operation(operation) {
+            if operation.attachment is .Some(attachment) {
+                let bound = attachment.resource.name.clone()
+                let hidden = if named_item(m, bound) is .Some(target) {
+                    target.decl is .Resource(_) && target.is_internal()
+                } else {
+                    false
+                }
+                if hidden && !item.is_internal() {
+                    lw_error(mut lw, d.file, attachment.span, "`${bound}` is internal, and `${operation.name.name}` is part of the external contract: an operation bound to an internal resource must be `internal` too")
+                }
+                let role = attachment.role.name.clone()
+                // `LIFECYCLE`: every role but `on`.
+                if is_role(role) && role != "on" {
+                    let key = "${bound} ${role}"
+                    if holders.get(key) is .Some(holder) {
+                        lw_error(mut lw, d.file, attachment.span, "`${bound}` already has a `${role}` operation, `${holder}`; each lifecycle role is held by one operation")
+                    } else {
+                        holders.insert(key, operation.name.name.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_resource(mut lw: Lowerer, m: Model, d: DeclRef, item: Item, resource: Resource) {
+    let file = d.file
+    let name = resource.name.name.clone()
+    let _ = lw_modifiers(mut lw, file, item, ["internal"])
+    let internal = item.is_internal()
+    for a in item.annotations {
+        if !resource_annotation(a.name.name) && !is_doc_note(a.name.name) {
+            lw_error(mut lw, file, a.span, "annotations on a resource are not supported by the compiler yet, apart from `@authorizationName` and the documentation notes `@deprecated`, `@since`, `@unstable` and `@externalDocs`")
+            break
+        }
+    }
+    // The resource's documentation notes, for the reference.
+    let notes: Vec<Annotation> = [a.clone() for a in item.annotations if is_doc_note(a.name.name)]
+    let noted = lw_annotations(mut lw, m, file, notes, [], .Shape("resource"))
+    lw.resource_notes.insert(name.clone(), noted.notes.clone())
+    declare_permissions(mut lw, m, d, item, resource)
+    if resource.parent is .Some(parent) {
+        check_parent(mut lw, m, file, resource, parent, internal)
+    }
+    let _ = lw_doc(mut lw, file, item.doc)
+    // Identifier names are unique across the chain, since a child binds every inherited one;
+    // a property belongs to its own resource and only must not shadow an identifier.
+    let inherited = resource_identifiers(m, name).inherited
+    let names: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for entry in resource.entries {
+        let _ = lw_doc(mut lw, file, entry.doc)
+        if entry.annotations.get_view(0) is .Some(annotation) {
+            lw_error(mut lw, file, annotation.span, "annotations on a resource identifier or property are not supported by the compiler yet")
+        }
+        entry_keywords(mut lw, file, entry)
+        let entry_name = entry.name.name.clone()
+        if !names.insert(entry_name.clone()) {
+            lw_error(mut lw, file, entry.name.span, "`${entry_name}` is declared twice")
+        } else if inherited.contains(entry_name) {
+            let message = match entry.kind {
+                .Id => "`${entry_name}` is already declared by an ancestor of `${name}`",
+                .Property => "`${entry_name}` is an identifier `${name}` inherits; a property cannot share its name",
+            }
+            lw_error(mut lw, file, entry.name.span, message)
+        }
+    }
+    representation_names(mut lw, file, resource, inherited)
+    for entry in resource.entries {
+        check_entry_type(mut lw, m, file, resource, entry, internal)
+    }
+}
+
+priv fn check_parent(mut lw: Lowerer, m: Model, file: u64, resource: Resource, parent: Ident, internal: bool) {
+    let name = resource.name.name.clone()
+    // Only the direct parent need be checked: a public parent has public ancestors, by this
+    // check on it.
+    if is_resource(m, parent.name) {
+        let hidden = if named_item(m, parent.name) is .Some(item) { item.is_internal() } else { false }
+        if hidden && !internal {
+            lw_error(mut lw, file, parent.span, "`${parent.name}` is internal, and `${name}` is part of the external contract: a resource in an internal resource must be `internal` too")
+        }
+    } else {
+        lw_error(mut lw, file, parent.span, "`${parent.name}` is not a resource")
+    }
+    // Follow the chain: reaching this resource again is a cycle.
+    let current = parent.name.clone()
+    let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    loop {
+        if current == name {
+            lw_error(mut lw, file, resource.name.span, "`${name}` is its own ancestor")
+            break
+        }
+        if !seen.insert(current.clone()) {
+            break
+        }
+        let .Some(r) = named_resource(m, current) else { break }
+        let .Some(next) = r.parent else { break }
+        current = next.name.clone()
+    }
+}
+
+priv fn check_entry_type(mut lw: Lowerer, m: Model, file: u64, resource: Resource, entry: ResourceEntry, internal: bool) {
+    let .Some(target) = resolve_type(mut lw, m, file, entry.ty.name) else { return }
+    lw.named_types.insert(target.clone())
+    let declared = named_item(m, target.name)
+    // What a public resource holds is not internal either: the external contract would name a
+    // type it leaves out. An internal resource leaves with its types.
+    let hidden = if declared is .Some(item) { item.is_internal() } else { false }
+    if hidden && !internal {
+        lw_error(mut lw, file, entry.ty.span, "`${entry.ty.name.name}` is internal, and `${resource.name.name}` is part of the external contract: its ${entry_kind_word(entry.kind)} `${entry.name.name}` cannot have an internal type")
+    }
+    if entry.kind is .Id {
+        let text = target == builtin("String")
+        if !text && declared is .Some(item) {
+            text = match item.decl {
+                .Scalar(s) => s.kind.name == "string",
+                .Enum(e) => e.base.is_none(),
+                _ => false,
+            }
+        }
+        if !text {
+            lw_error(mut lw, file, entry.ty.span, "a resource identifier is a string or a string enum: it is part of a URI")
+        }
+    }
+}
+
+/// What an entry's keywords, `?` and `as` may say.
+priv fn entry_keywords(mut lw: Lowerer, file: u64, entry: ResourceEntry) {
+    let name = entry.name.name.clone()
+    if entry.kind is .Id {
+        if entry.modifiers.get_view(0) is .Some(modifier) {
+            lw_error(mut lw, file, modifier.span, "an identifier is immutable and takes no keyword; `${modifier.name}` applies to a property")
+        }
+        if entry.optional {
+            lw_error(mut lw, file, entry.name.span, "an identifier is always present: `${name}` cannot be optional")
+        }
+        return
+    }
+    let given: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for modifier in entry.modifiers {
+        if !given.insert(modifier.name.clone()) {
+            lw_error(mut lw, file, modifier.span, "`${modifier.name}` is given twice")
+        }
+    }
+    if given.contains("readonly") && given.len() > 1 {
+        for other in entry.modifiers {
+            if other.name != "readonly" {
+                lw_error(mut lw, file, other.span, "`readonly` combines with no other keyword: the service assigns `${name}`, so no client sets it once or writes it unseen")
+                break
+            }
+        }
+    }
+    if entry.alias is .Some(alias) {
+        lw_error(mut lw, file, alias.span, "only an identifier names its spelling in views; a view binds a property under another name with `$$${name} as ${alias.name}`")
+    }
+}
+
+/// A representation name is unique among the entries the resource's own views can show, its
+/// own entries and its inherited identifiers. Plain name clashes are reported with the
+/// entries; this reports the clashes an identifier's `as` spelling makes.
+priv fn representation_names(mut lw: Lowerer, file: u64, resource: Resource, inherited: Vec<str>) {
+    let shown: crucible.ir.StrMap<str> = crucible.ir.StrMap.new()
+    for id in inherited {
+        shown.insert(id.clone(), "the inherited identifier `${id}`")
+    }
+    for entry in resource.entries {
+        let spelled = false
+        if entry.kind is .Id {
+            if entry.alias is .Some(alias) {
+                spelled = alias.name != entry.name.name
+            }
+        }
+        if !spelled && !shown.contains(entry.name.name) {
+            shown.insert(entry.name.name.clone(), "the ${entry_kind_word(entry.kind)} `${entry.name.name}`")
+        }
+    }
+    for entry in resource.entries {
+        if entry.kind is .Id {
+            if entry.alias is .Some(alias) {
+                if alias.name != entry.name.name {
+                    if shown.get(alias.name) is .Some(other) {
+                        lw_error(mut lw, file, alias.span, "`${alias.name}` already names ${other} in `${resource.name.name}`'s views; an identifier's spelling is unique among the names its resource's views show")
+                    } else {
+                        shown.insert(alias.name.clone(), "the identifier `${entry.name.name}`")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- lifecycle -----------------------------------------------------------------------
+
+/// The body of `kind` an operation declares, if any.
+priv fn operation_body(operation: Operation, kind: BodyKind) -> Option<view Body> from { operation } {
+    for i in 0..operation.entries.len() {
+        if operation.entries[i] is .Body(body) {
+            if body.kind == kind {
+                return entry_body(operation.entries, i)
+            }
+        }
+    }
+    .None
+}
+
+/// Where the role template of `operation` writes the members it adds to its `kind` body.
+priv fn extra_bodies(m: Model, operation: str, kind: BodyKind) -> Vec<BodyRef> {
+    match m.extras.get(side_key(operation, kind)) {
+        .Some(extra) => extra.bodies.clone(),
+        .None => [],
+    }
+}
+
+/// Whether an included structure lands its members in `resource`: it is plain, or a view
+/// whose first resource it is.
+priv fn lands_in(s: Structure, resource: str) -> bool {
+    match s.resource {
+        .Some(r) => r.name == resource,
+        .None => true,
+    }
+}
+
+/// The names `members` elide, through `include`s of structures that are plain or for
+/// `resource`: what member lowering lands in the input.
+priv fn bound_identifiers(m: Model, members: Vec<Member>, resource: str, mut including: Vec<str>, mut out: crucible.ir.StrSet) {
+    if including.len() > MAX_PARSE_DEPTH {
+        return
+    }
+    for member in members {
+        match member.kind {
+            .Elided { name, .. } => {
+                out.insert(name.name.clone())
+            }
+            .Include(name) => {
+                if !including.contains(name.name) {
+                    if named_structure(m, name.name) is .Some(s) {
+                        if lands_in(s, resource) {
+                            including.push(name.name.clone())
+                            bound_identifiers(m, s.members, resource, mut including, mut out)
+                            including.truncate(including.len() - 1)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The names of `resource`'s own properties that `members` write: elisions not under
+/// `@query`, through `include`s of structures for no other resource. Mirrors which bindings
+/// `bound_mutability` treats as writes.
+priv fn written_properties(m: Model, members: Vec<Member>, resource: str, mut including: Vec<str>, mut out: crucible.ir.StrSet) {
+    if including.len() > MAX_PARSE_DEPTH {
+        return
+    }
+    for member in members {
+        match member.kind {
+            .Elided { name, .. } => {
+                if annotation_span(member.annotations, "query").is_none() {
+                    if resource_entry(m, resource, name.name) is .Some(found) {
+                        if is_own_property(m, found) {
+                            out.insert(name.name.clone())
+                        }
+                    }
+                }
+            }
+            .Include(name) => {
+                if !including.contains(name.name) {
+                    if named_structure(m, name.name) is .Some(s) {
+                        if lands_in(s, resource) {
+                            including.push(name.name.clone())
+                            written_properties(m, s.members, resource, mut including, mut out)
+                            including.truncate(including.len() - 1)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `members`, elided against `resource`, show one of its properties: an elision,
+/// `$*` over a readable property, an included view, or a member typed by a `for` view of it
+/// (or a list or map of one).
+priv fn shows_property(m: Model, members: Vec<Member>, resource: str, mut seen: crucible.ir.StrSet, depth: u64) -> bool {
+    if depth > MAX_PARSE_DEPTH {
+        return false
+    }
+    for member in members {
+        let shows = match member.kind {
+            .Elided { name, .. } => match resource_entry(m, resource, name.name) {
+                .Some(found) => is_own_property(m, found),
+                .None => false,
+            },
+            .All(_) => has_readable_property(m, resource),
+            .Include(name) => view_shows_property(m, name.name, resource, mut seen, true, depth + 1),
+            .Field { ty, .. } => match ty {
+                .Some(t) => view_shows_property(m, t.name.name, resource, mut seen, false, depth + 1),
+                .None => false,
+            },
+        }
+        if shows {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_readable_property(m: Model, resource: str) -> bool {
+    let .Some(r) = named_resource(m, resource) else { return false }
+    for e in r.entries {
+        if e.kind is .Property && !has_ident(e.modifiers, "writeonly") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the type `name` is (a list or map of) a `for resource` view that shows one of its
+/// properties. An included plain structure counts too, since its members land where it is
+/// included.
+priv fn view_shows_property(m: Model, name: str, resource: str, mut seen: crucible.ir.StrSet, included: bool, depth: u64) -> bool {
+    if !seen.insert(name.clone()) {
+        return false
+    }
+    let .Some(item) = named_item(m, name) else { return false }
+    match item.decl {
+        .Structure(s) => {
+            let covers = if s.resource.is_some() { view_covers(s, resource) } else { included }
+            covers && shows_property(m, s.members, resource, mut seen, depth + 1)
+        }
+        .List(list) => !included && view_shows_property(m, list.member.name, resource, mut seen, false, depth + 1),
+        .Map(map) => !included && view_shows_property(m, map.value.name, resource, mut seen, false, depth + 1),
+        _ => false,
+    }
+}
+
+/// The operations of this package attached to `resource`.
+priv fn attached_operations(m: Model, resource: str) -> Vec<DeclRef> {
+    let out: Vec<DeclRef> = []
+    for d in own_decls(m) {
+        if operation_at(m, d) is .Some(operation) {
+            if operation.attachment is .Some(a) {
+                if a.resource.name == resource {
+                    out.push(d)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Per resource of this package: an `immutable` property something must set, a property
+/// nothing updates that is left read-write, and a resource whose outputs show none of its
+/// properties.
+priv fn check_lifecycle(mut lw: Lowerer, m: Model) {
+    for d in own_decls(m) {
+        if item_at(m, d).decl is .Resource(resource) {
+            check_resource_lifecycle(mut lw, m, d.file, resource)
+        }
+    }
+}
+
+priv fn check_resource_lifecycle(mut lw: Lowerer, m: Model, file: u64, resource: Resource) {
+    let name = resource.name.name.clone()
+    let operations = attached_operations(m, name)
+    let created: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let updated: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    let shown_by: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for d in operations {
+        if operation_at(m, d) is .Some(operation) {
+            if operation.attachment is .Some(attachment) {
+                let role = attachment.role.name.clone()
+                if role == "reads" || role == "lists" || role == "creates" {
+                    shown_by.insert(role.clone())
+                }
+                if operation_body(operation, .Input) is .Some(input) {
+                    let put: crucible.ir.StrSet = crucible.ir.StrSet.new()
+                    let including: Vec<str> = []
+                    written_properties(m, input.members, name, mut including, mut put)
+                    for extra in extra_bodies(m, operation.name.name, .Input) {
+                        if body_at(m, extra) is .Some(body) {
+                            written_properties(m, body.members, name, mut including, mut put)
+                        }
+                    }
+                    // A custom collection action makes new instances, so what it binds is
+                    // set at creation. A custom instance action's input is not checked
+                    // against the keywords, but what it binds does change after creation, so
+                    // it counts as a change.
+                    let on = role == "on"
+                    if role == "creates" || role == "puts" || (on && attachment.collection) {
+                        for p in put.items { created.insert(p.clone()) }
+                    }
+                    if role == "updates" || role == "puts" || (on && !attachment.collection) {
+                        for p in put.items { updated.insert(p.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    for entry in resource.entries {
+        check_entry_lifecycle(mut lw, m, file, resource, entry, created, updated)
+    }
+    if shown_by.is_empty() {
+        return
+    }
+    for d in operations {
+        if operation_at(m, d) is .Some(operation) {
+            if operation_body(operation, .Output) is .Some(output) {
+                let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+                if shows_property(m, output.members, name, mut seen, 0) {
+                    return
+                }
+            }
+        }
+    }
+    let roles: Vec<str> = ["`${r}`" for r in shown_by.items]
+    let words = roles[roles.len() - 1].clone()
+    if roles.len() > 1 {
+        words = "${std.text.join(roles.slice(0, roles.len() - 1), ", ")} and ${words}"
+    }
+    lw_warning(mut lw, file, resource.name.span, "`${name}` has ${words} operations, but no output shows one of its properties, through a `for ${name}` view or a `$$` elision: a representation written as a plain structure loses `$$` binding, mutability and infrastructure lowering")
+}
+
+priv fn check_entry_lifecycle(mut lw: Lowerer, m: Model, file: u64, resource: Resource, entry: ResourceEntry, created: crucible.ir.StrSet, updated: crucible.ir.StrSet) {
+    let property = entry.name.name.clone()
+    let .Some(mutability) = entry_mutability(entry) else { return }
+    if property.is_empty() {
+        return
+    }
+    if mutability.create_only() {
+        if !created.contains(property) {
+            lw_error(mut lw, file, entry.name.span, "`${property}` is ${mutability_keyword(mutability)}, but no `creates`, `puts` or `on .. collection` input binds `$$${property}`: nothing could ever set it")
+        }
+        return
+    }
+    if mutability is .Read || updated.contains(property) {
+        return
+    }
+    // A `property id` repeating an identifier's value is the identifier's spelling in views.
+    // Only the name `id`: two entries may share a plain string type without being one value.
+    if property == "id" && !created.contains(property) {
+        let ty = type_id(m, entry.ty.name.name)
+        for id in resource.entries {
+            if id.kind is .Id && id.alias.is_none() && ty.is_some() && type_id(m, id.ty.name.name) == ty {
+                lw_warning(mut lw, file, entry.name.span, "`${property}` repeats the identifier `${id.name.name}`, which nothing writes: declare `id ${id.name.name}: ${id.ty.name.name} as ${property}` and remove the property, so views show the identifier as `${property}`")
+                return
+            }
+        }
+    }
+    let message = if created.contains(property) {
+        let keyword = if mutability is .Write { "immutable writeonly" } else { "immutable" }
+        "no `updates`, `puts` or `on` input binds `$$${property}`, so nothing changes it after creation: declare it `${keyword}`, or infrastructure tools will offer an update nothing implements"
+    } else if mutability is .Write {
+        "no `creates`, `puts`, `updates` or `on` input binds `$$${property}`: a `writeonly` property nothing writes is never set nor read"
+    } else {
+        "no `creates`, `puts`, `updates` or `on` input binds `$$${property}`, so the service alone sets it: declare it `readonly`"
+    }
+    lw_warning(mut lw, file, entry.name.span, message)
+}
+
+/// Whether some plain field of `s` is named `spelled` with the type of `entry`.
+priv fn restates_entry(m: Model, s: Structure, entry: ResourceEntry, spelled: str) -> bool {
+    let ty = type_id(m, entry.ty.name.name)
+    if ty.is_none() {
+        return false
+    }
+    for member in s.members {
+        if member.kind is .Field { name, ty: .Some(t), .. } {
+            if name.name == spelled && type_id(m, t.name.name) == ty {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A structure declared without `for` that restates, by name and type, an identifier and a
+/// property of one resource of this package.
+priv fn check_restated_resources(mut lw: Lowerer, m: Model) {
+    let decls = own_decls(m)
+    for d in decls {
+        if item_at(m, d).decl is .Structure(s) {
+            if s.resource.is_none() {
+                check_restated(mut lw, m, d.file, s, decls)
+            }
+        }
+    }
+}
+
+priv fn check_restated(mut lw: Lowerer, m: Model, file: u64, s: Structure, decls: Vec<DeclRef>) {
+    for d in decls {
+        if item_at(m, d).decl is .Resource(resource) {
+            let id: Option<str> = .None
+            let property: Option<str> = .None
+            for e in resource.entries {
+                if e.kind is .Id {
+                    if id.is_none() {
+                        let restated = restates_entry(m, s, e, e.name.name)
+                        if !restated && e.alias is .Some(alias) {
+                            restated = restates_entry(m, s, e, alias.name)
+                        }
+                        if restated {
+                            id = .Some(e.name.name.clone())
+                        }
+                    }
+                } else if property.is_none() && restates_entry(m, s, e, e.name.name) {
+                    property = .Some(e.name.name.clone())
+                }
+            }
+            if id is .Some(found_id) {
+                if property is .Some(found_property) {
+                    lw_warning(mut lw, file, s.name.span, "`${s.name.name}` restates `${resource.name.name}`'s identifier `${found_id}` and property `${found_property}`: did you mean `structure ${s.name.name} for ${resource.name.name}`, whose `$$` entries take their types and mutability from the resource?")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// The role names a known verb, and fixes which identifiers the input binds and which
+/// keywords it implies.
+priv fn check_role(mut lw: Lowerer, m: Model, file: u64, operation: Operation, attachment: Attachment, modifiers: crucible.ir.StrSet) {
+    let role = attachment.role.name.clone()
+    let bound_to = attachment.resource.name.clone()
+    if !is_role(role) {
+        lw_error(mut lw, file, attachment.role.span, "`${role}` is not a role; a role is one of ${role_words()}")
+        return
+    }
+    if attachment.collection && role != "on" {
+        lw_error(mut lw, file, attachment.span, "`collection` follows `on` only: `on ${bound_to} collection`")
+    }
+    if (role == "reads" || role == "lists") && modifiers.contains("idempotent") {
+        lw_error(mut lw, file, operation.name.span, "`${role}` implies `readonly`; the operation is not also `idempotent`")
+    } else if (role == "puts" || role == "deletes") && modifiers.contains("readonly") {
+        lw_error(mut lw, file, operation.name.span, "`${role}` implies `idempotent`; the operation is not also `readonly`")
+    } else if role == "updates" && modifiers.contains("readonly") {
+        // An update changes the resource, so it is not `readonly`, though it implies no
+        // idempotency.
+        lw_error(mut lw, file, operation.name.span, "`updates` changes the resource; the operation is not `readonly`")
+    }
+    if !is_resource(m, bound_to) {
+        return
+    }
+    // What the operation binds, and what its role template binds for it.
+    let bound: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    if last_body(operation, .Input) is .Some(input) {
+        let including: Vec<str> = []
+        bound_identifiers(m, input.members, bound_to, mut including, mut bound)
+    }
+    for extra in extra_bodies(m, operation.name.name, .Input) {
+        if body_at(m, extra) is .Some(body) {
+            let including: Vec<str> = []
+            bound_identifiers(m, body.members, bound_to, mut including, mut bound)
+        }
+    }
+    let ids = resource_identifiers(m, bound_to)
+    let collection = role == "creates" || role == "lists" || attachment.collection
+    let missing: Vec<str> = []
+    for id in ids.inherited {
+        if !bound.contains(id) {
+            missing.push("`$$${id}`")
+        }
+    }
+    if !collection {
+        for id in ids.own {
+            if !bound.contains(id) {
+                missing.push("`$$${id}`")
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let which = if collection { "its parent's identifiers" } else { "every identifier" }
+        lw_error(mut lw, file, attachment.span, "`${operation.name.name}` ${role} `${bound_to}`, so its input binds ${which}: add ${std.text.join(missing, ", ")}")
+    }
+    if collection {
+        let hint = if role == "creates" { "; an operation that chooses the identifier `puts`" } else { "" }
+        for id in ids.own {
+            if bound.contains(id) {
+                lw_error(mut lw, file, attachment.span, "a collection operation binds only the parent's identifiers, not `$$${id}`${hint}")
+            }
+        }
+    }
+}
+
+/// The last body of `kind` an operation writes: a second one, reported as such, replaces the
+/// first.
+priv fn last_body(operation: Operation, kind: BodyKind) -> Option<view Body> from { operation } {
+    let i = operation.entries.len()
+    while i > 0 {
+        i -= 1
+        if operation.entries[i] is .Body(body) {
+            if body.kind == kind {
+                return entry_body(operation.entries, i)
+            }
+        }
+    }
+    .None
+}
