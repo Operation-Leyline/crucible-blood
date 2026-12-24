@@ -1,0 +1,227 @@
+/// A resource's lifecycle as the provider runs it: which operation each stage calls, and where
+/// each property is in its input and output.
+namespace crucible.codegen.terraform
+
+/// The deepest an input's required members are followed.
+priv const MAX_INPUT_DEPTH: u64 = 128
+
+/// What the provider does with a resource.
+@derive(Copy, Eq)
+priv enum Stage {
+    Create
+    Read
+    Update
+    Delete
+}
+
+priv fn stage_name(stage: Stage) -> str {
+    match stage {
+        .Create => "Create"
+        .Read => "Read"
+        .Update => "Update"
+        .Delete => "Delete"
+    }
+}
+
+priv fn stage_operation(model: crucible.ir.Resource, stage: Stage) -> Option<crucible.ir.ShapeId> {
+    match stage {
+        .Create => model.lifecycle.create.clone()
+        .Read => model.lifecycle.read.clone()
+        .Update => model.lifecycle.update.clone()
+        .Delete => model.lifecycle.delete.clone()
+    }
+}
+
+/// What checking one stage reads: the resource as the bindings and as the model have it.
+priv struct Managed {
+    priv resource: crucible.codegen.infra.Resource
+    priv model: crucible.ir.Resource
+    /// The resource's one identifier, and its type.
+    priv identifier: str
+    priv target: crucible.ir.ShapeId
+    priv not_found_errors: Vec<str>
+}
+
+/// The operations of a stage's input and output: a property, or `id`, to its member path.
+priv struct StagePaths {
+    priv input: crucible.ir.StrMap<Vec<str>>
+    priv output: crucible.ir.StrMap<Vec<str>>
+}
+
+/// The resource's `Operations`: each stage's call, sorted by name. Problems are reported at the
+/// operation, or at the resource when a stage has none.
+priv fn operations_json(service: crucible.ir.Service, managed: Managed, mut errors: crucible.ir.Diagnostics) -> std.json.Value {
+    let found: crucible.ir.StrMap<std.json.Value> = crucible.ir.StrMap.new()
+    let stages: Vec<Stage> = [.Create, .Read, .Update, .Delete]
+    for stage in stages {
+        let name = stage_name(stage)
+        let .Some(id) = stage_operation(managed.model, stage) else {
+            if stage != .Update { errors.push(managed.resource.id, "Terraform requires an explicit $name lifecycle operation") }
+            continue
+        }
+        let .Some(op) = service.operation(id) else {
+            errors.push(id, "Terraform lifecycle operation is not bound to this service")
+            continue
+        }
+        let .Some(mappings) = managed.model.bindings.get(id) else {
+            errors.push(id, "Terraform lifecycle lacks resolved resource bindings")
+            continue
+        }
+        let paths = stage_paths(managed, stage, op.to_owned(), mappings.to_owned(), mut errors)
+        if op.input is .Some(input) { check_required_inputs(service, op.to_owned(), input, paths.input, mut errors) }
+        if op.input is .Some(input) { check_paths(service, managed, stage, id, true, input, paths.input, mut errors) }
+        if op.output is .Some(output) { check_paths(service, managed, stage, id, false, output, paths.output, mut errors) }
+        if stage == .Read || stage == .Delete {
+            for error in managed.not_found_errors {
+                if op.errors.find_index({ e => e.name == error }).is_none() {
+                    errors.push(id, "Terraform not-found error `$error` must be modelled by $name")
+                }
+            }
+        }
+        let call = crucible.codegen.common.JsonObject.new()
+        call.text("Name", op.name())
+        call.set("Input", paths_json(paths.input))
+        call.set("Output", paths_json(paths.output))
+        let _ = found.insert(name, call.build())
+    }
+    let out = crucible.codegen.common.JsonObject.new()
+    for entry in found.entries { out.push(entry.key, entry.value.clone()) }
+    out.build()
+}
+
+priv fn paths_json(paths: crucible.ir.StrMap<Vec<str>>) -> std.json.Value {
+    let out = crucible.codegen.common.JsonObject.new()
+    for entry in paths.entries { out.push(entry.key, crucible.codegen.common.json_strings(entry.value)) }
+    out.build()
+}
+
+/// Where a stage reads and writes the identifier and each property, from the model's bindings.
+priv fn stage_paths(managed: Managed, stage: Stage, op: crucible.ir.Operation, mappings: crucible.ir.ResourceOperationBindings, mut errors: crucible.ir.Diagnostics) -> StagePaths {
+    let input: crucible.ir.StrMap<Vec<str>> = crucible.ir.StrMap.new()
+    let output: crucible.ir.StrMap<Vec<str>> = crucible.ir.StrMap.new()
+    if stage == .Create {
+        if !mappings.input.identifiers.is_empty() { errors.push(op.id, "Terraform create currently requires a server-generated identifier") }
+    } else if mappings.input.identifiers.get(managed.identifier) is .Some(path) {
+        let _ = input.insert("id", path.to_owned())
+    } else {
+        errors.push(op.id, "Terraform lifecycle requires an input identifier mapping")
+    }
+    if stage == .Create || stage == .Read {
+        if output_identifier(managed, op, mappings) is .Some(path) {
+            let _ = output.insert("id", path.clone())
+        } else {
+            errors.push(op.id, "Terraform lifecycle requires an output identifier mapping")
+        }
+    }
+    for entry in managed.resource.properties.entries {
+        if stage == .Create || stage == .Update {
+            if mappings.input.properties.get(entry.key) is .Some(path) {
+                let _ = input.insert(entry.key.clone(), path.to_owned())
+            } else if stage == .Create || !entry.value.immutable {
+                errors.push(op.id, "Terraform lifecycle lacks input property `${entry.key}`")
+            }
+        }
+        if stage == .Read {
+            if mappings.output.properties.get(entry.key) is .Some(path) {
+                let _ = output.insert(entry.key.clone(), path.to_owned())
+            } else {
+                errors.push(op.id, "Terraform read lacks output property `${entry.key}`; refresh must observe every managed property")
+            }
+        }
+    }
+    StagePaths { input, output }
+}
+
+/// Where an operation returns the identifier: as the model binds it, or as the binding's `id`
+/// attribute does when that names this operation's output.
+priv fn output_identifier(managed: Managed, op: crucible.ir.Operation, mappings: crucible.ir.ResourceOperationBindings) -> Option<Vec<str>> {
+    if mappings.output.identifiers.get(managed.identifier) is .Some(path) { return .Some(path.to_owned()) }
+    let .Some(attribute) = managed.resource.attributes.get("id") else { return .None }
+    let .Some(source) = attribute.source else { return .None }
+    let .Some(output) = op.output else { return .None }
+    if output == source.shape { .Some(source.path.clone()) } else { .None }
+}
+
+/// The member `path` names from `root`, and whether it, its type or a structure on the way is
+/// sensitive; `.None` when the path leaves the model's structures.
+priv fn member_at(service: crucible.ir.Service, root: crucible.ir.ShapeId, path: Vec<str>) -> Option<(crucible.ir.Member, bool)> {
+    let source = crucible.codegen.infra.MemberPath { shape: root.clone(), path: path.clone() }
+    let found = crucible.codegen.infra.member_at(service, source) catch {
+        crucible.codegen.infra.PathError { .. } => return .None
+    }
+    .Some(found)
+}
+
+/// Every path of a stage's input or output must name a member that agrees with the property.
+priv fn check_paths(service: crucible.ir.Service, managed: Managed, stage: Stage, op: crucible.ir.ShapeId, is_input: bool, root: crucible.ir.ShapeId, paths: crucible.ir.StrMap<Vec<str>>, mut errors: crucible.ir.Diagnostics) {
+    for entry in paths.entries {
+        let name = entry.key.clone()
+        let .Some(found) = member_at(service, root, entry.value) else {
+            errors.push(op, "Terraform lifecycle path for `$name` must resolve to a structure member")
+            continue
+        }
+        let member = found.0.clone()
+        let sensitive = found.1
+        if name == "id" {
+            if member.target != managed.target || sensitive {
+                errors.push(op, "Terraform identifier mapping must target the non-sensitive resource identifier type")
+            }
+            continue
+        }
+        let .Some(property) = managed.resource.properties.get(name) else { continue }
+        if member.target != property.target || member.constraints != property.constraints || sensitive != property.sensitive {
+            errors.push(op, "Terraform property `$name` has inconsistent type, constraints, or sensitivity across lifecycle mappings")
+        }
+        if is_input && member.required && !property.required {
+            errors.push(op, "Terraform property `$name` must be required by its lifecycle input")
+        }
+        if stage == .Create && is_input && !is_source(property.source, root, entry.value) {
+            errors.push(op, "Terraform property `$name` source must be its canonical create input mapping")
+        }
+    }
+}
+
+priv fn is_source(source: Option<crucible.codegen.infra.MemberPath>, root: crucible.ir.ShapeId, path: Vec<str>) -> bool {
+    match source {
+        .Some(found) => found.shape == root && found.path == path
+        .None => false
+    }
+}
+
+/// Every required member of the input `root` must be one the provider sends, or hold one. The
+/// client fills in the operation's idempotency token.
+priv fn check_required_inputs(service: crucible.ir.Service, op: crucible.ir.Operation, root: crucible.ir.ShapeId, input: crucible.ir.StrMap<Vec<str>>, mut errors: crucible.ir.Diagnostics) {
+    let paths = [entry.value.clone() for entry in input.entries]
+    check_nested(service, op, root, [], paths, mut errors)
+}
+
+/// Checks the structure `shape` at `prefix`. It descends only along the paths the provider sends,
+/// so its depth is that of the longest one, and a structure met again inside itself is checked again.
+priv fn check_nested(service: crucible.ir.Service, op: crucible.ir.Operation, shape: crucible.ir.ShapeId, prefix: Vec<str>, paths: Vec<Vec<str>>, mut errors: crucible.ir.Diagnostics) {
+    if prefix.len() > MAX_INPUT_DEPTH {
+        errors.push(op.id, "Terraform lifecycle input nests more than $MAX_INPUT_DEPTH deep")
+        return
+    }
+    let .Some(found) = service.shape(shape) else { return }
+    let .Structure(structure) = found else { return }
+    for member in structure.members {
+        if prefix.is_empty() && op.idempotency_token == .Some(member.name.clone()) { continue }
+        let path = prefix.clone()
+        path.push(member.name.clone())
+        let covered = paths.contains(path)
+        let descendant = paths.find_index({ p => begins_with(p, path) }).is_some()
+        if member.required && !descendant {
+            errors.push(op.id, "Terraform lifecycle has unmapped required input `${std.text.join(path, ".")}`")
+        }
+        if descendant && !covered { check_nested(service, op, member.target, path, paths, mut errors) }
+    }
+}
+
+/// Whether `path` is `prefix`, or continues it.
+priv fn begins_with(path: Vec<str>, prefix: Vec<str>) -> bool {
+    if path.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] { return false }
+    }
+    true
+}

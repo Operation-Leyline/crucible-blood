@@ -1,0 +1,322 @@
+/// The provisioning plan: bindings resolved once against the shared model, before any emitter
+/// runs (Rust `crucible_codegen_infra`).
+namespace crucible.codegen.infra
+
+/// Every resource to provision, sorted by shape id.
+@derive(Eq)
+pub struct Plan {
+    pub resources: Vec<Resource> = []
+}
+
+/// One resolved resource.
+@derive(Eq)
+pub struct Resource {
+    pub id: crucible.ir.ShapeId
+    pub name: str
+    pub properties: crucible.ir.StrMap<Property> = crucible.ir.StrMap { entries: [] }
+    pub attributes: crucible.ir.StrMap<Property> = crucible.ir.StrMap { entries: [] }
+    pub cdk: Option<CdkBinding> = .None
+    /// As the bindings wrote it; the Terraform emitter reads it.
+    pub terraform: Option<std.json.Value> = .None
+}
+
+/// A resource's resolved CDK configuration.
+@derive(Eq)
+pub struct CdkBinding {
+    pub resource_type: str
+    pub class_name: Option<str> = .None
+    pub context: crucible.ir.StrMap<Property> = crucible.ir.StrMap { entries: [] }
+}
+
+/// A resolved property: the model's type and constraints with the provider's refinements.
+@derive(Eq)
+pub struct Property {
+    pub target: crucible.ir.ShapeId
+    pub source: Option<MemberPath> = .None
+    pub constraints: crucible.ir.Constraints = crucible.ir.Constraints {}
+    pub docs: Option<str> = .None
+    pub required: bool = false
+    pub sensitive: bool = false
+    pub immutable: bool = false
+    pub enum_values: Option<Vec<str>> = .None
+    pub integer: bool = false
+    pub timestamp_format: Option<crucible.ir.TimestampFormat> = .None
+}
+
+/// The bindings do not fit the model.
+@derive(Eq, Show)
+pub struct PlanRefused {
+    pub diagnostics: crucible.ir.Diagnostics
+}
+
+/// Why one property does not resolve.
+priv struct PropertyError {
+    priv message: str
+}
+
+/// Every channel an infrastructure generator would otherwise omit.
+pub fn unsupported_channels(service: crucible.ir.Service) -> crucible.ir.Diagnostics {
+    let diagnostics = crucible.ir.Diagnostics.new()
+    for channel in service.channels {
+        diagnostics.push(channel.id, "channels are not supported by infrastructure generators")
+    }
+    diagnostics
+}
+
+/// Selects and resolves model members once, before any emitter runs. Every problem is collected.
+pub fn resolve(service: crucible.ir.Service, bindings: Bindings) -> Plan fails { PlanRefused } {
+    let diagnostics = crucible.ir.Diagnostics.new()
+    let names: Set<str> = Set.new()
+    let resources: Vec<Resource> = []
+    if bindings.resources.is_empty() { diagnostics.push(service.id, "provisioning bindings select no resources") }
+    for entry in bindings.resources.entries {
+        let id = entry.key.clone()
+        if !service.resources.contains(id) {
+            diagnostics.push(id, "provisioning resource is not bound to this service")
+            continue
+        }
+        if !is_plain_name(entry.value.name) || !names.insert(entry.value.name.clone()) {
+            diagnostics.push(id, "resource name must be a unique identifier")
+        }
+        let properties = resolve_properties(service, id, entry.value.properties, false, mut diagnostics)
+        let attributes = resolve_properties(service, id, entry.value.attributes, false, mut diagnostics)
+        check_attributes(service, id, attributes, mut diagnostics)
+        let cdk: Option<CdkBinding> = match entry.value.cdk {
+            .Some(config) => .Some(resolve_cdk(service, id, config, properties, mut diagnostics))
+            .None => .None
+        }
+        resources.push(Resource { id, name: entry.value.name.clone(), properties, attributes, cdk, terraform: entry.value.terraform.clone() })
+    }
+    if !diagnostics.is_empty() { fail PlanRefused { diagnostics } }
+    Plan { resources }
+}
+
+/// Attributes come back from the provider in the clear.
+priv fn check_attributes(service: crucible.ir.Service, id: crucible.ir.ShapeId, attributes: crucible.ir.StrMap<Property>, mut diagnostics: crucible.ir.Diagnostics) {
+    for attribute in attributes.entries {
+        if attribute.value.sensitive { diagnostics.push(id, "attribute ${attribute.key} exposes a sensitive model member") }
+        if attribute.value.source is .Some(source) {
+            if write_only_path(service, source) { diagnostics.push(id, "attribute ${attribute.key} exposes a write-only model member") }
+        }
+    }
+}
+
+priv fn resolve_cdk(service: crucible.ir.Service, id: crucible.ir.ShapeId, config: CdkConfig, properties: crucible.ir.StrMap<Property>, mut diagnostics: crucible.ir.Diagnostics) -> CdkBinding {
+    let context = resolve_properties(service, id, config.context, true, mut diagnostics)
+    for names in [properties.keys(), context.keys()] {
+        for name in names {
+            if name == "serviceToken" || name == "ServiceToken" { diagnostics.push(id, "serviceToken is reserved for the CDK provider") }
+        }
+    }
+    for entry in context.entries {
+        if properties.contains(entry.key) { diagnostics.push(id, "provider context ${entry.key} shadows a resource property") }
+    }
+    CdkBinding { resource_type: config.resource_type.clone(), class_name: config.class_name.clone(), context }
+}
+
+/// An ASCII letter, then ASCII letters, digits and `_`.
+priv fn is_plain_name(value: str) -> bool {
+    crucible.ir.is_identifier(value) && !value.starts_with("_")
+}
+
+priv fn resolve_properties(service: crucible.ir.Service, id: crucible.ir.ShapeId, bindings: crucible.ir.StrMap<PropertyBinding>, context: bool, mut diagnostics: crucible.ir.Diagnostics) -> crucible.ir.StrMap<Property> {
+    let out: crucible.ir.StrMap<Property> = crucible.ir.StrMap.new()
+    for entry in bindings.entries {
+        if !is_plain_name(entry.key) {
+            diagnostics.push(id, "property ${crucible.codegen.common.rust_debug(entry.key)} must be an identifier")
+        }
+        let resolved = try resolve_property(service, entry.value, context)
+        match resolved {
+            .Ok(property) => {
+                let _ = out.insert(entry.key.clone(), property.clone())
+            }
+            .Err(e) => diagnostics.push(id, "property ${entry.key}: ${e.message}")
+        }
+    }
+    out
+}
+
+/// The property a binding selects: a member's, or a scalar type's for provider context.
+priv fn resolve_property(service: crucible.ir.Service, binding: PropertyBinding, context: bool) -> Property fails { PropertyError } {
+    let property = selected_property(service, binding, context)?
+    if binding.length is .Some(length) {
+        property.constraints.length = .Some(narrowed_length(service, property, length)?)
+    }
+    if binding.timestamp_format is .Some(format) {
+        if simple_kind(service, property.target) != .Some(.Timestamp) { fail PropertyError { message: "timestamp_format requires a timestamp source" } }
+        property.timestamp_format = .Some(parse_timestamp_format(format)?)
+    }
+    if binding.integer && !is_numeric(service, property.target) {
+        fail PropertyError { message: "integer refinement requires a numeric model type" }
+    }
+    if binding.enum_values is .Some(values) { check_enum_values(service, property.target, values)? }
+    property.required = binding.required
+    property.enum_values = binding.enum_values.clone()
+    property.integer = binding.integer
+    property
+}
+
+priv fn selected_property(service: crucible.ir.Service, binding: PropertyBinding, context: bool) -> Property fails { PropertyError } {
+    if binding.source is .Some(source) {
+        if binding.target.is_none() { return member_property(service, source, binding.immutable)? }
+    } else if binding.target is .Some(target) {
+        if context { return context_property(service, target, binding.immutable)? }
+    }
+    fail PropertyError { message: "provide exactly one source member path (or a scalar target for provider context)" }
+}
+
+/// The property a model member settles: its type, effective constraints, documentation and
+/// mutability.
+priv fn member_property(service: crucible.ir.Service, source: MemberPath, immutable: bool) -> Property fails { PropertyError } {
+    let (member, sensitive) = member_at(service, source) catch { PathError { message } => fail PropertyError { message } }
+    let create_only = match member.mutability {
+        .Some(m) => m.create_only()
+        .None => false
+    }
+    let timestamp = simple_kind(service, member.target) == .Some(.Timestamp)
+    Property {
+        target: member.target.clone(),
+        source: .Some(source.clone()),
+        constraints: member.constraints.clone(),
+        docs: member.notes.prose(member.docs),
+        sensitive: sensitive || sensitive_shape(service, member.target),
+        immutable: immutable || create_only,
+        timestamp_format: if timestamp { .Some(service.timestamp_format(member)) } else { .None },
+    }
+}
+
+/// The property provider context declares by naming a scalar type.
+priv fn context_property(service: crucible.ir.Service, target: crucible.ir.ShapeId, immutable: bool) -> Property fails { PropertyError } {
+    match service.shape(target) {
+        .Some(shape) => {
+            if shape is .Simple(simple) {
+                return Property {
+                    target: target.clone(),
+                    constraints: simple.constraints.clone(),
+                    docs: simple.notes.prose(simple.docs),
+                    sensitive: simple.sensitive,
+                    immutable,
+                }
+            }
+        }
+        .None => {
+            // A built-in no operation reaches is not among the shapes.
+            if target.is_prelude() && (target.name == "String" || target.name == "Boolean" || is_builtin_number(target.name)) {
+                return Property { target: target.clone(), immutable }
+            }
+        }
+    }
+    fail PropertyError { message: "provider context must target a scalar model type" }
+}
+
+priv fn simple_kind(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> Option<crucible.ir.SimpleKind> {
+    let .Some(shape) = service.shape(id) else { return .None }
+    match shape {
+        .Simple(simple) => .Some(simple.kind)
+        _ => .None
+    }
+}
+
+priv fn is_numeric(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    match simple_kind(service, id) {
+        .Some(kind) => kind is .Byte | .Short | .Integer | .Long | .Float | .Double
+        .None => id.is_prelude() && is_builtin_number(id.name)
+    }
+}
+
+/// Whether the prelude type `name` is one of the numbers provider context may name.
+priv fn is_builtin_number(name: str) -> bool {
+    name == "Integer" || name == "Long" || name == "Double"
+}
+
+/// Whether `@length` means something for values of `id`.
+priv fn has_length(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    match service.shape(id) {
+        .Some(shape) => match shape {
+            .Simple(simple) => simple.kind == .String
+            .Enum(_) | .List(_) | .Map(_) => true
+            _ => false
+        }
+        .None => id.is_prelude() && id.name == "String"
+    }
+}
+
+priv fn narrowed_length(service: crucible.ir.Service, property: Property, length: crucible.ir.LengthBounds) -> crucible.ir.LengthBounds fails { PropertyError } {
+    if !has_length(service, property.target) {
+        fail PropertyError { message: "length refinement requires a string or collection target" }
+    }
+    let old = property.constraints.length ?? crucible.ir.LengthBounds {}
+    let bounds = crucible.ir.LengthBounds {
+        min: if length.min.is_some() { length.min } else { old.min },
+        max: if length.max.is_some() { length.max } else { old.max },
+    }
+    if exceeds(bounds.min, bounds.max) || exceeds(old.min, length.min) || exceeds(length.max, old.max) {
+        fail PropertyError { message: "length refinement must narrow the model's bounds" }
+    }
+    bounds
+}
+
+/// Whether both bounds are set and `a` is over `b`.
+priv fn exceeds(a: Option<u64>, b: Option<u64>) -> bool {
+    let .Some(low) = a else { return false }
+    let .Some(high) = b else { return false }
+    low > high
+}
+
+priv fn parse_timestamp_format(format: str) -> crucible.ir.TimestampFormat fails { PropertyError } {
+    match format {
+        "date-time" => .DateTime
+        "http-date" => .HttpDate
+        "epoch-seconds" => .EpochSeconds
+        _ => fail PropertyError { message: "timestamp_format must be date-time, http-date, or epoch-seconds" }
+    }
+}
+
+priv fn check_enum_values(service: crucible.ir.Service, target: crucible.ir.ShapeId, values: Vec<str>) fails { PropertyError } {
+    let allowed: Vec<str> = match service.shape(target) {
+        .Some(shape) => match shape {
+            .Enum(model) => [v.value.clone() for v in model.values]
+            _ => fail PropertyError { message: "enum_values refinement requires a model enum" }
+        }
+        .None => fail PropertyError { message: "enum_values refinement requires a model enum" }
+    }
+    let unique = crucible.codegen.common.sorted_unique(values).len() == values.len()
+    if values.is_empty() || !unique || values.find_index({ v => !allowed.contains(v) }).is_some() {
+        fail PropertyError { message: "enum_values must be a nonempty unique subset of the model enum" }
+    }
+}
+
+/// Why a source path names no member.
+@derive(Eq, Show)
+pub struct PathError {
+    pub message: str
+}
+
+/// The member a source path names, and whether it or any structure or member enclosing it is
+/// sensitive.
+pub fn member_at(service: crucible.ir.Service, source: MemberPath) -> (crucible.ir.Member, bool) fails { PathError } {
+    let target = source.shape.clone()
+    let sensitive = match service.shape(target) {
+        .Some(shape) => shape.sensitive()
+        .None => false
+    }
+    let found: Option<crucible.ir.Member> = .None
+    for name in source.path {
+        let structure = structure_of(service, target)?
+        let .Some(member) = structure.member(name) else {
+            fail PathError { message: "source ${target.text()} has no member $name" }
+        }
+        if service.sensitive(member) { sensitive = true }
+        target = member.target.clone()
+        found = .Some(member.to_owned())
+    }
+    let .Some(member) = found else { fail PathError { message: "source path must name at least one member" } }
+    (member.clone(), sensitive)
+}
+
+priv fn structure_of(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> crucible.ir.StructureShape fails { PathError } {
+    if service.shape(id) is .Some(shape) {
+        if shape is .Structure(s) { return s.clone() }
+    }
+    fail PathError { message: "source ${id.text()} is not a reachable structure" }
+}
