@@ -11,6 +11,8 @@ priv enum Fetch {
     Fail,
     /// Never answers.
     Hang,
+    /// Never answers, and stops only once released, however long ago its time was up.
+    HangHeld,
     /// Answers just as the time is up.
     Late,
     /// Answers once released.
@@ -49,6 +51,10 @@ priv layer ScriptedSource: CimdSource, SourceCtrl needs { std.sys.Clock.TestCont
             .Reply { max_age } => return document_response(url, max_age),
             .Hang => {
                 wait_until_cancelled()
+            }
+            .HangHeld => {
+                wait_until_cancelled()
+                held.acquire(1)
             }
             .Late => {
                 std.sys.Clock.Test.advance(std.time.millis(CIMD_TIMEOUT_MS.to_i64()))
@@ -305,14 +311,16 @@ test "a failure cannot displace the success of another server" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
         provide { ScriptedSource } {
             // Two policies share a cache, as two processes would.
-            let slow = patient_policy(300)?
-            let fast = patient_policy(300)?
-            SourceCtrl.will(Fetch.Hang)
+            let slow = patient_policy(50)?
+            let fast = patient_policy(20_000)?
+            SourceCtrl.will(Fetch.HangHeld)
             scope {
                 let late = fork { problem(try slow.resolve(CLIENT_URL)) }
                 SourceCtrl.await_fetch()
                 SourceCtrl.will(Fetch.Reply { max_age: 600 })
                 let winner: str = problem(try fast.resolve(CLIENT_URL))
+                // Only now may the slow one record its failure.
+                SourceCtrl.let_go()
                 let loser: str = std.tasks.Task.join_ok(move late)
                 assert winner == "ok" && loser == "ok"
             }
@@ -376,22 +384,60 @@ test "busy slots refuse a miss, and never block a hit" {
     }
 }
 
+/// Lets a test act between a request's first look at the cache and its next.
+priv shareable service SecondLookCtrl {
+    /// Waits until the cache has been read once.
+    fn await_first();
+    /// Lets the later reads through.
+    fn allow_second();
+}
+
+priv layer HoldsSecondLook: CimdStore, SecondLookCtrl needs { CimdStore } {
+    let looks: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let first: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let second: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn get_cimd(id: str) -> Option<CimdEntry> fails { OAuthStoreError } {
+        let look: u64 = std.sync.Shared.with_mutex(looks, { mut n =>
+            n += 1
+            n
+        })
+        if look > 1 {
+            second.acquire(1)
+        }
+        let found: Option<CimdEntry> = CimdStore.get_cimd(id)?
+        if look == 1 {
+            first.release(1)
+        }
+        found
+    }
+    fn put_cimd(id: str, now: u64, entry: CimdEntry) -> CimdEntry fails { OAuthStoreError } {
+        CimdStore.put_cimd(id, now, entry)?
+    }
+    fn await_first() {
+        first.acquire(1)
+    }
+    fn allow_second() {
+        second.release(1)
+    }
+}
+
 test "a request that waited in vain still sees what another server cached" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, FlowTest } {
-        provide { ScriptedSource } {
-            let p = patient_policy(300)?
-            let other = patient_policy(300)?
+        provide { ScriptedSource, HoldsSecondLook } {
+            let p = patient_policy(50)?
             for i in 0..CIMD_SLOTS {
                 p.slots[i].acquire(1)
             }
-            SourceCtrl.will(Fetch.Reply { max_age: 600 })
             scope {
                 let waiting = fork { problem(try p.resolve(CLIENT_URL)) }
-                let filled: str = problem(try other.resolve(CLIENT_URL))
+                // It has missed, and no slot will come free.
+                SecondLookCtrl.await_first()
+                let filled: bool = (try CimdStore.put_cimd(CLIENT_URL, 0, CimdEntry { client: .Some(metadata_client()), fresh_until: 600 })).is_ok()
+                SecondLookCtrl.allow_second()
                 let waiter: str = std.tasks.Task.join_ok(move waiting)
-                assert filled == "ok" && waiter == "ok"
+                assert filled && waiter == "ok"
             }
-            assert SourceCtrl.fetches() == 1
+            assert SourceCtrl.fetches() == 0
         }
     }
 }
