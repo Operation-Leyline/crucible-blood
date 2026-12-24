@@ -72,7 +72,7 @@ To enable conflict-free parallel worktrees across agents, every PR owns **only i
 | Package | Path | Caps | Owns |
 |---|---|---|---|
 | `crucible.revision` | `compiler/revision` | `[]` | Version, IR format version (`5`), Git provenance constants |
-| `crucible.compat_pure` | `runtime/compat_pure` | `[]` | Pure pre-1.0 shims (`BigDecimal`, `PathCursor`, `SecureMap` helpers, `Secret`/`Redacted`, SHA-256/HMAC/AEAD/HKDF/HS+EdDSA JWT) and `Pattern`, the regular expressions of models as Rust reads them |
+| `crucible.compat_pure` | `runtime/compat_pure` | `[]` | Pure pre-1.0 shims (`BigDecimal`, `PathCursor`, `SecureMap` helpers, `Secret`/`Redacted`, SHA-256/HMAC/AEAD/HKDF/HS+EdDSA JWT), `Pattern`, the regular expressions of models as Rust reads them, and `rust_debug`, a string as Rust's `{:?}` quotes it |
 | `crucible.compat` | `runtime/compat` | host+net | `/// AUDIT-SURFACE:` RS256/384/512 + ES256 JWS (`pkg/tls`), `http_tls` (`pkg/http` + `pkg/http.tls`), random `SecureMap` |
 | `crucible.ir` | `compiler/ir` | `[]` | Canonical IR, `FORMAT = 5` JSON snapshot reader/writer, validation, shared semantic analyses |
 | `crucible.lang` | `compiler/lang` | `[]` | Lossless `.cru` lexer, parser with recovery, AST, resolver, lowering to `crucible.ir`, formatter, compatibility guard |
