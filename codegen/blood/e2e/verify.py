@@ -6,7 +6,8 @@ In a temporary workspace, outside this repository, it:
 1. generates the server and the client of the Weather model (what the Rust repository's
    `e2e/weather-model` publishes), of the models `*.blood.txt` here talk to, and of the model
    `golden_tests.blood` asserts the whole output of;
-2. runs `blood check` and `blood lint` on them, and expects no error and no finding;
+2. runs `blood check` and `blood lint` on them, and on the program the README hosts Weather with,
+   and expects no error and no finding;
 3. runs `blood test`: generated clients call generated servers in one process, with no socket;
 4. with `--all`, does 1 and 2 for every model of the Rust repository's `tests/models`, server and
    client, with each program the client's guide shows, under every generator option.
@@ -195,7 +196,7 @@ def main():
     try:
         prepare(work)
         expect(work, "build", "--dev", "crucible.cli.main", "-o", f"{work}/driver")
-        deps = list(PROGRAM_DEPS) + [dep("crucible.server", SERVER_CAPS)]
+        deps = [*PROGRAM_DEPS, *(dep(f"crucible.{name}", SERVER_CAPS) for name in ("server", "test")), dep("crucible.auth", CLIENT_CAPS)]
         for model, server, client in RUN:
             for side, name in (("server", server), ("client", client)):
                 if name is None:
@@ -211,6 +212,9 @@ def main():
         write(f"{work}/gen/e2e/package.blood", manifest("e2e", SERVER_CAPS, deps))
         for file in ("weather.blood.txt", "features.blood.txt"):
             shutil.copy(f"{HERE}/{file}", f"{work}/gen/e2e/{file[:-4]}")
+        # The README's program, whose `Cities` is the one of `weather.blood.txt`.
+        example = re.search(r"(?s)```blood\n(.*?)```", read(f"{HERE}/../README.md")).group(1)
+        write(f"{work}/gen/e2e/readme.blood", f"/// The program the README shows.\nnamespace e2e\n\n{example}")
         print("generated servers and clients:", flush=True)
         expect(work, "pkg", "lock")
         expect(work, "check", "gen/")
