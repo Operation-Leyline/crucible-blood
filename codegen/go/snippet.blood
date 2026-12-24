@@ -1,0 +1,288 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a `package main` program
+/// a caller can paste, with the client built from its token, the input as a field literal, the
+/// call with a context, the output, and one modelled error matched with `errors.As`.
+namespace crucible.codegen.go
+
+/// The names a snippet declares or imports beside the module: the module is imported under another
+/// name when its package has one of them (see `snippet_alias`), and an error variable never takes
+/// one.
+priv const SNIPPET_NAMES: [str; 17] = [
+    "big", "bigInt", "client", "context", "ctx", "err", "errors", "fmt", "input", "log", "math", "os", "output", "page",
+    "pages", "ptr", "time",
+]
+
+/// Go's keywords and predeclared identifiers a local variable must avoid.
+priv const RESERVED_LOCALS: [str; 35] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto",
+    "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var", "any",
+    "bool", "error", "nil", "string", "true", "false", "len", "new", "make",
+]
+
+priv fn is_snippet_name(name: str) -> bool {
+    for taken in SNIPPET_NAMES {
+        if name == taken { return true }
+    }
+    false
+}
+
+/// The import path's last element: the package name `go get` users expect.
+priv fn last_element(module: str) -> str {
+    match crucible.codegen.common.rsplit_once(module, "/") {
+        .Some((_, last)) => last.clone()
+        .None => module.clone()
+    }
+}
+
+/// The import block: the standard library, then the module, under its alias when that differs from
+/// the path's last element.
+priv fn import_block(options: Options, alias: str, standard: Vec<str>) -> str {
+    let out = "import (\n"
+    for path in crucible.codegen.common.sorted_unique(standard) { out.push("\t${literal(path)}\n") }
+    let name = if last_element(options.module_path) == alias { "" } else { "$alias " }
+    "$out\n\t$name${literal(options.module_path)}\n)\n"
+}
+
+/// Whether the client sends a bearer token.
+priv fn takes_token(service: crucible.ir.Service) -> bool {
+    crucible.codegen.common.has_bearer(service, service.auth)
+}
+
+/// The statements constructing the client with its token, indented by `indent`, for a snippet and
+/// the README. They use `context` and `os`.
+priv fn construction(service: crucible.ir.Service, options: Options, alias: str, indent: str) -> str {
+    let config: Vec<KeyedValue> = []
+    if options.endpoint.is_none() {
+        config.push(KeyedValue { key: "Endpoint", value: "os.Getenv(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))})" })
+    }
+    if takes_token(service) {
+        let variable = literal(crucible.codegen.common.env_var(service, "TOKEN"))
+        config.push(KeyedValue { key: "Token", value: "func(context.Context) (string, error) { return os.Getenv($variable), nil }" })
+    }
+    let configuration = keyed_literal("$alias.Config", config, indent)
+    "${indent}client, err := $alias.New${client_name(service)}($configuration)\n${indent}if err != nil {\n$indent\tlog.Fatal(err)\n$indent}\n"
+}
+
+/// The declaration of `input`, and the argument the call takes.
+@derive(Eq, Show)
+priv struct Argument {
+    priv declaration: str
+    priv name: str
+    priv needs: Needs
+}
+
+/// The operation's input as a caller builds it: a field literal, then a `Clear` call for each
+/// clearable member the value sends as null.
+priv fn argument(service: crucible.ir.Service, qualifier: str, call: crucible.codegen.common.SnippetCall) -> Argument {
+    let needs = Needs {}
+    let .Some(node) = call.input else { return Argument { declaration: "", name: "${qualifier}Unit{}", needs } }
+    let initial = node.clone()
+    let clears: Vec<str> = []
+    let empty = false
+    if node.kind is .Structure(fields) {
+        empty = fields.is_empty()
+        let kept: Vec<crucible.codegen.common.ValueField> = []
+        for field in fields {
+            if field.member.clearable && field.value.kind is .Null {
+                if clear_method(service, node.target, field.member.name) is .Some(method) {
+                    clears.push(method)
+                    continue
+                }
+            }
+            kept.push(field.clone())
+        }
+        initial.kind = .Structure(kept)
+    }
+    let out = std.text.Builder.new()
+    if !empty {
+        match call.example {
+            .Some(title) => out.push_str("\t// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n")
+            .None => out.push_str("\t// Sample values generated from the model's types and constraints.\n")
+        }
+    }
+    out.push_str("\tinput := ${expression(service, qualifier, initial, "\t", false, mut needs)}\n")
+    for method in clears { out.push_str("\tinput.$method()\n") }
+    out.push_str("\n")
+    Argument { declaration: out.finish(), name: "input", needs }
+}
+
+/// The method that sends `member` of `id` as null.
+priv fn clear_method(service: crucible.ir.Service, id: crucible.ir.ShapeId, member: str) -> Option<str> {
+    let .Some(shape) = service.shape(id) else { return .None }
+    let index = shape.members().find_index({ m => m.name == member }) ?? return .None
+    let .Some(methods) = accessors(shape).get_cloned(index) else { return .None }
+    methods.clear.clone()
+}
+
+/// The local variable a modelled error is matched into: the type's name in lower camel case,
+/// unless that is a keyword or a name the program already uses.
+priv fn error_variable(name: str, alias: str) -> str {
+    let local = crucible.codegen.common.lower_first(name)
+    if local == alias || is_snippet_name(local) { return "modeled" }
+    for reserved in RESERVED_LOCALS {
+        if local == reserved { return "modeled" }
+    }
+    local
+}
+
+/// A modelled error as a snippet matches it; shared by unary and streaming snippets.
+@derive(Eq, Show)
+priv struct MatchedError {
+    priv declaration: str
+    priv local: str
+    /// The statement reporting it once `errors.As` matched.
+    priv report: str
+}
+
+priv fn matched_error(service: crucible.ir.Service, alias: str, case: crucible.codegen.common.ErrorCase) -> MatchedError {
+    let name = type_name(service, case.id)
+    let local = error_variable(name, alias)
+    let report = "fmt.Printf(\"$name (HTTP %d)\\n\", $local.Metadata.Metadata.Status)"
+    if case.read is .Some(member) {
+        if service.shape(case.id) is .Some(shape) {
+            report = "fmt.Printf(\"$name (HTTP %d): %v\\n\", $local.Metadata.Metadata.Status, ${read_expression(local, shape, member)})"
+        }
+    }
+    MatchedError { declaration: "\tvar $local *$alias.$name\n", local, report }
+}
+
+/// The program: imports, `main` with `body`, and the helpers the values need.
+priv fn program(options: Options, alias: str, standard: Vec<str>, needs: Needs, body: str) -> str {
+    let imports = standard.clone()
+    if needs.time { imports.push("time") }
+    if needs.big { imports.push("math/big") }
+    let out = std.text.Builder.from_str("package main\n\n${import_block(options, alias, imports)}\nfunc main() {\n$body}\n")
+    if needs.ptr {
+        out.push_str("\n// ptr returns a pointer to a copy of value: a sparse collection's element.\nfunc ptr[T any](value T) *T { return &value }\n")
+    }
+    if needs.big_text {
+        out.push_str("\n// bigInt parses a decimal integer beyond int64.\nfunc bigInt(text string) *big.Int {\n\tvalue, ok := new(big.Int).SetString(text, 10)\n")
+        out.push_str("\tif !ok {\n\t\tpanic(\"not an integer: \" + text)\n\t}\n\treturn value\n}\n")
+    }
+    out.finish()
+}
+
+/// An operation's snippet, and its paginated variant where it pages.
+@derive(Eq, Show)
+priv struct Snippets {
+    priv single: str
+    priv paginated: Option<str>
+}
+
+/// What every program for one operation starts with.
+priv struct SnippetStart {
+    priv alias: str
+    /// Standard-library imports.
+    priv imports: Vec<str>
+    /// The context, the client, and the input's declaration.
+    priv opening: str
+    priv argument: Argument
+}
+
+priv fn snippet_start(service: crucible.ir.Service, options: Options, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, call: crucible.codegen.common.SnippetCall) -> SnippetStart {
+    let alias = snippet_alias(options.package_name)
+    let imports: Vec<str> = ["context", "log"]
+    if options.endpoint.is_none() || takes_token(service) { imports.push("os") }
+    let opening = "\tctx := context.Background()\n"
+    if crucible.codegen.common.added_headers_sentence(service, middleware) is .Some(sentence) {
+        opening.push("\t// ${crucible.codegen.common.comment_line(sentence)}\n")
+    }
+    opening.push(construction(service, options, alias, "\t"))
+    opening.push("\n")
+    let built = argument(service, "$alias.", call)
+    opening.push(built.declaration)
+    SnippetStart { alias, imports, opening, argument: built }
+}
+
+/// The operation's snippets.
+priv fn operation_snippets(service: crucible.ir.Service, options: Options, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, call: crucible.codegen.common.SnippetCall) -> Snippets {
+    let start = snippet_start(service, options, middleware, call)
+    let matched: Option<MatchedError> = match call.error {
+        .Some(case) => .Some(matched_error(service, start.alias, case))
+        .None => .None
+    }
+    if call.operation.response_mode == .ServerStream {
+        return Snippets { single: streaming_program(options, call, start, matched), paginated: .None }
+    }
+    let paginated: Option<str> = match call.pages {
+        .Some(pages) => .Some(paginated_program(service, options, call, start, pages))
+        .None => .None
+    }
+    Snippets { single: unary_program(options, start, call, matched, output_reads(service, call)), paginated }
+}
+
+/// How the program reads each output member.
+priv fn output_reads(service: crucible.ir.Service, call: crucible.codegen.common.SnippetCall) -> Vec<str> {
+    let reads: Vec<str> = []
+    let .Some(id) = call.operation.output else { return reads }
+    let .Some(shape) = service.shape(id) else { return reads }
+    let .Some(output) = call.output else { return reads }
+    for member in output.members { reads.push(read_expression("output", shape, member)) }
+    reads
+}
+
+priv fn invocation(call: crucible.codegen.common.SnippetCall, start: SnippetStart) -> str {
+    "client.${exported(call.operation.name())}(ctx, ${start.argument.name})"
+}
+
+priv fn unary_program(options: Options, start: SnippetStart, call: crucible.codegen.common.SnippetCall, matched: Option<MatchedError>, reads: Vec<str>) -> str {
+    let invoke = invocation(call, start)
+    let imports = start.imports.clone()
+    let body = std.text.Builder.from_str(start.opening)
+    match matched {
+        .Some(error) => {
+            imports.push("errors")
+            imports.push("fmt")
+            body.push_str(if reads.is_empty() { "\t_, err = $invoke\n" } else { "\toutput, err := $invoke\n" })
+            push_match(mut body, error)
+            body.push_str("\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n")
+        }
+        .None => if reads.is_empty() {
+            body.push_str("\tif _, err := $invoke; err != nil {\n\t\tlog.Fatal(err)\n\t}\n")
+        } else {
+            imports.push("fmt")
+            body.push_str("\toutput, err := $invoke\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n")
+        }
+    }
+    for read in reads { body.push_str("\tfmt.Println($read)\n") }
+    program(options, start.alias, imports, start.argument.needs, body.finish())
+}
+
+/// Reports `err` and returns where it is the modelled error.
+priv fn push_match(mut body: std.text.Builder, error: MatchedError) {
+    body.push_str("${error.declaration}\tif errors.As(err, &${error.local}) {\n\t\t${error.report}\n\t\treturn\n\t}\n")
+}
+
+priv fn streaming_program(options: Options, call: crucible.codegen.common.SnippetCall, start: SnippetStart, matched: Option<MatchedError>) -> str {
+    let imports = start.imports.clone()
+    imports.push("fmt")
+    let body = std.text.Builder.from_str(start.opening)
+    body.push_str("\tevents, err := ${invocation(call, start)}\n")
+    // The same modelled error can fail the opening or end the stream late.
+    if matched is .Some(error) {
+        imports.push("errors")
+        push_match(mut body, error)
+    }
+    body.push_str("\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer events.Close()\n\tfor events.Next() {\n\t\tfmt.Println(events.Value())\n\t}\n")
+    match matched {
+        .Some(error) => body.push_str("\tif err := events.Err(); errors.As(err, &${error.local}) {\n\t\t${error.report}\n\t} else if err != nil {\n\t\tlog.Print(err)\n\t}\n")
+        .None => body.push_str("\tif err := events.Err(); err != nil {\n\t\tlog.Print(err)\n\t}\n")
+    }
+    program(options, start.alias, imports, start.argument.needs, body.finish())
+}
+
+priv fn paginated_program(service: crucible.ir.Service, options: Options, call: crucible.codegen.common.SnippetCall, start: SnippetStart, pages: crucible.codegen.common.SnippetPages) -> str {
+    let imports = start.imports.clone()
+    imports.push("fmt")
+    let read = "page"
+    if pages.items is .Some(items) {
+        if call.operation.output is .Some(id) {
+            if service.shape(id) is .Some(shape) { read = read_expression("page", shape, items) }
+        }
+    }
+    let body = std.text.Builder.from_str(start.opening)
+    body.push_str("\t// Each page is one response; the paginator sends `${pages.paginated.input_token}` for the next.\n")
+    body.push_str("\tpages, err := client.${pages_name(call.operation.name())}(${start.argument.name})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n")
+    body.push_str("\tfor pages.HasMorePages() {\n\t\tpage, err := pages.NextPage(ctx)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n")
+    body.push_str("\t\tfmt.Println($read)\n\t}\n")
+    program(options, start.alias, imports, start.argument.needs, body.finish())
+}

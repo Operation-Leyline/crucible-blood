@@ -1,0 +1,286 @@
+/// Model values as Go expressions, formatted as gofmt formats them.
+namespace crucible.codegen.go
+
+/// How deep a document value's literal may nest.
+priv const MAX_DOCUMENT_DEPTH: u64 = 128
+
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+/// What the expressions of one program need beside the module: standard-library packages and
+/// helper functions.
+@derive(Copy, Eq, Show)
+priv struct Needs {
+    priv time: bool = false
+    priv big: bool = false
+    /// The program declares `bigInt`, for an integer beyond `int64`.
+    priv big_text: bool = false
+    /// The program declares `ptr`, for a sparse collection's element.
+    priv ptr: bool = false
+}
+
+/// One `key: value` of a composite literal.
+@derive(Eq, Show)
+priv struct KeyedValue {
+    priv key: str
+    priv value: str
+}
+
+/// `node` as a Go expression, nested values indented one tab past `indent`. `qualifier` is the
+/// module's (`weather.`). `inferred` says the expression's type is inferred (an argument to the
+/// generic `Some`), so an untyped constant takes a conversion to the member's width.
+priv fn expression(service: crucible.ir.Service, qualifier: str, node: crucible.codegen.common.ValueNode, indent: str, inferred: bool, mut needs: Needs) -> str {
+    let inner = "$indent\t"
+    match node.kind {
+        .Null => "nil"
+        .Unit => "${qualifier}Unit{}"
+        .Boolean(value) => "$value"
+        .String(text) => {
+            // A value the enum does not declare: the open enum type converts any string.
+            let open = match service.shape(node.target) {
+                .Some(shape) => shape is .Enum(_)
+                .None => false
+            }
+            if open { "${go_type(service, node.target, qualifier)}(${literal(text)})" } else { literal(text) }
+        }
+        .Number { kind, text } => number_expression(service, qualifier, node.target, kind, text, inferred, mut needs)
+        .Timestamp(instant) => {
+            needs.time = true
+            date_expression(instant)
+        }
+        .Blob(bytes) => blob_expression(bytes)
+        .Document(value) => document_expression(value, indent, 0)
+        .Enum(value) => "$qualifier${type_name(service, node.target)}${exported(value.name)}"
+        .IntEnum(value) => "$qualifier${type_name(service, node.target)}${exported(value.name)}"
+        .List(items) => {
+            let sparse = is_sparse(service, node.target)
+            let spelled: Vec<str> = []
+            for item in items { spelled.push(element_expression(service, qualifier, item, inner, sparse, mut needs)) }
+            element_literal(go_type(service, node.target, qualifier), spelled, indent)
+        }
+        .Map(entries) => {
+            let sparse = is_sparse(service, node.target)
+            let spelled: Vec<KeyedValue> = []
+            for entry in entries {
+                let key = expression(service, qualifier, entry.key, inner, false, mut needs)
+                let value = element_expression(service, qualifier, entry.value, inner, sparse, mut needs)
+                spelled.push(KeyedValue { key, value })
+            }
+            keyed_literal(go_type(service, node.target, qualifier), spelled, indent)
+        }
+        .Structure(fields) => {
+            let spelled: Vec<KeyedValue> = []
+            for field in fields {
+                let optional = match service.shape(node.target) {
+                    .Some(shape) => is_optional(shape, field.member)
+                    .None => false
+                }
+                spelled.push(KeyedValue { key: exported(field.member.name), value: field_expression(service, qualifier, field.value, inner, optional, mut needs) })
+            }
+            keyed_literal("&$qualifier${type_name(service, node.target)}", spelled, indent)
+        }
+        .Union(arm) => {
+            // Every arm of a generated union is an `Optional`.
+            let value = field_expression(service, qualifier, arm.view().value, inner, true, mut needs)
+            keyed_literal("&$qualifier${type_name(service, node.target)}", [KeyedValue { key: exported(arm.view().member.name), value }], indent)
+        }
+    }
+}
+
+/// Whether the list or map `id` may hold null.
+priv fn is_sparse(service: crucible.ir.Service, id: crucible.ir.ShapeId) -> bool {
+    let .Some(shape) = service.shape(id) else { return false }
+    match shape {
+        .List(list) => list.sparse
+        .Map(map) => map.sparse
+        _ => false
+    }
+}
+
+/// A structure or union field's value: an `Optional` field takes `Some(value)`, or `Null[T]()` for
+/// an explicit null.
+priv fn field_expression(service: crucible.ir.Service, qualifier: str, node: crucible.codegen.common.ValueNode, indent: str, optional: bool, mut needs: Needs) -> str {
+    if !optional { return expression(service, qualifier, node, indent, false, mut needs) }
+    match node.kind {
+        .Null => "${qualifier}Null[${go_type(service, node.target, qualifier)}]()"
+        // `Some` would infer the document's own literal type.
+        .Document(_) => "${qualifier}Some[any](${expression(service, qualifier, node, indent, false, mut needs)})"
+        _ => "${qualifier}Some(${expression(service, qualifier, node, indent, true, mut needs)})"
+    }
+}
+
+/// A list element or map value: a sparse collection holds pointers, so a value that is not one is
+/// passed through `ptr`.
+priv fn element_expression(service: crucible.ir.Service, qualifier: str, node: crucible.codegen.common.ValueNode, indent: str, sparse: bool, mut needs: Needs) -> str {
+    if !sparse || node.kind is .Null || go_type(service, node.target, qualifier).starts_with("*") {
+        return expression(service, qualifier, node, indent, false, mut needs)
+    }
+    needs.ptr = true
+    "ptr(${expression(service, qualifier, node, indent, true, mut needs)})"
+}
+
+priv fn number_expression(service: crucible.ir.Service, qualifier: str, target: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind, text: str, inferred: bool, mut needs: Needs) -> str {
+    if kind == .BigInteger {
+        needs.big = true
+        if fits_int64(text) { return "big.NewInt($text)" }
+        needs.big_text = true
+        return "bigInt(${literal(text)})"
+    }
+    if kind == .BigDecimal { return "${qualifier}Decimal(${literal(text)})" }
+    let native = go_type(service, target, qualifier)
+    // An integer enum the value is not declared in converts.
+    if service.shape(target) is .Some(shape) {
+        if shape is .IntEnum(_) { return "$native($text)" }
+    }
+    // A floating constant already defaults to `float64`.
+    if kind == .Double && (text.contains(".") || text.contains("e") || text.contains("E")) { return text.clone() }
+    if inferred { "$native($text)" } else { text.clone() }
+}
+
+priv fn fits_int64(text: str) -> bool {
+    try {
+        let _ = std.num.parse_i64(text)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false
+    }
+}
+
+/// A blob as the conversion of a string literal where it is printable text, else byte by byte.
+priv fn blob_expression(bytes: Vec<u8>) -> str {
+    let text: Option<str> = try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+    if text is .Some(readable) {
+        if !has_control(readable) { return "[]byte(${literal(readable)})" }
+    }
+    let out = std.text.Builder.from_str("[]byte{")
+    for i in 0..bytes.len() {
+        out.push_str(if i == 0 { "0x" } else { ", 0x" })
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return true }
+    }
+    false
+}
+
+/// A UTC civil date and time.
+@derive(Copy, Eq, Show)
+priv struct CivilTime {
+    priv year: i64
+    /// From 1.
+    priv month: i64
+    priv day: i64
+    priv hour: i64
+    priv minute: i64
+    priv second: i64
+}
+
+priv const SECONDS_PER_DAY: i64 = 86400
+
+/// The civil time `seconds` after the Unix epoch (H. Hinnant's days-to-civil), for every `i64`.
+priv fn civil_time(seconds: i64) -> CivilTime {
+    let days = floor_div(seconds, SECONDS_PER_DAY)
+    let remainder = seconds % SECONDS_PER_DAY
+    let time = if remainder < 0 { remainder + SECONDS_PER_DAY } else { remainder }
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let day_of_era = z - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * day_of_year + 2) / 153
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    CivilTime {
+        year,
+        month,
+        day: day_of_year - (153 * shifted + 2) / 5 + 1,
+        hour: time / 3600,
+        minute: time % 3600 / 60,
+        second: time % 60,
+    }
+}
+
+/// `a / b` rounded down, for a positive `b`.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let quotient = a / b
+    if a % b < 0 { quotient - 1 } else { quotient }
+}
+
+priv fn date_expression(instant: crucible.codegen.common.TimestampValue) -> str {
+    let at = civil_time(instant.seconds)
+    let month = MONTHS[(at.month - 1).to_u64()]
+    "time.Date(${at.year}, time.$month, ${at.day}, ${at.hour}, ${at.minute}, ${at.second}, ${instant.nanos}, time.UTC)"
+}
+
+/// A document value as the Go value the client encodes: `map[string]any`, `[]any`, and JSON
+/// scalars. A value nested past `MAX_DOCUMENT_DEPTH` is its JSON text, in a string.
+priv fn document_expression(value: std.json.Value, indent: str, depth: u64) -> str {
+    let inner = "$indent\t"
+    match value {
+        .Null => "nil"
+        .Str { value: text } => literal(text)
+        .List { items } => {
+            if depth >= MAX_DOCUMENT_DEPTH { return literal(crucible.ir.json_compact(value)) }
+            let spelled: Vec<str> = []
+            for i in 0..items.len() { spelled.push(document_expression(items[i], inner, depth + 1)) }
+            element_literal("[]any", spelled, indent)
+        }
+        .Object { keys, values } => {
+            if depth >= MAX_DOCUMENT_DEPTH { return literal(crucible.ir.json_compact(value)) }
+            let spelled: Vec<KeyedValue> = []
+            for i in 0..keys.len() { spelled.push(KeyedValue { key: literal(keys[i]), value: document_expression(values[i], inner, depth + 1) }) }
+            keyed_literal("map[string]any", spelled, indent)
+        }
+        _ => crucible.ir.json_compact(value)
+    }
+}
+
+/// A keyless composite literal: on one line when its elements are short scalars, else one element
+/// per line.
+priv fn element_literal(head: str, items: Vec<str>, indent: str) -> str {
+    let width: u64 = 2 * items.len()
+    let single = true
+    for item in items {
+        width += item.len()
+        if item.contains("\n") { single = false }
+    }
+    if single && width <= 60 { return "$head{${std.text.join(items, ", ")}}" }
+    let out = std.text.Builder.from_str("$head{\n")
+    for item in items { out.push_str("$indent\t$item,\n") }
+    out.push_str("$indent}")
+    out.finish()
+}
+
+/// A keyed composite literal, one `key: value` per line, values aligned as gofmt aligns them:
+/// across consecutive single-line entries, with an entry whose value spans lines standing alone.
+priv fn keyed_literal(head: str, entries: Vec<KeyedValue>, indent: str) -> str {
+    if entries.is_empty() { return "$head{}" }
+    let out = std.text.Builder.from_str("$head{\n")
+    let at: u64 = 0
+    while at < entries.len() {
+        let end = at
+        let width: u64 = 0
+        while end < entries.len() && !entries[end].value.contains("\n") {
+            width = std.num.max(width, crucible.codegen.common.scalar_count(entries[end].key))
+            end += 1
+        }
+        if end == at {
+            out.push_str("$indent\t${entries[at].key}: ${entries[at].value},\n")
+            at += 1
+            continue
+        }
+        for i in at..end {
+            let padding = std.text.repeat(" ", width.saturating_sub(crucible.codegen.common.scalar_count(entries[i].key)) + 1)
+            out.push_str("$indent\t${entries[i].key}:$padding${entries[i].value},\n")
+        }
+        at = end
+    }
+    out.push_str("$indent}")
+    out.finish()
+}

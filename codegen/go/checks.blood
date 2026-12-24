@@ -1,0 +1,191 @@
+/// What a Go module cannot be generated from: options Go refuses, and names that collide.
+namespace crucible.codegen.go
+
+/// Go's keywords, and the names a package clause cannot usefully take.
+priv const RESERVED_PACKAGES: [str; 27] = [
+    "break", "default", "func", "interface", "select", "case", "defer", "go", "map", "struct", "chan", "else", "goto",
+    "package", "switch", "const", "fallthrough", "if", "range", "type", "continue", "for", "import", "return", "var",
+    "init", "main",
+]
+
+/// What the runtime declares in every client package.
+priv const RUNTIME_NAMES: [str; 25] = [
+    "Config", "HTTPClient", "Optional", "Some", "Null", "Unit", "ServiceError", "ResponseMetadata", "ResponseStream",
+    "StreamProtocolError", "UnknownUnion", "NetworkError", "Decimal", "ParseDecimal", "RetryMode", "RetryModeLegacy",
+    "RetryModeStandard", "RetryModeAdaptive", "Clock", "TelemetryHook", "NopTelemetryHook", "OperationStartedEvent",
+    "AttemptStartedEvent", "AttemptFinishedEvent", "OperationFinishedEvent",
+]
+
+/// Refuses a model or options Go cannot express, with every reason. The `permissions` and `roles`
+/// sub-packages are checked where the module has them.
+priv fn check_module(service: crucible.ir.Service, options: Options, registries: bool) fails { crucible.codegen.CodegenError } {
+    refuse(go_capabilities().check(used_features(service)))?
+    refuse(crucible.codegen.common.check_service_exception_name(service))?
+    let errors = crucible.ir.Diagnostics.new()
+    check_options(service, options, mut errors)
+    check_declarations(service, mut errors)
+    if registries {
+        check_permissions(service, mut errors)
+        check_roles(service, mut errors)
+    }
+    refuse(errors)?
+}
+
+priv fn refuse(diagnostics: crucible.ir.Diagnostics) fails { crucible.codegen.CodegenError } {
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: diagnostics.clone() } }
+}
+
+/// The constructs the model uses. Lowering records no use of channels or per-reason retries, so
+/// the service's are added here (Rust `Service::require_capabilities`).
+priv fn used_features(service: crucible.ir.Service) -> Vec<crucible.ir.FeatureUse> {
+    let uses: Vec<crucible.ir.FeatureUse> = service.requirements.clone()
+    for channel in service.channels {
+        uses.push(crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") })
+    }
+    for entry in service.shapes.entries {
+        let .Structure(shape) = entry.value else { continue }
+        let .Some(error) = shape.error else { continue }
+        if error.retryable_reasons.is_some() {
+            uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+        }
+    }
+    uses
+}
+
+priv fn check_options(service: crucible.ir.Service, options: Options, mut errors: crucible.ir.Diagnostics) {
+    if !is_package_name(options.package_name) {
+        errors.push(service.id, "Go package name must be a non-reserved lowercase identifier")
+    }
+    if !is_module_path(options.module_path) { errors.push(service.id, "Go module path contains invalid characters") }
+    if options.metadata.git is .Some(git) {
+        if is_version_query(git.tag) {
+            errors.push(service.id, "Go cannot install Git tag ${crucible.codegen.common.rust_debug(git.tag)}: the tag conflicts with `go get` version-query syntax")
+        }
+    }
+}
+
+/// A lowercase letter, then lowercase letters, digits and `_`, and no name Go reserves.
+priv fn is_package_name(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for c in name.chars() {
+        if !crucible.codegen.common.is_ascii_lower_scalar(c) && !crucible.codegen.common.is_ascii_digit_scalar(c) && c != '_' { return false }
+    }
+    for reserved in RESERVED_PACKAGES {
+        if name == reserved { return false }
+    }
+    true
+}
+
+priv fn is_module_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for c in path.chars() {
+        let punctuation = c == '/' || c == '.' || c == '-' || c == '_' || c == '~'
+        if !crucible.codegen.common.is_ascii_alnum_scalar(c) && !punctuation { return false }
+    }
+    true
+}
+
+/// Whether `go get module@tag` would read `tag` as a query (`latest`, `<v2`, `v1.2`) rather than
+/// a revision.
+priv fn is_version_query(tag: str) -> bool {
+    if tag.contains("@") || tag.starts_with("<") || tag.starts_with(">") { return true }
+    if tag == "latest" || tag == "upgrade" || tag == "patch" || tag == "none" { return true }
+    let .Some(version) = crucible.codegen.common.strip_prefix(tag, "v") else { return false }
+    match crucible.codegen.common.split_once(version, ".") {
+        .Some((major, minor)) => is_version_number(major) && is_version_number(minor)
+        .None => is_version_number(version)
+    }
+}
+
+/// Decimal digits without a leading zero.
+priv fn is_version_number(part: str) -> bool {
+    if part.is_empty() || (part != "0" && part.starts_with("0")) { return false }
+    for c in part.chars() {
+        if !crucible.codegen.common.is_ascii_digit_scalar(c) { return false }
+    }
+    true
+}
+
+/// Every package-level name must be distinct, and so must each model's fields and methods and the
+/// client's methods.
+priv fn check_declarations(service: crucible.ir.Service, mut errors: crucible.ir.Diagnostics) {
+    let names: Set<str> = Set.new()
+    for name in RUNTIME_NAMES { let _ = names.insert(name.clone()) }
+    let client = client_name(service)
+    let _ = names.insert("New$client")
+    let _ = names.insert(client)
+    let _ = names.insert(exception_name(service))
+    for entry in service.shapes.entries {
+        if entry.key.is_prelude() { continue }
+        check_shape(service, entry.key, entry.value, mut names, mut errors)
+    }
+    let methods: Set<str> = Set.new()
+    for op in service.operations {
+        check_target(service, op.id, op.input, mut errors)
+        check_target(service, op.id, op.output, mut errors)
+        if !methods.insert(exported(op.name())) { errors.push(op.id, "Go operation method name collision") }
+        if op.paginated is .Some(paginated) {
+            if !methods.insert(pages_name(op.name())) || !names.insert(paginator_name(op.name())) {
+                errors.push(op.id, "Go paginator name collision")
+            }
+            check_page_token(service, op.id, op.input, paginated.input_token, mut errors)
+            check_page_token(service, op.id, op.output, paginated.output_token, mut errors)
+        }
+    }
+}
+
+priv fn check_shape(service: crucible.ir.Service, id: crucible.ir.ShapeId, shape: crucible.ir.Shape, mut names: Set<str>, mut errors: crucible.ir.Diagnostics) {
+    let name = type_name(service, id)
+    if !names.insert(name.clone()) { errors.push(id, "Go name `$name` collides with another declaration") }
+    match shape {
+        .Enum(e) => {
+            for value in e.values {
+                let symbol = "$name${exported(value.name)}"
+                if !names.insert(symbol.clone()) { errors.push(id, "Go enum name `$symbol` collides") }
+            }
+        }
+        .IntEnum(e) => {
+            for value in e.values {
+                let symbol = "$name${exported(value.name)}"
+                if !names.insert(symbol.clone()) { errors.push(id, "Go integer enum name `$symbol` collides") }
+            }
+        }
+        .Structure(s) => check_fields(id, s, false, mut errors)
+        .Union(s) => check_fields(id, s, true, mut errors)
+        _ => {}
+    }
+    for target in shape.member_targets() { check_target(service, id, .Some(target.clone()), mut errors) }
+}
+
+priv fn check_fields(id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, union: bool, mut errors: crucible.ir.Diagnostics) {
+    let fields: Set<str> = Set.new()
+    for member in shape.members {
+        let native = exported(member.name)
+        let taken = native == "String" || native == "GoString" || (union && native == "UnknownVariant")
+            || (shape.error.is_some() && (native == "Error" || native == "Unwrap" || native == "Metadata"))
+        if !fields.insert(native) || taken { errors.push(id.with_member(member.name), "member collides with a Go model field or method") }
+    }
+}
+
+/// A lowered model declares every shape it names; one built otherwise is refused, not spelled
+/// wrongly.
+priv fn check_target(service: crucible.ir.Service, at: crucible.ir.ShapeId, target: Option<crucible.ir.ShapeId>, mut errors: crucible.ir.Diagnostics) {
+    let .Some(id) = target else { return }
+    if service.shape(id).is_none() { errors.push(at, "Go cannot name `${id.text()}`, which the model does not declare") }
+}
+
+/// Refuses a page token whose dotted path leaves `root`'s members.
+priv fn check_page_token(service: crucible.ir.Service, at: crucible.ir.ShapeId, root: Option<crucible.ir.ShapeId>, path: str, mut errors: crucible.ir.Diagnostics) {
+    let next = root.clone()
+    for component in path.split(".") {
+        let found: Option<crucible.ir.ShapeId> = .None
+        if crucible.codegen.common.structure_of(service, next) is .Some(shape) {
+            if shape.member(component) is .Some(member) { found = .Some(member.target.clone()) }
+        }
+        if found.is_none() {
+            errors.push(at, "Go paginator token `$path` names no member")
+            return
+        }
+        next = found
+    }
+}
