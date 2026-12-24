@@ -1,0 +1,577 @@
+/// The Lambda Runtime API: the next invocation, its answer, whole or streamed, and errors. It is
+/// cleartext HTTP/1.1 to an address of the sandbox itself, over one connection kept open.
+namespace crucible.lambda
+
+/// The Runtime API could not be reached, or did not speak HTTP. The process ends, and Lambda
+/// starts another.
+@derive(std.Eq, std.Show)
+pub struct LinkError {
+    pub message: str
+}
+
+/// The connection to the Runtime API. A test provides its own.
+pub service RuntimeLink {
+    /// The API's `host:port`.
+    fn authority() -> str fails { LinkError }
+
+    /// Connects anew.
+    fn open() fails { LinkError }
+
+    fn is_open() -> bool
+
+    /// Sends all of `bytes`.
+    fn send(bytes: [u8]) fails { LinkError }
+
+    /// Appends what arrives next, however long that takes: a sandbox is frozen between
+    /// invocations. 0 once the peer closed.
+    fn receive(mut into: std.bytes.Bytes) -> u64 fails { LinkError }
+
+    fn close()
+}
+
+/// The address `AWS_LAMBDA_RUNTIME_API` holds: an IP address or `localhost`, and a port.
+priv fn runtime_address() -> std.sys.SocketAddr needs { std.sys.Env } fails { LinkError } {
+    let .Some(text) = std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") else {
+        fail LinkError { message: "AWS_LAMBDA_RUNTIME_API is not set: only the Lambda runtime starts this host" }
+    }
+    let literal: str = if text.starts_with("localhost:") { text.replace("localhost:", "127.0.0.1:") } else { text }
+    let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(literal)?) } catch { std.Malformed { at: _ } => .None }
+    let .Some(address) = parsed else {
+        fail LinkError { message: "AWS_LAMBDA_RUNTIME_API is `$text`, which is not an IP address and a port" }
+    }
+    if address.port() == 0u16 {
+        fail LinkError { message: "AWS_LAMBDA_RUNTIME_API is `$text`, which names no port" }
+    }
+    address
+}
+
+/// The connection over TCP.
+pub layer RuntimeLink.Live: RuntimeLink needs { std.sys.Env, std.sys.Net } {
+    let socket: std.sync.Mutex<Option<i32>> = std.sync.Mutex.new<Option<i32>>(.None)
+
+    fn authority() -> str fails { LinkError } {
+        runtime_address()?.text()
+    }
+
+    fn open() fails { LinkError } {
+        close_link(socket)
+        let address: std.sys.SocketAddr = runtime_address()?
+        let fd: std.os.Fd = try { std.sys.Net.connect(address, .None)? } catch {
+            std.sys.IoError { kind, .. } => fail LinkError { message: "cannot connect to the Runtime API: ${kind.message()}" },
+        }
+        let raw: i32 = std.os.into_raw(move fd)
+        socket.with { mut s => s = .Some(raw) }
+    }
+
+    fn is_open() -> bool {
+        socket.with { mut s => s.is_some() }
+    }
+
+    fn send(bytes: [u8]) fails { LinkError } {
+        send_all(open_socket(socket)?, bytes)?
+    }
+
+    fn receive(mut into: std.bytes.Bytes) -> u64 fails { LinkError } {
+        receive_some(open_socket(socket)?, mut into)?
+    }
+
+    fn close() {
+        close_link(socket)
+    }
+}
+
+priv fn open_socket(socket: std.sync.Mutex<Option<i32>>) -> i32 fails { LinkError } {
+    let held: Option<i32> = socket.with { mut s => s }
+    let .Some(raw) = held else { fail LinkError { message: "there is no connection to the Runtime API" } }
+    raw
+}
+
+priv fn close_link(socket: std.sync.Mutex<Option<i32>>) needs { std.sys.Net } {
+    let held: Option<i32> = socket.with { mut s => std.mem.replace(mut s, .None) }
+    if held is .Some(raw) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+priv const READ_SIZE: u64 = 65536
+
+priv fn interrupted(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// The descriptor is lent to the call and taken back: the layer owns it.
+priv fn send_all(raw: i32, bytes: [u8]) needs { std.sys.Net } fails { LinkError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let sent: u64 = 0u64
+    let problem: Option<str> = .None
+    while problem.is_none() && sent < bytes.len {
+        let n: u64 = try { std.sys.Net.send_vectored2(fd, bytes_after(bytes, sent), b"")? } catch {
+            error => {
+                if !interrupted(error) {
+                    problem = .Some(error.kind.message())
+                }
+                0u64
+            }
+        }
+        sent = sent.saturating_add(n)
+    }
+    let _ = std.os.into_raw(move fd)
+    if problem is .Some(why) {
+        fail LinkError { message: "cannot write to the Runtime API: $why" }
+    }
+}
+
+priv fn receive_some(raw: i32, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { LinkError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: Result<u64, str> = loop {
+        let one: Option<Result<u64, str>> = try { .Some(.Ok(std.sys.Net.recv_upto(fd, mut into, READ_SIZE)?)) } catch {
+            error => if interrupted(error) { .None } else { .Some(.Err(error.kind.message())) }
+        }
+        if one is .Some(settled) {
+            break settled
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => n,
+        .Err(why) => fail LinkError { message: "cannot read from the Runtime API: $why" },
+    }
+}
+
+/// `bytes` from `at` on.
+priv fn bytes_after(bytes: [u8], at: u64) -> [u8] from { bytes } {
+    if at >= bytes.len { b"" } else { bytes[at..bytes.len] }
+}
+
+/// The most an event may be. Lambda's own quota is 6 MB for a synchronous invocation.
+priv const MAX_EVENT: u64 = 16777216
+/// The most a reply's head may be. The client context travels in it.
+priv const MAX_HEAD: u64 = 262144
+priv const MAX_INTERIM: u64 = 8
+
+/// A reply being read.
+priv struct Arriving {
+    rx: std.bytes.Bytes
+    /// How much of `rx` was searched for the end of the head.
+    scanned: u64 = 0u64
+    interim: u64 = 0u64
+    head: Option<http.ReplyHead> = .None
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    /// The chunked body so far, and how many bytes of `rx` after the head it came from.
+    decoded: std.bytes.Bytes
+    fed: u64 = 0u64
+}
+
+priv fn malformed_reply() -> LinkError {
+    LinkError { message: "the Runtime API sent a malformed reply" }
+}
+
+/// Where the blank line that ends a head ends.
+priv fn head_end(rx: [u8], from: u64) -> Option<u64> {
+    let start: u64 = from.saturating_sub(3u64)
+    loop (at: u64 = start) {
+        let end: u64 = at.saturating_add(4u64)
+        if end > rx.len {
+            break .None
+        }
+        if std.bytes.eq(rx[at..end], b"\r\n\r\n") {
+            break .Some(end)
+        }
+        continue(at + 1u64)
+    }
+}
+
+/// Reads the final head once it is all there, dropping interim ones.
+priv fn take_head(mut a: Arriving) fails { LinkError } {
+    while a.head.is_none() {
+        let .Some(end) = head_end(a.rx.view_of(), a.scanned) else {
+            a.scanned = a.rx.len()
+            if a.rx.len() > MAX_HEAD {
+                fail malformed_reply()
+            }
+            return
+        }
+        let head: http.ReplyHead = try { http.parse_reply_head(a.rx.view_of()[0u64..end], false)? } catch { http.BadReply { at: _ } => fail malformed_reply() }
+        if head.status >= 200u16 {
+            a.head = .Some(head)
+        } else {
+            a.interim += 1u64
+            if head.status == 101u16 || a.interim > MAX_INTERIM {
+                fail malformed_reply()
+            }
+            a.rx.consume(end)
+            a.scanned = 0u64
+        }
+    }
+}
+
+/// The body's bytes in `rx`, once the reply is whole; `ended` when the peer closed.
+priv fn whole_body(mut a: Arriving, ended: bool) -> Option<Vec<u8>> fails { LinkError } {
+    let .Some(head) = a.head else { return .None }
+    let start: u64 = head.body_start
+    let held: [u8] = bytes_after(a.rx.view_of(), start)
+    match head.framing {
+        .Empty => .Some([]),
+        .Sized { len } => {
+            if len > MAX_EVENT {
+                fail LinkError { message: "the Runtime API sent an event of $len bytes" }
+            }
+            if held.len < len { .None } else { .Some(held[0u64..len].to_vec()) }
+        }
+        .Chunked => {
+            let used: u64 = try { a.decoder.feed_bounded(bytes_after(held, a.fed), mut a.decoded, MAX_EVENT)? } catch {
+                http.BadReply { at: _ } => fail malformed_reply(),
+                http.BodyTooLarge { .. } => fail LinkError { message: "the Runtime API sent an event over $MAX_EVENT bytes" },
+            }
+            a.fed = a.fed.saturating_add(used)
+            if a.decoder.is_done() { .Some(a.decoded.view_of().to_vec()) } else { .None }
+        }
+        .UntilClose => {
+            if held.len > MAX_EVENT {
+                fail LinkError { message: "the Runtime API sent an event over $MAX_EVENT bytes" }
+            }
+            if ended { .Some(held.to_vec()) } else { .None }
+        }
+    }
+}
+
+/// Whether nothing follows the reply and the peer keeps the connection.
+priv fn can_reuse(a: Arriving) -> bool {
+    let .Some(head) = a.head else { return false }
+    let length: u64 = match head.framing {
+        .Empty => 0u64,
+        .Sized { len } => len,
+        .Chunked => a.fed,
+        .UntilClose => return false,
+    }
+    if a.rx.len() != head.body_start.saturating_add(length) {
+        return false
+    }
+    let connection: str = crucible.wire.ascii_lowercase(reply_header(head.headers, "connection") ?? "")
+    if head.minor == 0u8 { connection.contains("keep-alive") } else { !connection.contains("close") }
+}
+
+/// The first field `name` of a reply's header lines.
+priv fn reply_header(headers: str, name: str) -> Option<str> {
+    let reply = http.Reply { status: 200u16, headers: headers.clone(), body: [], trailers: "" }
+    try { .Some(http.reply_header(reply, name)?) } catch { NotFound {} => .None }
+}
+
+/// Reads one reply. `heard` is set once any of it arrived.
+priv fn read_reply(mut heard: bool) -> http.Reply needs { RuntimeLink } fails { LinkError } {
+    let a = Arriving { rx: std.bytes.Bytes.new(), decoded: std.bytes.Bytes.new() }
+    loop {
+        let ended: bool = RuntimeLink.receive(mut a.rx)? == 0u64
+        heard = heard || !ended
+        take_head(mut a)?
+        if whole_body(mut a, ended)? is .Some(body) {
+            if ended || !can_reuse(a) {
+                RuntimeLink.close()
+            }
+            let .Some(head) = a.head else { fail malformed_reply() }
+            return http.Reply { status: head.status, headers: head.headers.clone(), body, trailers: "" }
+        }
+        if ended {
+            fail LinkError { message: "the Runtime API closed the connection before its reply ended" }
+        }
+    }
+}
+
+priv fn attempt(request: [u8], mut heard: bool) -> http.Reply needs { RuntimeLink } fails { LinkError } {
+    if !RuntimeLink.is_open() {
+        RuntimeLink.open()?
+    }
+    RuntimeLink.send(request)?
+    read_reply(mut heard)?
+}
+
+/// Sends `request` and reads its reply. A connection kept from before may have been closed
+/// meanwhile: when it gives no byte of an answer, the request is sent once more on a new one.
+/// Should the first have arrived after all, the API refuses the second answer to an invocation.
+priv fn call_runtime(request: [u8]) -> http.Reply needs { RuntimeLink } fails { LinkError } {
+    let reused: bool = RuntimeLink.is_open()
+    let heard: bool = false
+    let first: Result<http.Reply, LinkError> = try { .Ok(attempt(request, mut heard)?) } catch { LinkError { message } => .Err(LinkError { message }) }
+    match first {
+        .Ok(reply) => reply,
+        .Err(why) => {
+            RuntimeLink.close()
+            if !reused || heard {
+                fail why
+            }
+            attempt(request, mut heard)?
+        }
+    }
+}
+
+priv fn runtime_url(target: str) -> http.Url needs { RuntimeLink } fails { LinkError } {
+    let authority: str = RuntimeLink.authority()?
+    try { http.parse_url("http://$authority/2018-06-01/runtime$target")? } catch {
+        http.BadUrl { .. } => fail LinkError { message: "$authority$target is not a Runtime API address" },
+    }
+}
+
+priv const AGENT: str = "User-Agent: crucible-lambda\r\n"
+
+/// A request with `body`. Its header lines come from this module or were checked.
+priv fn runtime_request(method: http.Method, target: str, headers: str, body: [u8]) -> std.bytes.Bytes needs { RuntimeLink } fails { LinkError } {
+    let url: http.Url = runtime_url(target)?
+    let head: str = try { http.format_request_head(method, url, "*/*", "$AGENT$headers", body.len, true)? } catch {
+        http.BadUrl { .. } => fail LinkError { message: "$target is not a Runtime API request" },
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head)
+    out.push_bytes(body)
+    out
+}
+
+/// One invocation, as `/invocation/next` gave it.
+@derive(std.Eq)
+pub struct Invocation {
+    pub context: InvocationContext
+    pub event: Vec<u8>
+    /// What was wrong with the invocation's own headers. It cannot be served, but its failure
+    /// can be reported.
+    pub problem: Option<str> = .None
+}
+
+/// Whether `id` can stand in a Runtime API path as it is.
+priv fn is_invocation_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len == 0u64 || b.len > 128u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && c != '-' && c != '_' && c != '.' {
+            return false
+        }
+    }
+    // `.` and `..` would be path segments of their own.
+    b[0u64] != '.'
+}
+
+/// Waits for the next invocation.
+pub fn next_invocation() -> Invocation needs { RuntimeLink } fails { LinkError } {
+    let reply: http.Reply = call_runtime(runtime_request(.Get, "/invocation/next", "", b"")?.view_of())?
+    if reply.status != 200u16 {
+        fail LinkError { message: "the Runtime API answered /invocation/next with status ${reply.status}" }
+    }
+    let request_id: str = reply_header(reply.headers, "lambda-runtime-aws-request-id") ?? ""
+    if !is_invocation_id(request_id) {
+        fail LinkError { message: "the Runtime API sent an invocation without a request id" }
+    }
+    let context = InvocationContext {
+        request_id,
+        function_arn: reply_header(reply.headers, "lambda-runtime-invoked-function-arn") ?? "",
+        trace_id: reply_header(reply.headers, "lambda-runtime-trace-id"),
+        tenant_id: reply_header(reply.headers, "lambda-runtime-aws-tenant-id"),
+        invocation_id: valid_invocation_id(reply_header(reply.headers, "lambda-runtime-invocation-id")),
+    }
+    let problem: Option<str> = try {
+        read_context(reply.headers, mut context)?
+        .None
+    } catch { EventError { message } => .Some(message) }
+    Invocation { context, event: reply.body, problem }
+}
+
+/// One that is no header value is dropped: the answer goes without it.
+priv fn valid_invocation_id(id: Option<str>) -> Option<str> {
+    let .Some(text) = id else { return .None }
+    if crucible.wire.header_value_is_text(text) { .Some(text.clone()) } else { .None }
+}
+
+/// Reads the headers that have a form of their own.
+priv fn read_context(headers: str, mut context: InvocationContext) fails { EventError } {
+    if reply_header(headers, "lambda-runtime-deadline-ms") is .Some(text) {
+        context.deadline_ms = try { std.num.parse_u64(text)? } catch {
+            std.Malformed { at: _ } => fail EventError { message: "Lambda-Runtime-Deadline-Ms is not a number of milliseconds" },
+            std.Overflow {} => fail EventError { message: "Lambda-Runtime-Deadline-Ms is not a number of milliseconds" },
+        }
+    }
+    context.client_context = json_header(headers, "lambda-runtime-client-context")?
+    if json_header(headers, "lambda-runtime-cognito-identity")? is .Some(identity) {
+        context.cognito_identity = .Some(read_identity(identity)?)
+    }
+}
+
+priv fn json_header(headers: str, name: str) -> Option<std.json.Value> fails { EventError } {
+    let text: str = reply_header(headers, name) ?? ""
+    if text.is_empty() {
+        return .None
+    }
+    let .Some(value) = crucible.wire.parse_json_opt(text) else { fail EventError { message: "$name is not JSON" } }
+    .Some(value)
+}
+
+priv fn read_identity(value: std.json.Value) -> CognitoIdentity fails { EventError } {
+    let id: Option<str> = first_text(value, ["identityId", "cognitoIdentityId", "identity_id"])
+    let pool: Option<str> = first_text(value, ["identityPoolId", "cognitoIdentityPoolId", "identity_pool_id"])
+    let .Some(identity_id) = id else { fail EventError { message: "lambda-runtime-cognito-identity has no identityId" } }
+    let .Some(identity_pool_id) = pool else { fail EventError { message: "lambda-runtime-cognito-identity has no identityPoolId" } }
+    CognitoIdentity { identity_id, identity_pool_id }
+}
+
+priv fn first_text(value: std.json.Value, names: Vec<str>) -> Option<str> {
+    for name in names {
+        if text_member(value, name) is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// The header that ties an answer to its invocation, when the API gave one.
+priv fn invocation_lines(context: InvocationContext) -> str {
+    match context.invocation_id {
+        .Some(id) => "Lambda-Runtime-Invocation-Id: $id\r\n",
+        .None => "",
+    }
+}
+
+/// Logs a refusal. Lambda has already given up on the invocation (it timed out, or its answer
+/// was refused), so there is nobody else to tell.
+priv fn note_refusal(reply: http.Reply, what: str, request_id: str) needs { std.Log } {
+    if reply.status < 200u16 || reply.status > 299u16 {
+        std.Log.log(.Error, LAMBDA_TARGET, "the Runtime API refused what the function sent", [.Str("request_id", request_id), .Str("sent", what), .Uint("status", reply.status.to_u64())])
+    }
+}
+
+/// Answers an invocation with `body`, whole.
+pub fn send_response(context: InvocationContext, body: str) needs { RuntimeLink, std.Log } fails { LinkError } {
+    let headers: str = "Content-Type: application/json\r\n${invocation_lines(context)}"
+    let request: std.bytes.Bytes = runtime_request(.Post, "/invocation/${context.request_id}/response", headers, body)?
+    note_refusal(call_runtime(request.view_of())?, "response", context.request_id)
+}
+
+/// `{"errorType": .., "errorMessage": ..}`: what the caller of a failed function sees.
+priv fn error_body(error_type: str, message: str) -> str {
+    let b = std.json.object()
+    b.push("errorType", crucible.wire.json_str(error_type))
+    b.push("errorMessage", crucible.wire.json_str(message))
+    crucible.wire.json_text(b.finish())
+}
+
+priv const ERROR_LINES: str = "Content-Type: application/json\r\nLambda-Runtime-Function-Error-Type: unhandled\r\n"
+
+/// Reports that an invocation failed.
+pub fn send_error(context: InvocationContext, error_type: str, message: str) needs { RuntimeLink, std.Log } fails { LinkError } {
+    let headers: str = "$ERROR_LINES${invocation_lines(context)}"
+    let request: std.bytes.Bytes = runtime_request(.Post, "/invocation/${context.request_id}/error", headers, error_body(error_type, message))?
+    note_refusal(call_runtime(request.view_of())?, "error", context.request_id)
+}
+
+/// Reports that the function could not start: before its first `next_invocation`, or a `main`
+/// whose service did not build.
+pub fn send_init_error(error_type: str, message: str) needs { RuntimeLink, std.Log } fails { LinkError } {
+    let request: std.bytes.Bytes = runtime_request(.Post, "/init/error", ERROR_LINES, error_body(error_type, message))?
+    note_refusal(call_runtime(request.view_of())?, "init error", "")
+}
+
+/// Waits to be restored from a SnapStart snapshot, which is taken while this waits.
+priv fn await_restore() needs { RuntimeLink } fails { LinkError } {
+    let reply: http.Reply = call_runtime(runtime_request(.Get, "/restore/next", "", b"")?.view_of())?
+    // The connection was made before the snapshot, on another machine.
+    RuntimeLink.close()
+    if reply.status < 200u16 || reply.status > 299u16 {
+        fail LinkError { message: "the Runtime API answered /restore/next with status ${reply.status}" }
+    }
+}
+
+/// An answer being streamed.
+pub linear struct ResponseUpload {
+    priv writer: http.ChunkWriter
+    priv request_id: str
+}
+
+/// The status, header fields and cookies that go before a streamed body.
+@derive(std.Eq)
+pub struct Prelude {
+    pub status: u16
+    pub headers: crucible.wire.Headers = crucible.wire.Headers.new()
+}
+
+/// `{"statusCode": .., "headers": {..}, "cookies": [..]}`. A repeated header is one string, its
+/// values joined with commas; each `set-cookie` is a cookie.
+pub fn Prelude.json(p: Prelude) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"statusCode\":")
+    out.push_u64(p.status.to_u64())
+    let headers: crucible.wire.Headers = p.headers.clone()
+    headers.remove("set-cookie")
+    out.push_str(",\"headers\":")
+    push_joined_headers(mut out, headers)
+    out.push_str(",\"cookies\":")
+    push_strings(mut out, p.headers.get_all("set-cookie"))
+    out.push_str("}")
+    text_of(out.view_of())
+}
+
+/// What parts the prelude from the body.
+priv const PRELUDE_END: [u8; 8] = [0u8; 8]
+
+priv const STREAM_LINES: str = "Content-Type: application/vnd.awslambda.http-integration-response\r\nLambda-Runtime-Function-Response-Mode: streaming\r\nTrailer: Lambda-Runtime-Function-Error-Type\r\nTrailer: Lambda-Runtime-Function-Error-Body\r\n"
+
+/// Starts a streamed answer. It gets a connection of its own: a body that is produced once
+/// cannot be sent again if a kept connection turns out to be closed.
+pub fn begin_response(context: InvocationContext, prelude: Prelude) -> ResponseUpload needs { RuntimeLink } fails { LinkError } {
+    let url: http.Url = runtime_url("/invocation/${context.request_id}/response")?
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let writer: http.ChunkWriter = try { http.begin_chunked_request(mut tx, .Post, url, "$AGENT$STREAM_LINES${invocation_lines(context)}", true)? } catch {
+        http.BadUrl { .. } => fail LinkError { message: "${context.request_id} is not an invocation" },
+    }
+    writer.write_str(mut tx, prelude.json())
+    writer.write(mut tx, PRELUDE_END[0u64..8u64])
+    let upload = ResponseUpload { writer: move writer, request_id: context.request_id.clone() }
+    errdefer drop_upload(move upload)
+    RuntimeLink.open()?
+    RuntimeLink.send(tx.view_of())?
+    move upload
+}
+
+priv fn drop_upload(move upload: ResponseUpload) {
+    let ResponseUpload { writer, request_id: _ } = move upload
+    writer.abort()
+}
+
+/// Sends more of the body now.
+pub fn ResponseUpload.write(u: ResponseUpload, bytes: [u8]) needs { RuntimeLink } fails { LinkError } {
+    if bytes.is_empty() {
+        return
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    u.writer.write(mut tx, bytes)
+    RuntimeLink.send(tx.view_of())?
+}
+
+/// Ends the body.
+pub fn ResponseUpload.finish(move u: ResponseUpload) needs { RuntimeLink, std.Log } fails { LinkError } {
+    end_upload(move u, "")?
+}
+
+/// Ends the body where it failed. The client already has its status, so the failure goes to
+/// Lambda in trailers.
+pub fn ResponseUpload.fail_with(move u: ResponseUpload, error_type: str, message: str) needs { RuntimeLink, std.Log } fails { LinkError } {
+    let encoded: str = std.enc.base64_str(error_body(error_type, message), .Standard)
+    let kind: str = if crucible.wire.header_value_is_text(error_type) { error_type.clone() } else { "Runtime.StreamError" }
+    end_upload(move u, "Lambda-Runtime-Function-Error-Type: $kind\r\nLambda-Runtime-Function-Error-Body: $encoded\r\n")?
+}
+
+/// Gives up without ending the body, and drops the connection.
+pub fn ResponseUpload.abandon(move u: ResponseUpload) needs { RuntimeLink } {
+    drop_upload(move u)
+    RuntimeLink.close()
+}
+
+priv fn end_upload(move u: ResponseUpload, trailers: str) needs { RuntimeLink, std.Log } fails { LinkError } {
+    let ResponseUpload { writer, request_id } = move u
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = writer.finish(mut tx, trailers)
+    RuntimeLink.send(tx.view_of())?
+    let heard: bool = false
+    note_refusal(read_reply(mut heard)?, "response stream", request_id)
+}

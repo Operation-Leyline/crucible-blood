@@ -1,0 +1,194 @@
+/// API Gateway WebSocket events: `$connect` runs the handshake through the pipeline, `$default`
+/// hands one message to the channel, `$disconnect` ends the connection. The host keeps nothing
+/// between invocations, so the service keeps its own record of who is connected, and pushes with
+/// `Pusher.Management`. An event names no channel: a service with several names the one its API
+/// is for in `CRUCIBLE_CHANNEL`.
+namespace crucible.lambda
+
+/// The most of a refusal's body that is passed on.
+priv const MAX_REFUSAL: u64 = 65536
+
+priv struct SocketEvent {
+    event: std.json.Value
+    kind: str
+    connection_id: str
+    request_id: Option<str>
+}
+
+priv fn read_socket_event(event: [u8]) -> SocketEvent fails { EventError } {
+    let value: std.json.Value = parse_event(event)?
+    let context: std.json.Value = member(value, "requestContext") ?? std.json.Value.Null
+    let .Some(kind) = optional_text(context, "eventType")? else { fail EventError { message: "the event has no `eventType`" } }
+    let .Some(connection_id) = optional_text(context, "connectionId")? else { fail EventError { message: "the event has no `connectionId`" } }
+    SocketEvent { event: value, kind, connection_id, request_id: usable_request_id(optional_text(context, "requestId")?) }
+}
+
+/// `{"statusCode": .., "body": ..}`, which is all a WebSocket API reads.
+priv fn socket_answer(status: u16, body: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_status(mut out, status)
+    out.push_str(",\"body\":")
+    crucible.wire.push_json_str(mut out, body)
+    out.push_str("}")
+    text_of(out.view_of())
+}
+
+/// The channel named by `CRUCIBLE_CHANNEL` (its name or its shape id), or the only one.
+priv fn chosen_channel() -> Option<crucible.server.ServedChannel> needs { LambdaContext, std.sys.Env } {
+    let channels: Vec<crucible.server.ServedChannel> = LambdaContext.channels()
+    let .Some(wanted) = std.sys.Env.var("CRUCIBLE_CHANNEL") else {
+        return if channels.len() == 1u64 { channels.get_cloned(0u64) } else { .None }
+    }
+    for channel in channels {
+        if channel.info.name == wanted || channel.info.id == wanted {
+            return .Some(channel.clone())
+        }
+    }
+    .None
+}
+
+/// Answers a WebSocket event.
+priv fn answer_socket(event: [u8], meta: crucible.server.RequestMeta) -> str needs { crucible.server.App, crucible.server.Pusher, LambdaContext, std.sys.Env, std.Log } {
+    let read: Result<SocketEvent, str> = try { .Ok(read_socket_event(event)?) } catch { EventError { message } => .Err(message) }
+    let socket: SocketEvent = match read {
+        .Ok(good) => good,
+        .Err(why) => {
+            std.Log.log(.Error, LAMBDA_TARGET, "unreadable API Gateway WebSocket event", [.Str("cause", why)])
+            return socket_answer(400u16, "unreadable WebSocket event: $why")
+        }
+    }
+    let .Some(channel) = chosen_channel() else {
+        std.Log.log(.Error, LAMBDA_TARGET, "the service has no single channel to serve: name one with CRUCIBLE_CHANNEL, and provide LambdaContext.Memory and LambdaStages")
+        return socket_answer(500u16, "no channel selected")
+    }
+    LambdaContext.describe(EventContext {
+        kind: LambdaEventKind.WebSocket,
+        request_context: member(socket.event, "requestContext") ?? std.json.Value.Null,
+        stage_variables: member(socket.event, "stageVariables") ?? std.json.Value.Null,
+    })
+    match socket.kind {
+        "CONNECT" => connect_socket(channel, socket, meta),
+        "MESSAGE" => socket_message(channel, socket, meta),
+        "DISCONNECT" => {
+            // The connection is gone, so there is nobody to tell of a failure but the log.
+            if crucible.server.App.channel(connection_of(channel, socket, meta), crucible.server.ChannelEvent.Disconnect) is .Failed { failure } {
+                std.Log.log(.Error, LAMBDA_TARGET, "a channel disconnect handler failed", [.Str("connection", socket.connection_id), .Str("cause", failure_text(failure))])
+            }
+            socket_answer(200u16, "")
+        }
+        other => {
+            std.Log.log(.Error, LAMBDA_TARGET, "unsupported API Gateway WebSocket event type", [.Str("event_type", other), .Str("connection", socket.connection_id)])
+            socket_answer(400u16, "unsupported event type $other")
+        }
+    }
+}
+
+/// Runs the handshake as a GET of the channel's path. A header HTTP does not carry is dropped.
+priv fn connect_socket(channel: crucible.server.ServedChannel, socket: SocketEvent, meta: crucible.server.RequestMeta) -> str needs { crucible.server.App } {
+    let read: Result<crucible.server.ServerRequest, str> = try { .Ok(handshake_request(channel, socket, meta)?) } catch { EventError { message } => .Err(message) }
+    let request: crucible.server.ServerRequest = match read {
+        .Ok(good) => good,
+        .Err(why) => return socket_answer(400u16, "unreadable WebSocket event: $why"),
+    }
+    let opening: crucible.server.ChannelOpening = crucible.server.App.connect(request, socket.connection_id)
+    if opening.connection.is_some() {
+        return socket_answer(200u16, "")
+    }
+    let status: u16 = opening.response.status
+    // A success without a connection is a handler that did not accept, or one undone.
+    let refused: u16 = if status >= 200u16 && status < 300u16 { 500u16 } else { status }
+    let body: str = match opening.response.body {
+        .Bytes { bytes } => if bytes.len() > MAX_REFUSAL { "" } else { text_of(bytes.view_of()) },
+        _ => "",
+    }
+    socket_answer(refused, body)
+}
+
+priv fn handshake_request(channel: crucible.server.ServedChannel, socket: SocketEvent, meta: crucible.server.RequestMeta) -> crucible.server.ServerRequest fails { EventError } {
+    let query: Vec<str> = []
+    for entry in read_entries(socket.event, "queryStringParameters")? {
+        for value in entry.values {
+            query.push("${form_encode(entry.name)}=${form_encode(value)}")
+        }
+    }
+    query.sort()
+    let single: Vec<Entry> = read_entries(socket.event, "headers")?
+    let several: Vec<Entry> = if single.is_empty() { read_entries(socket.event, "multiValueHeaders")? } else { [] }
+    let request: crucible.server.ServerRequest = crucible.server.ServerRequest.new("GET", channel.info.path)
+    request.head.query = std.text.join(query, "&")
+    for entry in if single.is_empty() { several } else { single } {
+        let value: str = entry.values.get_cloned(0u64) ?? ""
+        if !entry.values.is_empty() && crucible.wire.header_name_is_valid(entry.name) && crucible.wire.header_value_is_valid(value) {
+            request.head.headers.push(crucible.wire.ascii_lowercase(entry.name), value)
+        }
+    }
+    request.meta = meta.clone()
+    request.meta.request_id = either(meta.request_id, socket.request_id)
+    request
+}
+
+/// The connection an event is about. Its caller is not known again: a handler reads what API
+/// Gateway's authorizer established from `LambdaContext.event`, or keeps its own record.
+priv fn connection_of(channel: crucible.server.ServedChannel, socket: SocketEvent, meta: crucible.server.RequestMeta) -> crucible.server.Connection {
+    crucible.server.Connection {
+        id: socket.connection_id.clone(),
+        channel_id: channel.channel_id,
+        channel: channel.info.name.clone(),
+        request_id: either(meta.request_id, socket.request_id) ?? "websocket-event",
+    }
+}
+
+priv fn socket_message(channel: crucible.server.ServedChannel, socket: SocketEvent, meta: crucible.server.RequestMeta) -> str needs { crucible.server.App, crucible.server.Pusher, std.Log } {
+    let read: Result<Option<str>, str> = try { .Ok(optional_text(socket.event, "body")?) } catch { EventError { message } => .Err(message) }
+    let body: Option<str> = match read {
+        .Ok(found) => found,
+        .Err(why) => return socket_answer(400u16, "unreadable WebSocket event: $why"),
+    }
+    let .Some(text) = body else { return refuse_message(socket.connection_id, 400u16, "a message has a body") }
+    if member(socket.event, "isBase64Encoded") == .Some(crucible.wire.json_bool(true)) {
+        return refuse_message(socket.connection_id, 415u16, "text messages only")
+    }
+    if text.len() > crucible.wire.MAX_MESSAGE_BYTES {
+        return refuse_message(socket.connection_id, 413u16, "message too big")
+    }
+    match crucible.server.App.channel(connection_of(channel, socket, meta), crucible.server.ChannelEvent.Message { text }) {
+        .Handled => socket_answer(200u16, ""),
+        .Refused { error } => {
+            std.Log.log(.Debug, LAMBDA_TARGET, "refused a channel message", [.Str("connection", socket.connection_id), .Str("cause", error.text())])
+            if error is .TooLarge { size: _ } {
+                refuse_message(socket.connection_id, 413u16, "message too big")
+            } else {
+                refuse_message(socket.connection_id, 400u16, "invalid message")
+            }
+        }
+        .Failed { failure } => {
+            std.Log.log(.Error, LAMBDA_TARGET, "a channel message handler failed", [.Str("connection", socket.connection_id), .Str("cause", failure_text(failure))])
+            socket_answer(500u16, "internal error")
+        }
+    }
+}
+
+/// A refused message ends its connection, as it does on the HTTP host. The answer is the same
+/// when the close fails; the socket left open is for an operator to find.
+priv fn refuse_message(connection_id: str, status: u16, reason: str) -> str needs { crucible.server.Pusher, std.Log } {
+    let failed: Option<str> = try {
+        crucible.server.Pusher.close(connection_id)?
+        .None
+    } catch { error => .Some(error.text()) }
+    if failed is .Some(why) {
+        std.Log.log(.Error, LAMBDA_TARGET, "could not close a channel connection after refusing its message", [.Str("connection", connection_id), .Str("cause", why)])
+    }
+    socket_answer(status, reason)
+}
+
+/// A failure for the log, never the caller.
+priv fn failure_text(failure: crucible.server.Failure) -> str {
+    match failure {
+        .Internal { error } => error.error.chain(),
+        .Modelled { error } => error.shape_id(),
+        .Framework { error } => error.message(),
+        .Rejected { rejection } => rejection.summary(),
+        .Refused { refusal } => "refused with ${refusal.status}",
+        .Missing { missing } => "no such ${missing.reference.resource.name}",
+    }
+}

@@ -1,0 +1,179 @@
+/// The event loop over a scripted Runtime API.
+namespace crucible.lambda
+
+/// The bodies posted to `target` (`response`, `error`), in order.
+priv fn posted(target: str) -> Vec<str> needs { Script } {
+    let out: Vec<str> = []
+    // Only this module writes "METHOD /2018", so each piece is one request.
+    let marked: str = sent_text().replace("|", "").replace("GET /2018-06-01/runtime", "~").replace("POST /2018-06-01/runtime", "~")
+    for request in marked.split("~") {
+        let parts: Vec<str> = request.split("\r\n\r\n")
+        if (parts.get_cloned(0u64) ?? "").contains("/$target HTTP/1.1") {
+            let head: str = "${parts.get_cloned(0u64) ?? ""}\r\n\r\n"
+            out.push(request.replace(head, ""))
+        }
+    }
+    out
+}
+
+priv bundle Hosted = { Runtime, Weather }
+
+test "each event is answered, and the loop goes on past ones it cannot read" {
+    provide { Hosted } {
+        for event in ["{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"paris\"}}", "not JSON", "{\"Records\":[]}", rest_event("/cities/rome", "")] {
+            will_invoke(event)
+            will_accept()
+        }
+        assert run_to_end(false) == "the Lambda host stopped: the script ended"
+        let responses: Vec<str> = posted("response")
+        assert responses.len() == 2u64
+        assert responses.get_cloned(0u64) == .Some("{\"output\":{\"name\":\"paris\"}}")
+        assert at(responses.get_cloned(1u64) ?? "", "body") == "{\"name\":\"rome\"}"
+        let errors: Vec<str> = posted("error")
+        assert errors.len() == 2u64
+        assert errors.get_cloned(0u64) == .Some("{\"errorType\":\"Runtime.UnmarshalError\",\"errorMessage\":\"the event is not a JSON object\"}")
+        assert at(errors.get_cloned(1u64) ?? "", "errorMessage").starts_with("the event is not one of")
+        assert Script.opened() == 1u64
+        assert log_text().contains("Level.Error the event could not be read request_id=inv-1 cause=the event is not a JSON object")
+        // Nothing is left of an invocation once it is answered.
+        assert LambdaContext.invocation().is_none()
+        assert LambdaContext.event().is_none()
+    }
+}
+
+test "an invocation whose own headers are malformed is reported" {
+    provide { Hosted } {
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: inv-2\r\nLambda-Runtime-Deadline-Ms: soon\r\n", "{\"operation\":\"GetCity\"}")
+        will_accept()
+        assert run_to_end(false).ends_with("the script ended")
+        assert sent_text().contains("/invocation/inv-2/error HTTP/1.1")
+        assert at(posted("error").get_cloned(0u64) ?? "", "errorMessage") == "Lambda-Runtime-Deadline-Ms is not a number of milliseconds"
+    }
+}
+
+test "an answer the Runtime API refuses is logged, and the loop goes on" {
+    provide { Hosted } {
+        will_invoke("{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"paris\"}}")
+        will_reply("410 Gone", "", "{}")
+        will_invoke("{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"rome\"}}")
+        will_accept()
+        assert run_to_end(false).ends_with("the script ended")
+        assert posted("response").len() == 2u64
+        assert log_text().contains("the Runtime API refused what the function sent request_id=inv-1 sent=response status=410")
+    }
+}
+
+test "the invocation's deadline and id reach the service" {
+    provide { Hosted } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20_000_000_000i64 })
+        will_invoke(alb_event("/echo/x", ""))
+        will_accept()
+        assert run_to_end(false).ends_with("the script ended")
+        let got: str = posted("response").get_cloned(0u64) ?? ""
+        assert at(got, "headers.x-request-id") == "inv-1"
+        // 40 of the 60 seconds are left, less what the server keeps to answer in.
+        assert echoed(got, "left_ms") == "39750"
+    }
+}
+
+test "the meta of an invocation never traps on its deadline" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        assert invocation_meta(InvocationContext { request_id: "a" }).deadline_ns.is_none()
+        assert invocation_meta(InvocationContext { request_id: "a", deadline_ms: 6000u64 }).deadline_ns == .Some(6_000_000_000u64)
+        // Already past, and past what the clock can count.
+        assert invocation_meta(InvocationContext { request_id: "a", deadline_ms: 1u64 }).deadline_ns == .Some(5_000_000_000u64)
+        assert invocation_meta(InvocationContext { request_id: "a", deadline_ms: std.u64.MAX }).deadline_ns == .Some(std.u64.MAX)
+    }
+}
+
+test "a streaming host sends each frame as it is produced" {
+    provide { Hosted } {
+        will_invoke(http_api_event("GET", "/watch", URL_DOMAIN, ""))
+        will_accept()
+        will_invoke(rest_event("/cities/paris", ""))
+        will_accept()
+        assert run_to_end(true).ends_with("the script ended")
+        let streams: Vec<str> = posted("response")
+        let watch: str = streams.get_cloned(0u64) ?? ""
+        assert watch.contains("{\"statusCode\":200,\"headers\":{\"content-type\":\"text/event-stream; charset=utf-8; crucible-stream=1\"")
+        assert watch.contains("\r\n8\r\n00000000\r\n")
+        assert watch.contains("data: {\"tick\":\"0\"}")
+        assert watch.contains("data: {\"tick\":\"1\"}")
+        // Frames are chunks of their own.
+        assert (watch.split("{\"tick\":\"0\"}").get_cloned(1u64) ?? "").split("{\"tick\":\"1\"}").get_cloned(0u64) is .Some(between) && between.contains("\r\n")
+        assert watch.contains("\r\n0\r\n\r\n")
+        // An answer that is not a stream goes the same way.
+        let city: str = streams.get_cloned(1u64) ?? ""
+        assert city.contains("\"x-request-id\":\"rest-1\"")
+        assert city.contains("8\r\n00000000\r\n10\r\n{\"name\":\"paris\"}\r\n0\r\n\r\n")
+        // Each stream has a connection of its own, which the next poll then uses.
+        assert Script.opened() == 3u64
+    }
+}
+
+/// How a streaming host answers `event`: its status and body, or its JSON.
+priv fn streamed(event: str) -> str needs { crucible.server.App, crucible.server.Pusher, LambdaContext, std.sys.Env, std.sys.Clock, std.Log } {
+    let got: EventAnswer = try { lambda_event_stream(event)? } catch { EventError { message } => return "failed: $message" }
+    match got {
+        .Whole { json } => json,
+        .Streamed { response } => "${response.status} ${response.headers.get("x-request-id") ?? "-"} ${if response.is_stream() { "stream" } else { response.body_text() }}",
+    }
+}
+
+test "only a REST API and a Function URL are streamed" {
+    provide { Weather } {
+        assert streamed(rest_event("/watch", "")) == "200 rest-1 stream"
+        assert streamed(http_api_event("GET", "/watch", URL_DOMAIN, "")) == "200 http-1 stream"
+        for event in [http_api_event("GET", "/watch", API_DOMAIN, ""), rest_event("/watch", ",\"version\":\"1.0\"")] {
+            assert streamed(event).ends_with("-1 {\"message\":\"the Lambda event cannot use response streaming\"}")
+            assert streamed(event).starts_with("400 ")
+        }
+        assert streamed(alb_event("/watch", "")) == "400 - {\"message\":\"the Lambda event cannot use response streaming\"}"
+        assert streamed(http_api_event("GET", "/watch", URL_DOMAIN, ",\"body\":\"%\",\"isBase64Encoded\":true")) == "400 http-1 {\"message\":\"malformed HTTP request\"}"
+        assert streamed("[]").starts_with("failed: ")
+        // Events with no response to stream are answered whole.
+        assert streamed("{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"paris\"}}") == "{\"output\":{\"name\":\"paris\"}}"
+    }
+}
+
+test "a stream that cannot be sent ends its invocation, not the host" {
+    provide { Hosted } {
+        will_invoke(http_api_event("GET", "/watch", URL_DOMAIN, ""))
+        will_invoke("{\"operation\":\"GetCity\",\"input\":{\"cityId\":\"rome\"}}")
+        will_accept()
+        // The poll, the prelude, then the first frame.
+        Script.break_send(2u64)
+        assert run_to_end(true).ends_with("the script ended")
+        let sent: Vec<str> = posted("response")
+        assert !(sent.get_cloned(0u64) ?? "").contains("\r\n0\r\n\r\n")
+        assert sent.get_cloned(1u64) == .Some("{\"output\":{\"name\":\"rome\"}}")
+        assert log_text().contains("could not stream a response to Lambda request_id=inv-1 cause=broken pipe")
+    }
+}
+
+test "a service that cannot find its channels fails to start" {
+    provide { Runtime, OneChannel, Bench, Unstaged } {
+        std.sys.Env.Test.set("CRUCIBLE_CHANNEL", "Chat")
+        will_accept()
+        assert run_to_end(false).starts_with("CRUCIBLE_CHANNEL names a channel, but")
+        assert at(posted("init/error").get_cloned(0u64) ?? "", "errorType") == "Runtime.InitError"
+        assert !sent_text().contains("/invocation/next")
+    }
+}
+
+test "SnapStart waits to be restored, on a connection it does not keep" {
+    provide { Hosted } {
+        std.sys.Env.Test.set("AWS_LAMBDA_INITIALIZATION_TYPE", "snap-start")
+        will_reply("200 OK", "", "{}")
+        will_invoke("{\"operation\":\"GetCity\"}")
+        will_accept()
+        assert run_to_end(false).ends_with("the script ended")
+        assert sent_text().starts_with("|GET /2018-06-01/runtime/restore/next HTTP/1.1\r\n")
+        assert Script.opened() == 2u64
+        will_reply("500 Oops", "", "")
+        will_accept()
+        assert run_to_end(false) == "the Lambda host stopped: the Runtime API answered /restore/next with status 500"
+        assert at(posted("init/error").get_cloned(0u64) ?? "", "errorType") == "Runtime.RestoreError"
+    }
+}

@@ -1,0 +1,201 @@
+/// The event loop: takes invocations from the Runtime API one at a time and answers each.
+namespace crucible.lambda
+
+/// The invocation's id and its deadline, on the clock the service reads.
+pub fn invocation_meta(context: InvocationContext) -> crucible.server.RequestMeta needs { std.sys.Clock } {
+    let deadline_ns: Option<u64> = .None
+    if context.deadline_ms > 0u64 {
+        let wall_ms: u64 = std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64() / 1_000_000u64
+        let left_ms: u64 = context.deadline_ms.saturating_sub(wall_ms)
+        deadline_ns = .Some(std.sys.Clock.now().saturating_add(left_ms.saturating_mul(1_000_000u64)))
+    }
+    crucible.server.RequestMeta { request_id: usable_request_id(.Some(context.request_id.clone())), deadline_ns }
+}
+
+/// What an event is answered with.
+@derive(std.Eq)
+pub enum EventAnswer {
+    /// A JSON value, in the shape the event's source takes.
+    Whole { json: str },
+    /// An HTTP response to stream, its body as it is produced.
+    Streamed { response: crucible.server.ServerResponse },
+}
+
+/// Answers one event, as raw JSON, the way its source expects: a direct invocation gets
+/// `{"output": ..}` or `{"error": ..}`, an HTTP event its source's response shape. For a loop of
+/// your own. An event no source sends fails.
+pub fn lambda_event_json(event: [u8], meta: crucible.server.RequestMeta = crucible.server.RequestMeta {}) -> str needs { crucible.server.App, crucible.server.Pusher, LambdaContext, std.sys.Env, std.sys.Clock, std.Log } fails { EventError } {
+    match source_of(event)? {
+        .Invoke { operation, input } => {
+            // Whoever invokes a function directly is no caller an API's authorizer knows: what is
+            // left of an earlier event must not stand for them.
+            LambdaContext.describe(EventContext { kind: LambdaEventKind.DirectInvoke })
+            answer_invoke(operation, input, meta)
+        }
+        .WebSocket => answer_socket(event, meta),
+        .Http => match read_http_event(event)? {
+            .Refused { kind, request_id } => malformed_answer(kind, either(request_id, meta.request_id)),
+            .Request { event: read } => {
+                let event_id: Option<str> = either(read.request_id, meta.request_id)
+                let response: crucible.server.ServerResponse = serve_event(read, meta, true)
+                answer_http(read.kind, response, event_id)
+            }
+        }
+    }
+}
+
+/// Answers one event of a function whose front door has response streaming on. Only a REST
+/// API's and a Function URL's events are streamed; another HTTP event is a 400. A direct
+/// invocation and a WebSocket event are answered whole, as `lambda_event_json` does.
+pub fn lambda_event_stream(event: [u8], meta: crucible.server.RequestMeta = crucible.server.RequestMeta {}) -> EventAnswer needs { crucible.server.App, crucible.server.Pusher, LambdaContext, std.sys.Env, std.sys.Clock, std.Log } fails { EventError } {
+    if source_of(event)? != Source.Http {
+        return EventAnswer.Whole { json: lambda_event_json(event, meta)? }
+    }
+    match read_http_event(event)? {
+        .Refused { kind: _, request_id } => refuse_stream("malformed HTTP request", either(request_id, meta.request_id)),
+        .Request { event: read } => if read.streams {
+            EventAnswer.Streamed { response: serve_event(read, meta, false) }
+        } else {
+            refuse_stream("the Lambda event cannot use response streaming", either(read.request_id, meta.request_id))
+        },
+    }
+}
+
+priv fn refuse_stream(message: str, request_id: Option<str>) -> EventAnswer {
+    let response: crucible.server.ServerResponse = crucible.server.ServerResponse.json(400u16, message_body(message))
+    if request_id is .Some(id) {
+        response.headers.set("x-request-id", id)
+    }
+    EventAnswer.Streamed { response }
+}
+
+/// Serves the request an event carries. The event's own request id names it before the
+/// invocation's does.
+priv fn serve_event(event: HttpEvent, meta: crucible.server.RequestMeta, buffered: bool) -> crucible.server.ServerResponse needs { crucible.server.App, LambdaContext } {
+    LambdaContext.describe(event.context)
+    let request: crucible.server.ServerRequest = event.request.clone()
+    request.meta = meta.clone()
+    request.meta.request_id = either(event.request_id, meta.request_id)
+    request.meta.buffered_only = buffered
+    crucible.server.App.handle(request)
+}
+
+/// Uploads `response`, each frame of a stream as it is produced. An upload that fails ends only
+/// this invocation: the client left, or Lambda stopped waiting.
+priv fn upload_response(context: InvocationContext, response: crucible.server.ServerResponse) needs { crucible.server.App, RuntimeLink, std.sys.Clock, std.Log } {
+    let failed: Option<str> = try {
+        let upload: ResponseUpload = begin_response(context, Prelude { status: response.status, headers: response.headers.clone() })?
+        let broken: Option<LinkError> = try {
+            upload_body(upload, response.body)?
+            .None
+        } catch { error => .Some(error) }
+        if broken is .Some(why) {
+            upload.abandon()
+            fail why
+        }
+        upload.finish()?
+        .None
+    } catch { LinkError { message } => .Some(message) }
+    if failed is .Some(why) {
+        RuntimeLink.close()
+        std.Log.log(.Error, LAMBDA_TARGET, "could not stream a response to Lambda", [.Str("request_id", context.request_id), .Str("cause", why)])
+    }
+}
+
+priv fn upload_body(upload: ResponseUpload, body: crucible.server.ResponseBody) needs { crucible.server.App, RuntimeLink, std.sys.Clock } fails { LinkError } {
+    match body {
+        .Empty => {}
+        .Bytes { bytes } => upload.write(bytes.view_of())?,
+        .Stream { session } => {
+            let open: crucible.server.StreamSession = session.clone()
+            upload_stream(upload, mut open)?
+        }
+    }
+}
+
+/// Sends a stream's frames until it ends. When one cannot be sent, the stream is told its
+/// client left.
+priv fn upload_stream(upload: ResponseUpload, mut session: crucible.server.StreamSession) needs { crucible.server.App, RuntimeLink, std.sys.Clock } fails { LinkError } {
+    errdefer crucible.server.App.abandon(mut session)
+    loop {
+        match crucible.server.App.pull(mut session) {
+            .Frame { bytes } => upload.write(bytes.view_of())?,
+            .Wait { ms } => pause_ms(ms),
+            .End => return,
+        }
+    }
+}
+
+/// Answers one invocation, whatever its event holds.
+priv fn serve_invocation(invocation: Invocation, streaming: bool) needs { crucible.server.App, crucible.server.Pusher, LambdaContext, RuntimeLink, std.sys.Env, std.sys.Clock, std.Log } fails { LinkError } {
+    let context: InvocationContext = invocation.context.clone()
+    LambdaContext.begin(context)
+    defer LambdaContext.end()
+    let answer: Result<EventAnswer, str> = try {
+        if invocation.problem is .Some(why) {
+            fail EventError { message: why.clone() }
+        }
+        let meta: crucible.server.RequestMeta = invocation_meta(context)
+        let event: [u8] = invocation.event.view_of()
+        .Ok(if streaming { lambda_event_stream(event, meta)? } else { EventAnswer.Whole { json: lambda_event_json(event, meta)? } })
+    } catch { EventError { message } => .Err(message) }
+    match answer {
+        .Ok(good) => match good {
+            .Whole { json } => send_response(context, json)?,
+            .Streamed { response } => upload_response(context, response),
+        }
+        .Err(why) => {
+            std.Log.log(.Error, LAMBDA_TARGET, "the event could not be read", [.Str("request_id", context.request_id), .Str("cause", why)])
+            send_error(context, "Runtime.UnmarshalError", why)?
+        }
+    }
+}
+
+/// What keeps the service from serving any event, for Lambda to hear before the first one.
+priv fn startup_problem() -> Option<str> needs { crucible.server.App, LambdaContext, std.sys.Env } {
+    let named: bool = std.sys.Env.var("CRUCIBLE_CHANNEL").is_some()
+    if named && !crucible.server.App.limits().channels.is_empty() && LambdaContext.channels().is_empty() {
+        return .Some("CRUCIBLE_CHANNEL names a channel, but the service does not provide LambdaContext.Memory and LambdaStages, which the Lambda host finds it by")
+    }
+    .None
+}
+
+/// Serves events until the Runtime API stops answering, which it does only when the sandbox
+/// ends. `streaming` answers with response streams, for a Function URL or REST integration that
+/// has them on. An event that cannot be read is reported to Lambda, and the loop goes on.
+pub fn run_lambda(streaming: bool = false) needs { crucible.server.App, crucible.server.Pusher, LambdaContext, RuntimeLink, std.sys.Env, std.sys.Clock, std.Log } fails { crucible.server.HostError } {
+    try { serve_events(streaming)? } catch {
+        LinkError { message } => fail crucible.server.HostError { message: "the Lambda host stopped: $message" },
+        crucible.server.HostError { message } => fail crucible.server.HostError { message },
+    }
+}
+
+priv fn serve_events(streaming: bool) needs { crucible.server.App, crucible.server.Pusher, LambdaContext, RuntimeLink, std.sys.Env, std.sys.Clock, std.Log } fails { LinkError, crucible.server.HostError } {
+    if startup_problem() is .Some(why) {
+        send_init_error("Runtime.InitError", why)?
+        fail crucible.server.HostError { message: why }
+    }
+    if std.sys.Env.var("AWS_LAMBDA_INITIALIZATION_TYPE") == .Some("snap-start") {
+        await_snapshot()?
+    }
+    while true {
+        serve_invocation(next_invocation()?, streaming)?
+    }
+}
+
+/// A restore that fails is a failed start.
+priv fn await_snapshot() needs { RuntimeLink, std.Log } fails { LinkError } {
+    try { await_restore()? } catch {
+        LinkError { message } => {
+            send_init_error("Runtime.RestoreError", message)?
+            fail LinkError { message }
+        }
+    }
+}
+
+/// Runs the service on Lambda when `host_from_env` finds that Lambda started the process.
+pub layer LambdaRunner.Aws: crucible.server.LambdaRunner needs { crucible.server.App, crucible.server.Pusher, LambdaContext, RuntimeLink, std.sys.Env, std.sys.Clock, std.Log } {
+    fn run(streaming: bool) fails { crucible.server.HostError } {
+        run_lambda(streaming)?
+    }
+}

@@ -1,0 +1,219 @@
+/// The Runtime API's wire, over a scripted connection.
+namespace crucible.lambda
+
+priv bundle Wire = { Runtime, Logged }
+
+priv fn bytes_turn(text: str) -> Turn {
+    Turn.Bytes { bytes: bytes_of(text) }
+}
+
+/// The next invocation, or why there is none.
+priv fn next_text() -> str needs { RuntimeLink } {
+    try {
+        let got: Invocation = next_invocation()?
+        "${got.context.request_id} ${text_of(got.event.view_of())} ${got.problem ?? "fine"}"
+    } catch { LinkError { message } => message }
+}
+
+test "an invocation is read with all its headers" {
+    provide { Wire } {
+        will_reply("200 OK", "lambda-runtime-aws-request-id: 8476a536-e9f4-11e8-9739-2dfe598c3fcd\r\nLambda-Runtime-Deadline-Ms: 1542409706888\r\nLambda-Runtime-Invoked-Function-Arn: arn:aws:lambda:us-east-2:123456789012:function:weather\r\nLambda-Runtime-Trace-Id: Root=1-5bef4de7;Sampled=1\r\nLambda-Runtime-Client-Context: {\"custom\":{\"a\":\"b\"}}\r\nLambda-Runtime-Cognito-Identity: {\"cognitoIdentityId\":\"i\",\"cognitoIdentityPoolId\":\"p\"}\r\nLambda-Runtime-Aws-Tenant-Id: t1\r\n", "{\"a\":1}")
+        let got: Invocation = next_invocation()?
+        assert got.problem.is_none()
+        assert text_of(got.event.view_of()) == "{\"a\":1}"
+        assert got.context.request_id == "8476a536-e9f4-11e8-9739-2dfe598c3fcd"
+        assert got.context.deadline_ms == 1542409706888u64
+        assert got.context.function_arn == "arn:aws:lambda:us-east-2:123456789012:function:weather"
+        assert got.context.trace_id == .Some("Root=1-5bef4de7;Sampled=1")
+        assert got.context.tenant_id == .Some("t1")
+        assert got.context.cognito_identity == .Some(CognitoIdentity { identity_id: "i", identity_pool_id: "p" })
+        assert crucible.wire.json_text(got.context.client_context ?? std.json.Value.Null) == "{\"custom\":{\"a\":\"b\"}}"
+        let sent: str = sent_text()
+        assert sent.starts_with("|GET /2018-06-01/runtime/invocation/next HTTP/1.1\r\nHost: 127.0.0.1:9001\r\n")
+        assert sent.contains("User-Agent: crucible-lambda\r\n")
+    }
+}
+
+test "headers with a form of their own are checked, and their invocation can still be reported" {
+    provide { Wire } {
+        for (line, why) in [
+            ("Lambda-Runtime-Deadline-Ms: soon", "Lambda-Runtime-Deadline-Ms is not a number of milliseconds"),
+            ("Lambda-Runtime-Deadline-Ms: 99999999999999999999", "Lambda-Runtime-Deadline-Ms is not a number of milliseconds"),
+            ("Lambda-Runtime-Client-Context: {", "lambda-runtime-client-context is not JSON"),
+            ("Lambda-Runtime-Cognito-Identity: {}", "lambda-runtime-cognito-identity has no identityId"),
+            ("Lambda-Runtime-Cognito-Identity: {\"identityId\":\"i\"}", "lambda-runtime-cognito-identity has no identityPoolId"),
+            ("Lambda-Runtime-Client-Context: ", "fine"),
+        ] {
+            will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-1\r\n$line\r\n", "{}")
+            assert next_text() == "r-1 {} $why"
+        }
+    }
+}
+
+test "an invocation without a usable id, or a refusal, ends the host" {
+    provide { Wire } {
+        for id in ["", "Lambda-Runtime-Aws-Request-Id: ../next\r\n", "Lambda-Runtime-Aws-Request-Id: ..\r\n", "Lambda-Runtime-Aws-Request-Id: a b\r\n"] {
+            will_reply("200 OK", id, "{}")
+            assert next_text() == "the Runtime API sent an invocation without a request id"
+        }
+        will_reply("500 Oops", "Lambda-Runtime-Aws-Request-Id: r-1\r\n", "{}")
+        assert next_text() == "the Runtime API answered /invocation/next with status 500"
+    }
+}
+
+test "a reply is read however it is framed and split" {
+    provide { Wire } {
+        // Byte by byte, after an interim reply.
+        for b in bytes_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: r-1\r\nContent-Length: 2\r\n\r\n{}") {
+            Script.add(Turn.Bytes { bytes: [b] })
+        }
+        assert next_text() == "r-1 {} fine"
+        Script.add(bytes_turn("HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: r-2\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a"))
+        Script.add(bytes_turn("\r\n4\r\n\":1}\r\n0\r"))
+        Script.add(bytes_turn("\n\r\n"))
+        assert next_text() == "r-2 {\"a\":1} fine"
+        // Both kept the connection.
+        assert Script.opened() == 1u64
+        // A body that ends with the connection, which is then not kept.
+        Script.add(bytes_turn("HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: r-3\r\n\r\n{"))
+        Script.add(bytes_turn("}"))
+        Script.add(Turn.Closed)
+        assert next_text() == "r-3 {} fine"
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-4\r\nConnection: close\r\n", "{}")
+        assert next_text() == "r-4 {} fine"
+        assert Script.opened() == 2u64
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-5\r\n", "{}")
+        assert next_text() == "r-5 {} fine"
+        assert Script.opened() == 3u64
+    }
+}
+
+test "a reply that is not HTTP is an error, never a trap" {
+    provide { Wire } {
+        for bad in [
+            "GARBAGE\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ] {
+            RuntimeLink.close()
+            Script.add(bytes_turn(bad))
+            assert next_text() == "the Runtime API sent a malformed reply"
+        }
+        for (big, why) in [
+            ("Content-Length: 16777217\r\n\r\n", "the Runtime API sent an event of 16777217 bytes"),
+            ("Content-Length: 18446744073709551615\r\n\r\n", "the Runtime API sent an event of 18446744073709551615 bytes"),
+            ("Transfer-Encoding: chunked\r\n\r\nffffffff\r\n", "the Runtime API sent an event over 16777216 bytes"),
+        ] {
+            RuntimeLink.close()
+            Script.add(bytes_turn("HTTP/1.1 200 OK\r\n$big"))
+            assert next_text() == why
+        }
+        RuntimeLink.close()
+        Script.add(bytes_turn("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}"))
+        Script.add(Turn.Closed)
+        assert next_text() == "the Runtime API closed the connection before its reply ended"
+        let endless: std.bytes.Bytes = std.bytes.Bytes.new()
+        endless.push_str("HTTP/1.1 200 OK\r\nX: ")
+        endless.push_bytes(filled(300000u64, 'a'))
+        RuntimeLink.close()
+        Script.add(Turn.Bytes { bytes: endless.view_of().to_vec() })
+        assert next_text() == "the Runtime API sent a malformed reply"
+    }
+}
+
+test "a kept connection that closed meanwhile is made again, once" {
+    provide { Wire } {
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-1\r\n", "{}")
+        assert next_text() == "r-1 {} fine"
+        Script.add(Turn.Closed)
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-2\r\n", "{}")
+        assert next_text() == "r-2 {} fine"
+        assert Script.opened() == 2u64
+        // Its write may fail first.
+        Script.break_send(0u64)
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-3\r\n", "{}")
+        assert next_text() == "r-3 {} fine"
+        assert Script.opened() == 3u64
+        // A new connection gets no second try, and neither does one that began to answer.
+        RuntimeLink.close()
+        Script.add(Turn.Broken)
+        assert next_text() == "connection reset"
+        will_reply("200 OK", "Lambda-Runtime-Aws-Request-Id: r-4\r\n", "{}")
+        assert next_text() == "r-4 {} fine"
+        Script.add(bytes_turn("HTTP/1.1 200"))
+        Script.add(Turn.Broken)
+        assert next_text() == "connection reset"
+    }
+}
+
+test "answers and errors are posted to their invocation" {
+    provide { Wire } {
+        let context = InvocationContext { request_id: "r-1", invocation_id: .Some("i-7") }
+        will_accept()
+        send_response(context, "{\"ok\":\"é\"}")?
+        will_accept()
+        send_error(context, "Runtime.UnmarshalError", "not \"JSON\"")?
+        will_reply("403 Forbidden", "", "{}")
+        send_init_error("Runtime.InitError", "no")?
+        let parts: Vec<str> = sent_text().split("POST ")
+        let response: str = parts.get_cloned(1u64) ?? ""
+        assert response.starts_with("/2018-06-01/runtime/invocation/r-1/response HTTP/1.1\r\n")
+        assert response.contains("Lambda-Runtime-Invocation-Id: i-7\r\n")
+        assert response.contains("Content-Length: 11\r\n")
+        assert response.ends_with("\r\n\r\n{\"ok\":\"é\"}")
+        let error: str = parts.get_cloned(2u64) ?? ""
+        assert error.starts_with("/2018-06-01/runtime/invocation/r-1/error HTTP/1.1\r\n")
+        assert error.contains("Lambda-Runtime-Function-Error-Type: unhandled\r\n")
+        assert error.ends_with("\r\n\r\n{\"errorType\":\"Runtime.UnmarshalError\",\"errorMessage\":\"not \\\"JSON\\\"\"}")
+        let init: str = parts.get_cloned(3u64) ?? ""
+        assert init.starts_with("/2018-06-01/runtime/init/error HTTP/1.1\r\n")
+        assert init.ends_with("{\"errorType\":\"Runtime.InitError\",\"errorMessage\":\"no\"}")
+        assert log_text() == "Level.Error the Runtime API refused what the function sent request_id= sent=init error status=403"
+    }
+}
+
+test "a streamed answer is a prelude, eight NULs, then the body as it comes" {
+    provide { Wire } {
+        let context = InvocationContext { request_id: "r-1", invocation_id: .Some("i-7") }
+        let headers: crucible.wire.Headers = crucible.wire.Headers.new()
+        headers.push("Content-Type", "text/plain")
+        headers.push("set-cookie", "a=1")
+        headers.push("vary", "a")
+        headers.push("Set-Cookie", "b=2")
+        headers.push("Vary", "b")
+        will_accept()
+        let upload: ResponseUpload = begin_response(context, Prelude { status: 201u16, headers })?
+        upload.write("one") ?? ()
+        upload.write("") ?? ()
+        upload.write("two") ?? ()
+        upload.finish()?
+        let sent: str = sent_text()
+        assert sent.starts_with("|POST /2018-06-01/runtime/invocation/r-1/response HTTP/1.1\r\n")
+        for line in ["Transfer-Encoding: chunked", "Lambda-Runtime-Function-Response-Mode: streaming", "Content-Type: application/vnd.awslambda.http-integration-response", "Trailer: Lambda-Runtime-Function-Error-Type", "Trailer: Lambda-Runtime-Function-Error-Body", "Lambda-Runtime-Invocation-Id: i-7"] {
+            assert sent.contains("\r\n$line\r\n")
+        }
+        assert !sent.contains("Content-Length")
+        let prelude: str = "{\"statusCode\":201,\"headers\":{\"content-type\":\"text/plain\",\"vary\":\"a,b\"},\"cookies\":[\"a=1\",\"b=2\"]}"
+        assert sent.ends_with("\r\n\r\n5f\r\n$prelude\r\n8\r\n00000000\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+    }
+}
+
+test "a body that fails midway says so in trailers" {
+    provide { Wire } {
+        let context = InvocationContext { request_id: "r-1" }
+        will_accept()
+        let upload: ResponseUpload = begin_response(context, Prelude { status: 200u16 })?
+        upload.write("part") ?? ()
+        upload.fail_with("Runtime.Oops\r\nX: y", "it broke")?
+        let encoded: str = std.enc.base64_str("{\"errorType\":\"Runtime.Oops\\r\\nX: y\",\"errorMessage\":\"it broke\"}", .Standard)
+        assert sent_text().ends_with("4\r\npart\r\n0\r\nLambda-Runtime-Function-Error-Type: Runtime.StreamError\r\nLambda-Runtime-Function-Error-Body: $encoded\r\n\r\n")
+        // Given up, nothing ends the body, and the connection goes.
+        will_accept()
+        let dropped: ResponseUpload = begin_response(context, Prelude { status: 200u16 })?
+        dropped.abandon()
+        assert sent_text().ends_with("8\r\n00000000\r\n")
+        assert !RuntimeLink.is_open()
+    }
+}
