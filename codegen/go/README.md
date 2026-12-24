@@ -58,3 +58,9 @@ sub-package and no guides, and a permission Go could not spell does not stop it.
 - A shape the model names but does not declare, and a page token whose path names no member, are
   diagnostics. Rust panics. Lowering produces neither.
 - An example's document nested more than 128 deep is written as its JSON text from there on.
+- A snippet imports the module by name also where its package is imported under another one and the
+  module path ends in that name (package `time` at `example.com/timesdk`). Rust leaves the name out,
+  and Go then binds `time`.
+- A package named `events` is imported as `eventssdk` where the service streams, since a streaming
+  snippet declares `events`, and an error named `Events` takes another variable. Rust's snippet does
+  not compile.
