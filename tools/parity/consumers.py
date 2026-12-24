@@ -100,6 +100,9 @@ DOCS = {
     "weather-internal": ("service-docs-weather", "internal"),
 }
 
+# How a suite reports that a build it started was killed: Bash, Python and Cargo in turn.
+KILLED = re.compile(r"line \d+: +\d+ Killed\b|exit status 137\b|SIGKILL")
+
 CRUCIBLE = """#!/usr/bin/env bash
 printf '%s\\n' "${{*@Q}}" >> {log}
 exec {binary} "$@"
@@ -183,7 +186,11 @@ class Workspace:
         for path, text in scripts.items():
             path.write_text(text, encoding="utf-8")
             path.chmod(0o755)
-        interpreter = Path(sys.executable).parent
+        # A virtual environment's tools need not be on PATH. A system Python's directory must not
+        # be moved up: it holds other versions of the tools the caller chose.
+        path = [str(self.bin)]
+        if sys.prefix != sys.base_prefix:
+            path.append(str(Path(sys.executable).parent))
         env = {
             "npm_config_cache": str(self.root / "npm"),
             "PIP_CACHE_DIR": str(self.root / "pip"),
@@ -193,7 +200,7 @@ class Workspace:
             "CARGO_PROFILE_DEV_DEBUG": "0",
             "CARGO_PROFILE_TEST_DEBUG": "0",
             **os.environ,
-            "PATH": os.pathsep.join([str(self.bin), str(interpreter), os.environ.get("PATH", "")]),
+            "PATH": os.pathsep.join([*path, os.environ.get("PATH", "")]),
             "CARGO_TARGET_DIR": str(self.target),
             "CRUCIBLE_BIN": str(crucible),
         }
@@ -249,8 +256,9 @@ def run_suite(name: str, suite: Suite, cli: str, binary: Path, workspace: Worksp
             process.wait()
     calls = Counter(command_of(line) for line in log.read_text(encoding="utf-8").splitlines())
     problem = refused or "" if code == 0 else f"exit code {code}" if isinstance(code, int) else code
+    tail = output.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
     unused = ""
-    if code in (137, -signal.SIGKILL):
+    if code != 0 and (code in (137, -signal.SIGKILL) or any(KILLED.search(line) for line in tail)):
         unused = "it was killed, as when memory runs out; run it again"
     elif any(fingerprints.glob("crucible-cli-*")):
         unused = "it compiled the Rust CLI"
@@ -264,7 +272,7 @@ def run_suite(name: str, suite: Suite, cli: str, binary: Path, workspace: Worksp
         "problem": problem,
         "seconds": round(time.monotonic() - start),
         "calls": dict(sorted(calls.items())),
-        "tail": [] if not problem else output.read_text(encoding="utf-8", errors="replace").splitlines()[-40:],
+        "tail": tail if problem else [],
     }
 
 

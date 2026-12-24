@@ -72,8 +72,34 @@ class Run(unittest.TestCase):
         self.assertEqual(self.outcome("exit 0"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; exit 137"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; kill -9 $$"), UNUSED)
+        # A build inside the suite was killed, and the suite itself only failed.
+        for line in [
+            "bin/cargo: line 164: 1864207 Killed   ( exec cargo )",
+            "subprocess.CalledProcessError: Command '['cargo']' returned non-zero exit status 137.",
+            "subprocess.CalledProcessError: Command '['cargo']' died with <Signals.SIGKILL: 9>.",
+            "process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)",
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(self.outcome(f"$CRUCIBLE_BIN check m; cat <<'END'\n{line}\nEND\nexit 1"), UNUSED)
+                self.assertEqual(self.outcome(f"$CRUCIBLE_BIN check m; cat <<'END'\n{line}\nEND\nexit 0"), PASS)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; mkdir -p target/debug/.fingerprint/crucible-cli-1"), UNUSED)
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; sleep 60", timeout=1), SLOW)
+
+
+class Environment(unittest.TestCase):
+    def test_the_callers_tools_come_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = types.SimpleNamespace(root=root, target=root / "target", bin=root / "bin")
+
+            def path() -> list[str]:
+                with mock.patch.dict(os.environ, PATH="/chosen:/usr/bin"):
+                    return consumers.Workspace.environment(workspace, root / "cli", root / "log")["PATH"].split(":")
+
+            with mock.patch.multiple(consumers.sys, executable="/usr/bin/python3", prefix="/usr", base_prefix="/usr"):
+                self.assertEqual(path(), [str(root / "bin"), "/chosen", "/usr/bin"])
+            with mock.patch.multiple(consumers.sys, executable="/venv/bin/python3", prefix="/venv", base_prefix="/usr"):
+                self.assertEqual(path(), [str(root / "bin"), "/venv/bin", "/chosen", "/usr/bin"])
 
 
 class Cargo(unittest.TestCase):
