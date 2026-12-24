@@ -1,0 +1,675 @@
+/// The runtime's call scope, headers and libcurl transport, unchanged from Rust Crucible 0.10.1's
+/// `crucible-codegen-c/runtime/`; `runtime.blood` specializes it per service. Do not edit it here.
+namespace crucible.codegen.c
+
+priv const SCOPE_C: str = r#"#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "http.h"
+#include "internal.h"
+#include <math.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+static double now(void) {
+#ifdef _WIN32
+    LARGE_INTEGER ticks, frequency;
+    QueryPerformanceCounter(&ticks);
+    QueryPerformanceFrequency(&frequency);
+    return (double)ticks.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return NAN;
+    return (double)value.tv_sec + (double)value.tv_nsec / 1e9;
+#endif
+}
+double crucible_generated_scope_remaining(const crucible_generated_scope *scope) { return scope->deadline - now(); }
+crucible_generated_status crucible_generated_scope_begin(double timeout, crucible_generated_cancelled_fn cancelled, void *user,
+    crucible_generated_scope *scope, crucible_generated_error *error) {
+    if (!scope || !isfinite(timeout) || timeout <= 0) return crucible_generated_fail(error, crucible_generated_invalid, "Timeout must be finite and positive");
+    *scope = (crucible_generated_scope){ now() + timeout, cancelled, user };
+    if (!isfinite(scope->deadline)) return crucible_generated_fail(error, crucible_generated_invalid, "Deadline is out of range");
+    return crucible_generated_scope_check(scope, error);
+}
+crucible_generated_status crucible_generated_scope_check(const crucible_generated_scope *scope, crucible_generated_error *error) {
+    if (!scope) return crucible_generated_fail(error, crucible_generated_invalid, "Missing call scope");
+    if (scope->cancelled && scope->cancelled(scope->user)) return crucible_generated_fail(error, crucible_generated_cancelled, "Call cancelled");
+    if (!(crucible_generated_scope_remaining(scope) > 0)) return crucible_generated_fail(error, crucible_generated_deadline, "Call deadline exceeded");
+    return crucible_generated_ok;
+}
+crucible_generated_status crucible_generated_scope_wait(const crucible_generated_scope *scope, double seconds, crucible_generated_error *error) {
+    if (!isfinite(seconds) || seconds < 0) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid wait duration");
+    const double end = now() + seconds;
+    for (;;) {
+        crucible_generated_status status = crucible_generated_scope_check(scope, error);
+        if (status) return status;
+        double remaining = end - now();
+        if (remaining <= 0) return crucible_generated_ok;
+        remaining = fmin(0.01, fmin(remaining, crucible_generated_scope_remaining(scope)));
+        if (!(remaining > 0)) continue;
+#ifdef _WIN32
+        Sleep((DWORD)ceil(remaining * 1000));
+#else
+        struct timespec delay = {0, (long)(remaining * 1e9)};
+        (void)nanosleep(&delay, NULL);
+#endif
+    }
+}
+"#
+
+priv const HEADERS_C: str = r#"#include "http.h"
+#include "internal.h"
+#include <string.h>
+
+static unsigned char lower(unsigned char value) { return value >= 'A' && value <= 'Z' ? (unsigned char)(value + 32) : value; }
+static bool equal(crucible_generated_string a, crucible_generated_string b) {
+    if (a.length != b.length) return false;
+    for (size_t i = 0; i < a.length; ++i) if (lower((unsigned char)a.data[i]) != lower((unsigned char)b.data[i])) return false;
+    return true;
+}
+bool crucible_generated_header_get(crucible_generated_headers headers, crucible_generated_string name, crucible_generated_string *value) {
+    for (size_t i = headers.count; i > 0; --i) if (equal(headers.items[i - 1].name, name)) {
+        if (value) *value = headers.items[i - 1].value;
+        return true;
+    }
+    return false;
+}
+crucible_generated_status crucible_generated_header_set(crucible_generated_arena *arena, crucible_generated_headers *headers,
+    crucible_generated_string name, crucible_generated_string value, crucible_generated_error *error) {
+    if (!headers || headers->count >= SIZE_MAX / sizeof(crucible_generated_header)) return crucible_generated_fail(error, crucible_generated_invalid, "Header count overflow");
+    crucible_generated_header item;
+    crucible_generated_status status = crucible_generated_arena_copy(arena, name, &item.name, error);
+    if (status) return status;
+    status = crucible_generated_arena_copy(arena, value, &item.value, error);
+    if (status) return status;
+    crucible_generated_header *items = crucible_generated_arena_alloc(arena, (headers->count + 1) * sizeof(*items), error);
+    if (!items) return crucible_generated_out_of_memory;
+    size_t count = 0;
+    for (size_t i = 0; i < headers->count; ++i) if (!equal(headers->items[i].name, name)) items[count++] = headers->items[i];
+    items[count++] = item;
+    *headers = (crucible_generated_headers){items, count};
+    return crucible_generated_ok;
+}
+"#
+
+priv const STREAM_TRANSPORT_H: str = r#"#ifndef CRUCIBLE_GENERATED_STREAM_TRANSPORT_H
+#define CRUCIBLE_GENERATED_STREAM_TRANSPORT_H
+#include "http.h"
+
+typedef struct crucible_generated_curl_stream crucible_generated_curl_stream;
+
+/* The response headers and chunks borrow the transfer. A zero-length chunk
+ * means clean EOF. Consume each chunk before reading the next one. */
+crucible_generated_status crucible_generated_curl_stream_open(
+    const crucible_generated_request *, const crucible_generated_scope *,
+    crucible_generated_curl_stream **, crucible_generated_response *, crucible_generated_error *);
+crucible_generated_status crucible_generated_curl_stream_read(
+    crucible_generated_curl_stream *, crucible_generated_blob *, crucible_generated_error *);
+void crucible_generated_curl_stream_free(crucible_generated_curl_stream *);
+#endif
+"#
+
+priv const TRANSPORT_C: str = r#"#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "http.h"
+#include "internal.h"
+#include "stream_transport.h"
+#include <curl/curl.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef SRWLOCK mutex;
+static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+#else
+#include <pthread.h>
+#include <signal.h>
+#include <errno.h>
+typedef pthread_mutex_t mutex;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+#endif
+
+static CURLcode initialized = CURLE_FAILED_INIT;
+#ifdef _WIN32
+static BOOL CALLBACK initialize(PINIT_ONCE init, PVOID parameter, PVOID *context) {
+    (void)init; (void)parameter; (void)context;
+    initialized = curl_global_init(CURL_GLOBAL_DEFAULT); return TRUE;
+}
+#else
+static void initialize(void) { initialized = curl_global_init(CURL_GLOBAL_DEFAULT); }
+#endif
+static crucible_generated_status ready(crucible_generated_error *error) {
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&once, initialize, NULL, NULL)) return crucible_generated_fail(error, crucible_generated_network, "Cannot initialize libcurl");
+#else
+    if (pthread_once(&once, initialize) != 0) return crucible_generated_fail(error, crucible_generated_network, "Cannot initialize libcurl");
+#endif
+    return initialized == CURLE_OK ? crucible_generated_ok : crucible_generated_fail(error, crucible_generated_network, curl_easy_strerror(initialized));
+}
+typedef struct {
+#ifdef __linux__
+    sigset_t old, pipe;
+    bool consume;
+#else
+    unsigned char unused;
+#endif
+} signals;
+static bool block(signals *state) {
+#ifdef __linux__
+    sigemptyset(&state->pipe); sigaddset(&state->pipe, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &state->pipe, &state->old) != 0) return false;
+    sigset_t pending;
+    sigpending(&pending);
+    state->consume = sigismember(&state->old, SIGPIPE) == 0 && sigismember(&pending, SIGPIPE) == 0;
+#else
+    (void)state;
+#endif
+    return true;
+}
+static void unblock(signals *state) {
+#ifdef __linux__
+    if (state->consume) {
+        struct timespec immediate = {0, 0};
+        while (sigtimedwait(&state->pipe, NULL, &immediate) < 0 && errno == EINTR) {}
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &state->old, NULL);
+#else
+    (void)state;
+#endif
+}
+static bool token(crucible_generated_string text) {
+    if (!text.data || !text.length) return false;
+    for (size_t i = 0; i < text.length; ++i) {
+        unsigned char c = (unsigned char)text.data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^_`|~", c)))) return false;
+    }
+    return true;
+}
+static bool part(CURLU *url, CURLUPart field) {
+    char *value = NULL;
+    bool present = curl_url_get(url, field, &value, 0) == CURLUE_OK;
+    curl_free(value); return present;
+}
+crucible_generated_status crucible_generated_validate_url(crucible_generated_string text, bool endpoint, bool credentials, crucible_generated_error *error) {
+    crucible_generated_status status = ready(error);
+    if (status) return status;
+    if (!text.data || text.length == SIZE_MAX) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid URL view");
+    for (size_t i = 0; i < text.length; ++i) if ((unsigned char)text.data[i] <= 32 || text.data[i] == 127) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid URL character");
+    char *copy = malloc(text.length + 1);
+    CURLU *url = curl_url();
+    if (!copy || !url) { free(copy); curl_url_cleanup(url); return crucible_generated_fail(error, crucible_generated_out_of_memory, "URL allocation failed"); }
+    memcpy(copy, text.data, text.length); copy[text.length] = 0;
+    char *scheme = NULL, *host = NULL;
+    bool valid = curl_url_set(url, CURLUPART_URL, copy, 0) == CURLUE_OK;
+    valid = valid && curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && curl_url_get(url, CURLUPART_HOST, &host, 0) == CURLUE_OK;
+    valid = valid && (!strcmp(scheme, "http") || !strcmp(scheme, "https")) && *host && !part(url, CURLUPART_USER) && !part(url, CURLUPART_PASSWORD) && !part(url, CURLUPART_FRAGMENT) && !(endpoint && part(url, CURLUPART_QUERY));
+    if (valid && credentials && strcmp(scheme, "https")) {
+        for (char *c = host; *c; ++c) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
+        valid = !strcmp(host, "localhost") || !strcmp(host, "127.0.0.1") || !strcmp(host, "[::1]");
+    }
+    free(copy); curl_free(scheme); curl_free(host); curl_url_cleanup(url);
+    return valid ? crucible_generated_ok : crucible_generated_fail(error, crucible_generated_invalid, "Absolute HTTP(S) URL without credentials or fragment required; bearer credentials require HTTPS or loopback");
+}
+crucible_generated_status crucible_generated_validate_request(const crucible_generated_request *request, crucible_generated_error *error) {
+    if (!request || !token(request->method) || (request->headers.count && !request->headers.items) || (request->body.length && !request->body.data)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid HTTP request");
+    if (crucible_generated_string_equal(request->method, crucible_generated_string_view("HEAD")) && request->has_body && request->body.length) return crucible_generated_fail(error, crucible_generated_invalid, "libcurl HEAD requests cannot carry a body");
+    for (size_t i = 0; i < request->headers.count; ++i) {
+        const crucible_generated_header *header = &request->headers.items[i];
+        if (!token(header->name) || (!header->value.data && header->value.length)) return crucible_generated_fail(error, crucible_generated_invalid, "Invalid HTTP header");
+        for (size_t j = 0; j < header->value.length; ++j) if (!header->value.data[j] || header->value.data[j] == '\r' || header->value.data[j] == '\n') return crucible_generated_fail(error, crucible_generated_invalid, "Invalid HTTP header value");
+    }
+    return crucible_generated_validate_url(request->url, false, crucible_generated_header_get(request->headers, crucible_generated_string_view("authorization"), NULL), error);
+}
+struct crucible_generated_curl { mutex mutex; CURLM *multi; };
+crucible_generated_status crucible_generated_curl_new(crucible_generated_curl **output, crucible_generated_error *error) {
+    if (!output) return crucible_generated_fail(error, crucible_generated_invalid, "Transport output is required");
+    *output = NULL;
+    crucible_generated_status status = ready(error);
+    if (status) return status;
+    if (!(curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_ASYNCHDNS)) return crucible_generated_fail(error, crucible_generated_invalid, "libcurl asynchronous DNS support is required");
+    crucible_generated_curl *state = calloc(1, sizeof(*state));
+    if (!state) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Transport allocation failed");
+#ifdef _WIN32
+    InitializeSRWLock(&state->mutex);
+#else
+    if (pthread_mutex_init(&state->mutex, NULL)) { free(state); return crucible_generated_fail(error, crucible_generated_network, "Mutex initialization failed"); }
+#endif
+    state->multi = curl_multi_init();
+    if (!state->multi) { crucible_generated_curl_free(state); return crucible_generated_fail(error, crucible_generated_out_of_memory, "Transport allocation failed"); }
+    *output = state; return crucible_generated_ok;
+}
+void crucible_generated_curl_free(crucible_generated_curl *state) {
+    if (!state) return;
+    /* Callers must finish active calls before freeing the owning client. */
+    signals mask;
+    if (state->multi && block(&mask)) { curl_multi_cleanup(state->multi); unblock(&mask); }
+#ifndef _WIN32
+    (void)pthread_mutex_destroy(&state->mutex);
+#endif
+    free(state);
+}
+enum { STREAM_HEADER_COUNT = 256, STREAM_HEADER_BYTES = 64 * 1024 };
+typedef struct {
+    unsigned char bytes[CURL_MAX_WRITE_SIZE];
+    crucible_generated_header headers[STREAM_HEADER_COUNT];
+    size_t value_capacity[STREAM_HEADER_COUNT];
+    size_t length;
+    size_t header_bytes, header_lines;
+    bool headers_ready, paused;
+} stream_block;
+typedef struct {
+    crucible_generated_arena *arena;
+    crucible_generated_response response;
+    crucible_generated_error error;
+    unsigned char *body;
+    size_t length, capacity;
+    bool read_body, discarded;
+    stream_block *stream;
+} transfer;
+static void clear_stream_headers(transfer *self) {
+    for (size_t i = 0; i < self->response.headers.count; ++i) {
+        free((void *)self->stream->headers[i].name.data);
+        free((void *)self->stream->headers[i].value.data);
+    }
+    self->response.headers.count = 0;
+}
+static bool stream_header(transfer *self, crucible_generated_string name, crucible_generated_string value) {
+    stream_block *stream = self->stream;
+    size_t at = 0;
+    while (at < self->response.headers.count) {
+        if (crucible_generated_header_get((crucible_generated_headers){&stream->headers[at], 1}, name, NULL)) break;
+        ++at;
+    }
+    crucible_generated_header *entry = &stream->headers[at];
+    bool duplicate = at < self->response.headers.count;
+    if (!duplicate) {
+        char *key = malloc(name.length + 1);
+        if (!key) goto no_memory;
+        memcpy(key, name.data, name.length);
+        key[name.length] = '\0';
+        *entry = (crucible_generated_header){{key, name.length}, {NULL, 0}};
+        stream->value_capacity[at] = 0;
+        ++self->response.headers.count;
+    }
+    size_t offset = entry->value.length + (duplicate ? 2 : 0);
+    size_t needed = offset + value.length + 1;
+    char *joined = (char *)entry->value.data;
+    if (needed > stream->value_capacity[at]) {
+        size_t capacity = stream->value_capacity[at] * 2;
+        if (capacity < needed) capacity = needed;
+        joined = realloc(joined, capacity);
+        if (!joined) goto no_memory;
+        stream->value_capacity[at] = capacity;
+    }
+    if (duplicate) memcpy(joined + entry->value.length, ", ", 2);
+    memcpy(joined + offset, value.data, value.length);
+    joined[needed - 1] = '\0';
+    entry->value = (crucible_generated_string){joined, needed - 1};
+    return true;
+no_memory:
+    crucible_generated_fail(&self->error, crucible_generated_out_of_memory, "Header allocation failed");
+    return false;
+}
+static size_t body(char *data, size_t size, size_t count, void *user) {
+    transfer *self = user;
+    if (self->stream) {
+        stream_block *stream = self->stream;
+        if (size && count > sizeof(stream->bytes) / size) {
+            crucible_generated_fail(&self->error, crucible_generated_network, "Invalid HTTP body chunk size");
+            return 0;
+        }
+        if (stream->length) { stream->paused = true; return CURL_WRITEFUNC_PAUSE; }
+        stream->length = size * count;
+        memcpy(stream->bytes, data, stream->length);
+        return stream->length;
+    }
+    if ((size && count > SIZE_MAX / size) || size * count > SIZE_MAX - self->length) { crucible_generated_fail(&self->error, crucible_generated_out_of_memory, "Response size overflow"); return 0; }
+    const size_t length = size * count, total = self->length + length;
+    if (total > self->capacity) {
+        size_t capacity = self->capacity > SIZE_MAX / 2 ? total : self->capacity * 2;
+        if (capacity < total) capacity = total;
+        unsigned char *next = realloc(self->body, capacity);
+        if (!next) { crucible_generated_fail(&self->error, crucible_generated_out_of_memory, "Response allocation failed"); return 0; }
+        self->body = next; self->capacity = capacity;
+    }
+    if (length) memcpy(self->body + self->length, data, length);
+    self->length = total; return length;
+}
+static size_t header(char *data, size_t size, size_t count, void *user) {
+    transfer *self = user;
+    if (size && count > SIZE_MAX / size) { crucible_generated_fail(&self->error, crucible_generated_out_of_memory, "Header size overflow"); return 0; }
+    const size_t length = size * count;
+    /* libcurl also reports HTTP trailers through this callback. */
+    if (self->stream && self->stream->headers_ready) return length;
+    if (self->stream) {
+        if (length > STREAM_HEADER_BYTES - self->stream->header_bytes || ++self->stream->header_lines > STREAM_HEADER_COUNT) {
+            crucible_generated_fail(&self->error, crucible_generated_stream_protocol, "Stream opening headers exceed limits");
+            return 0;
+        }
+        self->stream->header_bytes += length;
+    }
+    if (length >= 5 && !memcmp(data, "HTTP/", 5)) {
+        if (self->stream) clear_stream_headers(self);
+        self->response = (crucible_generated_response){0}; self->length = 0;
+        if (self->stream) self->response.headers.items = self->stream->headers;
+        char *space = memchr(data, ' ', length);
+        if (!space || (size_t)(data + length - space) < 4 || space[1] < '1' || space[1] > '5' || space[2] < '0' || space[2] > '9' || space[3] < '0' || space[3] > '9') { crucible_generated_fail(&self->error, crucible_generated_network, "Invalid HTTP status"); return 0; }
+        self->response.status = (space[1] - '0') * 100 + (space[2] - '0') * 10 + space[3] - '0';
+    } else if ((length == 2 && !memcmp(data, "\r\n", 2)) || (length == 1 && data[0] == '\n')) {
+        if (self->stream && self->response.status >= 200) self->stream->headers_ready = true;
+        if (!self->read_body && self->response.status >= 200 && self->response.status < 300) { self->discarded = true; return 0; }
+    } else {
+        char *colon = memchr(data, ':', length);
+        if (colon) {
+            crucible_generated_string name = {data, (size_t)(colon - data)}, value = {colon + 1, (size_t)(data + length - colon - 1)}, old;
+            while (value.length && (*value.data == ' ' || *value.data == '\t')) { ++value.data; --value.length; }
+            while (value.length && strchr(" \t\r\n", value.data[value.length - 1])) --value.length;
+            if (self->stream) return stream_header(self, name, value) ? length : 0;
+            if (crucible_generated_header_get(self->response.headers, name, &old)) {
+                if (old.length > SIZE_MAX - 2 || value.length > SIZE_MAX - old.length - 2) { crucible_generated_fail(&self->error, crucible_generated_out_of_memory, "Header size overflow"); return 0; }
+                char *joined = crucible_generated_arena_alloc(self->arena, old.length + 2 + value.length, &self->error);
+                if (!joined) return 0;
+                if (old.length) memcpy(joined, old.data, old.length);
+                memcpy(joined + old.length, ", ", 2);
+                if (value.length) memcpy(joined + old.length + 2, value.data, value.length);
+                value = (crucible_generated_string){joined, old.length + 2 + value.length};
+            }
+            if (crucible_generated_header_set(self->arena, &self->response.headers, name, value, &self->error)) return 0;
+        }
+    }
+    return length;
+}
+
+static crucible_generated_status configure(CURL *easy, const crucible_generated_request *request,
+    const crucible_generated_scope *scope, transfer *self, struct curl_slist **headers, crucible_generated_error *error) {
+    crucible_generated_arena *arena = self->arena;
+    crucible_generated_string url = {0}, method = {0};
+    crucible_generated_status status = crucible_generated_arena_copy(arena, request->url, &url, error);
+    if (!status) status = crucible_generated_arena_copy(arena, request->method, &method, error);
+    if (status) goto done;
+#define OPTION(name, value) do { CURLcode code = curl_easy_setopt(easy, name, value); if (code != CURLE_OK) { status = crucible_generated_fail(error, crucible_generated_network, curl_easy_strerror(code)); goto done; } } while (0)
+    OPTION(CURLOPT_URL, url.data); OPTION(CURLOPT_CUSTOMREQUEST, method.data);
+    OPTION(CURLOPT_NOSIGNAL, 1L); OPTION(CURLOPT_FOLLOWLOCATION, 0L); OPTION(CURLOPT_MAXREDIRS, 0L);
+    OPTION(CURLOPT_PATH_AS_IS, 1L); OPTION(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L); OPTION(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    OPTION(CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    OPTION(CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+    double milliseconds = ceil(crucible_generated_scope_remaining(scope) * 1000);
+    OPTION(CURLOPT_TIMEOUT_MS, milliseconds >= (double)LONG_MAX ? LONG_MAX : milliseconds < 1 ? 1L : (long)milliseconds);
+    OPTION(CURLOPT_WRITEFUNCTION, body); OPTION(CURLOPT_WRITEDATA, self);
+    OPTION(CURLOPT_HEADERFUNCTION, header); OPTION(CURLOPT_HEADERDATA, self);
+    if (request->has_body) {
+        if (request->body.length > INT64_MAX) { status = crucible_generated_fail(error, crucible_generated_invalid, "Request body too large"); goto done; }
+        OPTION(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)request->body.length);
+        const char *bytes = request->body.data ? (const char *)request->body.data : "";
+        if (self->stream) { OPTION(CURLOPT_COPYPOSTFIELDS, bytes); }
+        else { OPTION(CURLOPT_POSTFIELDS, bytes); }
+    }
+    if (!strcmp(method.data, "HEAD")) { OPTION(CURLOPT_NOBODY, 1L); }
+    for (size_t i = 0; i < request->headers.count + 2; ++i) {
+        const char *line;
+        if (i >= request->headers.count) line = i == request->headers.count ? "Accept-Encoding: identity" : "Expect:";
+        else {
+            crucible_generated_header item = request->headers.items[i];
+            crucible_generated_headers one = {&item, 1};
+            if (crucible_generated_header_get(one, crucible_generated_string_view("accept-encoding"), NULL) || crucible_generated_header_get(one, crucible_generated_string_view("expect"), NULL)) continue;
+            if (item.name.length > SIZE_MAX - 3 || item.value.length > SIZE_MAX - item.name.length - 3) { status = crucible_generated_fail(error, crucible_generated_invalid, "Header size overflow"); goto done; }
+            char *buffer = crucible_generated_arena_alloc(arena, item.name.length + item.value.length + 3, error);
+            if (!buffer) { status = crucible_generated_out_of_memory; goto done; }
+            memcpy(buffer, item.name.data, item.name.length);
+            buffer[item.name.length] = item.value.length ? ':' : ';';
+            if (item.value.length) { buffer[item.name.length + 1] = ' '; memcpy(buffer + item.name.length + 2, item.value.data, item.value.length); }
+            line = buffer;
+        }
+        struct curl_slist *next = curl_slist_append(*headers, line);
+        if (!next) { status = crucible_generated_fail(error, crucible_generated_out_of_memory, "Header allocation failed"); goto done; }
+        *headers = next;
+    }
+    OPTION(CURLOPT_HTTPHEADER, *headers);
+done:
+    return status;
+#undef OPTION
+}
+
+crucible_generated_status crucible_generated_curl_send(void *user, const crucible_generated_request *request, bool read_body,
+    const crucible_generated_scope *scope, crucible_generated_arena *arena, crucible_generated_response *response, crucible_generated_error *error) {
+    crucible_generated_curl *state = user;
+    if (!state || !arena || !response) return crucible_generated_fail(error, crucible_generated_invalid, "Transport, arena, and response are required");
+    crucible_generated_status status = crucible_generated_scope_check(scope, error);
+    if (status) return status;
+    status = crucible_generated_validate_request(request, error);
+    if (status) return status;
+    for (;;) {
+#ifdef _WIN32
+        if (TryAcquireSRWLockExclusive(&state->mutex)) break;
+#else
+        const int lock = pthread_mutex_trylock(&state->mutex);
+        if (!lock) break;
+        if (lock != EBUSY) return crucible_generated_fail(error, crucible_generated_network, "Transport lock failed");
+#endif
+        status = crucible_generated_scope_wait(scope, 0.01, error);
+        if (status) return status;
+    }
+    signals mask;
+    const bool blocked = block(&mask);
+    CURL *easy = NULL;
+    struct curl_slist *headers = NULL;
+    bool attached = false;
+    transfer self = {0}; self.arena = arena; self.read_body = read_body;
+    if (!blocked) { status = crucible_generated_fail(error, crucible_generated_network, "Cannot block network SIGPIPE"); goto done; }
+    status = crucible_generated_scope_check(scope, error);
+    if (status) goto done;
+    easy = curl_easy_init();
+    if (!easy) { status = crucible_generated_fail(error, crucible_generated_out_of_memory, "Transport allocation failed"); goto done; }
+    status = configure(easy, request, scope, &self, &headers, error);
+    if (status) goto done;
+#define MULTI(call) do { CURLMcode code = (call); if (code != CURLM_OK) { status = crucible_generated_fail(error, crucible_generated_network, curl_multi_strerror(code)); goto done; } } while (0)
+    MULTI(curl_multi_add_handle(state->multi, easy)); attached = true;
+    int running;
+    do {
+        status = crucible_generated_scope_check(scope, error);
+        if (status) goto done;
+        MULTI(curl_multi_perform(state->multi, &running));
+        if (running) { int pending; MULTI(curl_multi_poll(state->multi, NULL, 0, 25, &pending)); }
+    } while (running);
+    status = crucible_generated_scope_check(scope, error);
+    if (status) goto done;
+    if (self.error.status) { status = self.error.status; if (error) *error = self.error; goto done; }
+    CURLcode result = CURLE_FAILED_INIT;
+    int pending;
+    CURLMsg *message;
+    while ((message = curl_multi_info_read(state->multi, &pending))) if (message->msg == CURLMSG_DONE && message->easy_handle == easy) result = message->data.result;
+    if (!(self.discarded && result == CURLE_WRITE_ERROR) && result != CURLE_OK) { status = crucible_generated_fail(error, result == CURLE_OPERATION_TIMEDOUT ? crucible_generated_deadline : crucible_generated_network, curl_easy_strerror(result)); goto done; }
+    if (self.response.status < 100) { status = crucible_generated_fail(error, crucible_generated_network, "Missing HTTP response status"); goto done; }
+    if (self.body) {
+        status = crucible_generated_arena_own(arena, self.body, free, error);
+        if (status) goto done;
+        self.response.body = (crucible_generated_blob){self.body, self.length}; self.body = NULL;
+    }
+    *response = self.response;
+done:
+    if (attached) (void)curl_multi_remove_handle(state->multi, easy);
+    curl_easy_cleanup(easy); curl_slist_free_all(headers); free(self.body);
+    if (blocked) unblock(&mask);
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&state->mutex);
+#else
+    (void)pthread_mutex_unlock(&state->mutex);
+#endif
+    return status;
+#undef MULTI
+}
+
+struct crucible_generated_curl_stream {
+    CURLM *multi;
+    CURL *easy;
+    struct curl_slist *headers;
+    crucible_generated_scope scope;
+    transfer transfer;
+    stream_block block;
+    CURLcode outcome;
+    bool attached, done, read_once;
+};
+
+void crucible_generated_curl_stream_free(crucible_generated_curl_stream *stream) {
+    if (!stream) return;
+    signals mask;
+    if (block(&mask)) {
+        if (stream->attached) (void)curl_multi_remove_handle(stream->multi, stream->easy);
+        curl_easy_cleanup(stream->easy);
+        if (stream->multi) curl_multi_cleanup(stream->multi);
+        unblock(&mask);
+    }
+    curl_slist_free_all(stream->headers);
+    clear_stream_headers(&stream->transfer);
+    crucible_generated_arena_free(stream->transfer.arena);
+    free(stream);
+}
+
+static crucible_generated_status drive(crucible_generated_curl_stream *stream, bool opening, crucible_generated_error *error) {
+    for (;;) {
+        crucible_generated_status code = crucible_generated_scope_check(&stream->scope, error);
+        if (code) return code;
+        /* Deliver received headers and bytes before a later transport failure.
+         * In particular, successful headers irrevocably end opening retries. */
+        if (opening ? stream->block.headers_ready : stream->block.length != 0) return crucible_generated_ok;
+        if (stream->done) {
+            if (stream->transfer.error.status) {
+                if (error) *error = stream->transfer.error;
+                return stream->transfer.error.status;
+            }
+            if (stream->outcome == CURLE_OPERATION_TIMEDOUT) return crucible_generated_fail(error, crucible_generated_deadline, "Call deadline exceeded");
+            if (stream->outcome != CURLE_OK) return crucible_generated_fail(error, crucible_generated_network, curl_easy_strerror(stream->outcome));
+            if (opening) return crucible_generated_fail(error, crucible_generated_network, "Missing final HTTP response headers");
+            return crucible_generated_ok;
+        }
+        int running = 0;
+        CURLMcode multi = curl_multi_perform(stream->multi, &running);
+        if (multi != CURLM_OK) return crucible_generated_fail(error, crucible_generated_network, curl_multi_strerror(multi));
+        if (!running) {
+            stream->done = true;
+            stream->outcome = CURLE_FAILED_INIT;
+            int pending;
+            const CURLMsg *message;
+            while ((message = curl_multi_info_read(stream->multi, &pending))) {
+                if (message->msg == CURLMSG_DONE) stream->outcome = message->data.result;
+            }
+        } else if (opening ? !stream->block.headers_ready : !stream->block.length) {
+            int pending;
+            double remaining = ceil(crucible_generated_scope_remaining(&stream->scope) * 1000);
+            int wait = remaining < 1 ? 1 : remaining < 25 ? (int)remaining : 25;
+            multi = curl_multi_poll(stream->multi, NULL, 0, wait, &pending);
+            if (multi != CURLM_OK) return crucible_generated_fail(error, crucible_generated_network, curl_multi_strerror(multi));
+        }
+    }
+}
+
+crucible_generated_status crucible_generated_curl_stream_open(
+    const crucible_generated_request *request, const crucible_generated_scope *scope,
+    crucible_generated_curl_stream **out, crucible_generated_response *response, crucible_generated_error *error) {
+    *out = NULL;
+    crucible_generated_status status = crucible_generated_scope_check(scope, error);
+    if (!status) status = crucible_generated_validate_request(request, error);
+    if (status) return status;
+    crucible_generated_curl_stream *stream = calloc(1, sizeof(*stream));
+    if (!stream) return crucible_generated_fail(error, crucible_generated_out_of_memory, "Stream transfer allocation failed");
+    stream->scope = *scope;
+    stream->transfer.arena = crucible_generated_arena_new();
+    stream->transfer.read_body = true;
+    stream->transfer.stream = &stream->block;
+    stream->multi = curl_multi_init();
+    stream->easy = curl_easy_init();
+    signals mask;
+    if (!stream->transfer.arena || !stream->multi || !stream->easy) {
+        status = crucible_generated_fail(error, crucible_generated_out_of_memory, "Stream transfer allocation failed");
+    } else if (!block(&mask)) {
+        status = crucible_generated_fail(error, crucible_generated_network, "Cannot block network SIGPIPE");
+    } else {
+        status = configure(stream->easy, request, scope, &stream->transfer, &stream->headers, error);
+        if (!status) {
+            CURLMcode multi = curl_multi_add_handle(stream->multi, stream->easy);
+            if (multi != CURLM_OK) status = crucible_generated_fail(error, crucible_generated_network, curl_multi_strerror(multi));
+            else { stream->attached = true; status = drive(stream, true, error); }
+        }
+        unblock(&mask);
+    }
+    if (status) { crucible_generated_curl_stream_free(stream); return status; }
+    *out = stream;
+    *response = stream->transfer.response;
+    return crucible_generated_ok;
+}
+
+crucible_generated_status crucible_generated_curl_stream_read(
+    crucible_generated_curl_stream *stream, crucible_generated_blob *chunk, crucible_generated_error *error) {
+    crucible_generated_status status = crucible_generated_scope_check(&stream->scope, error);
+    if (status) return status;
+    signals mask;
+    if (!block(&mask)) return crucible_generated_fail(error, crucible_generated_network, "Cannot block network SIGPIPE");
+    /* The first read can consume bytes delivered during opening. */
+    if (stream->read_once) stream->block.length = 0;
+    stream->read_once = true;
+    if (stream->block.paused && !stream->block.length) {
+        stream->block.paused = false;
+        CURLcode code = curl_easy_pause(stream->easy, CURLPAUSE_CONT);
+        if (code != CURLE_OK) status = crucible_generated_fail(error, crucible_generated_network, curl_easy_strerror(code));
+    }
+    if (!status) status = drive(stream, false, error);
+    if (!status) *chunk = (crucible_generated_blob){stream->block.bytes, stream->block.length};
+    unblock(&mask);
+    return status;
+}
+"#
+
+priv const AUTH_C: str = r#"#include "features.h"
+#include <string.h>
+
+typedef crucible_generated_status status;
+typedef crucible_generated_string string;
+typedef crucible_generated_error error;
+typedef crucible_generated_arena arena;
+#define OK crucible_generated_ok
+#define INVALID crucible_generated_invalid
+#define TRY(call) do { status code_ = (call); if (code_) return code_; } while (0)
+#define VIEW(text) crucible_generated_string_view(text)
+static const yyjson_val *get(const yyjson_val *value, const char *key) { return yyjson_obj_get((yyjson_val *)value, key); }
+static unsigned char lower(unsigned char c) { return c >= 'A' && c <= 'Z' ? (unsigned char)(c + 32) : c; }
+static bool iequal(string a, string b) {
+    if (a.length != b.length) return false;
+    for (size_t i = 0; i < a.length; ++i) if (lower((unsigned char)a.data[i]) != lower((unsigned char)b.data[i])) return false;
+    return true;
+}
+/* A caller-supplied Authorization header bypasses the token provider. */
+static bool preset(const crucible_generated_request *request) {
+    string value = {0};
+    const string prefix = VIEW("Bearer");
+    if (!crucible_generated_header_get(request->headers, VIEW("authorization"), &value)) return false;
+    return value.length > prefix.length + 1 && iequal((string){value.data, prefix.length}, prefix) && value.data[prefix.length] == ' ';
+}
+status crucible_generated_authenticate(crucible_generated_client *client, const yyjson_val *op, const crucible_generated_scope *scope,
+    arena *storage, crucible_generated_request *request, bool *credentials, error *issue) {
+    const crucible_generated_client_config *config = &client->config;
+    *credentials = false;
+    if (!yyjson_get_bool((yyjson_val *)get(op, "bearer"))) return OK;
+    if (preset(request)) { *credentials = true; return OK; }
+    if (!config->token) return OK;
+    bool present = false; string token = {0};
+    TRY(config->token(config->token_user, scope, storage, &present, &token, issue));
+    TRY(crucible_generated_scope_check(scope, issue));
+    if (!present) return OK;
+    if (!token.data && token.length) return crucible_generated_fail(issue, INVALID, "Invalid bearer token view");
+    string parts[] = {VIEW("Bearer "), token}, header;
+    TRY(crucible_generated_concat(storage, parts, 2, &header, issue));
+    TRY(crucible_generated_header_set(storage, &request->headers, VIEW("authorization"), header, issue));
+    *credentials = true; return OK;
+}
+"#

@@ -1,0 +1,222 @@
+/// `client.h` and `client.c`: the client's constructor with the wire schema it embeds, a function
+/// per operation with its iterator or page functions, and the accessor of each modelled error
+/// (Rust `crucible-codegen-c` `client.rs`).
+namespace crucible.codegen.c
+
+/// How many characters of the schema each string holds: C99 guarantees literals of 4095.
+priv const SCHEMA_CHUNK: u64 = 512
+
+/// A symbol the package declares.
+priv struct Symbol {
+    /// The shape a collision is reported at.
+    priv id: crucible.ir.ShapeId
+    priv name: str
+    /// What it names, as a diagnostic says it.
+    priv what: str = ""
+}
+
+/// Every symbol the operations declare.
+priv fn operation_symbols(c: CPackage) -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    for op in c.service.operations {
+        let name = function_name(c, op)
+        let names: Vec<str> = [name.clone(), "${name}_result", "${name}_result_free"]
+        if op.response_mode == .ServerStream { names.push("${name}_next") }
+        if page_functions(c, op) is .Some(pages) {
+            names.push(pages.create.clone())
+            names.push(pages.next.clone())
+        }
+        for n in names { out.push(Symbol { id: op.id.clone(), name: n.clone() }) }
+    }
+    out
+}
+
+/// The two files. `schema`: the text of `schema.json`.
+priv fn client_files(c: CPackage, schema: str) -> Vec<crucible.codegen.GeneratedFile> {
+    let p = c.prefix.clone()
+    let client = client_type(c)
+    let header = std.text.Builder.new()
+    let source = std.text.Builder.new()
+    header.push_str(header_start(c, "CLIENT", ["models.h", "runtime/client_runtime.h"]))
+    header.push_str("\n")
+    header.push_str(crucible.codegen.common.doxygen(linked(c, c.service.docs ?? "HTTP service client."), ""))
+    header.push_str(crucible.codegen.common.doxygen("Construct with client_defaults; free after calls and iterators finish. Concurrent calls require thread-safe callbacks and borrowed user data.", ""))
+    header.push_str("${p}_status ${client}_new(const ${client}_config *config, $client **output, ${p}_error *error);\n")
+    source.push_str("#include \"${c.name}/client.h\"\n\nstatic const ${p}_string schema_chunks[] = {\n")
+    for chunk in chunks(schema, SCHEMA_CHUNK) { source.push_str("    ${view_of(chunk)},\n") }
+    source.push_str("""
+        };
+        ${p}_status ${client}_new(const ${client}_config *config, $client **output, ${p}_error *error) {
+            const ${p}_string endpoint = ${view_of(c.endpoint ?? "")};
+            return ${p}_runtime_new(config, schema_chunks, sizeof(schema_chunks) / sizeof(schema_chunks[0]), endpoint, output, error);
+        }
+
+        """)
+    for op in c.service.operations {
+        if op.response_mode == .ServerStream { push_stream(mut header, mut source, c, op) } else { push_call(mut header, mut source, c, op) }
+    }
+    for entry in c.service.shapes.entries {
+        let .Structure(structure) = entry.value else { continue }
+        if structure.error.is_none() { continue }
+        let native = native_type(c, entry.key)
+        let name = error_accessor(c, entry.key)
+        header.push_str("const $native *$name(const ${p}_result *result);\n")
+        source.push_str("""
+            const $native *$name(const ${p}_result *result) {
+                return result && result->error_shape == &${descriptor(c, entry.key)} ? (const $native *)result->modeled_error : NULL;
+            }
+
+            """)
+    }
+    header.push_str(HEADER_END)
+    [c_file("include/${c.name}/client.h", header.finish()), c_file("src/client.c", source.finish())]
+}
+
+/// `text` in pieces of `size` characters.
+priv fn chunks(text: str, size: u64) -> Vec<str> {
+    let scalars = crucible.codegen.common.scalars(text)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < scalars.len() {
+        let end = std.num.min(at + size, scalars.len())
+        out.push(crucible.codegen.common.scalars_text(scalars, at, end))
+        at = end
+    }
+    out
+}
+
+/// The function that reads a result's error as the modelled one `id` names.
+priv fn error_accessor(c: CPackage, id: crucible.ir.ShapeId) -> str {
+    "${c.prefix}_error_as_${field(c.service.name_of(id))}"
+}
+
+/// What an operation's functions share.
+priv struct CallShape {
+    priv name: str
+    /// The result's type.
+    priv output: str
+    /// The input parameter with its comma, or nothing.
+    priv parameter: str
+    /// What the runtime is passed as the input.
+    priv argument: str
+    /// The operation's name as a string view.
+    priv operation: str
+    priv docs: str
+}
+
+priv fn call_shape(c: CPackage, op: crucible.ir.Operation) -> CallShape {
+    let docs = linked(c, crucible.codegen.common.operation_documentation(c.service, op))
+    CallShape {
+        name: function_name(c, op),
+        output: match op.output {
+            .Some(id) => native_type(c, id)
+            .None => "${c.prefix}_unit"
+        },
+        parameter: match op.input {
+            .Some(id) => "const ${native_type(c, id)} *input, "
+            .None => ""
+        },
+        argument: if op.input.is_some() { "input" } else { "NULL" },
+        operation: view_of(op.name()),
+        docs: crucible.codegen.common.doxygen_for(.Some(docs), op.notes, ""),
+    }
+}
+
+/// A function that opens a response stream, and the one that reads its next item.
+priv fn push_stream(mut header: std.text.Builder, mut source: std.text.Builder, c: CPackage, op: crucible.ir.Operation) {
+    let p = c.prefix.clone()
+    let call = call_shape(c, op)
+    let name = call.name.clone()
+    let opened = "${p}_status $name(${p}_client *client, ${call.parameter}const ${p}_stream_options *options, ${p}_cancelled_fn cancelled, void *cancel_user, ${p}_stream **stream, ${p}_result *opening, ${p}_error *error)"
+    let next = "${p}_status ${name}_next(${p}_stream *stream, bool *has_item, ${name}_result *result, ${p}_error *error)"
+    header.push_str("""
+
+        /** Zero-initialize each result and free it after use. */
+        typedef struct { ${p}_result base; const ${call.output} *value; } ${name}_result;
+        ${call.docs}$opened;
+        /** Reads one item; false has_item with success means complete. */
+        $next;
+        void ${name}_result_free(${name}_result *result);
+
+        """)
+    source.push_str("""
+        $opened {
+            const ${p}_string operation = ${call.operation};
+            return ${p}_stream_open(client, operation, ${call.argument}, options, cancelled, cancel_user, stream, opening, error);
+        }
+        $next {
+            const ${p}_string operation = ${call.operation};
+            if (!result) return ${p}_stream_next(stream, operation, has_item, NULL, error);
+            result->value = NULL;
+            ${p}_status status = ${p}_stream_next(stream, operation, has_item, &result->base, error);
+            if (status == ${p}_ok && *has_item) result->value = (const ${call.output} *)result->base.output;
+            return status;
+        }
+
+        """)
+    source.push_str(result_free(p, name))
+}
+
+/// A function that makes a call, and the two that page through its results.
+priv fn push_call(mut header: std.text.Builder, mut source: std.text.Builder, c: CPackage, op: crucible.ir.Operation) {
+    let p = c.prefix.clone()
+    let call = call_shape(c, op)
+    let name = call.name.clone()
+    let called = "${p}_status $name(${p}_client *client, ${call.parameter}${p}_cancelled_fn cancelled, void *cancel_user, ${name}_result *result, ${p}_error *error)"
+    header.push_str("""
+
+        /** Zero-initialize results. Free before reuse; value borrows base.arena. */
+        typedef struct { ${p}_result base; const ${call.output} *value; } ${name}_result;
+        ${call.docs}$called;
+        void ${name}_result_free(${name}_result *result);
+
+        """)
+    source.push_str("""
+        $called {
+            const ${p}_string operation = ${call.operation};
+            ${p}_status status;
+            if (!result) return ${p}_client_call(client, operation, ${call.argument}, cancelled, cancel_user, NULL, error);
+            result->value = NULL;
+            status = ${p}_client_call(client, operation, ${call.argument}, cancelled, cancel_user, &result->base, error);
+            if (status == ${p}_ok) result->value = (const ${call.output} *)result->base.output;
+            return status;
+        }
+
+        """)
+    source.push_str(result_free(p, name))
+    let .Some(pages) = page_functions(c, op) else { return }
+    let created = "${p}_status ${pages.create}(${p}_client *client, ${call.parameter}${p}_cancelled_fn cancelled, void *cancel_user, ${p}_pages **pages, ${p}_error *error)"
+    let next = "${p}_status ${pages.next}(${p}_pages *pages, bool *has_page, ${name}_result *result, ${p}_error *error)"
+    header.push_str("""
+        /** Creates a lazy page iterator borrowing client; free with pages_free. */
+        $created;
+        /** Fetches one page; false has_page means exhaustion. Free each result. */
+        $next;
+
+        """)
+    source.push_str("""
+        $created {
+            const ${p}_string operation = ${call.operation};
+            return ${p}_pages_new(client, operation, ${call.argument}, cancelled, cancel_user, pages, error);
+        }
+        $next {
+            ${p}_status status;
+            if (!result) return ${p}_pages_next(pages, has_page, NULL, error);
+            result->value = NULL;
+            status = ${p}_pages_next(pages, has_page, &result->base, error);
+            if (status == ${p}_ok && has_page && *has_page) result->value = (const ${call.output} *)result->base.output;
+            return status;
+        }
+
+        """)
+}
+
+/// The function that frees an operation's result.
+priv fn result_free(p: str, name: str) -> str {
+    """
+        void ${name}_result_free(${name}_result *result) {
+            if (result) { ${p}_result_free(&result->base); result->value = NULL; }
+        }
+
+        """
+}

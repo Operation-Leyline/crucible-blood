@@ -1,0 +1,563 @@
+/// The runtime's values, JSON, codec and printing, unchanged from Rust Crucible 0.10.1's
+/// `crucible-codegen-r/runtime/`; `runtime.blood` specializes it per service. Do not edit it here.
+namespace crucible.codegen.r
+
+priv const DEBUG_R: str = r#"# Shared diagnostic formatting never serializes a sensitive value.
+.crucible_debug <- function(value, target = attr(value, 'crucible_target'), depth = 0L) {
+  if (depth > 64L) return('<nesting limit>')
+  if (inherits(value, 'crucible_unset')) return('absent')
+  shape <- if (is.null(target)) NULL else .crucible_shape(target)
+  if (!is.null(shape) && isTRUE(shape$sensitive)) return('*** Sensitive Data Redacted ***')
+  if (is.null(value)) return('null')
+  render <- function(v, member) {
+    if (isTRUE(member$sensitive)) '*** Sensitive Data Redacted ***' else .crucible_debug(v, member$target, depth + 1L)
+  }
+  if (!is.null(shape) && shape$kind == 'structure') {
+    parts <- character()
+    for (name in names(shape$members)) {
+      member <- shape$members[[name]]; v <- value[[member$attribute]]
+      if (!(member$attribute %in% names(value)) || inherits(v, 'crucible_unset')) next
+      parts <- c(parts, paste0(name, '=', render(v, member)))
+    }
+    return(paste0(shape$name, '(', paste(parts, collapse = ', '), ')'))
+  }
+  if (!is.null(shape) && shape$kind == 'union') {
+    member <- shape$members[[value$member]]
+    text <- if (is.null(member)) '*** Sensitive Data Redacted ***' else render(value$value, member)
+    return(paste0(shape$name, '(', value$member, '=', text, ')'))
+  }
+  if (!is.null(shape) && shape$kind == 'list') return(paste0('[', paste(vapply(value, render, '', member = shape$member), collapse = ', '), ']'))
+  if (!is.null(shape) && shape$kind == 'map') {
+    if (isTRUE(shape$key$sensitive) || isTRUE(.crucible_shape(shape$key$target)$sensitive)) return('*** Sensitive Data Redacted ***')
+    return(paste0('{', paste(vapply(names(value), function(key) paste0(key, ': ', render(value[[key]], shape$value)), ''), collapse = ', '), '}'))
+  }
+  if (inherits(value, 'crucible_timestamp')) return(paste0('Timestamp(', .crucible_epoch_text(value), ')'))
+  if (!is.null(shape) && shape$kind %in% c('enum', 'intEnum')) return(paste0(shape$name, '(value=', json_encode(unclass(value)), ')'))
+  if (is.list(value)) return(paste0('[', paste(vapply(value, .crucible_debug, '', depth = depth + 1L), collapse = ', '), ']'))
+  if (is.raw(value)) return(paste0('[', paste(as.integer(value), collapse = ', '), ']'))
+  json_encode(unclass(value))
+}
+#' Human-readable model representation
+#' @param x A generated model, union, enum, or service condition.
+#' @param ... Unused formatting arguments.
+#' @return A single string; sensitive data is redacted and absent members omitted.
+format.crucible_model <- function(x, ...) .crucible_debug(x)
+format.crucible_union <- function(x, ...) .crucible_debug(x)
+format.crucible_enum <- function(x, ...) .crucible_debug(x, attr(x, 'crucible_target'))
+format.crucible_int_enum <- function(x, ...) .crucible_debug(x, attr(x, 'crucible_target'))
+format.crucible_error <- function(x, ...) {
+  if (!is.null(x$model)) return(.crucible_debug(x$model))
+  paste0(class(x)[[1L]], '(*** Sensitive Data Redacted ***)')
+}
+#' Print a generated diagnostic representation
+#' @param x A generated model value or condition.
+#' @param ... Unused printing arguments.
+#' @return The value invisibly.
+print.crucible_model <- function(x, ...) { cat(format(x), '\n', sep = ''); invisible(x) }
+print.crucible_union <- print.crucible_model
+print.crucible_enum <- print.crucible_model
+print.crucible_int_enum <- print.crucible_model
+print.crucible_error <- print.crucible_model
+"#
+
+priv const JSON_R: str = r#".crucible_string <- function(value) {
+  if (!is.character(value) || inherits(value, 'crucible_number') || inherits(value, 'crucible_long') || length(value) != 1L || is.na(value) || !validUTF8(value)) stop('Expected one valid UTF-8 string', call. = FALSE)
+  enc2utf8(value)
+}
+#' Preserves a JSON numeric token without double rounding.
+json_number <- function(value) {
+  value <- .crucible_string(value)
+  if (!grepl('^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$', value)) stop('Invalid JSON number', call. = FALSE)
+  structure(value, class = c('crucible_number', 'character'))
+}
+#' Constructs a JSON object distinct from an unnamed array.
+json_object <- function(...) {
+  value <- list(...)
+  if (length(value) && (is.null(names(value)) || any(names(value) == '') || anyDuplicated(names(value)))) stop('JSON object members must have unique names', call. = FALSE)
+  structure(value, class = c('crucible_object', 'list'))
+}
+.crucible_object <- function(value = list()) {
+  if (!is.list(value) || (length(value) && is.null(names(value)))) stop('Expected JSON object', call. = FALSE)
+  structure(value, class = c('crucible_object', 'list'))
+}
+.crucible_is_object <- function(value) inherits(value, 'crucible_object') || (is.list(value) && !is.null(names(value)))
+#' Parses a UTF-8 JSON string, preserving exact numeric tokens.
+json_parse <- function(text) .crucible_json_parse(text)
+.crucible_json_parse <- function(text, check = NULL) {
+  if (is.raw(text)) text <- rawToChar(text)
+  text <- .crucible_string(text)
+  i <- 1L; size <- nchar(text, type = 'chars')
+  next_check <- 1L
+  peek <- function() {
+    if (!is.null(check) && i >= next_check) {
+      check()
+      next_check <<- i + 256L
+    }
+    if (i > size) '' else substr(text, i, i)
+  }
+  whitespace <- function() { while (i <= size && peek() %in% c(' ', '\t', '\r', '\n')) i <<- i + 1L }
+  fail <- function() stop('Invalid JSON at character ', i, call. = FALSE)
+  string <- function() {
+    begin <- i; i <<- i + 1L
+    while (i <= size) {
+      char <- peek()
+      if (char == '"') {
+        i <<- i + 1L
+        token <- substr(text, begin, i - 1L)
+        result <- tryCatch(jsonlite::fromJSON(token, simplifyVector = FALSE), error = function(e) fail())
+        return(.crucible_string(result))
+      }
+      if (utf8ToInt(char) < 32L) fail()
+      if (char == '\\') {
+        escape <- substr(text, i + 1L, i + 1L)
+        if (!escape %in% c('"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u')) fail()
+        if (escape == 'u') {
+          hex <- substr(text, i + 2L, i + 5L)
+          if (!grepl('^[0-9A-Fa-f]{4}$', hex)) fail()
+          point <- strtoi(hex, 16L)
+          # jsonlite replaces some unpaired surrogates rather than rejecting them.
+          if (point == 0L) stop('R strings cannot represent NUL', call. = FALSE)
+          if (point >= 55296L && point <= 56319L) {
+            low <- substr(text, i + 8L, i + 11L)
+            if (substr(text, i + 6L, i + 7L) != '\\u' || !grepl('^[dD][c-fC-F][0-9A-Fa-f]{2}$', low)) fail()
+            i <<- i + 6L
+          } else if (point >= 56320L && point <= 57343L) fail()
+          i <<- i + 4L
+        }
+        i <<- i + 1L
+      }
+      i <<- i + 1L
+    }
+    fail()
+  }
+  value <- function(depth = 0L) {
+    if (depth > 255L) stop('JSON nesting exceeds 255 levels', call. = FALSE)
+    whitespace(); char <- peek()
+    if (char == '"') return(string())
+    if (char %in% c('{', '[')) {
+      object <- char == '{'; end <- if (object) '}' else ']'
+      i <<- i + 1L; whitespace(); output <- if (object) json_object() else list()
+      if (peek() == end) { i <<- i + 1L; return(output) }
+      repeat {
+        whitespace()
+        if (object) { if (peek() != '"') fail(); key <- string(); whitespace(); if (peek() != ':') fail(); i <<- i + 1L }
+        item <- value(depth + 1L)
+        if (object) output[key] <- list(item) else output[length(output) + 1L] <- list(item)
+        whitespace()
+        if (peek() == end) { i <<- i + 1L; return(output) }
+        if (peek() != ',') fail()
+        i <<- i + 1L
+      }
+    }
+    for (keyword in c('true', 'false', 'null')) {
+      if (substr(text, i, i + nchar(keyword) - 1L) == keyword) {
+        i <<- i + nchar(keyword)
+        return(switch(keyword, true = TRUE, false = FALSE, null = NULL))
+      }
+    }
+    rest <- substr(text, i, size)
+    match <- regexpr('^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?', rest)
+    if (match[1L] != 1L) fail()
+    n <- attr(match, 'match.length'); i <<- i + n
+    json_number(substr(rest, 1L, n))
+  }
+  result <- value(); whitespace(); if (i <= size) fail()
+  result
+}
+#' Encodes a native JSON value into UTF-8 text.
+json_encode <- function(value) {
+  encode <- function(x, depth) {
+    if (depth > 255L) stop('JSON nesting exceeds 255 levels', call. = FALSE)
+    if (is.null(x)) return('null')
+    if (inherits(x, 'crucible_number') || inherits(x, 'crucible_long')) return(as.character(json_number(as.character(x))))
+    if (is.character(x) && length(x) == 1L) return(as.character(jsonlite::toJSON(.crucible_string(x), auto_unbox = TRUE)))
+    if (is.logical(x) && length(x) == 1L && !is.na(x)) return(if (x) 'true' else 'false')
+    if (is.numeric(x) && length(x) == 1L && is.finite(x)) return(as.character(json_number(sprintf('%.17g', x))))
+    if (is.list(x)) {
+      if (.crucible_is_object(x)) {
+        keys <- names(x)
+        entries <- vapply(seq_along(x), function(i) paste0(encode(keys[i], depth + 1L), ':', encode(x[[i]], depth + 1L)), '')
+        return(paste0('{', paste(entries, collapse = ','), '}'))
+      }
+      return(paste0('[', paste(vapply(x, encode, '', depth = depth + 1L), collapse = ','), ']'))
+    }
+    stop('Unsupported JSON value; use lists for arrays and json_object() for objects', call. = FALSE)
+  }
+  encode(value, 0L)
+}
+.crucible_scaled <- function(text, scale = 0L) {
+  text <- as.character(json_number(as.character(text)))
+  negative <- startsWith(text, '-'); text <- sub('^-', '', text)
+  parts <- strsplit(tolower(text), 'e', fixed = TRUE)[[1L]]
+  exponent <- if (length(parts) == 2L) suppressWarnings(as.numeric(parts[2L])) else 0
+  if (!is.finite(exponent) || abs(exponent) > 10000) stop('JSON exponent exceeds supported exact range', call. = FALSE)
+  decimal <- strsplit(parts[1L], '.', fixed = TRUE)[[1L]]
+  digits <- paste0(decimal, collapse = '')
+  shift <- exponent + scale - if (length(decimal) == 2L) nchar(decimal[2L]) else 0L
+  if (shift < 0) {
+    split <- nchar(digits) + shift
+    discarded <- if (split < 1L) digits else substr(digits, split + 1L, nchar(digits))
+    if (grepl('[1-9]', discarded)) stop('Number has unsupported fractional precision', call. = FALSE)
+    digits <- if (split < 1L) '0' else substr(digits, 1L, split)
+  } else if (shift > 0) digits <- paste0(digits, strrep('0', shift))
+  digits <- sub('^0+', '', digits); if (digits == '') digits <- '0'
+  if (negative && digits != '0') paste0('-', digits) else digits
+}
+.crucible_increment <- function(digits) {
+  values <- as.integer(strsplit(digits, '', fixed = TRUE)[[1L]])
+  for (i in rev(seq_along(values))) { if (values[i] < 9L) { values[i] <- values[i] + 1L; return(paste0(values, collapse = '')) }; values[i] <- 0L }
+  paste0('1', paste0(values, collapse = ''))
+}
+.crucible_decrement <- function(digits) {
+  values <- as.integer(strsplit(digits, '', fixed = TRUE)[[1L]])
+  for (i in rev(seq_along(values))) { if (values[i] > 0L) { values[i] <- values[i] - 1L; break }; values[i] <- 9L }
+  value <- sub('^0+', '', paste0(values, collapse = '')); if (value == '') '0' else value
+}
+"#
+
+priv const TYPES_R: str = r#"#' Sentinel omitting an optional model member; NULL represents explicit JSON null.
+UNSET <- structure(list(), class = 'crucible_unset')
+#' Constructs an exact signed 64-bit integer from a decimal string; numeric inputs beyond exact double precision are rejected.
+long <- function(value) {
+  if (inherits(value, 'crucible_number') || inherits(value, 'crucible_long')) value <- as.character(value)
+  if (is.numeric(value)) {
+    if (length(value) != 1L || !is.finite(value) || value != trunc(value) || abs(value) > 9007199254740991) stop('Use a decimal string for exact signed 64-bit integers', call. = FALSE)
+    value <- sprintf('%.0f', value)
+  }
+  value <- .crucible_scaled(.crucible_string(value))
+  negative <- startsWith(value, '-'); digits <- sub('^-', '', value)
+  limit <- if (negative) '9223372036854775808' else '9223372036854775807'
+  if (nchar(digits) > 19L || (nchar(digits) == 19L && digits > limit)) stop('Signed 64-bit integer out of range', call. = FALSE)
+  structure(value, class = c('crucible_long', 'character'))
+}
+#' Constructs an exact seconds and nanoseconds timestamp; nanoseconds must be in [0, 1000000000).
+timestamp <- function(seconds, nanoseconds = 0L) {
+  seconds <- long(seconds)
+  if (!is.numeric(nanoseconds) || length(nanoseconds) != 1L || !is.finite(nanoseconds) || nanoseconds < 0 || nanoseconds >= 1e9 || nanoseconds != trunc(nanoseconds)) stop('Nanoseconds must be an integer in [0, 1000000000)', call. = FALSE)
+  structure(list(seconds = seconds, nanoseconds = as.integer(nanoseconds)), class = 'crucible_timestamp')
+}
+.crucible_epoch <- function(value) {
+  scaled <- .crucible_scaled(value, 9L)
+  negative <- startsWith(scaled, '-'); digits <- sub('^-', '', scaled)
+  digits <- paste0(strrep('0', max(0L, 10L - nchar(digits))), digits)
+  seconds <- substr(digits, 1L, nchar(digits) - 9L)
+  nano <- as.integer(substr(digits, nchar(digits) - 8L, nchar(digits)))
+  if (negative && nano > 0L) { seconds <- paste0('-', .crucible_increment(seconds)); nano <- 1e9 - nano } else if (negative) seconds <- paste0('-', seconds)
+  timestamp(seconds, nano)
+}
+.crucible_epoch_text <- function(value) {
+  seconds <- as.character(value$seconds); nano <- value$nanoseconds
+  if (nano == 0L) return(seconds)
+  if (startsWith(seconds, '-')) { seconds <- paste0('-', .crucible_decrement(sub('^-', '', seconds))); nano <- 1e9 - nano }
+  paste0(seconds, '.', sub('0+$', '', sprintf('%09d', as.integer(nano))))
+}
+.crucible_days <- function(year, month, day) {
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) stop('Invalid calendar date', call. = FALSE)
+  leap <- year %% 4L == 0L && (year %% 100L != 0L || year %% 400L == 0L)
+  lengths <- c(31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+  if (day > lengths[month]) stop('Invalid calendar date', call. = FALSE)
+  y <- year - if (month <= 2) 1 else 0
+  era <- floor(y / 400); yoe <- y - era * 400
+  doy <- floor((153 * (month + if (month > 2) -3 else 9) + 2) / 5) + day - 1
+  era * 146097 + yoe * 365 + floor(yoe / 4) - floor(yoe / 100) + doy - 719468
+}
+.crucible_calendar <- function(value) {
+  seconds <- as.numeric(as.character(value$seconds))
+  if (seconds < -62135596800 || seconds > 253402300799) stop('Text timestamps require years 0001 through 9999', call. = FALSE)
+  days <- floor(seconds / 86400); rest <- seconds - days * 86400
+  z <- days + 719468; era <- floor(z / 146097); doe <- z - era * 146097
+  yoe <- floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+  year <- yoe + era * 400
+  doy <- doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100)); mp <- floor((5 * doy + 2) / 153)
+  day <- doy - floor((153 * mp + 2) / 5) + 1; month <- mp + if (mp < 10) 3 else -9
+  year <- year + if (month <= 2) 1 else 0
+  list(year = year, month = month, day = day, hour = floor(rest / 3600), minute = floor(rest %% 3600 / 60), second = rest %% 60, weekday = (days + 4) %% 7 + 1)
+}
+.crucible_time_decode <- function(value, format) {
+  if (format == 'epoch-seconds') {
+    if (!inherits(value, 'crucible_number') && !is.numeric(value)) stop('Epoch timestamp must be a JSON number', call. = FALSE)
+    return(.crucible_epoch(if (is.numeric(value)) sprintf('%.17g', value) else value))
+  }
+  value <- .crucible_string(value)
+  if (format == 'http-date') {
+    m <- regmatches(value, regexec('^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), ([0-9]{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT$', value))[[1L]]
+    if (!length(m)) stop('Invalid HTTP date', call. = FALSE)
+    months <- c('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec')
+    result <- .crucible_time_decode(sprintf('%s-%02d-%sT%s:%s:%sZ', m[5L], match(m[4L], months), m[3L], m[6L], m[7L], m[8L]), 'date-time')
+    if (.crucible_time_encode(result, 'http-date') != value) stop('Invalid HTTP date weekday', call. = FALSE)
+    return(result)
+  }
+  m <- regmatches(value, regexec('^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$', value))[[1L]]
+  if (!length(m)) stop('Invalid RFC 3339 timestamp', call. = FALSE)
+  n <- as.integer(m[2L:7L]); if (n[4L] > 23L || n[5L] > 59L || n[6L] > 59L) stop('Invalid timestamp clock', call. = FALSE)
+  seconds <- .crucible_days(n[1L], n[2L], n[3L]) * 86400 + n[4L] * 3600 + n[5L] * 60 + n[6L]
+  if (m[9L] != 'Z') { hours <- as.integer(substr(m[9L], 2L, 3L)); minutes <- as.integer(substr(m[9L], 5L, 6L)); if (hours > 23 || minutes > 59) stop('Invalid timestamp offset', call. = FALSE); seconds <- seconds - (if (startsWith(m[9L], '-')) -1 else 1) * (hours * 3600 + minutes * 60) }
+  nano <- if (m[8L] == '') 0L else as.integer(paste0(sub('^[.]', '', m[8L]), strrep('0', 10L - nchar(m[8L]))))
+  result <- timestamp(seconds, nano); .crucible_calendar(result); result
+}
+.crucible_time_encode <- function(value, format) {
+  if (!inherits(value, 'crucible_timestamp')) stop('Expected timestamp()', call. = FALSE)
+  if (format == 'epoch-seconds') return(json_number(.crucible_epoch_text(value)))
+  p <- .crucible_calendar(value)
+  if (format == 'http-date') return(sprintf('%s, %02d %s %04d %02d:%02d:%02d GMT', c('Sun','Mon','Tue','Wed','Thu','Fri','Sat')[p$weekday], p$day, c('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec')[p$month], p$year, p$hour, p$minute, p$second))
+  paste0(sprintf('%04d-%02d-%02dT%02d:%02d:%02d', p$year,p$month,p$day,p$hour,p$minute,p$second), if (value$nanoseconds) paste0('.',sub('0+$','',sprintf('%09d',value$nanoseconds))) else '', 'Z')
+}
+.crucible_condition <- function(class, message, ...) structure(c(list(message = message, call = NULL), list(...)), class = c(class, 'crucible_error', 'error', 'condition'))
+.crucible_cleanups <- function() {
+  callbacks <- list()
+  next_id <- 0
+  list(add = function(callback) {
+    next_id <<- next_id + 1
+    id <- as.character(next_id)
+    callbacks[[id]] <<- callback
+    function() { callbacks[[id]] <<- NULL; invisible(NULL) }
+  }, run = function() {
+    pending <- callbacks
+    callbacks <<- list()
+    for (callback in pending) callback()
+    invisible(NULL)
+  })
+}
+#' Constructs a cancellation environment with cancel and check methods; an optional predicate is polled by check.
+cancellation_token <- function(predicate = NULL) {
+  if (!is.null(predicate) && !is.function(predicate)) stop('Cancellation predicate must be a function', call. = FALSE)
+  token <- new.env(parent = emptyenv()); cancelled <- FALSE
+  callbacks <- .crucible_cleanups()
+  attr(token, 'crucible_on_cancel') <- callbacks$add
+  token$cancel <- function() { cancelled <<- TRUE; callbacks$run() }
+  token$check <- function() { if (!cancelled && !is.null(predicate) && isTRUE(predicate())) token$cancel(); if (cancelled) stop(.crucible_condition('crucible_cancelled', 'Request cancelled')); invisible(NULL) }
+  token
+}
+.crucible_now <- function() .Call(C_crucible_now)
+.crucible_scope <- function(timeout, cancellation) {
+  deadline <- .crucible_now() + timeout
+  scope <- new.env(parent = emptyenv())
+  scope$remaining <- function() max(0, deadline - .crucible_now())
+  scope$check <- function() { if (!is.null(cancellation)) cancellation$check(); if (scope$remaining() <= 0) stop(.crucible_condition('crucible_deadline', 'Request deadline exceeded')); invisible(NULL) }
+  scope$wait <- function(seconds) { end <- .crucible_now() + seconds; repeat { scope$check(); left <- end - .crucible_now(); if (left <= 0) return(invisible(NULL)); Sys.sleep(min(.025, left, scope$remaining())) } }
+  scope
+}
+"#
+
+priv const CODEC_R: str = r#".crucible_shape <- function(target) {
+  shape <- .crucible_schema$shapes[[target]]
+  if (is.null(shape)) stop('Unknown model shape: ', target, call. = FALSE)
+  shape
+}
+.crucible_document <- function(value, target, encode = FALSE) {
+  if (is.null(value)) return(NULL)
+  shape <- .crucible_shape(target)
+  if (shape$kind %in% c('structure', 'union')) {
+    if (!.crucible_is_object(value)) stop('Expected document object', call. = FALSE)
+    result <- json_object()
+    for (name in names(shape$members)) {
+      member <- shape$members[[name]]
+      if (name %in% names(value)) result[name] <- list(.crucible_document(value[[name]], member$target, encode))
+    }
+    if (shape$kind == 'union') for (name in setdiff(names(value), names(shape$members))) result[name] <- value[name]
+    return(result)
+  }
+  if (shape$kind == 'list') return(lapply(value, .crucible_document, target = shape$member$target, encode = encode))
+  if (shape$kind == 'map') return(.crucible_object(lapply(value, .crucible_document, target = shape$value$target, encode = encode)))
+  value
+}
+.crucible_model <- function(target, members) structure(members, class = c(.crucible_shape(target)$name, 'crucible_model', 'list'), crucible_target = target)
+.crucible_union <- function(target, member, value) {
+  member <- .crucible_string(member)
+  structure(list(member = member, value = value), class = c(.crucible_shape(target)$name, 'crucible_union', 'list'), crucible_target = target)
+}
+.crucible_number_value <- function(value) {
+  if (inherits(value, 'crucible_number') || inherits(value, 'crucible_long')) return(json_number(as.character(value)))
+  if (is.numeric(value) && length(value) == 1L && is.finite(value)) return(json_number(sprintf('%.17g', value)))
+  stop('Expected a finite number', call. = FALSE)
+}
+.crucible_canonical_number <- function(value) {
+  text <- as.character(.crucible_number_value(value)); parts <- strsplit(tolower(text), 'e', fixed = TRUE)[[1L]]
+  exponent <- if (length(parts) == 2L) parts[2L] else '0'
+  negative <- startsWith(parts[1L], '-'); coefficient <- sub('^-', '', parts[1L])
+  fraction <- if (grepl('.', coefficient, fixed = TRUE)) nchar(sub('^[^.]*[.]', '', coefficient)) else 0L
+  coefficient <- sub('^0+', '', gsub('.', '', coefficient, fixed = TRUE))
+  if (coefficient == '') return(c('0', '0'))
+  trimmed <- sub('0+$', '', coefficient); adjustment <- nchar(coefficient) - nchar(trimmed) - fraction
+  coefficient <- paste0(if (negative) '-' else '', trimmed)
+  normalize <- function(x) { sign <- startsWith(x, '-'); digits <- sub('^0+', '', sub('^[+-]', '', x)); if (digits == '') '0' else paste0(if (sign) '-' else '', digits) }
+  exponent <- normalize(exponent)
+  step <- function(x, up) {
+    negative <- startsWith(x, '-'); digits <- strsplit(sub('^-', '', x), '', fixed = TRUE)[[1L]]
+    add <- up != negative
+    if (!add && x == '0') return('-1')
+    carry <- 1L; index <- length(digits)
+    while (index > 0L && carry != 0L) {
+      digit <- as.integer(digits[index]) + if (add) carry else -carry
+      carry <- if (digit > 9L || digit < 0L) 1L else 0L
+      digits[index] <- as.character((digit + 10L) %% 10L); index <- index - 1L
+    }
+    if (carry != 0L) digits <- c('1', digits)
+    normalize(paste0(if (negative) '-' else '', paste0(digits, collapse = '')))
+  }
+  if (adjustment != 0L) for (ignored in seq_len(abs(adjustment))) exponent <- step(exponent, adjustment > 0L)
+  c(coefficient, exponent)
+}
+#' Constructs an exact arbitrary precision integer from a decimal string.
+big_integer <- function(value) {
+  number <- json_number(as.character(value)); canonical <- .crucible_canonical_number(number)
+  if (startsWith(canonical[2L], '-')) stop('Expected integral arbitrary precision number', call. = FALSE)
+  structure(as.character(number), class = c('crucible_big_integer', 'crucible_number', 'character'))
+}
+#' Constructs an exact arbitrary precision decimal from a decimal string.
+big_decimal <- function(value) {
+  number <- json_number(as.character(value))
+  structure(as.character(number), class = c('crucible_big_decimal', 'crucible_number', 'character'))
+}
+.crucible_int_enum <- function(value, name) {
+  value <- as.numeric(as.character(long(.crucible_number_value(value))))
+  if (value < -2147483648 || value > 2147483647) stop('IntEnum value out of range', call. = FALSE)
+  structure(value, class = c(name, 'crucible_int_enum', 'numeric'))
+}
+.crucible_value_key <- function(value) {
+  if (inherits(value, 'crucible_number') || is.numeric(value)) return(paste0('n', json_encode(as.list(.crucible_canonical_number(value)))))
+  if (.crucible_is_object(value)) {
+    keys <- sort(as.character(names(value)), method = 'radix')
+    return(paste0('o', json_encode(lapply(keys, function(key) list(key, .crucible_value_key(value[[key]]))))))
+  }
+  if (is.list(value)) return(paste0('a', json_encode(lapply(value, .crucible_value_key))))
+  paste0('v', json_encode(value))
+}
+.crucible_codec <- function(value, target, encode = FALSE, format = NULL, depth = 0L) {
+  if (depth > 255L) stop('Model nesting exceeds 255 levels', call. = FALSE)
+  shape <- .crucible_shape(target); kind <- shape$kind
+  child <- function(value, description) .crucible_codec(value, description$target, encode, description$format, depth + 1L)
+  if (is.null(value) && kind != 'document') stop('Unexpected null for ', target, call. = FALSE)
+  if (kind == 'document') { json_encode(value); return(value) }
+  if (kind == 'unit') { if (!.crucible_is_object(value) || length(value)) stop('Expected unit object', call. = FALSE); return(json_object()) }
+  if (kind == 'string') { if (inherits(value,'crucible_number') || inherits(value,'crucible_long')) stop('Expected string, not number', call. = FALSE); return(.crucible_string(value)) }
+  if (kind == 'boolean') { if (!is.logical(value) || length(value) != 1L || is.na(value)) stop('Expected boolean', call. = FALSE); return(value) }
+  if (kind %in% c('bigInteger', 'bigDecimal')) {
+    expected <- if (kind == 'bigInteger') 'crucible_big_integer' else 'crucible_big_decimal'
+    if (encode && !inherits(value, expected)) stop('Expected exact arbitrary precision wrapper', call. = FALSE)
+    result <- if (kind == 'bigInteger') big_integer(.crucible_number_value(value)) else big_decimal(.crucible_number_value(value))
+    return(if (encode) json_number(as.character(result)) else result)
+  }
+  if (kind == 'intEnum') {
+    if (encode && !inherits(value, shape$name)) stop('Wrong intEnum type', call. = FALSE)
+    result <- structure(.crucible_int_enum(value, shape$name), crucible_target = target)
+    return(if (encode) as.numeric(result) else result)
+  }
+  if (kind %in% c('byte', 'short', 'integer', 'long')) {
+    if (encode && kind == 'long' && !inherits(value, 'crucible_long') && (!is.numeric(value) || abs(value) > 9007199254740991)) stop('Expected long() or exactly representable integer', call. = FALSE)
+    result <- long(.crucible_number_value(value))
+    if (kind == 'long') return(if (encode) json_number(as.character(result)) else result)
+    result <- as.numeric(as.character(result)); bounds <- switch(kind, byte = c(-128,127), short = c(-32768,32767), integer = c(-2147483648,2147483647))
+    if (result < bounds[1L] || result > bounds[2L]) stop('Integer out of range', call. = FALSE)
+    return(result)
+  }
+  if (kind %in% c('float', 'double')) {
+    result <- suppressWarnings(as.numeric(as.character(.crucible_number_value(value))))
+    if (kind == 'float') result <- readBin(writeBin(result, raw(), size = 4L), 'numeric', n = 1L, size = 4L)
+    if (!is.finite(result)) stop('Floating point overflow', call. = FALSE)
+    return(result)
+  }
+  if (kind == 'timestamp') {
+    if (is.null(format)) format <- shape$format
+    return(if (encode) .crucible_time_encode(value, format) else .crucible_time_decode(value, format))
+  }
+  if (kind == 'blob') {
+    if (encode) { if (!is.raw(value)) stop('Expected raw blob', call. = FALSE); return(as.character(openssl::base64_encode(value))) }
+    text <- .crucible_string(value)
+    if (!grepl('^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$', text, perl = TRUE)) stop('Invalid padded base64', call. = FALSE)
+    decoded <- openssl::base64_decode(text)
+    if (as.character(openssl::base64_encode(decoded)) != text) stop('Noncanonical base64', call. = FALSE)
+    return(decoded)
+  }
+  if (kind == 'enum') {
+    if (encode && !inherits(value, shape$name)) stop('Wrong enum type', call. = FALSE)
+    result <- .crucible_string(value)
+    return(if (encode) as.character(result) else structure(result, class = c(shape$name, 'crucible_enum', 'character'), crucible_target = target))
+  }
+  if (kind == 'list') {
+    if (!is.list(value) || .crucible_is_object(value)) stop('Expected list array', call. = FALSE)
+    result <- lapply(value, function(item) {
+      if (is.null(item)) { if (!isTRUE(shape$sparse)) stop('Dense list cannot contain null', call. = FALSE); return(NULL) }
+      child(item, shape$member)
+    })
+    if (isTRUE(shape$set)) {
+      wire <- if (encode) result else lapply(result, function(item) .crucible_codec(item, shape$member$target, TRUE, shape$member$format))
+      if (anyDuplicated(vapply(wire, .crucible_value_key, ''))) stop('Set members must be unique', call. = FALSE)
+    }
+    return(result)
+  }
+  if (kind == 'map') {
+    if (!.crucible_is_object(value)) stop('Expected named list map', call. = FALSE)
+    if (anyDuplicated(names(value))) stop('Map keys must be unique', call. = FALSE)
+    for (key in names(value)) .crucible_string(key)
+    return(.crucible_object(lapply(value, function(item) {
+      if (is.null(item)) { if (!isTRUE(shape$sparse)) stop('Dense map cannot contain null', call. = FALSE); return(NULL) }
+      child(item, shape$value)
+    })))
+  }
+  if (kind == 'union') {
+    if (encode) {
+      if (!inherits(value, shape$name) || !identical(attr(value, 'crucible_target'), target)) stop('Wrong union type', call. = FALSE)
+      member <- value$member; item <- value$value
+      description <- shape$members[[member]]
+      if (!is.null(description) && !is.null(item)) item <- child(item, description) else if (is.null(description)) json_encode(item)
+      output <- json_object(); output[member] <- list(item); return(output)
+    }
+    if (!.crucible_is_object(value) || length(value) != 1L) stop('Union requires exactly one member', call. = FALSE)
+    member <- names(value)[1L]; item <- value[[1L]]; description <- shape$members[[member]]
+    if (!is.null(description) && !is.null(item)) item <- child(item, description)
+    return(.crucible_union(target, member, item))
+  }
+  if (kind == 'structure') {
+    if (encode && (!inherits(value, shape$name) || !identical(attr(value, 'crucible_target'), target))) stop('Wrong model type for ', target, call. = FALSE)
+    if (!is.list(value) || (!encode && !.crucible_is_object(value))) stop('Expected structure object', call. = FALSE)
+    output <- json_object()
+    for (name in names(shape$members)) {
+      description <- shape$members[[name]]; attribute <- description$attribute; optional <- isTRUE(description$optional)
+      key <- if (encode) attribute else name
+      present <- key %in% names(value); item <- value[[key]]
+      if (encode) {
+        if (!present || inherits(item, 'crucible_unset')) { if (!optional) stop('Missing required member: ', name, call. = FALSE); next }
+      } else if (!present) {
+        item <- description$default
+        if (is.null(item)) { if (!optional) stop('Missing required member: ', name, call. = FALSE); output[attribute] <- list(UNSET); next }
+      }
+      decoded <- if (optional && is.null(item)) NULL else child(item, description)
+      output[if (encode) name else attribute] <- list(decoded)
+    }
+    return(if (encode) output else .crucible_model(target, unclass(output)))
+  }
+  stop('Unsupported model kind: ', kind, call. = FALSE)
+}
+.crucible_bound <- function(value) {
+  if (inherits(value, 'crucible_number')) return(as.character(value))
+  if (is.character(value)) return(.crucible_string(value))
+  if (is.numeric(value) || is.logical(value)) return(json_encode(value))
+  if (is.list(value) && !.crucible_is_object(value)) return(paste(vapply(value, function(item) {
+    text <- .crucible_bound(item)
+    if (text == '' || grepl('[,"\\\\]', text) || trimws(text) != text) json_encode(text) else text
+  }, ''), collapse = ', '))
+  stop('Expected bound scalar or list', call. = FALSE)
+}
+.crucible_header <- function(description, text, format = NULL) {
+  shape <- .crucible_shape(description$target)
+  if (shape$kind == 'list') {
+    if (trimws(text) == '') return(list())
+    item <- .crucible_shape(shape$member$target)
+    item_format <- if (!is.null(format)) format else if (!is.null(shape$member$format)) shape$member$format else item$format
+    http_date <- item$kind == 'timestamp' && identical(item_format, 'http-date')
+    parts <- list(); part <- ''; quoted <- FALSE; escaped <- FALSE
+    append <- function() { value <- trimws(part); if (startsWith(value, '"')) value <- json_parse(value); parts[[length(parts) + 1L]] <<- .crucible_header(shape$member, value, format); part <<- '' }
+    for (char in strsplit(text, '', fixed = TRUE)[[1L]]) {
+      # The comma after an HTTP-date weekday belongs to the date, not the list.
+      if (char == ',' && !quoted && !(http_date && grepl('^[A-Za-z]{3}$', trimws(part)))) { append(); next }
+      part <- paste0(part, char)
+      if (escaped) escaped <- FALSE else if (char == '\\' && quoted) escaped <- TRUE else if (char == '"') quoted <- !quoted
+    }
+    if (quoted) stop('Unterminated quoted header', call. = FALSE)
+    append(); return(parts)
+  }
+  if (shape$kind %in% c('byte','short','integer','long','float','double','boolean','intEnum','bigInteger','bigDecimal') || (shape$kind == 'timestamp' && identical(if (is.null(format)) description$format else format, 'epoch-seconds'))) return(json_parse(text))
+  text
+}
+"#

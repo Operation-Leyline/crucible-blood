@@ -1,0 +1,186 @@
+/// A snippet's values: a typed value as an R expression built with the package's own constructors
+/// (Rust `crucible-codegen-r` `snippet.rs`, `Literal`).
+namespace crucible.codegen.r
+
+/// How deep a sample value is written out.
+priv const MAX_VALUE_DEPTH: u64 = 128
+
+/// The longest call written on one line, in bytes of its arguments.
+priv const FLAT_WIDTH: u64 = 60
+
+/// The largest magnitude `long()`, which `timestamp()` applies to the seconds, takes as a number: a
+/// double's exact range.
+priv const EXACT_DOUBLE: i64 = 9007199254740991
+
+/// `node` with every structure's defaulted members filled in where the value leaves them out: a
+/// model constructor requires a member that is not optional on the client even when the model gives
+/// it a default, and an example may leave it out.
+priv fn with_defaults(service: crucible.ir.Service, node: crucible.codegen.common.ValueNode, depth: u64) -> crucible.codegen.common.ValueNode {
+    if depth > MAX_VALUE_DEPTH { return node.clone() }
+    let kind: crucible.codegen.common.ValueKind = match node.kind {
+        .Structure(fields) => .Structure(filled_fields(service, node.target, fields, depth))
+        .List(items) => .List([with_defaults(service, item, depth + 1) for item in items])
+        .Map(entries) => .Map([crucible.codegen.common.ValueEntry { key: e.key.clone(), value: with_defaults(service, e.value, depth + 1) } for e in entries])
+        .Union(arm) => {
+            let set = arm.view()
+            .Union(Box.new(crucible.codegen.common.ValueField { member: set.member.clone(), value: with_defaults(service, set.value, depth + 1) }))
+        }
+        _ => node.kind.clone()
+    }
+    crucible.codegen.common.ValueNode { target: node.target.clone(), kind }
+}
+
+/// The structure's members in model order, each with its value or its default.
+priv fn filled_fields(service: crucible.ir.Service, target: crucible.ir.ShapeId, fields: Vec<crucible.codegen.common.ValueField>, depth: u64) -> Vec<crucible.codegen.common.ValueField> {
+    let .Some(structure) = crucible.codegen.common.structure_of(service, .Some(target.clone())) else { return fields.clone() }
+    let out: Vec<crucible.codegen.common.ValueField> = []
+    for m in structure.members {
+        let present = false
+        for f in fields {
+            if f.member.name != m.name { continue }
+            present = true
+            out.push(crucible.codegen.common.ValueField { member: m.clone(), value: with_defaults(service, f.value, depth + 1) })
+            break
+        }
+        if present || m.optional_on_client() || m.idempotency_token { continue }
+        if m.default is .Some(value) {
+            out.push(crucible.codegen.common.ValueField { member: m.clone(), value: crucible.codegen.common.member_value(service, m, value) })
+        }
+    }
+    out
+}
+
+/// One argument of a call: its name, for a named one, and its value.
+priv struct Argument {
+    priv label: Option<str>
+    priv node: crucible.codegen.common.ValueNode
+}
+
+/// The value as an R expression, nested values indented one level past `indent`.
+priv fn value_expr(service: crucible.ir.Service, node: crucible.codegen.common.ValueNode, indent: str, depth: u64) -> str {
+    if depth > MAX_VALUE_DEPTH { return "NULL" }
+    let constructor = service.name_of(node.target)
+    match node.kind {
+        .Null => "NULL"
+        // A union arm that carries nothing encodes an empty object, which `list()`, an empty array,
+        // would not.
+        .Unit => "json_object()"
+        .Boolean(value) => boolean(value)
+        .String(text) => string_expr(service, node.target, text)
+        .Number { kind, text } => {
+            let number = number_expr(kind, text)
+            if service.shape(node.target) is .Some(shape) && shape is .IntEnum(_) { "$constructor($number)" } else { number }
+        }
+        .Timestamp(instant) => timestamp_expr(instant)
+        .Blob(bytes) => blob_expr(bytes)
+        .Document(value) => "json_parse(${raw_string(crucible.codegen.common.source_json(crucible.ir.json_compact(value)))})"
+        .Enum(value) => "$constructor(${literal(value.value)})"
+        .IntEnum(value) => "$constructor(${value.value})"
+        .List(items) => call_expr(service, "list", [Argument { label: .None, node: item.clone() } for item in items], indent, depth)
+        .Map(entries) => {
+            // An empty named list is an empty array to the codec.
+            if entries.is_empty() { return "json_object()" }
+            call_expr(service, "list", [Argument { label: .Some(map_key(e.key)), node: e.value.clone() } for e in entries], indent, depth)
+        }
+        .Structure(fields) => call_expr(service, constructor, [Argument { label: .Some(argument(field(f.member.name))), node: f.value.clone() } for f in fields], indent, depth)
+        // The constructor takes the arm's model name, as the wire spells it, and its value.
+        .Union(arm) => {
+            let set = arm.view()
+            let label = literal(set.member.name)
+            let inner = "$indent$INDENT"
+            let value = value_expr(service, set.value, inner, depth + 1)
+            if !value.contains("\n") && label.len() + value.len() < FLAT_WIDTH { return "$constructor($label, $value)" }
+            "$constructor(\n$inner$label,\n$inner$value\n$indent)"
+        }
+    }
+}
+
+/// A call `name(...)`: on one line when its arguments are few, short and flat, else one argument
+/// per line. A timestamp argument is preceded by a comment with its RFC 3339 form, since
+/// `timestamp()` takes epoch seconds.
+priv fn call_expr(service: crucible.ir.Service, name: str, arguments: Vec<Argument>, indent: str, depth: u64) -> str {
+    if arguments.is_empty() { return "$name()" }
+    let inner = "$indent$INDENT"
+    let rendered: Vec<str> = []
+    let flat = arguments.len() <= 2
+    let width: u64 = 0
+    for a in arguments {
+        let value = value_expr(service, a.node, inner, depth + 1)
+        let text = match a.label {
+            .Some(label) => "$label = $value"
+            .None => value
+        }
+        if a.node.is_aggregate() || a.node.kind is .Timestamp(_) { flat = false }
+        width += text.len()
+        rendered.push(text)
+    }
+    if flat && width < FLAT_WIDTH { return "$name(${std.text.join(rendered, ", ")})" }
+    let lines: Vec<str> = []
+    for i in 0..arguments.len() {
+        let note = match arguments[i].node.kind {
+            .Timestamp(instant) => "$inner# ${instant.rfc3339}\n"
+            _ => ""
+        }
+        lines.push("$note$inner${rendered[i]}")
+    }
+    "$name(\n${std.text.join(lines, ",\n")}\n$indent)"
+}
+
+/// A string, or a value outside an enum's list, still built with its constructor: the codec checks
+/// the class. An R string cannot hold a NUL, which R refuses even escaped, so the value leaves it
+/// out.
+priv fn string_expr(service: crucible.ir.Service, target: crucible.ir.ShapeId, text: str) -> str {
+    let quoted = literal(text.replace("\0", ""))
+    if service.shape(target) is .Some(shape) && shape is .Enum(_) { "${service.name_of(target)}($quoted)" } else { quoted }
+}
+
+priv fn number_expr(kind: crucible.ir.SimpleKind, text: str) -> str {
+    match kind {
+        .Long => "long(${literal(text)})"
+        .BigInteger => "big_integer(${literal(text)})"
+        .BigDecimal => "big_decimal(${literal(text)})"
+        _ => if text == "Infinity" { "Inf" } else if text == "-Infinity" { "-Inf" } else { text.clone() }
+    }
+}
+
+priv fn timestamp_expr(instant: crucible.codegen.common.TimestampValue) -> str {
+    let exact = instant.seconds <= EXACT_DOUBLE && instant.seconds >= -EXACT_DOUBLE
+    let seconds = if exact { "${instant.seconds}" } else { literal("${instant.seconds}") }
+    if instant.nanos == 0 { "timestamp($seconds)" } else { "timestamp($seconds, ${instant.nanos}L)" }
+}
+
+/// Bytes as the ASCII text they spell, or one by one.
+priv fn blob_expr(bytes: Vec<u8>) -> str {
+    if bytes.is_empty() { return "raw(0)" }
+    let text = std.text.Builder.new()
+    let hex = std.text.Builder.new()
+    let printable = true
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b >= 0x7f { printable = false }
+        let _ = text.push_scalar(b.to_u32())
+        hex.push_str(if i > 0 { ", 0x" } else { "0x" })
+        hex.push_hex(b.to_u64(), 2, .Lower)
+    }
+    if printable { "charToRaw(${literal(text.finish())})" } else { "as.raw(c(${hex.finish()}))" }
+}
+
+/// A map key as an argument name: bare when syntactic, else a string, which R accepts as an
+/// argument name and which spells any key.
+priv fn map_key(node: crucible.codegen.common.ValueNode) -> str {
+    let name = match node.kind {
+        .Enum(value) => value.value.clone()
+        .String(text) => text.clone()
+        _ => ""
+    }
+    if is_syntactic(name) { name } else { literal(name) }
+}
+
+/// JSON text as an R raw string, so it reads as the JSON it is: escapes inside it stay JSON
+/// escapes, which `json_parse` reads. The dashes grow until the closing delimiter cannot occur in
+/// the text.
+priv fn raw_string(text: str) -> str {
+    let dashes: str = ""
+    while text.contains(")$dashes\"") { dashes.push("-") }
+    "r\"$dashes($text)$dashes\""
+}

@@ -1,0 +1,233 @@
+/// The C client target (Rust `crucible-codegen-c`): a C17 CMake package for one service.
+/// - `include/<package>/models.h`, `src/models.c`: a type per shape, and the codec's tables
+/// - `include/<package>/client.h`, `src/client.c`: a function per operation
+/// - `permissions` and `roles`, a header and source each: the service's authorization catalogue,
+///   where it has one
+/// - `include/<package>/runtime/`, `src/`: the runtime (codec, transport, retries, streaming)
+/// - `CMakeLists.txt`, `cmake/Config.cmake.in`, `Doxyfile`, and the package's guides and records
+namespace crucible.codegen.c
+
+/// Generates the package.
+pub layer crucible.codegen.c.C: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .C }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { c_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        c_tree(c_package_of(model, opts))?
+    }
+}
+
+/// Describes what the package shows its callers.
+pub layer crucible.codegen.c.CSurface: crucible.codegen.SurfaceGenerator {
+    fn surface(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Surface fails { crucible.codegen.CodegenError } {
+        let c = c_package_of(model, opts)
+        let out = c_surface(c)
+        out.guide = .Some(crucible.codegen.common.guide_document(model, out, c_guide(c)))
+        out
+    }
+}
+
+priv fn c_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new([
+        .NonBlobPayload, .ErrorDocumentation, .VersionHeader, .UnversionedRequired, .MediaTypeHeaders, .ErrorPayload,
+        .GreedyLabels, .IntEnum, .BigInteger, .BigDecimal, .Sparse, .Clearable, .ServerStreaming,
+    ])
+}
+
+/// Refuses a service with channels, which the client has no connection for, or with retryable error
+/// reasons, which its retries do not read: lowering records no feature use for either, so `emit`
+/// does not see them.
+priv fn check_features(service: crucible.ir.Service) fails { crucible.codegen.CodegenError } {
+    let uses: Vec<crucible.ir.FeatureUse> = []
+    for channel in service.channels {
+        uses.push(crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") })
+    }
+    for entry in service.shapes.entries {
+        let .Structure(structure) = entry.value else { continue }
+        if structure.error is .Some(info) && info.retryable_reasons.is_some() {
+            uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+        }
+    }
+    let diagnostics = c_capabilities().check(uses)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+}
+
+/// The package's files, or every reason it cannot be generated.
+priv fn c_tree(c: CPackage) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    check_features(c.service)?
+    let diagnostics = crucible.ir.Diagnostics.new()
+    check_options(c, mut diagnostics)
+    check_symbols(c, mut diagnostics)
+    for op in c.service.operations {
+        if op.method == "HEAD" && (!op.request.body.is_empty() || op.request.payload.is_some()) {
+            diagnostics.push(op.id, "C transport cannot send a HEAD request body")
+        }
+    }
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+
+    let schema = crucible.ir.json_compact(crucible.codegen.common.native_streaming_schema(c.service, { name => field(name) }))
+    let files = models_files(c)
+    for part in [client_files(c, schema), permissions_files(c), roles_files(c), runtime_files(c)] {
+        for file in part { files.push(file.clone()) }
+    }
+    let sources: Vec<str> = [file.path.clone() for file in files if file.path.ends_with(".c")]
+    let surface = c_surface(c)
+    let guide = c_guide(c)
+    files.push(c_file("crucible.json", package_record(c, schema)))
+    files.push(c_file("schema.json", schema))
+    files.push(c_file(crucible.codegen.common.README_FILE, crucible.codegen.common.readme(c.service, surface, guide)))
+    files.push(c_file(crucible.codegen.common.AGENTS_FILE, crucible.codegen.common.agents(c.service, surface, guide)))
+    files.push(c_file("Doxyfile", doxyfile(c)))
+    files.push(c_file("CMakeLists.txt", cmake_lists(c, sources)))
+    files.push(c_file("cmake/Config.cmake.in", cmake_config(c)))
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+/// Names CMake gives targets of its own.
+priv const CMAKE_TARGETS: [str; 8] = ["all", "clean", "help", "install", "test", "package", "edit_cache", "rebuild_cache"]
+
+/// Reports each option CMake or C cannot take.
+priv fn check_options(c: CPackage, mut diagnostics: crucible.ir.Diagnostics) {
+    if !is_symbol(c.name) { diagnostics.push(c.service.id, "C package name must be a non-reserved identifier") }
+    if !is_symbol(c.prefix) { diagnostics.push(c.service.id, "C symbol prefix must be a non-reserved identifier") }
+    for target in CMAKE_TARGETS {
+        if target == c.name { diagnostics.push(c.service.id, "C package name is reserved by CMake") }
+    }
+    let parts = c.version.split(".")
+    let numeric = parts.len() <= 4
+    for part in parts {
+        if !is_digits(part) { numeric = false }
+    }
+    if !numeric { diagnostics.push(c.service.id, "C package version needs one to four numeric components") }
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+/// Reports every symbol the package would declare twice, or that is no identifier: C has one
+/// namespace, and nothing is renamed.
+priv fn check_symbols(c: CPackage, mut diagnostics: crucible.ir.Diagnostics) {
+    let symbols = crucible.ir.StrSet.new()
+    let tags = crucible.ir.StrSet.new()
+    for entry in c.service.shapes.entries {
+        if !is_complex(entry.value) && !is_enumeration(entry.value) { continue }
+        for name in shape_symbols(c, entry.key, entry.value, mut tags, mut diagnostics) {
+            if !is_symbol(name) || !symbols.insert(name.clone()) { diagnostics.push(entry.key, "C generated symbol collision") }
+        }
+    }
+    for s in operation_symbols(c) {
+        if !is_symbol(s.name) || !symbols.insert(s.name.clone()) { diagnostics.push(s.id, "C operation symbol collision") }
+    }
+    for registry in [permission_symbols(c), role_symbols(c)] {
+        for s in registry {
+            if !is_symbol(s.name) {
+                diagnostics.push(s.id, "${s.what} has no valid C symbol: `${s.name}` is not an identifier")
+            } else if !symbols.insert(s.name.clone()) {
+                diagnostics.push(s.id, "${s.what} shares the C symbol `${s.name}` with another generated symbol")
+            }
+        }
+    }
+}
+
+/// The symbols a shape declares, reporting its struct tags and members that collide.
+priv fn shape_symbols(c: CPackage, id: crucible.ir.ShapeId, shape: crucible.ir.Shape, mut tags: crucible.ir.StrSet, mut diagnostics: crucible.ir.Diagnostics) -> Vec<str> {
+    let native = native_name(c, id)
+    if is_complex(shape) && !tags.insert(native.clone()) { diagnostics.push(id, "C generated tag collision") }
+    let out: Vec<str> = [native.clone(), "${native}_encode", "${native}_decode", "${native}_debug"]
+    match shape {
+        .Structure(structure) => {
+            for name in member_fields(id, structure.members, mut diagnostics) {
+                for verb in ["set", "get", "has", "clear", "null"] { out.push(accessor(native, verb, name)) }
+            }
+        }
+        .Union(union) => {
+            for name in member_fields(id, union.members, mut diagnostics) { out.push("${native}_tag_$name") }
+            out.push("${native}_unknown")
+            if !tags.insert("${native}_tag") { diagnostics.push(id, "C generated tag collision") }
+        }
+        .Map(_) => out.push("${native}_entry")
+        .List(list) => if list.sparse { out.push("${native}_item") }
+        .IntEnum(enumeration) => for v in enumeration.values { out.push(known(native, v.name)) }
+        .Enum(enumeration) => for v in enumeration.values { out.push(known(native, v.name)) }
+        _ => {}
+    }
+    out
+}
+
+/// The fields of `members`, reporting each that collides.
+priv fn member_fields(id: crucible.ir.ShapeId, members: Vec<crucible.ir.Member>, mut diagnostics: crucible.ir.Diagnostics) -> Vec<str> {
+    let seen = crucible.ir.StrSet.new()
+    let out: Vec<str> = []
+    for m in members {
+        let name = field(m.name)
+        if !is_symbol(name) || !seen.insert(name.clone()) { diagnostics.push(id.with_member(m.name), "C member name collision") }
+        out.push(name)
+    }
+    out
+}
+
+/// `crucible.json`: which model and generator the package came from.
+priv fn package_record(c: CPackage, schema: str) -> str {
+    let record = crucible.codegen.common.JsonObject.new()
+    record.text("generatorVersion", crucible.revision.VERSION)
+    record.text("service", c.service.id.text())
+    record.text("serviceVersion", c.service.version)
+    record.text("packageVersion", c.version)
+    record.text("schemaSha256", crucible.compat_pure.sha256_hex(schema))
+    crucible.ir.json_pretty(record.build())
+}
+
+priv fn cmake_lists(c: CPackage, sources: Vec<str>) -> str {
+    let package = c.name.clone()
+    """
+        cmake_minimum_required(VERSION 3.20)
+        project($package VERSION ${c.version} LANGUAGES C)
+        find_package(yyjson CONFIG REQUIRED)
+        find_package(CURL 7.68 REQUIRED)
+        find_package(OpenSSL 1.1.1 REQUIRED)
+        find_package(Threads REQUIRED)
+        include(GNUInstallDirs)
+        include(CMakePackageConfigHelpers)
+        add_library($package STATIC ${std.text.join(sources, " ")})
+        add_library($package::$package ALIAS $package)
+        target_compile_features($package PUBLIC c_std_17)
+        set_target_properties($package PROPERTIES C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON DEBUG_POSTFIX d)
+        target_link_libraries($package PRIVATE yyjson::yyjson CURL::libcurl OpenSSL::Crypto Threads::Threads)
+        target_include_directories($package PUBLIC $<BUILD_INTERFACE:$${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:$${CMAKE_INSTALL_INCLUDEDIR}>)
+        if(MSVC)
+          target_compile_definitions($package PRIVATE _CRT_SECURE_NO_WARNINGS)
+          target_compile_options($package PRIVATE /W4 /WX)
+        else()
+          target_compile_options($package PRIVATE -Wall -Wextra -Werror)
+          target_link_libraries($package PRIVATE m)
+        endif()
+        install(TARGETS $package EXPORT ${package}Targets ARCHIVE DESTINATION $${CMAKE_INSTALL_LIBDIR})
+        install(DIRECTORY include/ DESTINATION $${CMAKE_INSTALL_INCLUDEDIR})
+        install(EXPORT ${package}Targets NAMESPACE $package:: DESTINATION $${CMAKE_INSTALL_LIBDIR}/cmake/$package)
+        configure_package_config_file(cmake/Config.cmake.in $${CMAKE_CURRENT_BINARY_DIR}/${package}Config.cmake INSTALL_DESTINATION $${CMAKE_INSTALL_LIBDIR}/cmake/$package)
+        write_basic_package_version_file($${CMAKE_CURRENT_BINARY_DIR}/${package}ConfigVersion.cmake VERSION $${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+        install(FILES $${CMAKE_CURRENT_BINARY_DIR}/${package}Config.cmake $${CMAKE_CURRENT_BINARY_DIR}/${package}ConfigVersion.cmake DESTINATION $${CMAKE_INSTALL_LIBDIR}/cmake/$package)
+        install(FILES crucible.json schema.json DESTINATION $${CMAKE_INSTALL_DATADIR}/$package)
+        install(FILES README.md AGENTS.md DESTINATION $${CMAKE_INSTALL_DOCDIR})
+
+        """
+}
+
+priv fn cmake_config(c: CPackage) -> str {
+    """
+        @PACKAGE_INIT@
+        include(CMakeFindDependencyMacro)
+        find_dependency(yyjson CONFIG)
+        find_dependency(CURL 7.68)
+        find_dependency(OpenSSL 1.1.1)
+        find_dependency(Threads)
+        include("$${CMAKE_CURRENT_LIST_DIR}/${c.name}Targets.cmake")
+        check_required_components(${c.name})
+
+        """
+}
