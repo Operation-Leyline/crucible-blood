@@ -377,7 +377,7 @@ def runner():
 
 CASES = {"weather": weather, "shop": shop, "runner": runner}
 # The services that remember: their cases are sent in turn. The others' each stand alone.
-STORIES = {"mcp-oauth", "idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
+STORIES = {"mcp-clients", "mcp-oauth", "idempotency", "idempotency-tenants", "weather", "mail", "mail-refusals", "mail-shadow", "mail-story", "roles"}
 
 
 def both(holds):
@@ -480,7 +480,7 @@ KNOWN = {
         lambda rust, blood: True,
         "`pkg/http` refuses a request line this long with a 414 of its own",
     ),
-    r"mcp-oauth: (an approval|a denial|a second decision): x-request-id": (
+    r"mcp-oauth: (an approval|a denial|a second decision): x-request-id|mcp-clients: .*: (approve|deny) .*: x-request-id|lambda clients: .*, approved: (headers|multiValueHeaders).x-request-id": (
         lambda rust, blood: rust is None and blood == "<uuid>",
         "the tests' own console answers outside Rust's pipeline, and inside Blood's",
     ),

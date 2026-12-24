@@ -14,24 +14,46 @@ impl GrantAuthorizer for NotBanned {
     }
 }
 
-pub fn e2e() -> Crucible {
+/// Any number of clients may register.
+struct Unlimited;
+
+#[async_trait]
+impl DcrRateLimiter for Unlimited {
+    async fn allow(&self, _: &str) -> StoreResult<bool> {
+        Ok(true)
+    }
+}
+
+/// `mcp-clients` lists native callbacks, serves its resource's metadata at the root too, and does
+/// not limit registrations.
+pub fn e2e(name: &str) -> Crucible {
     use axum::response::IntoResponse;
+    let clients = name == "mcp-clients";
     let mut config = OAuthConfig::new(ISSUER, "https://console.example/consent".parse().unwrap());
     config.resources.insert(RESOURCE.into());
     config.scopes = ["weather/mcp".into(), "weather/photos:write".into()].into();
+    if clients {
+        config.native_callbacks = NativeCallbacks::allowlist(["cursor://anysphere.cursor-mcp/oauth/callback", NATIVE]).unwrap();
+    }
     let store = Arc::new(MemoryOAuthStore::default());
-    let known = CimdEntry {
-        client: Some(ClientRecord {
-            client_id: CLIENT_URL.into(),
-            kind: ClientKind::Cimd,
-            client_name: None,
-            redirect_uris: vec![CALLBACK.into()],
-            expires_at: u64::MAX,
-        }),
-        fresh_until: u64::MAX,
-    };
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(store.put_cimd(CLIENT_URL, 100, known))).unwrap();
-    let core = Arc::new(OAuthCore::new(store, config).with_rate_limiter(Arc::new(TwoRegistrations(AtomicUsize::new(0)))));
+    // The second is as another process with other callbacks may have cached it.
+    let native = ["cursor://anysphere.cursor-mcp/oauth/callback", CALLBACK, "javascript://host/callback"];
+    for (id, callbacks, refresh_allowed) in [(CLIENT_URL, &[CALLBACK][..], true), ("https://client.example/native", &native, false)] {
+        let known = CimdEntry {
+            client: Some(ClientRecord {
+                client_id: id.into(),
+                kind: ClientKind::Cimd,
+                client_name: None,
+                redirect_uris: callbacks.iter().map(|uri| uri.to_string()).collect(),
+                refresh_allowed,
+                expires_at: u64::MAX,
+            }),
+            fresh_until: u64::MAX,
+        };
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(store.put_cimd(id, 100, known))).unwrap();
+    }
+    let limiter: Arc<dyn DcrRateLimiter> = if clients { Arc::new(Unlimited) } else { Arc::new(TwoRegistrations(AtomicUsize::new(0))) };
+    let core = Arc::new(OAuthCore::new(store, config).with_rate_limiter(limiter));
     let oauth = OAuthServer::new(core.clone())
         .enable_dcr()
         .cimd(CimdPolicy::allowlist(["https://client.example/"]).unwrap())
@@ -59,14 +81,13 @@ pub fn e2e() -> Crucible {
             }
         }
     };
+    let mcp = McpConfig::new()
+        .allow_annotated()
+        .authorization(auth)
+        .custom_tool(CustomTool::new("who", "Current subject", json!({"type":"object"}), Who));
     weather_service::builder(Arc::new(MemoryCities::default()))
         .protocol(oauth)
-        .mcp(
-            McpConfig::new()
-                .allow_annotated()
-                .authorization(auth)
-                .custom_tool(CustomTool::new("who", "Current subject", json!({"type":"object"}), Who)),
-        )
+        .mcp(if clients { mcp.root_resource_metadata() } else { mcp })
         .tower_layer(axum::middleware::from_fn(console))
         .build()
         .unwrap()

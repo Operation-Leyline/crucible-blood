@@ -77,10 +77,10 @@ named in brackets. *Ported* names the Blood tests that check the same behaviour 
 | `mcp` | 14 | Compared (`weather`, `mcp-chosen`, `mcp-empty`, `mcp-limits`, `mcp-origins`, `mcp-visible`); refusals to build: ported, `mcp_tools_tests` |
 | `mcp_auth` | 3 | Compared (`mcp-tokens`) |
 | `mcp_authorization_server_metadata` | 7 | Compared (`mcp-tokens`); refusals to build: ported, `mcp_tests` |
-| `mcp_browser` | 3 | Compared (`mcp-browser`, `mcp-scopes`) |
+| `mcp_browser` | 5 | Compared (`mcp-browser`, `mcp-scopes`); refusals to build: ported, `mcp_tests` |
 | `mcp_custom_tools` | 11 | Compared (`mcp-custom`, `-limits`, `-plain`, `-secured`, `-hidden`); refusals to build: ported, `mcp_custom_tests` |
 | `mcp_lambda` | 2 | Compared (`lambda mcp`) |
-| `mcp_oauth_server` | 5 | Compared (`mcp-oauth`), a whole sign-in included |
+| `mcp_oauth_server` | 5 | Compared (`mcp-oauth`), a whole sign-in included. `mcp-clients` and `lambda clients` add native callbacks and the metadata of Claude, ChatGPT, VS Code and Cursor, after the tests of `crucible-oauth` |
 | `page_tokens` | 8 | Compared (`pages`, `pages-refusals`); expiry and key rotation: ported, `token_tests` |
 | `page_tokens_versions` | 2 | Compared (`pages-versions`) |
 | `panics` | 5 | Not applicable: a trap ends a Blood process, and nothing can catch it (AGENTS.md §3) |
@@ -159,3 +159,6 @@ Between `b01b3a3f` and `09c902e1` Rust added `mcp_auth`, `mcp_browser`, `mcp_cus
 chooses its own as the Rust test does. All of them are covered above.
 
 Between `09c902e1` and `2d395674` none of them changed.
+
+Between `2d395674` and `f906cca3` Rust changed `mcp_authorization_server_metadata`, `mcp_browser`
+and `mcp_oauth_server` for the metadata, callbacks and preflights of real MCP clients.

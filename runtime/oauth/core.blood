@@ -27,8 +27,8 @@ pub fn OAuthCore.config(c: OAuthCore) -> OAuthConfig {
     c.config.clone()
 }
 
-/// Registers a public client. This profile always issues rotating refresh tokens: a request
-/// that names grant types must name both, so a code-only registration is not silently widened.
+/// Registers the supported part of what the client asked for. The response states the result
+/// (RFC 7591 section 3.2.1). Absent grant types mean `authorization_code` alone, as in section 2.
 pub fn OAuthCore.register_dcr(c: OAuthCore, req: DcrRegistrationRequest, rate_limit_key: str)
     -> DcrRegistrationResponse
     needs { OAuthStore, DcrRateLimiter, std.sys.Clock, std.sys.Random }
@@ -38,7 +38,8 @@ pub fn OAuthCore.register_dcr(c: OAuthCore, req: DcrRegistrationRequest, rate_li
     if !admitted {
         fail OAuthError.RateLimited
     }
-    validate_registration(req, c.config.dcr)?
+    validate_registration(req, c.config.dcr, c.config.native_callbacks)?
+    let refresh_allowed: bool = lists(req.grant_types, "refresh_token")
     let client_id: str = new_identifier(CLIENT_PREFIX)?
     let now: u64 = unix_now()
     let client = ClientRecord {
@@ -46,6 +47,7 @@ pub fn OAuthCore.register_dcr(c: OAuthCore, req: DcrRegistrationRequest, rate_li
         kind: ClientKind.Dcr,
         client_name: req.client_name.clone(),
         redirect_uris: req.redirect_uris.clone(),
+        refresh_allowed,
         expires_at: now.saturating_add(c.config.dcr.client_ttl),
     }
     try { OAuthStore.put_client(client)? } catch { e => fail e.oauth() }
@@ -54,6 +56,7 @@ pub fn OAuthCore.register_dcr(c: OAuthCore, req: DcrRegistrationRequest, rate_li
         client_id_issued_at: now,
         client_name: req.client_name.clone(),
         redirect_uris: req.redirect_uris.clone(),
+        grant_types: if refresh_allowed { ["authorization_code", "refresh_token"] } else { ["authorization_code"] },
     }
 }
 
@@ -65,7 +68,7 @@ pub fn OAuthCore.authorize_start(c: OAuthCore, client: ClientRecord, req: Author
     fails { OAuthError }
 {
     let now: u64 = unix_now()
-    check_callback(client, req.client_id, req.redirect_uri, now)?
+    check_callback(c, client, req.client_id, req.redirect_uri, now)?
     if req.response_type != "code" {
         fail OAuthError.UnsupportedResponseType
     }
@@ -87,6 +90,7 @@ pub fn OAuthCore.authorize_start(c: OAuthCore, client: ClientRecord, req: Author
         client_id: req.client_id.clone(),
         client_expires_at: client.expires_at,
         client_name: client.client_name.clone(),
+        refresh_allowed: client.refresh_allowed,
         redirect_uri: req.redirect_uri.clone(),
         code_challenge: req.code_challenge.clone(),
         resource: req.resource.clone(),
@@ -136,6 +140,7 @@ pub fn OAuthCore.approve_transaction(c: OAuthCore, tx_id: str, approval: Approva
         code_hash: token_digest(code.expose()),
         client_id: tx.client_id.clone(),
         client_expires_at: tx.client_expires_at,
+        refresh_allowed: tx.refresh_allowed,
         redirect_uri: tx.redirect_uri.clone(),
         code_challenge: tx.code_challenge.clone(),
         resource: tx.resource.clone(),
@@ -169,6 +174,10 @@ pub fn OAuthCore.deny_transaction(c: OAuthCore, tx_id: str)
 }
 
 priv fn decision_redirect(c: OAuthCore, tx: ConsentTransaction, name: str, value: str) -> ConsentDecisionRedirect fails { OAuthError } {
+    // An entry can leave the native allowlist while a person decides.
+    if !c.config.native_callbacks.permits(tx.redirect_uri) {
+        fail OAuthError.InvalidRedirectUri
+    }
     let .Some(url) = callback_response(c, tx.redirect_uri, name, value, tx.state) else {
         fail OAuthError.ServerError
     }
@@ -189,12 +198,12 @@ priv fn callback_response(c: OAuthCore, callback: str, name: str, value: str, st
 
 /// Checks a client's identity, lifetime and callback. Until this passes, no error may be sent
 /// to the callback.
-priv fn check_callback(client: ClientRecord, id: str, callback: str, now: u64) fails { OAuthError } {
+priv fn check_callback(c: OAuthCore, client: ClientRecord, id: str, callback: str, now: u64) fails { OAuthError } {
     if id.is_empty() || id != client.client_id || now >= client.expires_at {
         fail OAuthError.InvalidClient
     }
     for registered in client.redirect_uris {
-        if matches_redirect_uri(registered, callback) {
+        if c.config.native_callbacks.matches(registered, callback) {
             return ()
         }
     }
@@ -238,8 +247,17 @@ priv fn is_scope_token(scope: str) -> bool {
     bytes.len > 0
 }
 
-/// Checks client metadata against the public-client profile and the limits.
-priv fn validate_registration(req: DcrRegistrationRequest, policy: DcrPolicy) fails { OAuthError } {
+/// Whether an optional list is there and has `name`.
+priv fn lists(values: Option<Vec<str>>, name: str) -> bool {
+    match values {
+        .Some(items) => items.contains(name),
+        .None => false,
+    }
+}
+
+/// Refuses client metadata that this server cannot serve. Other grant and response types are
+/// ignored: they are never registered or honoured.
+priv fn validate_registration(req: DcrRegistrationRequest, policy: DcrPolicy, native: NativeCallbacks) fails { OAuthError } {
     let public: bool = match req.token_endpoint_auth_method {
         .Some(method) => method == "none",
         .None => true,
@@ -248,22 +266,16 @@ priv fn validate_registration(req: DcrRegistrationRequest, policy: DcrPolicy) fa
         .Some(name) => is_display_name(name, policy.max_client_name_chars),
         .None => true,
     }
-    let code_only: bool = match req.response_types {
-        .Some(types) => types.len() == 1 && types.contains("code"),
-        .None => true,
-    }
-    let refreshing: bool = match req.grant_types {
-        .Some(types) => types.len() == 2 && types.contains("authorization_code") && types.contains("refresh_token"),
-        .None => true,
-    }
-    if !public || !named || !code_only || !refreshing {
+    let response: bool = req.response_types.is_none() || lists(req.response_types, "code")
+    let grant: bool = req.grant_types.is_none() || lists(req.grant_types, "authorization_code")
+    if !public || !named || !response || !grant {
         fail OAuthError.InvalidClientMetadata
     }
     if req.redirect_uris.is_empty() || req.redirect_uris.len() > policy.max_redirect_uris {
         fail OAuthError.InvalidRedirectUri
     }
     for uri in req.redirect_uris {
-        if validate_redirect_uri(uri).is_none() {
+        if !native.permits(uri) {
             fail OAuthError.InvalidRedirectUri
         }
     }
