@@ -19,7 +19,7 @@ blood check
 blood lint compiler/ codegen/ runtime/ apps/ tools/
 blood test
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
-blood build crucible.cli.main -o /tmp/crucible
+tools/build_cli.sh /tmp/crucible
 
 # Differential parity against read-only Rust crucible checkout
 python3 tools/parity/run_parity.py --layer 1

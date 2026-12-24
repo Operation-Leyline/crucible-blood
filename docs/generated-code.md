@@ -11,7 +11,7 @@ Do not edit the files. Generating again replaces them. In a package, such as a c
 
 ## Checking for stale code
 
-Add `--check` to the same command. It writes nothing, names each file that is missing or out of date, and ends with status 1 if there is one:
+Add `--check` to the same command. It writes nothing, names each file that is `missing`, `stale` or `extra`, and ends with status 1 if there is one:
 
 ```console
 $ crucible generate blood model --out service/crucible_service.blood --check
