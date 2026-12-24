@@ -9,4 +9,8 @@ MODELS = "tests/models"
 PACKAGES = {
     "weather": ("server", f"{MODELS}/weather", ["mcp", "explorer"]),
     "weather_sdk": ("client", f"{MODELS}/weather", []),
+    "shop": ("server", f"{SERVICE}/versioned", ["mcp"]),
+    "runner_service": ("server", f"{MODELS}/runner-channel", []),
+    "runner_service_sdk": ("client", f"{MODELS}/runner-channel", []),
+    "shop_sdk": ("client", f"{SERVICE}/versioned", []),
 }

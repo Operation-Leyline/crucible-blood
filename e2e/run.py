@@ -5,16 +5,22 @@
 
 See README.md beside this file for the pairings and for what covers each Rust test."""
 import argparse
+import atexit
 import hashlib
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORK = os.path.join(HERE, ".work")
 sys.path.insert(0, f"{REPO}/codegen/blood/e2e")
+import models  # noqa: E402  the model of each generated package
 import verify  # noqa: E402  the generator's own workspace, driver and manifests
 
 SLOT = os.environ.get("BLOOD_SLOT", "").split()
@@ -138,3 +144,290 @@ def workspace(rust_repo):
         blood(work, "pkg", "fetch")
     blood(work, "pkg", "lock")
     return work
+
+
+def rust_overlay(rust_repo):
+    """The Rust repository as Cargo sees it, with `e2e/` copied so that its builds, generated
+    clients and the changes below stay out of the checkout."""
+    work = f"{WORK}/rust"
+    os.makedirs(work, exist_ok=True)
+    for entry in ("crates", "tests", "docs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md"):
+        link = f"{work}/{entry}"
+        if not os.path.islink(link):
+            os.symlink(f"{rust_repo}/{entry}", link)
+    changed = rust_changes(rust_repo)
+    copied = lambda path: path in changed or path.split("/")[0] in ("target", "generated") or "/dist/" in path
+    mirror_over(f"{rust_repo}/e2e", f"{work}/e2e", copied)
+    for path, text in changed.items():
+        put(f"{work}/e2e/{path}", text)
+    return work
+
+
+def mirror_over(source, target, skip):
+    """`mirror`, keeping what `target` has of its own."""
+    for folder, names, files in os.walk(source):
+        names[:] = [name for name in names if name not in ("target", "node_modules")]
+        for file in files:
+            path = os.path.join(folder, file)
+            inside = os.path.relpath(path, source)
+            if not skip(inside):
+                put(os.path.join(target, inside), open(path, "rb").read())
+
+
+def replaced(text, old, new):
+    """`text` with its one `old` as `new`: a Rust test that moved on must not pass unpatched."""
+    if text.count(old) != 1:
+        sys.exit(f"the Rust test has {text.count(old)} of:\n{old}")
+    return text.replace(old, new)
+
+
+def rust_function(text, head):
+    """The top-level function that starts with `head`, whole."""
+    start = text.index(head)
+    return text[start : text.index("\n}\n", start) + 3]
+
+
+def rust_changes(rust_repo):
+    """What of the Rust `e2e/` differs in the overlay: its client tests, unchanged but for where
+    their server comes from."""
+    read = lambda path: open(f"{rust_repo}/e2e/{path}").read()
+    live = open(f"{HERE}/rust/live.rs").read()
+    client = read("weather-client/tests/client.rs")
+    serve = rust_function(client, "async fn serve() -> String {")
+    client = replaced(client, serve, 'async fn serve() -> String {\n    live::endpoint("weather")\n}\n')
+    client = replaced(client, "use weather_service::MemoryCities;\n", "\nmod live;\n")
+    return {
+        "weather-service/examples/e2e_server.rs": open(f"{HERE}/rust/server.rs").read(),
+        "weather-client/tests/live/mod.rs": live,
+        "weather-client/tests/live_client.rs": client,
+    }
+
+
+class Servers:
+    """The processes of one pairing. Each has a process group of its own, so that stopping it
+    also stops what it started."""
+
+    def __init__(self):
+        self.running = []
+        atexit.register(self.stop)
+
+    def spawn(self, command, **options):
+        process = subprocess.Popen(command, start_new_session=True, **options)
+        self.running.append(process)
+        return process
+
+    def serve(self, program, name, **env):
+        """Starts `program NAME` on a free local port, and returns its address."""
+        log = open(f"{WORK}/{os.path.basename(program)}-{name}.log", "w")
+        process = self.spawn([program, name], stdout=subprocess.PIPE, stderr=log, text=True, env={**os.environ, **env})
+        line = process.stdout.readline()
+        if not line.startswith("listening on "):
+            sys.exit(f"{program} {name} did not start: {line}{open(log.name).read()[-2000:]}")
+        return line.split()[-1]
+
+    def run(self, command, cwd, timeout=1800, **env):
+        """Runs a test program to its end, and returns whether it succeeded and what it said.
+
+        It speaks to a file, not to a pipe: a server one of its tests started may outlive it, and
+        would keep the pipe open."""
+        with tempfile.TemporaryFile("w+") as out:
+            process = self.spawn(command, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, **env})
+            try:
+                process.wait(timeout=timeout)
+                late = ""
+            except subprocess.TimeoutExpired:
+                late = f"\nno end after {timeout} s: {' '.join(command)}"
+            self.end(process)
+            out.seek(0)
+            return process.returncode == 0 and not late, out.read() + late
+
+    def end(self, process):
+        for sent in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sent)
+            except ProcessLookupError:
+                break
+            for _ in range(20):
+                if process.poll() is not None and not group_lives(process.pid):
+                    break
+                time.sleep(0.05)
+        process.wait()
+        self.running.remove(process)
+
+    def stop(self):
+        for process in list(self.running):
+            self.end(process)
+
+
+def group_lives(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+class Tally:
+    """What each pairing passed and failed."""
+
+    def __init__(self):
+        self.rows = []
+
+    def add(self, pairing, passed, failed, said=""):
+        self.rows.append((pairing, passed, failed))
+        say(f"{'ok' if passed and not failed else 'FAILED'}  {pairing}: {passed} passed, {failed} failed")
+        if failed or not passed:
+            say(said[-8000:])
+
+    def failed(self):
+        return not self.rows or any(failed or not passed for _, passed, failed in self.rows)
+
+
+class Run:
+    """What the pairings share: the checkouts and programs, each made when it is first asked
+    for."""
+
+    def __init__(self, rust_repo):
+        self.rust_repo = rust_repo
+        self.servers = Servers()
+        self.tally = Tally()
+        self.made = {}
+
+    def once(self, name, make):
+        if name not in self.made:
+            say(f"building {name}")
+            self.made[name] = make()
+        return self.made[name]
+
+    def blood(self):
+        return self.once("the Blood workspace", lambda: workspace(self.rust_repo))
+
+    def rust(self):
+        return self.once("the Rust overlay", lambda: rust_overlay(self.rust_repo))
+
+    def blood_server(self):
+        def make():
+            program = f"{WORK}/bin/weather_service"
+            os.makedirs(f"{WORK}/bin", exist_ok=True)
+            blood(self.blood(), "build", "--dev", "weather_service.main", "-o", program)
+            return program
+
+        work = self.blood()
+        assert work
+        return self.once("the Blood services", make)
+
+    def rust_server(self):
+        def make():
+            cargo(f"{self.rust()}/e2e", "build", "--locked", "-p", "weather-service", "--example", "e2e_server")
+            return f"{self.rust()}/e2e/target/debug/examples/e2e_server"
+
+        return self.once("the Rust services", make)
+
+    def typescript(self):
+        def make():
+            root = self.rust()
+            cargo(root, "build", "--locked", "-p", "crucible-cli")
+            for options in (
+                ["tests/models/weather", "--out", "e2e/generated/weather-ts", "--package-name", "@example/weather"],
+                ["e2e/weather-service/versioned", "--api-version", "v1", "--out", "e2e/generated/shop-v1-ts", "--package-name", "@example/shop-v1"],
+            ):
+                done(subprocess.run(["target/debug/crucible", "generate", "ts", *options], cwd=root, capture_output=True, text=True))
+            shutil.rmtree(f"{root}/e2e/ts/dist", ignore_errors=True)
+            compiler = os.environ.get("TSC", "npx --yes -p typescript@5.9.3 tsc").split()
+            done(subprocess.run([*compiler, "-p", "e2e/ts"], cwd=root, capture_output=True, text=True))
+            return f"{root}/e2e/ts/dist/ts"
+
+        return self.once("the TypeScript clients", make)
+
+
+def done(process):
+    if process.returncode != 0:
+        sys.exit(f"{' '.join(process.args)}\n{(process.stdout + process.stderr)[-8000:]}")
+
+
+def cargo(cwd, *args):
+    done(subprocess.run(["cargo", *args], cwd=cwd, capture_output=True, text=True))
+
+
+def cargo_tests(run, pairing, package, target, server, only=()):
+    """Runs one Rust test file against servers `server` starts, one for each test that asks."""
+    started = f"{WORK}/started"
+    put(started, "")
+    ok, said = run.servers.run(
+        ["cargo", "test", "--locked", "-p", package, "--test", target, "--", *only],
+        f"{run.rust()}/e2e", E2E_SERVER=server, E2E_STARTED=started,
+    )
+    found = re.search(r"test result: \w+\. (\d+) passed; (\d+) failed", said)
+    passed, failed = (int(n) for n in found.groups()) if found else (0, 1)
+    if not open(started).read():
+        failed, said = failed + 1, f"no test started the server under test\n{said}"
+    run.tally.add(pairing, passed, failed or int(not ok), said)
+
+
+def node_tests(run, pairing, file, **env):
+    ok, said = run.servers.run(["node", "--test", "--test-reporter=tap", f"{run.typescript()}/{file}"], run.rust(), **env)
+    count = lambda word: int((re.search(rf"(?m)^# {word} (\d+)$", said) or [0, 0])[1])
+    run.tally.add(pairing, count("pass"), count("fail") or int(not ok), said)
+
+
+def blood_tests(run, pairing, target, **env):
+    """Runs the Blood tests of `target`, natively, since they use sockets."""
+    ok, said = run.servers.run([*SLOT, "blood", "test", target, "--engine", "native"], run.blood(), **env)
+    found = re.search(r"(\d+) passed(?:, (\d+) failed)?", said)
+    passed, failed = (int(found[1]), int(found[2] or 0)) if found else (0, 1)
+    run.tally.add(pairing, passed, failed or int(not ok), said)
+
+
+def rust_to_blood(run):
+    cargo_tests(run, "Rust client -> Blood weather service", "weather-client", "live_client", run.blood_server())
+
+
+def ts_to_blood(run):
+    weather = run.servers.serve(run.blood_server(), "weather")
+    node_tests(run, "TypeScript client -> Blood weather service", "weather.e2e.test.js", WEATHER_URL=f"http://{weather}")
+
+
+def shop(run):
+    address = run.servers.serve(run.blood_server(), "shop")
+    node_tests(run, "TypeScript client of v1 -> Blood versioned shop", "shop-v1.e2e.test.js", SHOP_URL=f"http://{address}")
+
+
+def blood_client(run, side, program):
+    addresses = {f"E2E_{name.upper()}": f"http://{run.servers.serve(program, name)}" for name in ("weather", "shop", "runner")}
+    blood_tests(run, f"Blood clients -> {side} services", "e2e/weather_client", **addresses)
+
+
+PAIRINGS = {
+    "rust-blood": rust_to_blood,
+    "ts-blood": ts_to_blood,
+    "shop": shop,
+    "blood-rust": lambda run: blood_client(run, "Rust", run.rust_server()),
+    "blood-blood": lambda run: blood_client(run, "Blood", run.blood_server()),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rust-repo", required=True, help="a checkout of Rust Crucible, which is only read")
+    parser.add_argument("pairings", nargs="*", metavar="PAIRING", help=f"any of {', '.join(PAIRINGS)}; all when none is named")
+    args = parser.parse_args()
+    unknown = [name for name in args.pairings if name not in PAIRINGS]
+    if unknown:
+        parser.error(f"no pairing {', '.join(unknown)}: choose from {', '.join(PAIRINGS)}")
+    # A stop from outside unwinds like any other end, so nothing is left running.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    os.makedirs(WORK, exist_ok=True)
+    run = Run(os.path.abspath(args.rust_repo))
+    for name in args.pairings or PAIRINGS:
+        try:
+            PAIRINGS[name](run)
+        finally:
+            run.servers.stop()
+    say("")
+    for pairing, passed, failed in run.tally.rows:
+        say(f"{passed:4} passed {failed:3} failed  {pairing}")
+    sys.exit(1 if run.tally.failed() else 0)
+
+
+if __name__ == "__main__":
+    main()

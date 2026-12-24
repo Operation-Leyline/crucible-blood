@@ -1,0 +1,291 @@
+/// The weather client over HTTP: Rust's `weather-client/tests/client.rs`, test for test.
+namespace weather_client
+
+test "a created city reads back with every member intact" {
+    provide { Online } {
+        let client = weather_client()
+        let name: str = unique("oslo")
+        let created = client.create_city(weather_sdk.CreateCityInput {
+            name: name.clone()
+            expected_revision: .Some(7)
+            location: .Some(.Coordinates(weather_sdk.Coordinates { latitude: 59.9, longitude: 10.7 }))
+        })?
+        assert created.city.id.starts_with("c-")
+        // A header member reached the server.
+        assert created.city.population == 7
+        assert created.city.updated_at.is_some()
+        // Both forms of a timestamp keep every digit.
+        assert created.city.created_at == created.city.updated_at
+        let at = crucible.wire.Timestamp { seconds: 1790857800, nanos: 0 }
+        let read = client.get_city(weather_sdk.GetCityInput { city_id: created.city.id.clone(), at: .Some(at) })?
+        assert read.city == created.city
+        // A response header member.
+        assert read.request_id == .Some("req-from-server")
+        // A query timestamp, a map, a document.
+        let forecast: std.BTreeMap<weather_sdk.Sky, std.json.Value> = read.forecast ?? std.BTreeMap.new()
+        assert forecast.len() == 1
+        assert crucible.wire.json_text(forecast.get_cloned(.Clear) ?? .Null) == "{\"at\":\"2026-10-01T12:30:00+00:00\"}"
+    }
+}
+
+test "the same idempotency token replays instead of creating twice" {
+    provide { Online } {
+        let client = weather_client()
+        let input = weather_sdk.CreateCityInput { name: unique("bergen"), client_token: .Some(unique("token")) }
+        let first = client.create_city(input)?
+        assert client.create_city(input)?.city.id == first.city.id
+    }
+}
+
+test "a modelled error arrives as its type" {
+    provide { Online } {
+        let client = weather_client()
+        // A fresh token each call, so the second is a new request, and a conflict.
+        let input = weather_sdk.CreateCityInput { name: unique("tromso") }
+        let _ = client.create_city(input)?
+        let taken: str = try { client.create_city(input)?.city.id } catch {
+            weather_sdk.ConflictError { message } => message
+            weather_sdk.ThrottlingError { message, .. } => "throttled: $message"
+            weather_sdk.ValidationError { message, .. } => "invalid: $message"
+            e => e.text()
+        }
+        assert taken == "a city named ${input.name} exists"
+        let missing = weather_sdk.GetCityInput { city_id: "c-99999999" }
+        let found: str = try { client.get_city(missing)?.city.id } catch {
+            weather_sdk.NotFoundError { message, resource_id } => "$message ${resource_id ?? "-"}"
+            weather_sdk.ThrottlingError { message, .. } => "throttled: $message"
+            weather_sdk.ValidationError { message, .. } => "invalid: $message"
+            e => e.text()
+        }
+        assert found == "no such city c-99999999"
+        // The untyped call keeps the response's metadata.
+        let metadata: Option<crucible.client.ResponseMetadata> = try {
+            .Some(client.get_city_response(missing, crucible.client.CallOptions {})?.metadata)
+        } catch { e => e.metadata() }
+        let .Some(m) = metadata else { assert false }
+        assert m.status == 404
+        assert m.request_id.is_some()
+        assert m.headers.get("x-crucible-error") == .Some("NotFoundError")
+    }
+}
+
+/// What a validation error says of its fields, or how the call ended instead.
+priv fn fields_of(error: weather_sdk.ValidationError) -> str {
+    let out: Vec<str> = [error.reason.text()]
+    for field in error.field_list ?? [] { out.push("${field.path}: ${field.message}") }
+    std.text.join(out, "; ")
+}
+
+test "a broken constraint is a validation error naming the member" {
+    provide { Online } {
+        let client = weather_client()
+        let long: str = try { client.create_city(weather_sdk.CreateCityInput { name: "x".repeat(41) })?.city.id } catch {
+            weather_sdk.ValidationError { message, reason, field_list, request_id } => fields_of(weather_sdk.ValidationError { message, reason, field_list, request_id })
+            weather_sdk.ConflictError { message } => message
+            weather_sdk.ThrottlingError { message, .. } => message
+            e => e.text()
+        }
+        assert long == "fieldValidationFailed; name: length must be at most 40"
+        let none: str = try { "${client.list_cities(weather_sdk.ListCitiesInput { max_results: .Some(0) })?.cities.len()}" } catch {
+            weather_sdk.ValidationError { message, reason, field_list, request_id } => fields_of(weather_sdk.ValidationError { message, reason, field_list, request_id })
+            weather_sdk.ThrottlingError { message, .. } => message
+            e => e.text()
+        }
+        assert none.starts_with("fieldValidationFailed; maxResults: ")
+    }
+}
+
+test "labels are percent-encoded" {
+    provide { Online } {
+        let refused: str = try { weather_client().get_city(weather_sdk.GetCityInput { city_id: "a/b c" })?.city.id } catch {
+            weather_sdk.ValidationError { message, reason, field_list, request_id } => fields_of(weather_sdk.ValidationError { message, reason, field_list, request_id })
+            weather_sdk.NotFoundError { message, .. } => message
+            weather_sdk.ThrottlingError { message, .. } => message
+            e => e.text()
+        }
+        // The label reached the server whole, and it is no city's id.
+        assert refused.starts_with("fieldValidationFailed; cityId: ")
+    }
+}
+
+test "pagination walks every page, and list query parameters repeat" {
+    provide { Online } {
+        let client = weather_client()
+        let names: Vec<str> = [unique("p-one"), unique("p-two"), unique("p-three")]
+        for name in names { let _ = client.create_city(weather_sdk.CreateCityInput { name: name.clone() })? }
+        let wanted = weather_sdk.ListCitiesInput { max_results: .Some(2), tags: .Some(names.clone()) }
+        let pages = client.list_cities_pages(wanted)
+        let seen: Vec<str> = []
+        let sizes: Vec<u64> = []
+        while pages.next(client)? is .Some(page) {
+            sizes.push(page.cities.len())
+            for city in page.cities { seen.push(city.name.clone()) }
+        }
+        assert sizes == [2, 1]
+        assert seen == names
+        let filtered = client.list_cities(weather_sdk.ListCitiesInput { tags: .Some([names[1].clone(), names[2].clone()]) })?
+        assert [city.name.clone() for city in filtered.cities] == [names[1].clone(), names[2].clone()]
+    }
+}
+
+priv fn failing(key: str, times: u32) -> weather_sdk.WeatherClient needs { std.sys.Env, std.sys.Random } fails { crucible.client.ClientError } {
+    weather_sdk.WeatherClient.new(quick("E2E_WEATHER").with_header("x-fail-key", unique(key))?.with_header("x-fail-times", "$times")?)
+}
+
+test "throttling is retried, then surfaces with its header member" {
+    provide { Online } {
+        failing("brief", 2)?.ping()?
+        let answer: str = try {
+            failing("stubborn", 9)?.ping()?
+            "answered"
+        } catch {
+            weather_sdk.ThrottlingError { message, retry_after } => "$message ${retry_after ?? 99}"
+            weather_sdk.ValidationError { message, .. } => message
+            e => e.text()
+        }
+        assert answer == "slow down 0"
+    }
+}
+
+test "an operation with empty input and output round-trips" {
+    provide { Online } {
+        let client = weather_client()
+        client.ping()?
+        assert client.status(weather_sdk.StatusInput {})? == weather_sdk.StatusOutput {}
+    }
+}
+
+/// Answers a token, and counts how often it was asked.
+priv service Asked {
+    fn count() -> u64
+}
+
+priv layer Counting: crucible.client.TokenProvider, Asked {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn token() -> Option<crucible.client.BearerToken> {
+        asked.with { mut n => n += 1 }
+        .Some(crucible.client.BearerToken.new("secret"))
+    }
+
+    fn count() -> u64 {
+        asked.with { mut n => n }
+    }
+}
+
+test "the token provider is asked on every attempt" {
+    provide { Online } {
+        provide { Counting } {
+            failing("provider", 1)?.ping()?
+            // One throttled attempt, one retry.
+            assert Asked.count() == 2
+        }
+    }
+}
+
+/// Keeps the content type and the body of the last request sent.
+priv service LastSent {
+    fn content_type() -> str
+    fn body() -> Vec<u8>
+}
+
+priv struct Sent {
+    content_type: str = ""
+    body: Vec<u8> = []
+}
+
+priv layer Recording: crucible.client.Interceptor, LastSent {
+    let last: std.sync.Mutex<Sent> = std.sync.Mutex.new(Sent {})
+
+    fn intercept(mut request: http.ClientRequest) {
+        let sent = Sent { content_type: text_header(request.headers, "content-type"), body: body_bytes(request.body) }
+        last.with { mut l => l = sent.clone() }
+    }
+
+    fn content_type() -> str {
+        last.with { mut l => l.clone() }.content_type
+    }
+
+    fn body() -> Vec<u8> {
+        last.with { mut l => l.clone() }.body
+    }
+}
+
+priv fn body_bytes(body: http.ClientBody) -> Vec<u8> {
+    match body {
+        .Bytes { data } => data.clone()
+        .Text { data } => std.bytes.of_str(data)
+        .Json { data } => std.bytes.of_str(data)
+        .Empty => []
+    }
+}
+
+priv fn text_header(headers: http.ClientHeaders, name: str) -> str {
+    let .Some(value) = headers.get(name) else { return "" }
+    std.bytes.to_str(value) ?? ""
+}
+
+test "a payload travels raw both ways" {
+    provide { Online } {
+        provide { Recording } {
+            let client = weather_client()
+            let city: str = client.create_city(weather_sdk.CreateCityInput { name: unique("alta") })?.city.id
+            let photo: Vec<u8> = b"\xff\xd8{\"looks\": \"like json\"}\x00\x80".to_vec()
+            let stored = client.put_city_photo(weather_sdk.PutCityPhotoInput { city_id: city.clone(), caption: .Some("aurora"), photo: crucible.wire.Blob { bytes: photo.clone() } })?
+            assert stored.photo.size.to_u64() == photo.len()
+            // Base64 in JSON.
+            assert stored.photo.thumbnail.bytes == photo.slice(0, 8)
+            assert stored.photo.caption == .Some("aurora")
+            assert LastSent.content_type() == "image/jpeg"
+            assert LastSent.body() == photo
+            let read = client.get_city_photo(weather_sdk.GetCityPhotoInput { city_id: city.clone() })?
+            assert (read.photo ?? crucible.wire.Blob { bytes: [] }).bytes == photo
+            assert read.caption == .Some("aurora")
+            let huge = weather_sdk.PutCityPhotoInput { city_id: city, photo: crucible.wire.Blob { bytes: [0 for _ in 0..4097] } }
+            let refused: str = try { "stored ${client.put_city_photo(huge)?.photo.size}" } catch {
+                weather_sdk.ValidationError { message, reason, field_list, request_id } => fields_of(weather_sdk.ValidationError { message, reason, field_list, request_id })
+                weather_sdk.NotFoundError { message, .. } => message
+                weather_sdk.ThrottlingError { message, .. } => message
+                e => e.text()
+            }
+            assert refused.starts_with("fieldValidationFailed; photo: ")
+        }
+    }
+}
+
+/// How a call without modelled errors of its own ended.
+priv fn ended(client: weather_sdk.WeatherClient, options: crucible.client.CallOptions) -> str needs { crucible.client.Runtime } {
+    try {
+        client.ping_with_options(options)?
+        "answered"
+    } catch {
+        weather_sdk.ThrottlingError { message, .. } => message
+        weather_sdk.ValidationError { message, .. } => message
+        crucible.client.ClientError.Transport { .. } => "transport"
+        crucible.client.ClientError.Timeout => "timeout"
+        crucible.client.ClientError.Cancelled => "cancelled"
+        e => e.text()
+    }
+}
+
+test "an unreachable service is a transport error" {
+    provide { Online } {
+        let config = crucible.client.ClientConfig.new("http://127.0.0.1:9").with_retry(crucible.client.RetryPolicy.none())
+        assert ended(weather_sdk.WeatherClient.new(config), crucible.client.CallOptions {}) == "transport"
+    }
+}
+
+priv layer Cancelled: crucible.client.Cancellation {
+    fn is_cancelled() -> bool {
+        true
+    }
+}
+
+test "call options carry deadlines, and cancellation is shared" {
+    provide { Online } {
+        assert ended(weather_client(), crucible.client.CallOptions { timeout_ms: .Some(0) }) == "timeout"
+        provide { Cancelled } {
+            assert ended(weather_client(), crucible.client.CallOptions {}) == "cancelled"
+        }
+    }
+}
