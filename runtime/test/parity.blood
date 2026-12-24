@@ -1,0 +1,323 @@
+/// An authorization parity matrix: every operation the model declares, asked as every test
+/// actor, answers as the caller's table says.
+///
+/// The table is the oracle, so a change to it is a change to the policy and reviews as one.
+/// `Parity.run` checks two things:
+///
+/// - **Completeness.** Every operation of the compiled model has an expectation for every
+///   actor, or is exempt with a reason. A new operation, or one the table misnames, fails the
+///   run instead of going unchecked.
+/// - **Accuracy.** Every (operation, actor) cell is answered as expected: `Expect.Allow`,
+///   `Expect.Deny`, `Expect.Unauthenticated`, or a rule of the caller's own.
+///
+/// ```
+/// let report: ParityReport = Parity.new<str>(contract.service())
+///     .actor("admin", "admin-token")
+///     .actor("anonymous", "")
+///     .expect_all("Health", Expect.Allow)
+///     .expect_unauthenticated("anonymous")
+///     .expect_where("admin", Expect.Allow) { _ => true }
+///     .run { probe => ask(probe.operation, probe.caller) }
+/// report.assert_ok()
+/// ```
+namespace crucible.test
+
+/// What an answer says about authorization, as a parity run reads it.
+@derive(std.Eq, Copy)
+pub enum Verdict {
+    /// The request got past authentication and authorization: it succeeded, or failed for a
+    /// reason of its own (a validation error, a missing resource, a conflict).
+    Allow,
+    /// A 403: the caller is known and may not do this.
+    Deny,
+    /// A 401: no credential, or one that was refused.
+    Unauthenticated,
+    /// A 5xx: the probe says nothing about authorization, and never matches.
+    Failed,
+}
+
+impl std.Show for Verdict {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Allow => "Allow",
+            .Deny => "Deny",
+            .Unauthenticated => "Unauthenticated",
+            .Failed => "Failed",
+        })
+    }
+}
+
+/// The default reading: 401 is `Unauthenticated`, 403 `Deny`, 5xx `Failed`, anything else
+/// `Allow`. A service that hides what a caller may not see answers 404 instead of 403: expect
+/// that with `Expect.Hidden`, or replace the reading in `Parity.run_with`.
+pub fn Verdict.classify(observation: Observation) -> Verdict {
+    if observation.status == 401u16 {
+        .Unauthenticated
+    } else if observation.status == 403u16 {
+        .Deny
+    } else if observation.is_failure() {
+        .Failed
+    } else {
+        .Allow
+    }
+}
+
+/// What one actor asking one operation must be answered with.
+@derive(std.Eq)
+pub enum Expect {
+    Allow,
+    Deny,
+    Unauthenticated,
+    /// A 404: what a Crucible service answers a caller who may not know the resource exists.
+    Hidden,
+    /// Exactly this status.
+    Status(u16),
+    /// This error code, whatever the status.
+    Error(str),
+    /// A rule of the caller's own over the whole answer, by the name it has in the matrix.
+    /// `Parity.run_with` takes the closure that decides it; under `run` it never holds.
+    Satisfies(str),
+}
+
+/// Whether `observation`, read as `verdict`, is what this expects. `satisfies` decides the
+/// caller's own rules by name.
+pub fn Expect.holds(e: Expect, observation: Observation, verdict: Verdict, satisfies: (str, Observation) -> bool) -> bool {
+    match e {
+        .Allow => verdict == .Allow,
+        .Deny => verdict == .Deny,
+        .Unauthenticated => verdict == .Unauthenticated,
+        .Hidden => observation.status == 404u16,
+        .Status(status) => observation.status == status,
+        .Error(code) => observation.is_error(code),
+        .Satisfies(label) => satisfies(label, observation),
+    }
+}
+
+pub fn Expect.label(e: Expect) -> str {
+    match e {
+        .Allow => "Allow",
+        .Deny => "Deny",
+        .Unauthenticated => "Unauthenticated",
+        .Hidden => "Hidden",
+        .Status(status) => "$status",
+        .Error(code) => code.clone(),
+        .Satisfies(label) => label.clone(),
+    }
+}
+
+/// One cell of the matrix, handed to the probe: ask `operation` as `caller`.
+pub struct Probe<A> {
+    /// The operation as lowered, for a probe that builds its request from the model.
+    pub operation: crucible.ir.Operation
+    /// The actor's name in the matrix.
+    pub actor: str
+    pub caller: A
+}
+
+/// Whether a caller must authenticate: the operation has an authentication scheme and is not
+/// anonymous.
+pub fn requires_authentication(operation: crucible.ir.Operation) -> bool {
+    !operation.anonymous && operation.auth.len() > 0u64
+}
+
+/// An authorization matrix over a service's operations: which actor may do what. `run` asks
+/// every operation as every actor; an operation the matrix neither covers nor exempts (with a
+/// reason) fails the run, so a new operation cannot ship without a decision about who may call
+/// it.
+///
+/// `A` is whatever the probe needs to act as an actor: a bearer token, a principal.
+pub struct Parity<A> {
+    /// Sorted by name.
+    priv operations: Vec<crucible.ir.Operation>
+    priv actors: Vec<(str, A)>
+    priv expectations: Vec<Expectation>
+    priv exempt: Vec<(str, str)>
+}
+
+priv struct Expectation {
+    priv operation: str
+    priv actor: str
+    priv expect: Expect
+}
+
+/// A matrix over every operation `service` declares, internal ones included, with no actors and
+/// no expectations yet.
+pub fn Parity.new<A>(service: crucible.ir.Service) -> Parity<A> {
+    let operations: Vec<crucible.ir.Operation> = service.operations.clone()
+    operations.sort_by({ a, b => a.id.name.cmp(b.id.name) })
+    Parity { operations, actors: [], expectations: [], exempt: [] }
+}
+
+/// Adds a column: an actor the probe will act as, named for the matrix.
+pub fn Parity.actor<A>(move p: Parity<A>, name: str, move caller: A) -> Parity<A> {
+    p.actors.push((name.clone(), move caller))
+    p
+}
+
+/// The answer `actor` must get from `operation`. The last one given counts.
+pub fn Parity.expect<A>(move p: Parity<A>, operation: str, actor: str, expect: Expect) -> Parity<A> {
+    set_expectation(mut p.expectations, operation, actor, expect)
+    p
+}
+
+priv fn set_expectation(mut expectations: Vec<Expectation>, operation: str, actor: str, expect: Expect) {
+    expectations.retain({ e => e.operation != operation || e.actor != actor })
+    expectations.push(Expectation { operation: operation.clone(), actor: actor.clone(), expect: expect.clone() })
+}
+
+/// One row: what each named actor must get from `operation`.
+pub fn Parity.row<A>(move p: Parity<A>, operation: str, cells: Vec<(str, Expect)>) -> Parity<A> {
+    for (actor, expect) in cells {
+        set_expectation(mut p.expectations, operation, actor, expect)
+    }
+    p
+}
+
+/// The same answer for every actor added so far.
+pub fn Parity.expect_all<A>(move p: Parity<A>, operation: str, expect: Expect) -> Parity<A> {
+    let names: Vec<str> = actor_names(p)
+    for actor in names {
+        set_expectation(mut p.expectations, operation, actor, expect)
+    }
+    p
+}
+
+/// `expect` for `actor` on every operation `select` picks, as the model describes it
+/// (`{ op => op.readonly }`, say).
+pub fn Parity.expect_where<A>(move p: Parity<A>, actor: str, expect: Expect, select: crucible.ir.Operation -> bool) -> Parity<A> {
+    let names: Vec<str> = []
+    for operation in p.operations {
+        if select(operation) {
+            names.push(operation.id.name.clone())
+        }
+    }
+    for name in names {
+        set_expectation(mut p.expectations, name, actor, expect)
+    }
+    p
+}
+
+/// `Unauthenticated` for `actor` on every operation that requires authentication: what a caller
+/// without a valid credential gets.
+pub fn Parity.expect_unauthenticated<A>(move p: Parity<A>, actor: str) -> Parity<A> {
+    p.expect_where(actor, Expect.Unauthenticated, { op => requires_authentication(op) })
+}
+
+/// Leaves `operation` out of the run, for `reason` (which must not be empty): one the probe
+/// cannot reach, say a sender-signed webhook.
+pub fn Parity.exempt<A>(move p: Parity<A>, operation: str, reason: str) -> Parity<A> {
+    p.exempt.retain({ entry => entry.0 != operation })
+    p.exempt.push((operation.clone(), reason.clone()))
+    p.exempt.sort_by({ a, b => a.0.cmp(b.0) })
+    p
+}
+
+/// The operations the matrix has a row for, sorted by name.
+pub fn Parity.operations<A>(p: Parity<A>) -> Vec<crucible.ir.Operation> {
+    p.operations.clone()
+}
+
+priv fn actor_names<A>(p: Parity<A>) -> Vec<str> {
+    let names: Vec<str> = []
+    for actor in p.actors {
+        names.push(actor.0.clone())
+    }
+    names
+}
+
+priv fn operation_names(operations: Vec<crucible.ir.Operation>) -> Vec<str> {
+    let names: Vec<str> = []
+    for operation in operations {
+        names.push(operation.id.name.clone())
+    }
+    names
+}
+
+priv fn expectation(expectations: Vec<Expectation>, operation: str, actor: str) -> Option<Expect> {
+    for e in expectations {
+        if e.operation == operation && e.actor == actor {
+            return .Some(e.expect.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_exempt(exempt: Vec<(str, str)>, operation: str) -> bool {
+    exempt.any({ entry => entry.0 == operation })
+}
+
+/// Adds `name` to a sorted list without repeating it.
+priv fn insert_name(mut names: Vec<str>, name: str) {
+    if !names.contains(name) {
+        names.push(name.clone())
+        names.sort_by({ a, b => a.cmp(b) })
+    }
+}
+
+/// What the matrix leaves out or gets wrong about the model, without probing anything.
+pub fn Parity.coverage<A>(p: Parity<A>) -> Coverage {
+    let known: Vec<str> = operation_names(p.operations)
+    let actors: Vec<str> = actor_names(p)
+    let coverage: Coverage = Coverage { no_actors: actors.is_empty() }
+    for operation in known {
+        if is_exempt(p.exempt, operation) {
+            continue
+        }
+        for actor in actors {
+            if expectation(p.expectations, operation, actor).is_none() {
+                coverage.uncovered.push((operation.clone(), actor.clone()))
+            }
+        }
+    }
+    for e in p.expectations {
+        if !known.contains(e.operation) {
+            insert_name(mut coverage.unknown_operations, e.operation)
+        }
+        if !actors.contains(e.actor) {
+            insert_name(mut coverage.unknown_actors, e.actor)
+        }
+        if is_exempt(p.exempt, e.operation) {
+            insert_name(mut coverage.exempt_but_expected, e.operation)
+        }
+    }
+    for (operation, reason) in p.exempt {
+        if !known.contains(operation) {
+            insert_name(mut coverage.unknown_operations, operation)
+        }
+        if reason.trim().is_empty() {
+            insert_name(mut coverage.unreasoned, operation)
+        }
+    }
+    coverage
+}
+
+/// Asks every covered cell through `probe`, in a stable order (operations by name, actors as
+/// added), and reports every mismatch and every gap. Cells are probed one at a time, so a probe
+/// may share state.
+pub fn Parity.run<A: std.Clone>(p: Parity<A>, probe: Probe<A> -> Observation) -> ParityReport {
+    p.run_with({ observation => Verdict.classify(observation) }, { _label, _observation => false }, probe)
+}
+
+/// `run`, reading answers with `classify` and deciding `Expect.Satisfies(label)` with
+/// `satisfies(label, observation)`.
+pub fn Parity.run_with<A: std.Clone>(
+    p: Parity<A>,
+    classify: Observation -> Verdict,
+    satisfies: (str, Observation) -> bool,
+    probe: Probe<A> -> Observation,
+) -> ParityReport {
+    let cells: Vec<ProbedCell> = []
+    for operation in p.operations {
+        if is_exempt(p.exempt, operation.id.name) {
+            continue
+        }
+        for (actor, caller) in p.actors {
+            let .Some(expect) = expectation(p.expectations, operation.id.name, actor) else { continue }
+            let observed: Observation = probe(Probe { operation: operation.clone(), actor: actor.clone(), caller: caller.clone() })
+            let verdict: Verdict = classify(observed)
+            let matched: bool = expect.holds(observed, verdict, satisfies)
+            cells.push(ProbedCell { operation: operation.id.name.clone(), actor: actor.clone(), expected: expect.label(), observed, verdict, matched })
+        }
+    }
+    ParityReport { coverage: p.coverage(), cells, operations: operation_names(p.operations), actors: actor_names(p), exempt: p.exempt.clone() }
+}

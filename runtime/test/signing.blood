@@ -1,0 +1,284 @@
+/// AUDIT-SURFACE: test-only RS256 and ES256 signing, over `std.bigint` arithmetic and the
+/// digests of `crucible.compat_pure`.
+///
+/// Blood `0.0.20` verifies RS256 and ES256 (`crucible.compat`) but signs neither for a caller,
+/// and a verifier cannot be tested without tokens to refuse. This arithmetic is not constant
+/// time and its keys are published in `test_keys.blood`: it must never sign anything that
+/// matters. HMAC and Ed25519 signatures come from `crucible.compat_pure`.
+namespace crucible.test
+
+/// Bytes of an RSA-2048 modulus.
+priv const RSA_BYTES: u64 = 256u64
+
+/// The ASN.1 `DigestInfo` prefix of a SHA-256 digest (RFC 8017, section 9.2).
+priv const SHA256_DIGEST_INFO: str = "3031300d060960864801650304020105000420"
+
+priv fn big_hex(text: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(text, 16u32) ?? std.bigint.BigInt.zero()
+}
+
+priv fn big_bytes(bytes: [u8]) -> std.bigint.BigInt {
+    if bytes.len == 0u64 { std.bigint.BigInt.zero() } else { big_hex(std.enc.hex_str(bytes)) }
+}
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? []
+}
+
+/// `n`, which is not negative, as exactly `length` big-endian bytes.
+priv fn fixed_bytes(n: std.bigint.BigInt, length: u64) -> Vec<u8> {
+    let digits: str = n.to_str_radix(16u32)
+    let pad: u64 = length.saturating_mul(2u64).saturating_sub(digits.len())
+    hex_bytes("${std.text.repeat("0", pad)}$digits")
+}
+
+/// `n` modulo `m`, in `0..m` for a negative `n` too.
+priv fn mod_floor(n: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r: std.bigint.BigInt = n.rem(m) ?? std.bigint.BigInt.zero()
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+priv fn mul_mod(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    mod_floor(a.mul(b), m)
+}
+
+priv fn pow_mod(base: std.bigint.BigInt, exponent: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result: std.bigint.BigInt = std.bigint.BigInt.one()
+    let reduced: std.bigint.BigInt = mod_floor(base, m)
+    let bits: str = exponent.to_str_radix(2u32)
+    for bit in std.bytes.of_str(bits) {
+        result = mul_mod(result, result, m)
+        if bit == '1' {
+            result = mul_mod(result, reduced, m)
+        }
+    }
+    result
+}
+
+/// The inverse of `a` modulo a prime (Fermat).
+priv fn inverse_mod(a: std.bigint.BigInt, prime: std.bigint.BigInt) -> std.bigint.BigInt {
+    pow_mod(a, prime.sub(std.bigint.BigInt.from_u64(2u64)), prime)
+}
+
+/// The inverse of `a` modulo `m`, both below 2^31, or `.None` when they share a factor.
+priv fn small_inverse(a: u64, m: u64) -> Option<u64> {
+    let modulus: i64 = m.to_i64()
+    loop (r0: i64 = modulus, r1: i64 = (a % m).to_i64(), t0: i64 = 0i64, t1: i64 = 1i64) {
+        if r1 == 0i64 {
+            break if r0 == 1i64 { .Some(((t0 % modulus + modulus) % modulus).to_u64()) } else { .None }
+        }
+        let q: i64 = r0 / r1
+        continue(r1, r0 - q * r1, t1, t0 - q * t1)
+    }
+}
+
+/// An RSA-2048 key by the Chinese remainder theorem.
+priv struct RsaTestKey {
+    priv p: std.bigint.BigInt
+    priv q: std.bigint.BigInt
+    /// `e^-1` modulo `p - 1` and `q - 1`.
+    priv dp: std.bigint.BigInt
+    priv dq: std.bigint.BigInt
+    priv e: u64
+}
+
+/// The key a seed grows: two of the published primes and a public exponent of its own, so two
+/// seeds make two keys even when they pick the same primes.
+priv fn rsa_test_key(seed: [u8]) -> RsaTestKey {
+    let word: u64 = seed_word(seed, 0u64)
+    let count: u64 = TEST_PRIMES.len
+    let i: u64 = word % count
+    let j: u64 = (i + 1u64 + (word / count) % (count - 1u64)) % count
+    let p: std.bigint.BigInt = big_hex(TEST_PRIMES[i])
+    let q: std.bigint.BigInt = big_hex(TEST_PRIMES[j])
+    // Odd, at least 65537 (which verifiers ask for) and below 2^31 (see `small_inverse`).
+    let e: u64 = 65_537u64 + (seed_word(seed, 8u64) % 0x3fff_0000u64) * 2u64
+    loop {
+        if private_exponent(p, e) is .Some(dp) && private_exponent(q, e) is .Some(dq) {
+            return RsaTestKey { p, q, dp, dq, e }
+        }
+        e += 2u64
+    }
+}
+
+/// `e^-1` modulo `prime - 1`, or `.None` when they share a factor: `(1 + k (prime - 1)) / e` for
+/// the `k` that makes the division exact.
+priv fn private_exponent(prime: std.bigint.BigInt, e: u64) -> Option<std.bigint.BigInt> {
+    let order: std.bigint.BigInt = prime.sub(std.bigint.BigInt.one())
+    let modulus: std.bigint.BigInt = std.bigint.BigInt.from_u64(e)
+    let residue: u64 = mod_floor(order, modulus).to_u64_wrapping()
+    let .Some(inverse) = small_inverse(residue, e) else { return .None }
+    let k: std.bigint.BigInt = std.bigint.BigInt.from_u64(e.saturating_sub(inverse))
+    let numerator: std.bigint.BigInt = order.mul(k).add(std.bigint.BigInt.one())
+    try { .Some(numerator.div(modulus)?) } catch { std.DivByZero { .. } => .None }
+}
+
+/// Eight bytes of `seed` from `at`, as a number.
+priv fn seed_word(seed: [u8], at: u64) -> u64 {
+    let word: u64 = 0u64
+    for i in at..std.num.min(at.saturating_add(8u64), seed.len) {
+        word = (word << 8u64) | seed[i].to_u64()
+    }
+    word
+}
+
+priv fn rsa_modulus(key: RsaTestKey) -> std.bigint.BigInt {
+    key.p.mul(key.q)
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017, section 8.2.1).
+priv fn rs256_sign(key: RsaTestKey, message: [u8]) -> Vec<u8> {
+    let info: Vec<u8> = hex_bytes(SHA256_DIGEST_INFO)
+    let digest: [u8; 32] = crucible.compat_pure.sha256(message)
+    let encoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RSA_BYTES)
+    encoded.push_byte(0u8)
+    encoded.push_byte(1u8)
+    for _i in 0u64..RSA_BYTES - 3u64 - info.len() - digest.len {
+        encoded.push_byte(0xffu8)
+    }
+    encoded.push_byte(0u8)
+    encoded.push_bytes(info)
+    encoded.push_bytes(digest)
+    let m: std.bigint.BigInt = big_bytes(encoded.view_of())
+    let mp: std.bigint.BigInt = pow_mod(m, key.dp, key.p)
+    let mq: std.bigint.BigInt = pow_mod(m, key.dq, key.q)
+    let h: std.bigint.BigInt = mul_mod(mp.sub(mq), inverse_mod(key.q, key.p), key.p)
+    fixed_bytes(mq.add(h.mul(key.q)), RSA_BYTES)
+}
+
+/// NIST P-256 (FIPS 186-5): its field prime, group order and base point.
+priv struct P256 {
+    priv p: std.bigint.BigInt
+    priv n: std.bigint.BigInt
+    priv g: AffinePoint
+}
+
+priv struct AffinePoint {
+    priv x: std.bigint.BigInt
+    priv y: std.bigint.BigInt
+}
+
+/// `(x / z^2, y / z^3)`; `z` is zero at infinity.
+priv struct JacobianPoint {
+    priv x: std.bigint.BigInt
+    priv y: std.bigint.BigInt
+    priv z: std.bigint.BigInt
+}
+
+priv fn p256() -> P256 {
+    P256 {
+        p: big_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+        n: big_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+        g: AffinePoint {
+            x: big_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            y: big_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        },
+    }
+}
+
+/// Doubles a point (`dbl-2001-b`, for `a = -3`).
+priv fn p256_double(a: JacobianPoint, p: std.bigint.BigInt) -> JacobianPoint {
+    let delta: std.bigint.BigInt = mul_mod(a.z, a.z, p)
+    let gamma: std.bigint.BigInt = mul_mod(a.y, a.y, p)
+    let beta: std.bigint.BigInt = mul_mod(a.x, gamma, p)
+    let alpha: std.bigint.BigInt = mul_mod(a.x.sub(delta).mul(std.bigint.BigInt.from_u64(3u64)), a.x.add(delta), p)
+    let x: std.bigint.BigInt = mod_floor(alpha.mul(alpha).sub(beta.shl(3u64)), p)
+    let yz: std.bigint.BigInt = a.y.add(a.z)
+    let z: std.bigint.BigInt = mod_floor(yz.mul(yz).sub(gamma).sub(delta), p)
+    let y: std.bigint.BigInt = mod_floor(alpha.mul(beta.shl(2u64).sub(x)).sub(gamma.mul(gamma).shl(3u64)), p)
+    JacobianPoint { x, y, z }
+}
+
+/// Adds an affine point other than `a` and its negation, as every step of `p256_multiply` does.
+priv fn p256_add(a: JacobianPoint, b: AffinePoint, p: std.bigint.BigInt) -> JacobianPoint {
+    if a.z.is_zero() {
+        return JacobianPoint { x: b.x.clone(), y: b.y.clone(), z: std.bigint.BigInt.one() }
+    }
+    let zz: std.bigint.BigInt = mul_mod(a.z, a.z, p)
+    let h: std.bigint.BigInt = mod_floor(b.x.mul(zz).sub(a.x), p)
+    let r: std.bigint.BigInt = mod_floor(b.y.mul(zz).mul(a.z).sub(a.y), p)
+    let hh: std.bigint.BigInt = mul_mod(h, h, p)
+    let hhh: std.bigint.BigInt = mul_mod(h, hh, p)
+    let v: std.bigint.BigInt = mul_mod(a.x, hh, p)
+    let x: std.bigint.BigInt = mod_floor(r.mul(r).sub(hhh).sub(v.shl(1u64)), p)
+    let y: std.bigint.BigInt = mod_floor(r.mul(v.sub(x)).sub(a.y.mul(hhh)), p)
+    JacobianPoint { x, y, z: mul_mod(a.z, h, p) }
+}
+
+/// `scalar` times the base point, for a scalar in `1..n`.
+priv fn p256_multiply(curve: P256, scalar: std.bigint.BigInt) -> AffinePoint {
+    let at = JacobianPoint { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
+    let bits: str = scalar.to_str_radix(2u32)
+    for bit in std.bytes.of_str(bits) {
+        at = p256_double(at, curve.p)
+        if bit == '1' {
+            at = p256_add(at, curve.g, curve.p)
+        }
+    }
+    let inverse: std.bigint.BigInt = inverse_mod(at.z, curve.p)
+    let square: std.bigint.BigInt = mul_mod(inverse, inverse, curve.p)
+    AffinePoint { x: mul_mod(at.x, square, curve.p), y: mul_mod(at.y, square.mul(inverse), curve.p) }
+}
+
+/// A scalar in `1..n` from a seed.
+priv fn p256_scalar(curve: P256, seed: [u8]) -> std.bigint.BigInt {
+    mod_floor(big_bytes(seed), curve.n.sub(std.bigint.BigInt.one())).add(std.bigint.BigInt.one())
+}
+
+/// ECDSA over P-256 with SHA-256 and the deterministic nonce of RFC 6979, as `r || s`.
+priv fn es256_sign(scalar: std.bigint.BigInt, message: [u8]) -> Vec<u8> {
+    let curve: P256 = p256()
+    let digest: [u8; 32] = crucible.compat_pure.sha256(message)
+    let z: std.bigint.BigInt = mod_floor(big_bytes(digest), curve.n)
+    let secret: std.bytes.Bytes = std.bytes.Bytes.new()
+    secret.push_bytes(fixed_bytes(scalar, 32u64))
+    secret.push_bytes(fixed_bytes(z, 32u64))
+    let nonce: NonceSource = nonce_source(secret.view_of())
+    loop {
+        let k: std.bigint.BigInt = next_nonce(mut nonce)
+        if k.is_zero() || !(k.cmp(curve.n) is .Less) {
+            continue
+        }
+        let r: std.bigint.BigInt = mod_floor(p256_multiply(curve, k).x, curve.n)
+        let s: std.bigint.BigInt = mul_mod(inverse_mod(k, curve.n), z.add(r.mul(scalar)), curve.n)
+        if r.is_zero() || s.is_zero() {
+            continue
+        }
+        let out: Vec<u8> = fixed_bytes(r, 32u64)
+        out.push_bytes(fixed_bytes(s, 32u64))
+        return out
+    }
+}
+
+/// The HMAC generator of RFC 6979, section 3.2.
+@derive(Copy)
+priv struct NonceSource {
+    priv k: [u8; 32]
+    priv v: [u8; 32]
+}
+
+priv fn nonce_mix(mut s: NonceSource, tag: u8, extra: [u8]) {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_bytes(s.v)
+    data.push_byte(tag)
+    data.push_bytes(extra)
+    s.k = crucible.compat_pure.hmac_sha256(s.k, data.view_of())
+    s.v = crucible.compat_pure.hmac_sha256(s.k, s.v)
+}
+
+priv fn nonce_source(secret: [u8]) -> NonceSource {
+    let s = NonceSource { k: [0u8; 32], v: [1u8; 32] }
+    nonce_mix(mut s, 0u8, secret)
+    nonce_mix(mut s, 1u8, secret)
+    s
+}
+
+/// The next candidate. Mixing after each one is what the RFC does to a refused candidate, and
+/// the generator is dropped after an accepted one.
+priv fn next_nonce(mut s: NonceSource) -> std.bigint.BigInt {
+    s.v = crucible.compat_pure.hmac_sha256(s.k, s.v)
+    let candidate: std.bigint.BigInt = big_bytes(s.v)
+    let none: Vec<u8> = []
+    nonce_mix(mut s, 0u8, none)
+    candidate
+}

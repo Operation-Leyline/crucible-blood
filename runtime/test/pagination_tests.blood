@@ -1,0 +1,199 @@
+/// The pagination contract against an in-memory listing: one that keeps every promise passes,
+/// and each flaw is caught.
+namespace crucible.test
+
+/// A listing of 0..25 per caller, 10 to a page by default and at most 20, with sealed tokens
+/// bound to the caller that expire after 60 seconds; and what a flawed one gets wrong.
+@derive(std.Eq, Copy)
+priv struct Listing {
+    /// Tokens are plain offsets anyone can edit.
+    priv unsealed: bool = false
+    /// A token opens for any caller.
+    priv unbound: bool = false
+    /// The next page starts this many items away from where it should.
+    priv drift: i64 = 0i64
+    /// A page size above the maximum is served in full.
+    priv unbounded: bool = false
+    /// A broken token is a 500, not a refusal.
+    priv fails_hard: bool = false
+    priv now: i64 = 1000i64
+}
+
+priv const ITEMS: i64 = 25i64
+priv const LARGEST: u32 = 20u32
+
+priv fn listing_mac(payload: str) -> str {
+    let digest: str = crucible.auth.api_key_digest("listing-secret$payload")
+    let head: view str = digest[0..32]
+    head.to_owned()
+}
+
+priv fn seal(l: Listing, offset: i64, caller: str) -> str {
+    if l.unsealed {
+        return "$offset"
+    }
+    let payload: str = "$offset|$caller|${l.now + 60}"
+    "${base64_url(payload)}.${listing_mac(payload)}"
+}
+
+priv fn open_token(l: Listing, token: str, caller: str) -> Option<i64> {
+    if l.unsealed {
+        return crucible.wire.parse_rust_i64(token)
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 2 {
+        return .None
+    }
+    let bytes: Vec<u8> = crucible.wire.decode_base64_url_nopad(parts[0]) ?? []
+    let payload: str = try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => return .None }
+    if listing_mac(payload) != parts[1] {
+        return .None
+    }
+    let fields: Vec<str> = payload.split("|")
+    let expires: i64 = crucible.wire.parse_rust_i64(fields.get_cloned(2) ?? "") ?? 0
+    if expires <= l.now || (!l.unbound && fields.get_cloned(1) != .Some(caller.clone())) {
+        return .None
+    }
+    crucible.wire.parse_rust_i64(fields.get_cloned(0) ?? "")
+}
+
+priv fn refusal() -> Observation {
+    Observation.new(400).with_error("ValidationError")
+}
+
+priv fn list(l: Listing, caller: str, request: PageRequest) -> Result<Page<i64>, Observation> {
+    let size: u32 = request.page_size ?? 10
+    if size == 0 || (size > LARGEST && !l.unbounded) {
+        return .Err(refusal())
+    }
+    let offset: i64 = 0
+    if request.token is .Some(token) {
+        match open_token(l, token, caller) {
+            .Some(at) => offset = at,
+            .None => return .Err(if l.fails_hard { Observation.new(500) } else { refusal() }),
+        }
+    }
+    let end: i64 = std.num.min(offset + size.to_i64(), ITEMS)
+    let items: Vec<i64> = [i for i in offset..end]
+    .Ok(Page.new(items, if end < ITEMS { .Some(seal(l, end + l.drift, caller)) } else { .None }))
+}
+
+priv fn numbers(from: i64, to: i64) -> Vec<i64> {
+    [i for i in from..to]
+}
+
+/// The violation of the listing check, or an empty one.
+priv fn listing_violation(l: Listing, page_size: Option<u32>, expected: Vec<i64>) -> ContractViolation {
+    try {
+        Pagination {}.lists_exactly("alice", page_size, expected, { item => item }, { caller, request => list(l, caller, request) })?
+        ContractViolation { contract: "", problems: [] }
+    } catch { err => err }
+}
+
+priv fn tampering_violation(l: Listing, page_size: Option<u32>) -> ContractViolation {
+    try {
+        Pagination {}.refuses_tampered_tokens("alice", page_size, { caller, request => list(l, caller, request) })?
+        ContractViolation { contract: "", problems: [] }
+    } catch { err => err }
+}
+
+priv fn binding_violation(l: Listing, intruder: str) -> ContractViolation {
+    try {
+        Pagination {}.binds_tokens_to_caller("alice", intruder, .Some(5), { caller, request => list(l, caller, request) })?
+        ContractViolation { contract: "", problems: [] }
+    } catch { err => err }
+}
+
+priv fn bound_violation(l: Listing, oversized: OversizedPage) -> ContractViolation {
+    try {
+        Pagination {}.bounds_page_size("alice", LARGEST, oversized, { caller, request => list(l, caller, request) })?
+        ContractViolation { contract: "", problems: [] }
+    } catch { err => err }
+}
+
+test "a sound listing keeps every pagination promise" {
+    let l: Listing = Listing {}
+    let pages: Pagination = Pagination {}
+    for size in [1u32, 7u32, 10u32, LARGEST] {
+        assert listing_violation(l, .Some(size), numbers(0, ITEMS)).problems.is_empty()
+    }
+    assert listing_violation(l, .None, numbers(0, ITEMS)).problems.is_empty()
+    let walked: Vec<Page<i64>> = pages.walk("alice", .Some(10), { caller, request => list(l, caller, request) })?
+    assert walked.len() == 3
+    assert bound_violation(l, OversizedPage.Refused).problems.is_empty()
+    assert bound_violation(l, OversizedPage.RefusedOrClamped).problems.is_empty()
+    pages.refuses_page_size("alice", 0, { caller, request => list(l, caller, request) })?
+    assert tampering_violation(l, .Some(5)).problems.is_empty()
+    assert binding_violation(l, "bob").problems.is_empty()
+    // A token past its expiry.
+    let token: str = walked[0].next_token.clone() ?? ""
+    let later: Listing = Listing { now: 1120 }
+    pages.refuses_token("alice", token, "expired token", { caller, request => list(later, caller, request) })?
+}
+
+test "skipped, repeated and unexpected items are named" {
+    let skips: ContractViolation = listing_violation(Listing { drift: 1 }, .Some(10), numbers(0, ITEMS))
+    assert skips.problems == ["10 is never listed (skipped)", "21 is never listed (skipped)"]
+    assert skips.contract == "pagination: listing in pages of 10"
+    let repeats: ContractViolation = listing_violation(Listing { drift: -1 }, .Some(10), numbers(0, ITEMS))
+    assert repeats.problems.contains("9 is listed 2 times, on pages [1, 2]")
+    assert listing_violation(Listing {}, .None, numbers(0, ITEMS + 1)).problems == ["25 is never listed (skipped)"]
+    assert listing_violation(Listing {}, .None, numbers(1, ITEMS)).problems == ["0 is listed but not expected"]
+}
+
+priv fn walk_violation(p: Pagination, page_size: Option<u32>, next: Option<str> -> Option<str>) -> str {
+    try {
+        p.walk("alice", page_size, { _caller, request => sized_page(next(request.token)) })?
+        ""
+    } catch { err => err.text() }
+}
+
+priv fn sized_page(next: Option<str>) -> Result<Page<i64>, Observation> {
+    .Ok(Page.new([1i64, 2i64, 3i64], next))
+}
+
+test "an endless or oversized walk fails" {
+    assert walk_violation(Pagination {}, .None, { token => if token.is_some() { .Some("b") } else { .Some("a") } }).contains("page 3 hands back a token an earlier page did: the walk loops")
+    assert walk_violation(Pagination { max_pages: 50 }, .None, { token => .Some("${token ?? ""}x") }) == "pagination: the listing did not end within 50 pages"
+    assert walk_violation(Pagination {}, .Some(2), { _token => .None }) == "pagination: page 1 holds 3 items, more than the 2 asked for"
+    // An empty token ends the listing, as it does for a client.
+    assert walk_violation(Pagination {}, .None, { _token => .Some("") }) == ""
+}
+
+test "an unbounded page size is caught by policy" {
+    let unbounded: Listing = Listing { unbounded: true }
+    assert bound_violation(unbounded, OversizedPage.Refused).text() == "pagination: page size at most 20: a page size of 21 was served (21 items), not refused"
+    assert bound_violation(unbounded, OversizedPage.Clamped).text().contains("a page of 21 holds 21 items, more than 20")
+    assert bound_violation(Listing {}, OversizedPage.Clamped).text().contains("was refused (400 ValidationError), not clamped")
+    let served: str = try {
+        Pagination {}.refuses_page_size("alice", 5, { caller, request => list(Listing {}, caller, request) })?
+        ""
+    } catch { err => err.text() }
+    assert served == "pagination: page size 5: served (5 items), not refused"
+}
+
+test "unsealed, unbound and failing tokens are caught" {
+    // "5" doubled is "55": an offset anyone could write, served.
+    assert tampering_violation(Listing { unsealed: true }, .Some(5)).problems.any({ p => p.starts_with("doubled: served") })
+    let unbound: Listing = Listing { unbound: true }
+    assert tampering_violation(unbound, .Some(5)).problems.is_empty()
+    assert binding_violation(unbound, "bob").problems == ["another caller presenting it: served a page of 5 items"]
+    let failing: ContractViolation = tampering_violation(Listing { fails_hard: true }, .Some(5))
+    assert failing.problems.len() == 10
+    assert failing.problems.all({ p => p.contains("failed instead of being refused: 500") })
+    // One page is too few to test a token.
+    let single: str = try {
+        Pagination {}.refuses_tampered_tokens("alice", .None, { _caller, _request => sized_page(.Some("")) })?
+        ""
+    } catch { err => err.text() }
+    assert single.contains("the listing fits one page of the default size")
+    assert tampering_violation(Listing {}, .Some(LARGEST + 5)).text().contains("the first page was refused: 400 ValidationError")
+    assert binding_violation(Listing {}, "alice").problems.len() == 1
+}
+
+test "a token of any characters is altered without a trap" {
+    for token in ["", "é", "日本語", "A", "AB"] {
+        assert tampered_tokens(token).len() == 10
+    }
+    assert tampered_tokens("日本語")[7].1 == "語本日"
+}

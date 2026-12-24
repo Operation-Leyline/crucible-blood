@@ -1,0 +1,212 @@
+/// The auth fixtures against `crucible.auth` itself: what they mint verifies, and what they call
+/// negative is refused.
+namespace crucible.test
+
+priv fn asked(case: NegativeCase) -> crucible.wire.Headers {
+    let headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    case.apply(mut headers)
+    headers
+}
+
+priv fn bearing(value: str) -> crucible.wire.Headers {
+    let headers: crucible.wire.Headers = crucible.wire.Headers.new()
+    headers.push("authorization", value)
+    headers
+}
+
+priv fn result_name(result: crucible.auth.AuthenticateResult) -> str {
+    match result {
+        .Refused => "refused",
+        .Unavailable { .. } => "unavailable",
+        .Authenticated { principal } => principal.subject.clone(),
+    }
+}
+
+priv fn subject_of(verifier: crucible.auth.JwtAuthenticator, token: str) -> str needs { crucible.auth.JwksSource, std.sys.Clock } {
+    try { verifier.verify(token)?.subject.clone() } catch {
+        crucible.auth.AuthError.Refused => "refused",
+        err => "$err",
+    }
+}
+
+/// Every algorithm the fixtures sign with and `crucible.auth` verifies.
+priv fn every_issuer() -> Vec<TestIssuer> fails { crucible.auth.AuthError } {
+    let out: Vec<TestIssuer> = []
+    for algorithm in [crucible.auth.JwtAlgorithm.RS256, crucible.auth.JwtAlgorithm.ES256, crucible.auth.JwtAlgorithm.EdDSA, crucible.auth.JwtAlgorithm.HS256, crucible.auth.JwtAlgorithm.HS384, crucible.auth.JwtAlgorithm.HS512] {
+        out.push(TestIssuer.new(TEST_ISSUER, algorithm)?)
+    }
+    out
+}
+
+test "tokens of every algorithm verify with their claims" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        for issuer in every_issuer()? {
+            let verifier = issuer.authenticator([TEST_AUDIENCE])?
+            defer verifier.close()
+            let claims: Claims = issuer.claims("alice").tenant("t-1").scopes(["books:read", "books:write"])
+            let principal: crucible.auth.Principal = verifier.verify(issuer.mint(claims)?)?
+            assert principal.subject == "alice"
+            assert principal.issuer == TEST_ISSUER
+            assert principal.scopes.contains("books:write")
+            // A token claim never binds the principal to a tenant.
+            assert principal.tenant.is_none()
+            assert result_name(verifier.authenticate(bearing(issuer.bearer(claims)?))) == "alice"
+        }
+    }
+}
+
+test "every negative case is refused" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        for issuer in every_issuer()? {
+            let verifier = issuer.authenticator([TEST_AUDIENCE])?
+            defer verifier.close()
+            for subject in ["alice", "someone-else"] {
+                let cases: Vec<NegativeCase> = issuer.negative_cases(issuer.claims(subject))?
+                assert cases.len() == 22
+                for case in cases {
+                    let got: str = result_name(verifier.authenticate(asked(case)))
+                    std.test.assert_msg(got == "refused", "${issuer.kid()} $subject ${case.name}: $got")
+                }
+            }
+        }
+    }
+}
+
+test "expiry follows the verifier's clock" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        let issuer: TestIssuer = TestIssuer.es256(TEST_ISSUER)?
+        let claims: Claims = issuer.claims("alice").expires_in(60)
+        let token: str = issuer.mint(claims)?
+        let verifier = issuer.authenticator([TEST_AUDIENCE])?
+        defer verifier.close()
+        assert subject_of(verifier, token) == "alice"
+        // Past expiry and the verifier's 30-second leeway.
+        std.sys.Clock.sleep(std.time.seconds(100))
+        assert subject_of(verifier, token) == "refused"
+    }
+}
+
+test "a rotated key is refused until published" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        let issuer: TestIssuer = TestIssuer.rs256(TEST_ISSUER)?
+        let next: TestIssuer = issuer.rotated()?
+        let old_token: str = issuer.mint(issuer.claims("alice"))?
+        let new_token: str = next.mint(next.claims("alice"))?
+        let verifier = issuer.authenticator([TEST_AUDIENCE])?
+        defer verifier.close()
+        assert subject_of(verifier, new_token) == "refused"
+        let keys = std.json.object()
+        keys.push("keys", crucible.wire.list_from([issuer.jwk(), next.jwk()]))
+        let both = crucible.auth.JwtAuthenticator.with_jwks(issuer.issuer_config([TEST_AUDIENCE]), keys.finish(), crucible.auth.CacheSeed.fixed())?
+        defer both.close()
+        assert subject_of(both, new_token) == "alice"
+        assert subject_of(both, old_token) == "alice"
+    }
+}
+
+test "a token of another algorithm under the same kid is refused" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        let es: TestIssuer = TestIssuer.es256(TEST_ISSUER)?
+        let ed: TestIssuer = TestIssuer.eddsa(TEST_ISSUER)?.with_kid(es.kid())
+        let verifier = es.authenticator([TEST_AUDIENCE])?
+        defer verifier.close()
+        assert subject_of(verifier, ed.mint(ed.claims("alice"))?) == "refused"
+    }
+}
+
+test "a mistyped claim and another typ are the test's to make" {
+    provide { TestClock(TEST_EPOCH), PublishedKeys([]) } {
+        let issuer: TestIssuer = TestIssuer.es256(TEST_ISSUER)?
+        let verifier = issuer.authenticator([TEST_AUDIENCE])?
+        defer verifier.close()
+        let odd: Claims = issuer.claims("alice").claim("exp", crucible.wire.json_str("soon"))
+        assert subject_of(verifier, issuer.mint(odd)?) == "refused"
+        let header: TokenHeader = TokenHeader { kid: .Some(issuer.kid()), typ: .Some("id+jwt") }
+        let token: str = issuer.mint_with(header, issuer.claims("alice").to_value())?
+        let head: str = token.split(".").get_cloned(0) ?? ""
+        let bytes: Vec<u8> = crucible.wire.decode_base64_url_nopad(head) ?? []
+        assert text_member(crucible.wire.parse_json_opt(bytes.view_of()) ?? std.json.Value.Null, "typ") == .Some("id+jwt")
+    }
+}
+
+test "claims are built one at a time" {
+    let claims: Claims = Claims.new().subject("a").audiences(["x", "y"]).client_id("c").groups(["g"]).issued_at(1).expires_at(2).not_before(3)
+    assert crucible.wire.json_text(claims.to_value()) == r#"{"aud":["x","y"],"client_id":"c","cognito:groups":["g"],"exp":2,"iat":1,"nbf":3,"sub":"a"}"#
+    assert claims.get("exp") == .Some(crucible.wire.json_number("2"))
+    assert claims.without("exp").get("exp").is_none()
+}
+
+test "static tokens authenticate exactly their principals" {
+    let admin: crucible.auth.Principal = principal("admin").with_scopes(["books:write"])
+    let tokens: StaticTokens = StaticTokens.new().with("admin-token", principal("old")).with("admin-token", admin)
+    assert tokens.principal("admin-token") is .Some(_)
+    assert result_name(tokens.authenticate(bearing("Bearer admin-token"))) == "admin"
+    assert result_name(tokens.authenticate(bearing("bearer admin-token"))) == "admin"
+    for case in malformed_bearers("admin-token") {
+        std.test.assert_msg(result_name(tokens.authenticate(asked(case))) == "refused", case.name)
+    }
+    assert result_name(tokens.authenticate(bearing("Bearer someone-else"))) == "refused"
+    provide { StaticAuthenticator(move tokens) } {
+        assert crucible.auth.ExternalAuthenticator.has_credentials("static", bearing("Bearer x"))
+        assert !crucible.auth.ExternalAuthenticator.has_credentials("static", crucible.wire.Headers.new())
+        assert result_name(crucible.auth.ExternalAuthenticator.authenticate("static", bearing("Bearer admin-token"), crucible.wire.AuthScheme.Bearer)) == "admin"
+    }
+}
+
+test "test API keys authenticate and revoke at once" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, crucible.auth.ApiKeyStore.Memory, crucible.auth.ApiKeyUsageRecorder.Null } {
+        let keys: TestApiKeys = TestApiKeys.new("key_")
+        let credential: str = keys.issue("k-1", "t-1")
+        assert credential.starts_with("key_")
+        assert credential.len() == 44
+        let authenticator = keys.authenticator()?
+        defer authenticator.close()
+        match authenticator.authenticate(bearing("Bearer $credential")) {
+            .Authenticated { principal: found } => {
+                assert found == api_key_principal("k-1", "t-1")
+            }
+            _ => std.test.fail_msg("the key was refused"),
+        }
+        assert keys.revoke(credential)
+        assert result_name(authenticator.authenticate(bearing("Bearer $credential"))) == "refused"
+        assert result_name(authenticator.authenticate(bearing("Bearer ${keys.unknown()}"))) == "refused"
+        let live: str = keys.issue("k-3", "t-2")
+        crucible.auth.ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        assert result_name(authenticator.authenticate(bearing("Bearer $live"))) == "unavailable"
+        crucible.auth.ApiKeyStoreMemoryCtrl.set_unavailable(false)
+        assert result_name(authenticator.authenticate(bearing("Bearer $live"))) == "k-3"
+        assert keys.remove(live)
+        assert !keys.remove(live)
+        assert result_name(authenticator.authenticate(bearing("Bearer $live"))) == "refused"
+        // Credentials are deterministic per handle and distinct per key.
+        let again: TestApiKeys = TestApiKeys.new("key_")
+        assert again.issue("k-1", "t-1") == credential
+        assert live != credential
+    }
+}
+
+test "a verifier that fetches gets the published key set, and nothing else" {
+    let issuer: TestIssuer = TestIssuer.es256(TEST_ISSUER)?
+    provide { TestClock(TEST_EPOCH), PublishedKeys([("$TEST_ISSUER/jwks", issuer.jwks())]) } {
+        assert crucible.auth.JwksSource.fetch("$TEST_ISSUER/jwks")?.len() > 100
+        let refused: bool = try {
+            crucible.auth.JwksSource.fetch("https://elsewhere.test/jwks")?
+            false
+        } catch { crucible.auth.JwksSourceError { message } => message.contains("elsewhere.test") }
+        assert refused
+        let verifier = crucible.auth.JwtAuthenticator.new(issuer.issuer_config([TEST_AUDIENCE]), crucible.auth.CacheSeed.fixed())?
+        defer verifier.close()
+        assert subject_of(verifier, issuer.mint(issuer.claims("alice"))?) == "alice"
+    }
+}
+
+test "a clock too near 1970 cannot mint an expired token" {
+    provide { std.sys.Clock.Test } {
+        let issuer: TestIssuer = TestIssuer.hs256(TEST_ISSUER)?
+        let refused: bool = try {
+            issuer.expired(issuer.claims("alice"))?
+            false
+        } catch { err => "$err".contains("too early") }
+        assert refused
+    }
+}

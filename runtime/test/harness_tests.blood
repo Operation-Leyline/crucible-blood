@@ -1,0 +1,238 @@
+/// A small city service driven by `crucible.client` through `crucible.server` in one process,
+/// and its answers held to its descriptors.
+namespace crucible.test
+
+priv fn wire_member(name: str, location: crucible.wire.Location, scalar: crucible.wire.Scalar) -> crucible.wire.MemberInfo {
+    crucible.wire.member_info(name, location, scalar)
+}
+
+priv fn text_in_body(name: str) -> crucible.wire.MemberInfo {
+    wire_member(name, crucible.wire.Location.Body, crucible.wire.Scalar.Text)
+}
+
+/// `GET /cities/{cityId}`.
+priv fn get_city() -> crucible.wire.OperationDescriptor {
+    let info = crucible.wire.OperationInfo {
+        id: "test.cities#GetCity",
+        name: "GetCity",
+        method: "GET",
+        path: [crucible.wire.Segment.Literal { text: "cities" }, crucible.wire.Segment.Label { name: "cityId" }],
+        input: [wire_member("cityId", crucible.wire.Location.Label, crucible.wire.Scalar.Text)],
+        output: [
+            text_in_body("name"),
+            wire_member("people", crucible.wire.Location.Body, crucible.wire.Scalar.Integer),
+            wire_member("tags", crucible.wire.Location.Body, crucible.wire.Scalar.List { item: crucible.wire.Scalar.Text }),
+            wire_member("revision", crucible.wire.Location.Header { name: "x-revision" }, crucible.wire.Scalar.Integer),
+        ],
+        errors: ["CityNotFound"],
+        readonly: true,
+    }
+    crucible.wire.OperationDescriptor { info }
+}
+
+/// `POST /cities`, with an idempotency token in a header.
+priv fn create_city() -> crucible.wire.OperationDescriptor {
+    let info = crucible.wire.OperationInfo {
+        id: "test.cities#CreateCity",
+        name: "CreateCity",
+        method: "POST",
+        path: [crucible.wire.Segment.Literal { text: "cities" }],
+        status: 201u16,
+        input: [text_in_body("name"), wire_member("token", crucible.wire.Location.Header { name: "idempotency-key" }, crucible.wire.Scalar.Text)],
+        output: [text_in_body("token")],
+        idempotent: true,
+        idempotency_token: .Some("token"),
+    }
+    crucible.wire.OperationDescriptor { info, idempotency_token: .Some(crucible.wire.PaginationMember { name: "token" }) }
+}
+
+priv fn city_service() -> crucible.wire.ServiceInfo {
+    let tool = crucible.wire.ToolDescriptor {
+        name: "get_city",
+        operation: "GetCity",
+        input_schema: "{\"type\":\"object\"}",
+        output_schema: .Some("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"revision\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"name\",\"revision\"]}"),
+    }
+    crucible.wire.ServiceInfo {
+        id: "test.cities#Cities",
+        version: "1",
+        operations: [get_city().info.clone(), create_city().info.clone()],
+        errors: [city_not_found_info(), validation_error_info()],
+        reject: .Some("ValidationError"),
+        mcp_tools: .Some([tool]),
+    }
+}
+
+priv fn city_not_found_info() -> crucible.wire.ErrorInfo {
+    crucible.wire.ErrorInfo { name: "CityNotFound", status: 404u16, fault: crucible.wire.Fault.Client, members: [text_in_body("message"), text_in_body("cityId")] }
+}
+
+priv fn validation_error_info() -> crucible.wire.ErrorInfo {
+    crucible.wire.ErrorInfo { name: "ValidationError", status: 400u16, fault: crucible.wire.Fault.Client, members: [text_in_body("message"), text_in_body("reason"), text_in_body("fieldList"), text_in_body("requestId")] }
+}
+
+priv layer CityDispatcher: crucible.server.Dispatcher {
+    fn service() -> crucible.wire.ServiceInfo {
+        city_service()
+    }
+
+    fn routes(mut b: crucible.server.RouteTable) fails { crucible.server.RouteConflict } {
+        b.add_operation(1u32, get_city())?
+        b.add_operation(2u32, create_city())?
+    }
+
+    fn dispatch(route_id: u32, _ctx: crucible.server.RequestContext, req: crucible.server.WireInput) -> crucible.server.WireOutput {
+        if route_id == 2u32 {
+            return crucible.server.WireOutput.Output { value: only_member(req.value, "token") }
+        }
+        let id: str = text_member(req.value, "cityId") ?? ""
+        if id == "atlantis" {
+            let members: std.json.Value = json("{\"message\":\"no such city\",\"cityId\":\"atlantis\"}")
+            return crucible.server.WireOutput.Failed { failure: crucible.server.modelled_error(city_service(), "CityNotFound", members) }
+        }
+        crucible.server.WireOutput.Output { value: json("{\"name\":\"Paris\",\"people\":2100000,\"tags\":[\"capital\"],\"revision\":3}") }
+    }
+
+    fn check(_route_id: u32, _input: std.json.Value) -> Option<crucible.wire.Rejection> {
+        .None
+    }
+
+    fn pull(_route_id: u32, _request: crucible.server.StreamRequest, mut _cursor: crucible.server.StreamCursor) -> crucible.server.StreamPoll {
+        crucible.server.StreamPoll.End
+    }
+}
+
+priv fn only_member(value: std.json.Value, name: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push(name, crucible.wire.json_get(value, name) ?? std.json.Value.Null)
+    b.finish()
+}
+
+priv bundle CityHarness = { CityDispatcher, InProcess }
+
+priv fn client_operation(descriptor: crucible.wire.OperationDescriptor) -> crucible.client.Operation {
+    crucible.client.Operation { descriptor: descriptor.clone(), errors: city_service().errors.clone() }
+}
+
+priv fn call_city(descriptor: crucible.wire.OperationDescriptor, input: str) -> Observation needs { crucible.client.Runtime } {
+    try {
+        let response = loopback_transport().send(client_operation(descriptor), json(input), crucible.client.CallOptions.default())?
+        Observation.new(200u16).with_body(response.value)
+    } catch { err => Observation.from_client_error(err) }
+}
+
+test "a client calls the service in one process" {
+    provide { TestClock(TEST_EPOCH), TestRandom(1), CityHarness } {
+        let found: Observation = call_city(get_city(), "{\"cityId\":\"paris\"}")
+        assert found.body == .Some(crucible.wire.normalize_json(json("{\"name\":\"Paris\",\"people\":2100000,\"revision\":3,\"tags\":[\"capital\"]}")))
+        let missing: Observation = call_city(get_city(), "{\"cityId\":\"atlantis\"}")
+        assert missing.text() == "404 CityNotFound"
+    }
+}
+
+/// The idempotency tokens two creations in a row were filled with.
+priv fn two_tokens() -> Vec<str> needs { crucible.client.Runtime } {
+    let out: Vec<str> = []
+    for _i in 0u64..2u64 {
+        let body: std.json.Value = call_city(create_city(), "{\"name\":\"Lyon\"}").body ?? std.json.Value.Null
+        out.push(text_member(body, "token") ?? "none")
+    }
+    out
+}
+
+test "filled tokens differ between calls and repeat between runs" {
+    let first: Vec<str> = provide { TestClock(TEST_EPOCH), TestRandom(1), CityHarness } { two_tokens() }
+    let again: Vec<str> = provide { TestClock(TEST_EPOCH), TestRandom(1), CityHarness } { two_tokens() }
+    assert first[0].len() > 8
+    assert first[0] != first[1]
+    assert first == again
+}
+
+test "the test clock starts where it is told and moves when driven" {
+    provide { TestClock(TEST_EPOCH) } {
+        assert wall_seconds() == TEST_EPOCH
+        assert std.sys.Clock.now() == 0
+        std.sys.Clock.sleep(std.time.seconds(5))
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        assert wall_seconds() == TEST_EPOCH + 10
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        assert std.sys.Clock.now() < std.sys.Clock.now()
+        std.sys.Clock.Test.reset()
+        assert std.sys.Clock.Test.reading() == 0
+        assert wall_seconds() == TEST_EPOCH
+    }
+    provide { TestClock(18_446_744_073_709_551_615u64) } {
+        // Clamped, not wrapped into the past.
+        assert wall_seconds() == 9_223_372_036u64
+    }
+}
+
+test "random bytes repeat between seeds' runs and not between calls" {
+    let first: Vec<u8> = provide { TestRandom(7) } { std.sys.Random.bytes(16)? }
+    let again: Vec<u8> = provide { TestRandom(7) } { std.sys.Random.bytes(16)? }
+    let other: Vec<u8> = provide { TestRandom(8) } { std.sys.Random.bytes(16)? }
+    assert first == again
+    assert first != other
+    provide { TestRandom(7) } {
+        assert std.sys.Random.bytes(16)? != std.sys.Random.bytes(16)?
+    }
+}
+
+test "the server's answers conform to its descriptors" {
+    let contract: WireContract = WireContract.new(city_service())?
+    provide { TestClock(TEST_EPOCH), TestRandom(1), CityDispatcher, crucible.server.Core, crucible.server.App.JsonProtocol } {
+        contract.assert_response("GetCity", crucible.server.App.handle(crucible.server.ServerRequest.new("GET", "/cities/paris")))
+        contract.assert_response("GetCity", crucible.server.App.handle(crucible.server.ServerRequest.new("GET", "/cities/atlantis")))
+        contract.assert_response("GetCity", crucible.server.App.handle(crucible.server.ServerRequest.new("GET", "/nowhere")))
+    }
+}
+
+priv const GOOD_CITY: str = "{\"name\":\"Paris\",\"people\":1,\"tags\":[\"a\"]}"
+
+priv fn city_response(status: u16, revision: str, body: str) -> crucible.server.ServerResponse {
+    crucible.server.ServerResponse.json(status, body).with_header("x-revision", revision)
+}
+
+priv fn city_findings(response: crucible.server.ServerResponse) -> str fails { crucible.wire.SchemaError } {
+    let contract: WireContract = WireContract.new(city_service())?
+    findings_text(contract.check_response("GetCity", response))
+}
+
+test "each departure from a descriptor is named" {
+    assert city_findings(city_response(200, "3", GOOD_CITY))? == ""
+    assert city_findings(city_response(201, "3", GOOD_CITY))? == "status 201, the descriptor says 200 for GetCity"
+    assert city_findings(city_response(200, "three", GOOD_CITY))?.contains("header x-revision: must be an integer")
+    assert city_findings(city_response(200, "0", GOOD_CITY))? == "body/revision: breaks the output schema's `minimum`"
+    assert city_findings(city_response(200, "3", "{\"name\":\"P\",\"mayor\":\"A\"}"))? == "body/mayor: the descriptor has no member mayor"
+    assert city_findings(city_response(200, "3", "{\"name\":\"P\",\"revision\":3}"))? == "body/revision: revision is not carried in the body"
+    assert city_findings(city_response(200, "3", "{\"name\":\"P\",\"people\":\"many\"}"))?.starts_with("body/people: ")
+    assert city_findings(city_response(200, "3", "{\"name\":\"P\",\"tags\":[\"a\",1]}"))?.starts_with("body/tags: [1]: ")
+    assert city_findings(city_response(200, "3", "[]"))? == "body: not a JSON object"
+    assert city_findings(city_response(200, "3", "{"))? == "body: not JSON"
+    assert city_findings(crucible.server.ServerResponse.text(200, "text/plain", GOOD_CITY).with_header("x-revision", "3"))? == "header content-type: text/plain, not application/json"
+}
+
+test "each departure from the error envelope is named" {
+    let body: str = "{\"__type\":\"CityNotFound\",\"message\":\"no\"}"
+    assert city_findings(error_response(404, "CityNotFound", "{\"message\":\"no\",\"cityId\":\"x\"}"))? == ""
+    assert city_findings(crucible.server.ServerResponse.json(404, body))? == "header x-crucible-error: absent, so a client cannot tell which error this is"
+    assert city_findings(error_response(410, "CityNotFound", "{\"message\":\"no\"}"))? == "status 410, the descriptor says 404 for CityNotFound"
+    assert city_findings(error_response(404, "CityNotFound", "{}"))? == "body/message: an error must say what happened"
+    assert city_findings(error_response(418, "Teapot", "{\"message\":\"no\"}"))? == "Teapot, which GetCity does not declare"
+    assert city_findings(error_response(403, "ForbiddenException", "{\"message\":\"no\"}"))? == ""
+    assert city_findings(error_response(500, "ForbiddenException", "{\"message\":\"no\"}"))? == "status 500 for ForbiddenException, which is 403"
+    assert city_findings(crucible.server.ServerResponse.json(404, body).with_header("x-crucible-error", "Other"))?.contains("body/__type: is not the Other of the error header")
+    assert city_findings(crucible.server.ServerResponse.text(500, "text/html", "<html>"))?.contains("an error body must be a JSON object")
+}
+
+test "an operation the service lacks, and a schema that is not one, are refused" {
+    let contract: WireContract = WireContract.new(city_service())?
+    assert contract.check("Nope", 200, crucible.wire.Headers.new(), "{}").get_cloned(0) is .Some(_)
+    let service: crucible.wire.ServiceInfo = city_service()
+    service.mcp_tools = .Some([crucible.wire.ToolDescriptor { name: "x", operation: "GetCity", input_schema: "{}", output_schema: .Some("{\"type\":7}") }])
+    let refused: bool = try {
+        WireContract.new(service)?
+        false
+    } catch { crucible.wire.SchemaError { message } => !message.is_empty() }
+    assert refused
+}

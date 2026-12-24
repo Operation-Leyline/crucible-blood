@@ -1,0 +1,248 @@
+/// The promises Crucible's idempotency tokens make, checked through a closure over the service:
+/// a retry replays the first success without running again, a token reused for a different
+/// request is a conflict, a token is bound to its caller, and a failed attempt is released or
+/// held as its point of no return says.
+///
+/// Each check takes two closures. `call` makes one request as a caller and answers the output,
+/// or the refusal as `.Err(observation)`; a replay must equal the first success, so leave out
+/// what a retry need not repeat (a request ID). `effects` counts what the operation did so far
+/// (rows written, messages sent), and the check then also sees whether a request ran; answer
+/// `.None` (`{ => .None }`) when nothing counts them.
+namespace crucible.test
+
+/// One call of an operation with an idempotency token.
+pub struct IdempotentRequest<I> {
+    pub token: str
+    pub input: I
+}
+
+/// What another caller's use of a token must do.
+@derive(std.Eq, std.Show, Copy)
+pub enum CrossCaller {
+    /// A token is bound to its caller (issuer, subject and tenant), so another caller's use of
+    /// the same token is a request of its own. It runs, and neither replays nor blocks the first.
+    Isolated,
+    /// A service that refuses a token another caller used, with a 4xx. The first caller's
+    /// retries still replay.
+    Refused,
+}
+
+/// What a retry gets after the first attempt failed.
+@derive(std.Eq, std.Show, Copy)
+pub enum AfterFailure {
+    /// The attempt failed before its point of no return: the claim is released and the retry
+    /// runs the operation again.
+    Released,
+    /// The attempt failed past its point of no return: it may have taken effect, so the retry
+    /// is refused as a conflict and does not run.
+    Refused,
+}
+
+/// Checks an operation that takes an idempotency token.
+@derive(std.Eq)
+pub struct Idempotency {
+    /// The status of the conflict refusal.
+    pub conflict_status: u16 = 409u16
+    /// The error code the conflict refusal must name, when the test cares.
+    pub conflict_error: Option<str> = .None
+}
+
+priv const IDEMPOTENCY: str = "idempotency"
+
+priv fn is_conflict(i: Idempotency, o: Observation) -> bool {
+    let named: bool = match i.conflict_error {
+        .Some(code) => o.is_error(code),
+        .None => true,
+    }
+    o.status == i.conflict_status && named
+}
+
+/// Whether the count went up; none when nothing counts.
+priv fn ran(before: Option<u64>, after: Option<u64>) -> Option<bool> {
+    match (before, after) {
+        (.Some(b), .Some(a)) => .Some(a > b),
+        _ => .None,
+    }
+}
+
+priv fn idempotent<I: std.Clone>(token: str, input: I) -> IdempotentRequest<I> {
+    IdempotentRequest { token: token.clone(), input: input.clone() }
+}
+
+/// The first request with `token` succeeds and takes effect; the same request again gets an
+/// equal success and takes no effect. Answers the first success.
+pub fn Idempotency.replays<C, I: std.Clone, O: std.Eq + std.Show>(
+    _i: Idempotency,
+    caller: C,
+    token: str,
+    input: I,
+    effects: () -> Option<u64>,
+    call: (C, IdempotentRequest<I>) -> Result<O, Observation>,
+) -> O fails { ContractViolation } {
+    let contract: str = "$IDEMPOTENCY: replay"
+    let before: Option<u64> = effects()
+    let first: O = match call(caller, idempotent(token, input)) {
+        .Ok(output) => output,
+        .Err(refusal) => fail violation(contract, "the first request was refused: $refusal"),
+    }
+    let after: Option<u64> = effects()
+    let problems: Vec<str> = []
+    if ran(before, after) == .Some(false) {
+        problems.push("the first request took no effect")
+    }
+    match call(caller, idempotent(token, input)) {
+        .Ok(retry) => {
+            if retry != first {
+                problems.push("the retry got a different success: $retry, first $first")
+            }
+        }
+        .Err(refusal) => problems.push("the retry was refused: $refusal"),
+    }
+    let again: Option<u64> = effects()
+    if again != after {
+        problems.push("the retry ran the operation again (${(again ?? 0u64).saturating_sub(after ?? 0u64)} more effects)")
+    }
+    settle(contract, problems)?
+    first
+}
+
+/// `token` used for `first`, then for a different `second`: the second is refused as a conflict
+/// and takes no effect.
+pub fn Idempotency.conflicts_on_changed_input<C, I: std.Clone, O: std.Show>(
+    i: Idempotency,
+    caller: C,
+    token: str,
+    first: I,
+    second: I,
+    effects: () -> Option<u64>,
+    call: (C, IdempotentRequest<I>) -> Result<O, Observation>,
+) fails { ContractViolation } {
+    let contract: str = "$IDEMPOTENCY: same token, different request"
+    if call(caller, idempotent(token, first)) is .Err(refusal) {
+        fail violation(contract, "the first request was refused: $refusal")
+    }
+    let before: Option<u64> = effects()
+    let problems: Vec<str> = []
+    match call(caller, idempotent(token, second)) {
+        .Ok(output) => problems.push("the different request succeeded: $output"),
+        .Err(refusal) => {
+            if !is_conflict(i, refusal) {
+                problems.push("refused, but not as a conflict: $refusal")
+            }
+        }
+    }
+    if effects() != before {
+        problems.push("the different request took effect")
+    }
+    settle(contract, problems)?
+}
+
+/// `owner` uses `token`; then `other` (another subject, or the same subject in another tenant)
+/// uses the same token for the same request, and gets what `cross` says. `owner`'s retry still
+/// replays its own success, unchanged by `other`.
+pub fn Idempotency.isolates_callers<C, I: std.Clone, O: std.Eq + std.Show>(
+    _i: Idempotency,
+    owner: C,
+    other: C,
+    token: str,
+    input: I,
+    cross: CrossCaller,
+    effects: () -> Option<u64>,
+    call: (C, IdempotentRequest<I>) -> Result<O, Observation>,
+) fails { ContractViolation } {
+    let contract: str = "$IDEMPOTENCY: tokens bound to their caller"
+    let first: O = match call(owner, idempotent(token, input)) {
+        .Ok(output) => output,
+        .Err(refusal) => fail violation(contract, "the first caller was refused: $refusal"),
+    }
+    let problems: Vec<str> = []
+    let before: Option<u64> = effects()
+    let crossed: Result<O, Observation> = call(other, idempotent(token, input))
+    cross_problems(mut problems, cross, crossed, ran(before, effects()))
+    let settled: Option<u64> = effects()
+    match call(owner, idempotent(token, input)) {
+        .Ok(retry) => {
+            if retry != first {
+                problems.push("the first caller's retry got a different success after the other's request: $retry, first $first")
+            }
+        }
+        .Err(refusal) => problems.push("the first caller's retry was refused after the other's request: $refusal"),
+    }
+    if effects() != settled {
+        problems.push("the first caller's retry ran the operation again")
+    }
+    settle(contract, problems)?
+}
+
+priv fn cross_problems<O: std.Show>(mut problems: Vec<str>, cross: CrossCaller, crossed: Result<O, Observation>, took_effect: Option<bool>) {
+    match crossed {
+        .Ok(output) => {
+            if cross == .Refused {
+                problems.push("the other caller was served ($output), not refused")
+            } else if took_effect == .Some(false) {
+                problems.push("the other caller was answered without running: it was served the first caller's success")
+            }
+        }
+        .Err(refusal) => {
+            if cross == .Isolated {
+                problems.push("the other caller was refused ($refusal): a token must not block another caller")
+                return
+            }
+            if !refusal.is_refusal() {
+                problems.push("the other caller failed instead of being refused: $refusal")
+            }
+            if took_effect == .Some(true) {
+                problems.push("the other caller's refused request took effect")
+            }
+        }
+    }
+}
+
+/// The first request with `token` fails (the test arranges that, say by making a dependency
+/// refuse); `recover` then lets the operation succeed, and the retry gets what `expected` says.
+pub fn Idempotency.settles_failure<C, I: std.Clone, O: std.Show>(
+    i: Idempotency,
+    caller: C,
+    token: str,
+    input: I,
+    expected: AfterFailure,
+    recover: () -> (),
+    effects: () -> Option<u64>,
+    call: (C, IdempotentRequest<I>) -> Result<O, Observation>,
+) fails { ContractViolation } {
+    let point: str = match expected {
+        .Released => "before the point of no return",
+        .Refused => "past the point of no return",
+    }
+    let contract: str = "$IDEMPOTENCY: retry after a failure $point"
+    if call(caller, idempotent(token, input)) is .Ok(output) {
+        fail violation(contract, "the first request was meant to fail, and succeeded: $output")
+    }
+    recover()
+    let before: Option<u64> = effects()
+    let retry: Result<O, Observation> = call(caller, idempotent(token, input))
+    let took_effect: Option<bool> = ran(before, effects())
+    let problems: Vec<str> = []
+    match retry {
+        .Ok(output) => {
+            if expected == .Refused {
+                problems.push("the retry ran the operation again ($output): an attempt that failed past its point of no return may have taken effect")
+            } else if took_effect == .Some(false) {
+                problems.push("the retry succeeded without running the operation")
+            }
+        }
+        .Err(refusal) => {
+            if expected == .Released {
+                problems.push("the retry was refused ($refusal): the failed attempt's claim was not released")
+            } else {
+                if !is_conflict(i, refusal) {
+                    problems.push("the retry was refused, but not as a conflict: $refusal")
+                }
+                if took_effect == .Some(true) {
+                    problems.push("the refused retry took effect")
+                }
+            }
+        }
+    }
+    settle(contract, problems)?
+}

@@ -1,0 +1,177 @@
+/// The idempotency contract against an in-memory operation: one that keeps every promise
+/// passes, and each flaw is caught.
+namespace crucible.test
+
+/// What a flawed idempotent operation gets wrong.
+@derive(std.Eq, Copy)
+priv struct OrderFlaws {
+    /// Tokens are keyed without the caller.
+    priv unbound: bool = false
+    /// A token reused for a different input replays the first output.
+    priv unfingerprinted: bool = false
+    /// A retry runs the operation again.
+    priv reruns: bool = false
+    /// A failure before the point of no return keeps the claim.
+    priv sticky: bool = false
+}
+
+@derive(std.Eq, Copy)
+priv enum OrderFailure {
+    None,
+    BeforeCommit,
+    AfterCommit,
+}
+
+@derive(std.Eq)
+priv struct OrderRecord {
+    priv caller: str
+    priv token: str
+    priv item: str
+    /// The order's number; 0 for an attempt that failed.
+    priv number: u64
+}
+
+priv struct OrderState {
+    priv records: Vec<OrderRecord>
+    priv effects: u64
+    priv failure: OrderFailure
+}
+
+/// Places orders, claiming each token for (caller, token) as Crucible's idempotency does.
+priv service Orders {
+    fn place(caller: str, request: IdempotentRequest<str>) -> Result<str, Observation>;
+    fn effects() -> Option<u64>;
+    fn fail_next(failure: OrderFailure);
+}
+
+priv layer Orders.Memory(flaws: OrderFlaws): Orders {
+    let state: std.sync.Shared<std.sync.Mutex<OrderState>> = std.sync.Shared.new_mutex<OrderState>(OrderState { records: [], effects: 0u64, failure: OrderFailure.None })
+
+    fn place(caller: str, request: IdempotentRequest<str>) -> Result<str, Observation> {
+        std.sync.Shared.with_mutex<OrderState, Result<str, Observation>>(state, { mut s => place_order(mut s, flaws, caller, request) })
+    }
+
+    fn effects() -> Option<u64> {
+        .Some(std.sync.Shared.with_mutex<OrderState, u64>(state, { mut s => s.effects }))
+    }
+
+    fn fail_next(failure: OrderFailure) {
+        std.sync.Shared.with_mutex<OrderState, ()>(state, { mut s => s.failure = failure })
+    }
+}
+
+priv fn conflict() -> Observation {
+    Observation.new(409).with_error("ConflictException")
+}
+
+priv fn place_order(mut s: OrderState, flaws: OrderFlaws, caller: str, request: IdempotentRequest<str>) -> Result<str, Observation> {
+    let owner: str = if flaws.unbound { "" } else { caller }
+    for record in s.records {
+        if record.caller != owner || record.token != request.token {
+            continue
+        }
+        if record.number == 0 || (record.item != request.input && !flaws.unfingerprinted) {
+            return .Err(conflict())
+        }
+        if !flaws.reruns {
+            return .Ok("order ${record.number}: ${record.item}")
+        }
+    }
+    let failure: OrderFailure = s.failure
+    s.failure = OrderFailure.None
+    if failure == OrderFailure.BeforeCommit {
+        if flaws.sticky {
+            s.records.push(OrderRecord { caller: owner.clone(), token: request.token.clone(), item: "", number: 0 })
+        }
+        return .Err(Observation.new(503))
+    }
+    s.effects += 1
+    if failure == OrderFailure.AfterCommit {
+        s.records.push(OrderRecord { caller: owner.clone(), token: request.token.clone(), item: "", number: 0 })
+        return .Err(Observation.new(502))
+    }
+    s.records.push(OrderRecord { caller: owner.clone(), token: request.token.clone(), item: request.input.clone(), number: s.effects })
+    .Ok("order ${s.effects}: ${request.input}")
+}
+
+priv fn replay_text(token: str) -> str needs { Orders } {
+    try { Idempotency {}.replays("alice", token, "Dune", { => Orders.effects() }, { caller, request => Orders.place(caller, request) })? } catch { err => err.text() }
+}
+
+priv fn changed_text(i: Idempotency, token: str) -> str needs { Orders } {
+    try {
+        i.conflicts_on_changed_input("alice", token, "Dune", "Emma", { => Orders.effects() }, { caller, request => Orders.place(caller, request) })?
+        "ok"
+    } catch { err => err.text() }
+}
+
+priv fn isolated_text(token: str, cross: CrossCaller) -> str needs { Orders } {
+    try {
+        Idempotency {}.isolates_callers("alice", "bob", token, "Dune", cross, { => Orders.effects() }, { caller, request => Orders.place(caller, request) })?
+        "ok"
+    } catch { err => err.text() }
+}
+
+priv fn settled_text(token: str, failure: OrderFailure, expected: AfterFailure) -> str needs { Orders } {
+    Orders.fail_next(failure)
+    try {
+        Idempotency {}.settles_failure("alice", token, "Dune", expected, { => () }, { => Orders.effects() }, { caller, request => Orders.place(caller, request) })?
+        "ok"
+    } catch { err => err.text() }
+}
+
+test "a sound operation keeps every idempotency promise" {
+    provide { Orders.Memory(OrderFlaws {}) } {
+        assert replay_text("t-1") == "order 1: Dune"
+        assert changed_text(Idempotency {}, "t-2") == "ok"
+        assert isolated_text("t-3", CrossCaller.Isolated) == "ok"
+        assert settled_text("t-4", OrderFailure.BeforeCommit, AfterFailure.Released) == "ok"
+        assert settled_text("t-5", OrderFailure.AfterCommit, AfterFailure.Refused) == "ok"
+    }
+}
+
+test "each idempotency flaw is caught" {
+    provide { Orders.Memory(OrderFlaws { reruns: true }) } {
+        assert replay_text("t") == "idempotency: replay:\n  the retry got a different success: order 2: Dune, first order 1: Dune\n  the retry ran the operation again (1 more effects)"
+    }
+    provide { Orders.Memory(OrderFlaws { unfingerprinted: true }) } {
+        assert changed_text(Idempotency {}, "t") == "idempotency: same token, different request: the different request succeeded: order 1: Dune"
+    }
+    provide { Orders.Memory(OrderFlaws { unbound: true }) } {
+        assert isolated_text("t", CrossCaller.Isolated).contains("it was served the first caller's success")
+        assert isolated_text("u", CrossCaller.Refused).contains("the other caller was served (order 2: Dune), not refused")
+    }
+    provide { Orders.Memory(OrderFlaws { sticky: true }) } {
+        assert settled_text("t", OrderFailure.BeforeCommit, AfterFailure.Released).contains("the failed attempt's claim was not released")
+    }
+}
+
+test "a sound operation held to the wrong expectation fails it" {
+    provide { Orders.Memory(OrderFlaws {}) } {
+        assert settled_text("t", OrderFailure.BeforeCommit, AfterFailure.Refused).contains("the retry ran the operation again (order 1: Dune)")
+        assert settled_text("never", OrderFailure.None, AfterFailure.Released).contains("was meant to fail, and succeeded")
+        assert isolated_text("v", CrossCaller.Refused).contains("not refused")
+        // A service whose conflict is a 422, or is named otherwise, says so.
+        assert changed_text(Idempotency { conflict_status: 422 }, "c").contains("not as a conflict: 409 ConflictException")
+        assert changed_text(Idempotency { conflict_error: .Some("TokenReused") }, "d").contains("not as a conflict")
+        assert changed_text(Idempotency { conflict_error: .Some("ConflictException") }, "e") == "ok"
+    }
+}
+
+test "recover runs between the attempts" {
+    provide { Orders.Memory(OrderFlaws {}) } {
+        // Without `recover` clearing it, the second failure would fail the retry too.
+        Orders.fail_next(OrderFailure.BeforeCommit)
+        let recovered: u64 = 0
+        Idempotency {}.settles_failure(
+            "alice",
+            "t",
+            "Dune",
+            AfterFailure.Released,
+            { => recovered += 1 },
+            { => .None },
+            { caller, request => Orders.place(caller, request) },
+        )?
+        assert recovered == 1
+    }
+}

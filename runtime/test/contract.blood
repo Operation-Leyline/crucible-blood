@@ -1,0 +1,590 @@
+/// Response conformance against the compiled model (Rust `crucible_test::conformance`).
+namespace crucible.test
+
+/// A service's compiled model, read as the rules every response must keep.
+///
+/// The generated server validates what it decodes, not what it encodes: a handler that builds
+/// an output by hand, a translation that fills an error, or a middleware that answers by itself
+/// can each send what the model does not allow. `check` catches that in a test.
+///
+/// Responses are checked against the service's current version; a request that names an older
+/// API version is answered in that version's shapes, which this contract does not model.
+pub struct Contract {
+    pub service: crucible.ir.Service
+    /// Each modelled pattern, compiled once.
+    priv patterns: Vec<ModelPattern>
+    priv framework_errors: bool
+}
+
+priv struct ModelPattern {
+    /// The pattern as the model writes it.
+    priv source: str
+    priv matcher: regex.Matcher
+}
+
+/// A model a `Contract` cannot be built from.
+@derive(std.Eq, std.Show)
+pub enum ContractError {
+    /// The compiled model did not load.
+    Model { message: str },
+    /// A modelled pattern has no regular expression this engine compiles.
+    Pattern { pattern: str, reason: str },
+}
+
+pub fn ContractError.text(e: ContractError) -> str {
+    match e {
+        .Model { message } => "the model did not load: $message",
+        .Pattern { pattern, reason } => "pattern ${crucible.ir.rust_debug_str(pattern)} does not compile: $reason",
+    }
+}
+
+/// The contract of an already lowered service.
+pub fn Contract.new(move service: crucible.ir.Service) -> Contract fails { ContractError } {
+    let patterns: Vec<ModelPattern> = []
+    for entry in service.shapes.entries {
+        match entry.value {
+            .Simple(simple) => add_pattern(simple.constraints, mut patterns)?,
+            .List(list) => add_pattern(list.member.constraints, mut patterns)?,
+            .Map(map) => {
+                add_pattern(map.key.constraints, mut patterns)?
+                add_pattern(map.value.constraints, mut patterns)?
+            }
+            .Structure(structure) => add_member_patterns(structure.members, mut patterns)?,
+            .Union(union) => add_member_patterns(union.members, mut patterns)?,
+            _ => {}
+        }
+    }
+    Contract { service, patterns, framework_errors: true }
+}
+
+/// The contract of a compiled model as a model package carries it (`crucible-model.json`), or
+/// of a release snapshot (`releases/<version>.json`).
+pub fn Contract.from_snapshot(text: str) -> Contract fails { ContractError } {
+    let service: crucible.ir.Service = try { crucible.ir.read_snapshot(text)? } catch {
+        err => fail ContractError.Model { message: err.message },
+    }
+    Contract.new(move service)?
+}
+
+/// Whether the errors the framework answers outside any model (`UnauthenticatedException`,
+/// `ConflictException`, `MethodNotAllowed`, `InternalFailure`, ...) conform when an operation
+/// does not declare them. On by default, as the framework sends them for every service.
+pub fn Contract.allow_framework_errors(move c: Contract, allow: bool) -> Contract {
+    c.framework_errors = allow
+    c
+}
+
+priv fn add_member_patterns(members: Vec<crucible.ir.Member>, mut out: Vec<ModelPattern>) fails { ContractError } {
+    for m in members {
+        add_pattern(m.constraints, mut out)?
+    }
+}
+
+priv fn add_pattern(constraints: crucible.ir.Constraints, mut out: Vec<ModelPattern>) fails { ContractError } {
+    let .Some(pattern) = constraints.pattern else { return }
+    for known in out {
+        if known.source == pattern {
+            return
+        }
+    }
+    let translated: Option<str> = try { constraints.rust_pattern()? } catch {
+        crucible.ir.PatternError { message } => fail ContractError.Pattern { pattern: pattern.clone(), reason: message },
+    }
+    let source: str = translated ?? pattern.clone()
+    let matcher: regex.Matcher = try { regex.Matcher.compile(source, regex.CompileOptions {})? } catch {
+        regex.Refused { why, .. } => fail ContractError.Pattern { pattern: pattern.clone(), reason: why.clone() },
+    }
+    out.push(ModelPattern { source: pattern.clone(), matcher })
+}
+
+priv fn pattern_matches(c: Contract, pattern: str, text: str) -> bool {
+    for known in c.patterns {
+        if known.source == pattern {
+            return regex.is_match(known.matcher, text)
+        }
+    }
+    true
+}
+
+/// A `key=value` pair of a query string, still percent-encoded.
+priv struct QueryPair {
+    priv key: str
+    priv value: str
+}
+
+/// A request target taken apart for routing.
+priv struct TargetParts {
+    priv segments: Vec<str>
+    priv query: Vec<QueryPair>
+}
+
+priv fn target_parts(target: str) -> TargetParts {
+    let (path, query) = crucible.server.split_target(target)
+    let segments: Vec<str> = [s.clone() for s in path.split("/") if !s.is_empty()]
+    let pairs: Vec<QueryPair> = []
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let at: u64 = pair.find("=") ?? pair.len()
+        let key: view str = pair[0u64..at]
+        let value: view str = pair[std.num.min(at.saturating_add(1u64), pair.len())..pair.len()]
+        pairs.push(QueryPair { key: key.to_owned(), value: value.to_owned() })
+    }
+    TargetParts { segments, query: pairs }
+}
+
+/// How specific a route is when it serves a path.
+@derive(std.Eq, Copy)
+priv struct RouteScore {
+    priv literals: u64
+    priv query: u64
+}
+
+priv fn beats(a: RouteScore, b: RouteScore) -> bool {
+    a.literals > b.literals || (a.literals == b.literals && a.query > b.query)
+}
+
+/// Whether an operation of `declared` method serves `method`: `HEAD` is served by `GET`.
+priv fn method_serves(declared: str, method: str) -> bool {
+    crucible.wire.ascii_eq_ignore_case(declared, method) || (declared == "GET" && crucible.wire.ascii_eq_ignore_case(method, "HEAD"))
+}
+
+/// The operation that serves `method` on `target` (a path, with or without its query string):
+/// the route with the most literal segments wins, as on the server.
+pub fn Contract.operation(c: Contract, method: str, target: str) -> Option<view crucible.ir.Operation> {
+    let parts: TargetParts = target_parts(target)
+    let best: Option<u64> = .None
+    let top = RouteScore { literals: 0u64, query: 0u64 }
+    for i in 0u64..c.service.operations.len() {
+        let .Some(op) = c.service.operations.get_view(i) else { break }
+        if !method_serves(op.method, method) {
+            continue
+        }
+        let .Some(score) = route_score(op.uri, parts) else { continue }
+        // Strictly better: of equal routes the first (by name) wins.
+        if best.is_none() || beats(score, top) {
+            best = .Some(i)
+            top = score
+        }
+    }
+    let .Some(found) = best else { return .None }
+    c.service.operations.get_view(found)
+}
+
+/// `.None` when the route does not serve the path.
+priv fn route_score(uri: crucible.ir.Uri, target: TargetParts) -> Option<RouteScore> {
+    let path: Vec<str> = target.segments.clone()
+    let literals: u64 = 0u64
+    let at: u64 = 0u64
+    for i in 0u64..uri.segments.len() {
+        let .Some(segment) = uri.segments.get_view(i) else { break }
+        match segment {
+            .Literal(literal) => {
+                let .Some(part) = path.get_view(at) else { return .None }
+                if part != literal {
+                    return .None
+                }
+                literals += 1u64
+                at += 1u64
+            }
+            .Label(label) => {
+                if uri.greedy_labels.contains(label) {
+                    // A greedy label takes at least one segment and leaves the rest of the
+                    // route its own.
+                    let rest: u64 = uri.segments.len().saturating_sub(i).saturating_sub(1u64)
+                    let take: u64 = path.len().saturating_sub(at).saturating_sub(rest)
+                    if take == 0u64 {
+                        return .None
+                    }
+                    at += take
+                } else {
+                    if at >= path.len() {
+                        return .None
+                    }
+                    at += 1u64
+                }
+            }
+        }
+    }
+    if at != path.len() {
+        return .None
+    }
+    for literal in uri.query {
+        if !query_has(target.query, literal.key, literal.value) {
+            return .None
+        }
+    }
+    .Some(RouteScore { literals, query: uri.query.len() })
+}
+
+priv fn query_has(query: Vec<QueryPair>, key: str, value: Option<str>) -> bool {
+    for pair in query {
+        if pair.key == key && (value.is_none() || value == .Some(pair.value.clone())) {
+            return true
+        }
+    }
+    false
+}
+
+/// Every way the response breaks the model; empty when it conforms. `target` is the request's
+/// path, with or without its query string.
+pub fn Contract.check(c: Contract, method: str, target: str, status: u16, headers: crucible.wire.Headers, body: [u8]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let found: Option<view crucible.ir.Operation> = c.operation(method, target)
+    if is_error_status(status) {
+        check_error(c, found, status, headers, body, mut out)
+        return out
+    }
+    let .Some(op) = found else {
+        note(mut out, "", .Unrouted, "a $status success for $method $target, which no operation serves")
+        return out
+    }
+    check_success(c, op, crucible.wire.ascii_eq_ignore_case(method, "HEAD"), status, headers, body, mut out)
+    out
+}
+
+/// `check` for a response of `crucible.server`.
+pub fn Contract.check_response(c: Contract, method: str, target: str, response: crucible.server.ServerResponse) -> Vec<Finding> {
+    c.check(method, target, response.status, response.headers, response_bytes(response))
+}
+
+/// `check` for a response known to answer the operation called `operation`, for a service
+/// reached without HTTP routing.
+pub fn Contract.check_operation(c: Contract, operation: str, status: u16, headers: crucible.wire.Headers, body: [u8]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(op) = operation_named(c, operation) else {
+        note(mut out, "", .UnknownOperation, "the model has no operation $operation")
+        return out
+    }
+    if is_error_status(status) {
+        check_error(c, .Some(op), status, headers, body, mut out)
+    } else {
+        check_success(c, op, false, status, headers, body, mut out)
+    }
+    out
+}
+
+/// Every way `input`, an operation's whole input as a model value (members named as in the
+/// model, as a direct invocation takes it), breaks the model. Here an explicit `null` is the
+/// clearable member's "clear", and conforms on a `clearable` member only.
+pub fn Contract.check_input(c: Contract, operation: str, input: std.json.Value) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(op) = operation_named(c, operation) else {
+        note(mut out, "", .UnknownOperation, "the model has no operation $operation")
+        return out
+    }
+    let value: std.json.Value = crucible.wire.normalize_json(input)
+    let members: Option<u64> = crucible.wire.json_object_len(value)
+    match io_shape(c, op.input) {
+        .Some(shape) => {
+            if members.is_none() {
+                note(mut out, "input", .Type, "not an object")
+            } else {
+                check_structure(c, "input", shape.id, shape.structure, value, Carried { all: true }, mut out)
+            }
+        }
+        .None => {
+            if members != .Some(0u64) && !(value is .Null) {
+                note(mut out, "input", .Body, "the operation takes no input")
+            }
+        }
+    }
+    out
+}
+
+priv fn operation_named(c: Contract, name: str) -> Option<view crucible.ir.Operation> {
+    for i in 0u64..c.service.operations.len() {
+        let .Some(op) = c.service.operations.get_view(i) else { break }
+        if op.id.name == name {
+            return c.service.operations.get_view(i)
+        }
+    }
+    .None
+}
+
+/// A structure an operation takes, answers or fails with.
+priv struct IoShape {
+    priv id: crucible.ir.ShapeId
+    priv structure: crucible.ir.StructureShape
+}
+
+priv fn io_shape(c: Contract, id: Option<crucible.ir.ShapeId>) -> Option<IoShape> {
+    let .Some(name) = id else { return .None }
+    match c.service.shape(name) {
+        .Some(crucible.ir.Shape.Structure(structure)) => .Some(IoShape { id: name.clone(), structure: structure.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn check_success(
+    c: Contract,
+    op: crucible.ir.Operation,
+    head: bool,
+    status: u16,
+    headers: crucible.wire.Headers,
+    body: [u8],
+    mut out: Vec<Finding>,
+) {
+    if status != op.status {
+        note(mut out, "", .Status, "status $status, the model says ${op.status} for ${op.id.name}")
+    }
+    let output: Option<IoShape> = io_shape(c, op.output)
+    if output is .Some(shape) {
+        check_headers(c, shape.structure, op.response, headers, mut out)
+    }
+    // A HEAD answer has no body, and a stream's items are not one JSON document.
+    if head || op.response_mode is .ServerStream {
+        return
+    }
+    if output is .Some(shape) {
+        if op.response.payload.is_some() {
+            check_payload(c, shape.structure, op.response, body, mut out)
+            return
+        }
+        if !op.response.body.is_empty() {
+            let object: std.json.Value = match read_object(body) {
+                .Ok(value) => value,
+                .Err(reason) => {
+                    note(mut out, "body", .Body, "not a JSON object: $reason")
+                    return
+                }
+            }
+            let carried = Carried { members: op.response.body.clone(), headers: op.response.headers.clone() }
+            check_structure(c, "body", shape.id, shape.structure, object, carried, mut out)
+            return
+        }
+    }
+    if body.len != 0u64 && !bytes_are(body, "{}") {
+        note(mut out, "body", .Body, "a body where the model has none")
+    }
+}
+
+priv fn bytes_are(body: [u8], text: str) -> bool {
+    let want: [u8] = text
+    if body.len != want.len {
+        return false
+    }
+    for i in 0u64..want.len {
+        if body[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// A body as one JSON object with sorted keys, or why it is not one.
+priv fn read_object(body: [u8]) -> Result<std.json.Value, str> {
+    let .Some(value) = crucible.wire.parse_json_opt(body) else {
+        return .Err(crucible.wire.json_syntax_message(body))
+    }
+    if crucible.wire.json_object_len(value).is_none() {
+        return .Err("invalid type: ${crucible.wire.json_kind_name(value)}, expected a map")
+    }
+    .Ok(crucible.wire.normalize_json(value))
+}
+
+/// The error an operation, or the service, declares under the code a response names.
+priv struct DeclaredError {
+    priv shape: IoShape
+    priv info: crucible.ir.ErrorInfo
+}
+
+priv fn declared_error(c: Contract, declared: Vec<crucible.ir.ShapeId>, code: str) -> Option<DeclaredError> {
+    for id in declared {
+        let .Some(shape) = io_shape(c, .Some(id.clone())) else { continue }
+        let .Some(info) = shape.structure.error else { continue }
+        if info.wire_code == code || info.body_discriminator == .Some(code.clone()) || id.name == code {
+            return .Some(DeclaredError { shape: IoShape { id: id.clone(), structure: shape.structure.clone() }, info: info.clone() })
+        }
+    }
+    .None
+}
+
+priv fn check_error(
+    c: Contract,
+    operation: Option<view crucible.ir.Operation>,
+    status: u16,
+    headers: crucible.wire.Headers,
+    body: [u8],
+    mut out: Vec<Finding>,
+) {
+    let object: Option<std.json.Value> = match read_object(body) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let named: Option<str> = headers.get(crucible.wire.ERROR_HEADER)
+    let header: Option<str> = error_header(headers)
+    if named.is_some() && header.is_none() {
+        note(mut out, "header ${crucible.wire.ERROR_HEADER}", .Header, "not text")
+    }
+    let typed: Option<str> = match object {
+        .Some(value) => text_member(value, crucible.wire.ERROR_TYPE_MEMBER),
+        .None => .None,
+    }
+    let named_code: Option<str> = if header.is_some() { header.clone() } else { typed.clone() }
+    let .Some(code) = named_code else {
+        note(mut out, "", .Body, "a $status error that names no error (no ${crucible.wire.ERROR_HEADER} header or `__type`)")
+        return
+    }
+    let declared: Vec<crucible.ir.ShapeId> = match operation {
+        .Some(op) => op.errors.clone(),
+        .None => c.service.errors.clone(),
+    }
+    let .Some(found) = declared_error(c, declared, code) else {
+        match framework_status(c.framework_errors, code) {
+            .Some(expected) => check_framework(code, expected, status, object, mut out),
+            .None => match operation {
+                .Some(op) => note(mut out, "", .UndeclaredError, "`$code` is not an error ${op.id.name} declares"),
+                .None => note(mut out, "", .UndeclaredError, "`$code` answers a request no operation serves, and the service does not declare it"),
+            },
+        }
+        return
+    }
+    let info: crucible.ir.ErrorInfo = found.info.clone()
+    if status != info.status {
+        note(mut out, "", .Status, "`$code` with status $status, the model says ${info.status}")
+    }
+    if header is .Some(sent) && typed is .Some(name) {
+        let expected: str = info.body_discriminator.clone() ?? found.shape.id.name.clone()
+        if name != expected && name != sent {
+            note(mut out, "body/__type", .Body, "`$name`, but the error is `$expected`")
+        }
+    }
+    let bindings = crucible.ir.Bindings {
+        headers: info.headers.clone(),
+        header_encodings: info.header_encodings.clone(),
+        timestamp_formats: info.timestamp_formats.clone(),
+        payload: info.payload.clone(),
+    }
+    check_headers(c, found.shape.structure, bindings, headers, mut out)
+    if bindings.payload.is_some() {
+        check_payload(c, found.shape.structure, bindings, body, mut out)
+        return
+    }
+    let .Some(envelope) = object else {
+        note(mut out, "body", .Body, "an error body that is not a JSON object")
+        return
+    }
+    let members: Vec<str> = []
+    for m in found.shape.structure.members {
+        if bound_header(bindings.headers, m.name).is_none() {
+            members.push(m.name.clone())
+        }
+    }
+    let fields: std.json.Value = without_member(envelope, crucible.wire.ERROR_TYPE_MEMBER)
+    check_structure(c, "body", found.shape.id, found.shape.structure, fields, Carried { members, headers: bindings.headers.clone() }, mut out)
+}
+
+/// The header a member travels in, if one does.
+priv fn bound_header(headers: Vec<crucible.ir.Binding>, member: str) -> Option<str> {
+    for b in headers {
+        if b.member == member {
+            return .Some(b.name.clone())
+        }
+    }
+    .None
+}
+
+/// An object without the member `name`.
+priv fn without_member(value: std.json.Value, name: str) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let b = std.json.object()
+            for i in 0u64..std.num.min(keys.len(), values.len()) {
+                if keys.get(i) != name {
+                    b.push(keys.get(i), values.get(i).clone())
+                }
+            }
+            b.finish()
+        }
+        _ => value.clone(),
+    }
+}
+
+/// The status the framework answers `code` with, when it is a framework error and those are
+/// allowed. Read from the runtime itself, so a renamed framework error is not copied here;
+/// `NotFound` needs a resource to build, and its name and status are the modelled
+/// `NotFoundException`'s.
+priv fn framework_status(allowed: bool, code: str) -> Option<u16> {
+    if !allowed {
+        return .None
+    }
+    let known: Vec<crucible.wire.FrameworkError> = [
+        crucible.wire.FrameworkError.Unauthenticated,
+        crucible.wire.FrameworkError.Forbidden,
+        crucible.wire.FrameworkError.Conflict { message: "" },
+        crucible.wire.FrameworkError.UnknownOperation,
+        crucible.wire.FrameworkError.MethodNotAllowed { allowed: [] },
+        crucible.wire.FrameworkError.UnsupportedMediaType,
+        crucible.wire.FrameworkError.InternalFailure,
+    ]
+    for error in known {
+        if error.name() == code {
+            return .Some(error.status())
+        }
+    }
+    if code == "NotFoundException" { .Some(404u16) } else { .None }
+}
+
+/// A framework error's body: `__type` and `message`, and `resourceType` on a not-found.
+priv fn check_framework(code: str, expected: u16, status: u16, object: Option<std.json.Value>, mut out: Vec<Finding>) {
+    if status != expected {
+        note(mut out, "", .Status, "`$code` with status $status, the framework answers it with $expected")
+    }
+    let .Some(envelope) = object else {
+        note(mut out, "body", .Body, "an error body that is not a JSON object")
+        return
+    }
+    if text_member(envelope, "message").is_none() {
+        note(mut out, "body/message", .MissingMember, "a framework error carries its message")
+    }
+    for key in object_keys(envelope) {
+        if key != crucible.wire.ERROR_TYPE_MEMBER && key != "message" && key != "resourceType" {
+            note(mut out, "body/$key", .UndeclaredMember, "not a member of a framework error")
+        }
+    }
+}
+
+priv fn object_keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, values } {
+        for i in 0u64..std.num.min(keys.len(), values.len()) {
+            out.push(keys.get(i).clone())
+        }
+    }
+    out
+}
+
+/// The member that is the whole body, raw or as JSON.
+priv fn check_payload(c: Contract, structure: crucible.ir.StructureShape, bindings: crucible.ir.Bindings, body: [u8], mut out: Vec<Finding>) {
+    let .Some(payload) = bindings.payload else { return }
+    let .Some(member) = structure.member(payload.member) else { return }
+    let at: str = "body (${member.name})"
+    if body.len == 0u64 {
+        if member.required_without_default() {
+            note(mut out, at, .MissingMember, "required and absent")
+        }
+        return
+    }
+    match payload.kind {
+        .Blob => check_length(at, body.len, member.constraints, mut out),
+        .String => match text_of(body) {
+            .Some(text) => check_value(c, at, member, crucible.wire.json_str(text), mut out),
+            .None => note(mut out, at, .Type, "a text payload that is not UTF-8"),
+        },
+        .Document => match crucible.wire.parse_json_opt(body) {
+            .Some(std.json.Value.Null) => {
+                if !member.clearable {
+                    note(mut out, at, .UnexpectedNull, "null")
+                }
+            }
+            .Some(value) => check_value(c, at, member, crucible.wire.normalize_json(value), mut out),
+            .None => note(mut out, at, .Body, "not JSON: ${crucible.wire.json_syntax_message(body)}"),
+        },
+    }
+}
+
+priv fn text_of(bytes: [u8]) -> Option<str> {
+    try { .Some(std.bytes.to_str(bytes)?) } catch { std.Malformed { .. } => .None }
+}

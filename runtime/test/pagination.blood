@@ -1,0 +1,331 @@
+/// The promises Crucible's sealed page tokens make, checked through a closure over the service,
+/// so nothing here knows its store, its transport or its keys.
+///
+/// Each check takes `fetch`, which asks the service for one page as a caller and answers the
+/// page, or the refusal as `.Err(observation)`. The caller type `C` is the test's own: a token,
+/// a principal, a name. A check fails with a `ContractViolation` that lists every problem it
+/// found.
+///
+/// ```
+/// let pages: Pagination = Pagination {}
+/// pages.lists_exactly("alice", .Some(2), [1, 2, 3], { item => item }, { caller, request => list(caller, request) })?
+/// ```
+namespace crucible.test
+
+/// One page request: the token to resume from (none for the first page) and the page size to
+/// ask for (none for the service's default).
+@derive(std.Eq)
+pub struct PageRequest {
+    pub token: Option<str> = .None
+    pub page_size: Option<u32> = .None
+}
+
+/// One page as the service answered it.
+pub struct Page<T> {
+    pub items: Vec<T>
+    /// The token for the next page; none (or empty) on the last.
+    pub next_token: Option<str>
+}
+
+pub fn Page.new<T>(move items: Vec<T>, next_token: Option<str>) -> Page<T> {
+    Page { items, next_token: next_token.clone() }
+}
+
+/// What a service does with a page size above its maximum.
+@derive(std.Eq, std.Show, Copy)
+pub enum OversizedPage {
+    /// Refuses the request with a 4xx, as a modelled `range` on the page size makes a Crucible
+    /// service do.
+    Refused,
+    /// Serves at most the maximum.
+    Clamped,
+    /// Either is acceptable.
+    RefusedOrClamped,
+}
+
+/// Checks a paginated listing: the walk ends, visits every item once, keeps to the page size,
+/// and a token opens only for the caller and listing it was issued for, unaltered.
+@derive(std.Eq, Copy)
+pub struct Pagination {
+    /// The most pages a walk may take before it counts as endless.
+    pub max_pages: u64 = 10_000u64
+}
+
+priv const PAGINATION: str = "pagination"
+
+/// Every page of the listing as `caller`, from the first until one has no next token. Fails when
+/// a page is refused, holds more items than asked for, or hands back a token already seen (the
+/// walk would loop, or a client would stop early), or when the walk runs past `max_pages`.
+pub fn Pagination.walk<C, T>(p: Pagination, caller: C, page_size: Option<u32>, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) -> Vec<Page<T>> fails { ContractViolation } {
+    let pages: Vec<Page<T>> = []
+    let token: Option<str> = .None
+    let seen: std.Set<str> = std.Set.new()
+    while pages.len() < p.max_pages {
+        let number: u64 = pages.len().saturating_add(1u64)
+        let page: Page<T> = match fetch(caller, PageRequest { token: token.clone(), page_size }) {
+            .Ok(page) => page,
+            .Err(refusal) => fail violation(PAGINATION, "page $number was refused: $refusal"),
+        }
+        if page_size is .Some(size) && page.items.len() > size.to_u64() {
+            fail violation(PAGINATION, "page $number holds ${page.items.len()} items, more than the $size asked for")
+        }
+        let next: str = page.next_token.clone() ?? ""
+        pages.push(move page)
+        if next.is_empty() {
+            return pages
+        }
+        if seen.contains(next) {
+            fail violation(PAGINATION, "page $number hands back a token an earlier page did: the walk loops (a client stops there and misses the rest)")
+        }
+        seen.insert(next.clone())
+        token = .Some(next)
+    }
+    fail violation(PAGINATION, "the listing did not end within ${p.max_pages} pages")
+}
+
+/// One item of a listing and the page it is on.
+priv struct Listed<K> {
+    priv key: K
+    priv page: u64
+}
+
+/// The whole listing as `caller` holds exactly `expected`, each once, in pages of `page_size`:
+/// no item skipped, repeated across pages, or unexpected. `key` identifies an item.
+pub fn Pagination.lists_exactly<C, T, K: std.Ord + std.Show + std.Clone>(
+    p: Pagination,
+    caller: C,
+    page_size: Option<u32>,
+    expected: Vec<K>,
+    key: T -> K,
+    fetch: (C, PageRequest) -> Result<Page<T>, Observation>,
+) fails { ContractViolation } {
+    let pages: Vec<Page<T>> = p.walk(caller, page_size, fetch)?
+    let found: Vec<Listed<K>> = []
+    let number: u64 = 0u64
+    for page in pages {
+        number = number.saturating_add(1u64)
+        for item in page.items {
+            found.push(Listed { key: key(item), page: number })
+        }
+    }
+    // Stable, so an item's pages stay in order.
+    found.sort_by({ a, b => a.key.cmp(b.key) })
+    let wanted: Vec<K> = expected.clone()
+    wanted.sort_by({ a, b => a.cmp(b) })
+    settle("$PAGINATION: listing in pages of ${describe_size(page_size)}", listing_problems(found, wanted))?
+}
+
+/// Compares two sorted lists: repeated items first, then unexpected ones, then missing ones.
+priv fn listing_problems<K: std.Ord + std.Show + std.Clone>(found: Vec<Listed<K>>, wanted: Vec<K>) -> Vec<str> {
+    let repeated: Vec<str> = []
+    let unexpected: Vec<str> = []
+    let distinct: Vec<K> = []
+    let i: u64 = 0u64
+    while i < found.len() {
+        let .Some(first) = found.get_cloned(i) else { break }
+        let on: Vec<str> = []
+        while i < found.len() {
+            let .Some(other) = found.get_view(i) else { break }
+            if other.key.cmp(first.key) != .Equal {
+                break
+            }
+            on.push("${other.page}")
+            i = i.saturating_add(1u64)
+        }
+        if on.len() > 1u64 {
+            repeated.push("${first.key} is listed ${on.len()} times, on pages [${join_text(on, ", ")}]")
+        }
+        if !wanted.any({ k => k.cmp(first.key) == .Equal }) {
+            unexpected.push("${first.key} is listed but not expected")
+        }
+        distinct.push(first.key.clone())
+    }
+    let problems: Vec<str> = repeated
+    for text in unexpected {
+        problems.push(text.clone())
+    }
+    let last: Option<K> = .None
+    for k in wanted {
+        let again: bool = match last {
+            .Some(previous) => previous.cmp(k) == .Equal,
+            .None => false,
+        }
+        if !again && !distinct.any({ d => d.cmp(k) == .Equal }) {
+            problems.push("$k is never listed (skipped)")
+        }
+        last = .Some(k.clone())
+    }
+    problems
+}
+
+/// A page size of `max` is served with at most `max` items, and one above it is refused with a
+/// 4xx or clamped, as `oversized` allows.
+pub fn Pagination.bounds_page_size<C, T>(_p: Pagination, caller: C, max: u32, oversized: OversizedPage, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) fails { ContractViolation } {
+    let problems: Vec<str> = []
+    match fetch(caller, PageRequest { page_size: .Some(max) }) {
+        .Ok(page) => {
+            if page.items.len() > max.to_u64() {
+                problems.push("a page of $max holds ${page.items.len()} items")
+            }
+        }
+        .Err(refusal) => problems.push("the largest page size, $max, was refused: $refusal"),
+    }
+    let above: u32 = max.saturating_add(1u32)
+    match fetch(caller, PageRequest { page_size: .Some(above) }) {
+        .Ok(page) => {
+            if oversized == .Refused {
+                problems.push("a page size of $above was served (${page.items.len()} items), not refused")
+            } else if page.items.len() > max.to_u64() {
+                problems.push("a page of $above holds ${page.items.len()} items, more than $max")
+            }
+        }
+        .Err(refusal) => {
+            if oversized == .Clamped {
+                problems.push("a page size of $above was refused ($refusal), not clamped")
+            } else if !refusal.is_refusal() {
+                problems.push("a page size of $above failed instead of being refused: $refusal")
+            }
+        }
+    }
+    settle("$PAGINATION: page size at most $max", problems)?
+}
+
+/// A page size of `size` (zero, say) is refused with a 4xx.
+pub fn Pagination.refuses_page_size<C, T>(_p: Pagination, caller: C, size: u32, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) fails { ContractViolation } {
+    let contract: str = "$PAGINATION: page size $size"
+    match fetch(caller, PageRequest { page_size: .Some(size) }) {
+        .Ok(page) => fail violation(contract, "served (${page.items.len()} items), not refused"),
+        .Err(refusal) => {
+            if !refusal.is_refusal() {
+                fail violation(contract, "failed instead of being refused: $refusal")
+            }
+        }
+    }
+}
+
+/// `token` is refused with a 4xx when `caller` presents it: one that expired, one issued for
+/// another listing or filter, one sealed under a retired key. `why` names it in the failure.
+pub fn Pagination.refuses_token<C, T>(_p: Pagination, caller: C, token: str, why: str, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) fails { ContractViolation } {
+    if token_problem(fetch(caller, PageRequest { token: .Some(token.clone()) })) is .Some(problem) {
+        fail violation("$PAGINATION: $why", problem)
+    }
+}
+
+/// The listing as `caller` has a second page, and its token is opaque and sealed: every
+/// alteration of it (a changed character, truncated, extended, doubled, reversed, replaced, too
+/// long) is refused with a 4xx, never served and never a 5xx.
+pub fn Pagination.refuses_tampered_tokens<C, T>(_p: Pagination, caller: C, page_size: Option<u32>, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) fails { ContractViolation } {
+    let contract: str = "$PAGINATION: tampered tokens"
+    let token: str = second_page_token(fetch(caller, PageRequest { page_size }), page_size, contract)?
+    let problems: Vec<str> = []
+    for (what, variant) in tampered_tokens(token) {
+        if variant == token {
+            continue
+        }
+        if token_problem(fetch(caller, PageRequest { token: .Some(variant.clone()), page_size })) is .Some(problem) {
+            problems.push("$what: $problem")
+        }
+    }
+    // The real token still opens: the variants were refused for what changed, not because the
+    // listing refuses everything.
+    if fetch(caller, PageRequest { token: .Some(token.clone()), page_size }) is .Err(refusal) {
+        problems.push("the unaltered token was refused too: $refusal")
+    }
+    settle(contract, problems)?
+}
+
+/// A token `owner` was issued is refused with a 4xx for `intruder` (another subject, another
+/// tenant), and still opens for `owner`.
+pub fn Pagination.binds_tokens_to_caller<C, T>(_p: Pagination, owner: C, intruder: C, page_size: Option<u32>, fetch: (C, PageRequest) -> Result<Page<T>, Observation>) fails { ContractViolation } {
+    let contract: str = "$PAGINATION: tokens bound to their caller"
+    let token: str = second_page_token(fetch(owner, PageRequest { page_size }), page_size, contract)?
+    let problems: Vec<str> = []
+    if token_problem(fetch(intruder, PageRequest { token: .Some(token.clone()), page_size })) is .Some(problem) {
+        problems.push("another caller presenting it: $problem")
+    }
+    if fetch(owner, PageRequest { token: .Some(token.clone()), page_size }) is .Err(refusal) {
+        problems.push("its own caller was refused afterwards: $refusal")
+    }
+    settle(contract, problems)?
+}
+
+priv fn second_page_token<T>(first: Result<Page<T>, Observation>, page_size: Option<u32>, contract: str) -> str fails { ContractViolation } {
+    let token: str = match first {
+        .Ok(page) => page.next_token.clone() ?? "",
+        .Err(refusal) => fail violation(contract, "the first page was refused: $refusal"),
+    }
+    if token.is_empty() {
+        fail violation(contract, "the listing fits one page of ${describe_size(page_size)}: give the caller more items, or a smaller page size")
+    }
+    token
+}
+
+/// A refusal is right; a page or a 5xx is not.
+priv fn token_problem<T>(answer: Result<Page<T>, Observation>) -> Option<str> {
+    match answer {
+        .Ok(page) => .Some("served a page of ${page.items.len()} items"),
+        .Err(refusal) => if refusal.is_refusal() { .None } else { .Some("failed instead of being refused: $refusal") },
+    }
+}
+
+/// `text`'s characters, each as text of its own.
+priv fn characters(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0u64
+    while from < text.len() {
+        let to: u64 = from + 1u64
+        while to < text.len() && !text.is_char_boundary(to) {
+            to += 1u64
+        }
+        let one: view str = text[from..to]
+        out.push(one.to_owned())
+        from = to
+    }
+    out
+}
+
+priv fn with_character_changed(parts: Vec<str>, at: u64) -> str {
+    let out: Vec<str> = parts.clone()
+    if out.get_cloned(at) is .Some(old) {
+        out[at] = if old == "A" { "B" } else { "A" }
+    }
+    join_text(out, "")
+}
+
+/// Alterations of a valid token, each named. All stay printable ASCII without spaces, so an
+/// adapter that puts the token in a query string carries each one as it is; an empty token is
+/// left out, since a service may read it as no token at all.
+priv fn tampered_tokens(token: str) -> Vec<(str, str)> {
+    let parts: Vec<str> = characters(token)
+    let half: u64 = parts.len() / 2u64
+    let last: u64 = parts.len().saturating_sub(1u64)
+    let truncated: Vec<str> = parts.clone()
+    truncated.truncate(half)
+    let shorter: Vec<str> = parts.clone()
+    shorter.truncate(last)
+    let reversed: Vec<str> = parts.clone()
+    reversed.reverse()
+    let long: str = ""
+    while long.len() < std.num.max(token.len().saturating_mul(4u64), 8192u64) {
+        long.push("A")
+    }
+    [
+        ("first character changed", with_character_changed(parts, 0u64)),
+        ("middle character changed", with_character_changed(parts, half)),
+        ("last character changed", with_character_changed(parts, last)),
+        ("truncated to half", join_text(truncated, "")),
+        ("last character dropped", join_text(shorter, "")),
+        ("extended by one character", "${token}A"),
+        ("doubled", "$token$token"),
+        ("reversed", join_text(reversed, "")),
+        ("not a token", "not-a-page-token"),
+        ("far too long", long),
+    ]
+}
+
+priv fn describe_size(page_size: Option<u32>) -> str {
+    match page_size {
+        .Some(size) => "$size",
+        .None => "the default size",
+    }
+}

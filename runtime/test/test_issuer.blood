@@ -1,0 +1,381 @@
+/// An identity provider for tests (Rust `crucible_test::auth::TestIssuer`).
+namespace crucible.test
+
+/// The issuer URL test tokens carry unless a test names its own.
+pub const TEST_ISSUER: str = "https://issuer.test"
+/// The audience (client) `TestIssuer.claims` addresses.
+pub const TEST_AUDIENCE: str = "test-client"
+
+/// Seconds a token of `TestIssuer.claims` is valid.
+priv const TOKEN_LIFETIME: u64 = 3600u64
+
+/// One signing key, its public JWKS, and tokens with any claims, signed or deliberately broken.
+/// Nothing is fetched: `authenticator` pins the key set.
+///
+/// Keys grow from the issuer, the algorithm and the generation (`rotated`), so a test's keys
+/// are the same on every run. Anyone can grow them again: they must never verify anything
+/// outside a test. RS256 and ES256 keys differ for every issuer; the EdDSA ones come from a
+/// published table of sixteen, so two issuers may share one, though two generations next to
+/// each other never do.
+pub struct TestIssuer {
+    priv issuer: str
+    priv kid: str
+    priv algorithm: crucible.auth.JwtAlgorithm
+    priv generation: u64
+    priv key: SigningKey
+}
+
+/// A private key and the public half as a JWK without its `kid` (`null` for a shared secret).
+priv struct SigningKey {
+    /// The EC scalar, the Ed25519 seed or the HMAC secret; empty for RSA.
+    priv secret: std.Redacted<Vec<u8>>
+    priv rsa: Option<RsaTestKey>
+    priv public: std.json.Value
+}
+
+/// The JOSE header of a token beside its `alg`.
+@derive(std.Eq, std.Show)
+pub struct TokenHeader {
+    pub kid: Option<str> = .None
+    pub typ: Option<str> = .Some("JWT")
+}
+
+/// An issuer signing with `algorithm`: RS256, ES256, EdDSA, or an HMAC one, whose issuer
+/// publishes no key and is verified with its shared secret.
+pub fn TestIssuer.new(issuer: str, algorithm: crucible.auth.JwtAlgorithm) -> TestIssuer fails { crucible.auth.AuthError } {
+    issuer_generation(issuer, algorithm, 0u64)?
+}
+
+/// An RS256 issuer.
+pub fn TestIssuer.rs256(issuer: str) -> TestIssuer fails { crucible.auth.AuthError } {
+    TestIssuer.new(issuer, .RS256)?
+}
+
+pub fn TestIssuer.es256(issuer: str) -> TestIssuer fails { crucible.auth.AuthError } {
+    TestIssuer.new(issuer, .ES256)?
+}
+
+pub fn TestIssuer.eddsa(issuer: str) -> TestIssuer fails { crucible.auth.AuthError } {
+    TestIssuer.new(issuer, .EdDSA)?
+}
+
+pub fn TestIssuer.hs256(issuer: str) -> TestIssuer fails { crucible.auth.AuthError } {
+    TestIssuer.new(issuer, .HS256)?
+}
+
+priv fn algorithm_name(algorithm: crucible.auth.JwtAlgorithm) -> str {
+    match algorithm {
+        .RS256 => "RS256",
+        .RS384 => "RS384",
+        .RS512 => "RS512",
+        .ES256 => "ES256",
+        .EdDSA => "EdDSA",
+        .HS256 => "HS256",
+        .HS384 => "HS384",
+        .HS512 => "HS512",
+    }
+}
+
+priv fn issuer_generation(issuer: str, algorithm: crucible.auth.JwtAlgorithm, generation: u64) -> TestIssuer fails { crucible.auth.AuthError } {
+    let name: str = algorithm_name(algorithm)
+    TestIssuer {
+        issuer: issuer.clone(),
+        kid: "test-${crucible.wire.ascii_lowercase(name)}-$generation",
+        algorithm,
+        generation,
+        key: grow_key(issuer, algorithm, generation)?,
+    }
+}
+
+/// Thirty-two bytes for `parts`, each ended by a byte no UTF-8 text holds.
+priv fn key_seed(parts: Vec<str>) -> [u8; 32] {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    for part in parts {
+        data.push_bytes(part)
+        data.push_byte(0xffu8)
+    }
+    crucible.compat_pure.sha256(data.view_of())
+}
+
+priv fn grow_key(issuer: str, algorithm: crucible.auth.JwtAlgorithm, generation: u64) -> SigningKey fails { crucible.auth.AuthError } {
+    let seed: [u8; 32] = key_seed([issuer.clone(), algorithm_name(algorithm), "$generation"])
+    match algorithm {
+        .RS256 => rsa_signing_key(seed),
+        .ES256 => ec_signing_key(seed),
+        .EdDSA => ed25519_signing_key(seed_word(key_seed([issuer.clone()]), 0u64).wrapping_add(generation)),
+        .HS256 | .HS384 | .HS512 => shared_signing_key(issuer, generation),
+        _ => fail crucible.auth.AuthError.Configuration("test keys are RS256, ES256, EdDSA or HMAC, not ${algorithm_name(algorithm)}"),
+    }
+}
+
+priv fn public_jwk(members: Vec<(str, str)>) -> std.json.Value {
+    let b = std.json.object()
+    for (name, value) in members {
+        b.push(name, crucible.wire.json_str(value))
+    }
+    b.push("use", crucible.wire.json_str("sig"))
+    b.finish()
+}
+
+priv fn base64_url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn rsa_signing_key(seed: [u8]) -> SigningKey {
+    let key: RsaTestKey = rsa_test_key(seed)
+    let e: Vec<u8> = fixed_bytes(std.bigint.BigInt.from_u64(key.e), 4u64)
+    let from: u64 = if e.get_cloned(0u64) == .Some(0u8) { 1u64 } else { 0u64 }
+    let public: std.json.Value = public_jwk([
+        ("kty", "RSA"),
+        ("alg", "RS256"),
+        ("n", base64_url(fixed_bytes(rsa_modulus(key), RSA_BYTES))),
+        ("e", base64_url(e.view_of()[from..e.len()])),
+    ])
+    SigningKey { secret: crucible.compat_pure.redact_bytes([]), rsa: .Some(key), public }
+}
+
+priv fn ec_signing_key(seed: [u8]) -> SigningKey {
+    let curve: P256 = p256()
+    let scalar: std.bigint.BigInt = p256_scalar(curve, seed)
+    let point: AffinePoint = p256_multiply(curve, scalar)
+    let public: std.json.Value = public_jwk([
+        ("kty", "EC"),
+        ("crv", "P-256"),
+        ("alg", "ES256"),
+        ("x", base64_url(fixed_bytes(point.x, 32u64))),
+        ("y", base64_url(fixed_bytes(point.y, 32u64))),
+    ])
+    SigningKey { secret: crucible.compat_pure.redact_bytes(fixed_bytes(scalar, 32u64)), rsa: .None, public }
+}
+
+priv fn ed25519_signing_key(which: u64) -> SigningKey {
+    let i: u64 = which % TEST_ED25519_SEEDS.len
+    let public: std.json.Value = public_jwk([("kty", "OKP"), ("crv", "Ed25519"), ("alg", "EdDSA"), ("x", TEST_ED25519_PUBLIC[i].clone())])
+    let seed: Vec<u8> = crucible.wire.decode_base64_url_nopad(TEST_ED25519_SEEDS[i]) ?? []
+    SigningKey { secret: crucible.compat_pure.redact_bytes(move seed), rsa: .None, public }
+}
+
+/// Sixty-four bytes: enough for every HMAC algorithm.
+priv fn shared_signing_key(issuer: str, generation: u64) -> SigningKey {
+    let secret: Vec<u8> = []
+    secret.push_bytes(key_seed([issuer.clone(), "shared-1", "$generation"]))
+    secret.push_bytes(key_seed([issuer.clone(), "shared-2", "$generation"]))
+    SigningKey { secret: crucible.compat_pure.redact_bytes(move secret), rsa: .None, public: std.json.Value.Null }
+}
+
+/// The same issuer under key ID `kid`.
+pub fn TestIssuer.with_kid(move t: TestIssuer, kid: str) -> TestIssuer {
+    t.kid = kid.clone()
+    t
+}
+
+/// The issuer's next key, as a rotation publishes it: another key under another key ID, same
+/// issuer and algorithm.
+pub fn TestIssuer.rotated(t: TestIssuer) -> TestIssuer fails { crucible.auth.AuthError } {
+    issuer_generation(t.issuer, t.algorithm, t.generation.wrapping_add(1u64))?
+}
+
+pub fn TestIssuer.issuer(t: TestIssuer) -> str {
+    t.issuer.clone()
+}
+
+pub fn TestIssuer.kid(t: TestIssuer) -> str {
+    t.kid.clone()
+}
+
+pub fn TestIssuer.algorithm(t: TestIssuer) -> crucible.auth.JwtAlgorithm {
+    t.algorithm
+}
+
+/// The public key as a JWK, with its `kid`; `null` for a shared secret, which is not public.
+pub fn TestIssuer.jwk(t: TestIssuer) -> std.json.Value {
+    if t.key.public is .Null {
+        return std.json.Value.Null
+    }
+    crucible.wire.with_member(t.key.public, "kid", crucible.wire.json_str(t.kid))
+}
+
+/// The public key set: `{"keys": [jwk]}`.
+pub fn TestIssuer.jwks(t: TestIssuer) -> std.json.Value {
+    let jwk: std.json.Value = t.jwk()
+    let keys: Vec<std.json.Value> = if jwk is .Null { [] } else { [jwk] }
+    let b = std.json.object()
+    b.push("keys", crucible.wire.list_from(move keys))
+    b.finish()
+}
+
+/// Claims for `subject` from this issuer to `TEST_AUDIENCE`, issued now and valid for an hour.
+pub fn TestIssuer.claims(t: TestIssuer, subject: str) -> Claims needs { std.sys.Clock } {
+    let now: u64 = wall_seconds()
+    Claims.new().issuer(t.issuer).subject(subject).audience(TEST_AUDIENCE).issued_at(now).expires_at(now.saturating_add(TOKEN_LIFETIME))
+}
+
+/// A token with `claims`, signed by this issuer's key under its `kid`.
+pub fn TestIssuer.mint(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    t.mint_value(claims.object)?
+}
+
+/// `mint` with claims as any JSON (a mistyped claim, say).
+pub fn TestIssuer.mint_value(t: TestIssuer, claims: std.json.Value) -> str fails { crucible.auth.AuthError } {
+    t.mint_with(TokenHeader { kid: .Some(t.kid.clone()) }, claims)?
+}
+
+/// A token with a header of the caller's own (`typ`, another `kid`), signed by this issuer's key.
+pub fn TestIssuer.mint_with(t: TestIssuer, header: TokenHeader, claims: std.json.Value) -> str fails { crucible.auth.AuthError } {
+    let input: str = "${encoded_header(algorithm_name(t.algorithm), header)}.${encoded_json(claims)}"
+    match t.algorithm {
+        .RS256 => match t.key.rsa {
+            .Some(key) => "$input.${base64_url(rs256_sign(key, input))}",
+            .None => fail unsigned_token(),
+        },
+        .ES256 => "$input.${base64_url(es256_sign(big_bytes(t.key.secret.expose().view_of()), input))}",
+        _ => compat_sign(t.algorithm, t.key.secret.expose().view_of(), header, claims)?,
+    }
+}
+
+priv fn unsigned_token() -> crucible.auth.AuthError {
+    crucible.auth.AuthError.Configuration("the test token could not be signed")
+}
+
+/// Signs with Ed25519 or an HMAC through `crucible.compat_pure`.
+priv fn compat_sign(algorithm: crucible.auth.JwtAlgorithm, secret: [u8], header: TokenHeader, claims: std.json.Value) -> str fails { crucible.auth.AuthError } {
+    try {
+        let key = match algorithm {
+            .EdDSA => crucible.compat_pure.jwt_signing_key_ed25519(secret)?,
+            .HS384 => crucible.compat_pure.jwt_signing_key_hs384(secret)?,
+            .HS512 => crucible.compat_pure.jwt_signing_key_hs512(secret)?,
+            _ => crucible.compat_pure.jwt_signing_key_hs256(secret)?,
+        }
+        defer key.wipe()
+        crucible.compat_pure.jwt_sign_typed<std.json.Value>(
+            .{ alg: key.algorithm(), typ: header.typ.clone(), kid: header.kid.clone() },
+            claims,
+            key,
+        )?
+    } catch { err => fail crucible.auth.AuthError.Configuration("the test token could not be signed: $err") }
+}
+
+priv fn encoded_json(value: std.json.Value) -> str {
+    base64_url(crucible.wire.json_text(value))
+}
+
+priv fn encoded_header(algorithm: str, header: TokenHeader) -> str {
+    let b = std.json.object()
+    b.push("alg", crucible.wire.json_str(algorithm))
+    if header.typ is .Some(typ) {
+        b.push("typ", crucible.wire.json_str(typ))
+    }
+    if header.kid is .Some(kid) {
+        b.push("kid", crucible.wire.json_str(kid))
+    }
+    encoded_json(b.finish())
+}
+
+/// `Bearer <token>`: an `Authorization` header's value.
+pub fn TestIssuer.bearer(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    "Bearer ${t.mint(claims)?}"
+}
+
+/// A `crucible.auth` policy trusting this issuer for tokens addressed (`aud`) to one of
+/// `audiences`, limited to its algorithm.
+pub fn TestIssuer.issuer_config(t: TestIssuer, audiences: Vec<str>) -> crucible.auth.IssuerConfig {
+    let config: crucible.auth.IssuerConfig = crucible.auth.IssuerConfig.new(t.issuer, "${t.issuer}/jwks", audiences)
+    config.algorithms = [t.algorithm]
+    config
+}
+
+/// A `JwtAuthenticator` with this issuer's key set, or its shared secret, pinned: nothing is
+/// fetched, and a token under any other key is refused. It reads time from `std.sys.Clock`, so
+/// an expiry test provides a clock it sets. Close it with `close()`.
+pub fn TestIssuer.authenticator(t: TestIssuer, audiences: Vec<str>) -> crucible.auth.JwtAuthenticator fails { crucible.auth.AuthError } {
+    let config: crucible.auth.IssuerConfig = t.issuer_config(audiences)
+    if t.algorithm.is_symmetric() {
+        let secret = crucible.auth.SharedSecret.new(t.algorithm, .Some(t.kid.clone()), t.key.secret.expose().to_owned())
+        return crucible.auth.JwtAuthenticator.with_shared_secrets(config, [move secret], crucible.auth.CacheSeed.fixed())?
+    }
+    crucible.auth.JwtAuthenticator.with_jwks(config, t.jwks(), crucible.auth.CacheSeed.fixed())?
+}
+
+/// The token, an hour past its expiry: beyond any verifier's leeway. Fails when the clock reads
+/// less than two hours after 1970, where no expiry is in the past: use `TestClock(TEST_EPOCH)`.
+pub fn TestIssuer.expired(t: TestIssuer, claims: Claims) -> str needs { std.sys.Clock } fails { crucible.auth.AuthError } {
+    let now: u64 = wall_seconds()
+    if now < TOKEN_LIFETIME * 2u64 {
+        fail crucible.auth.AuthError.Configuration("the clock reads $now s after 1970, too early for an expired token: use TestClock(TEST_EPOCH)")
+    }
+    let past: u64 = now - TOKEN_LIFETIME * 2u64
+    t.mint(claims.clone().issued_at(past).expires_at(past.saturating_add(TOKEN_LIFETIME)))?
+}
+
+/// The token, not valid for another hour (`nbf`).
+pub fn TestIssuer.not_yet_valid(t: TestIssuer, claims: Claims) -> str needs { std.sys.Clock } fails { crucible.auth.AuthError } {
+    t.mint(claims.clone().not_before(wall_seconds().saturating_add(TOKEN_LIFETIME)))?
+}
+
+/// The token addressed to an audience no verifier trusts.
+pub fn TestIssuer.wrong_audience(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    t.mint(claims.clone().audience("unknown-audience.test"))?
+}
+
+/// The token naming another issuer, signed by this issuer's key.
+pub fn TestIssuer.wrong_issuer(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    t.mint(claims.clone().issuer("https://other-issuer.test"))?
+}
+
+/// The token under a `kid` this issuer never published.
+pub fn TestIssuer.forged_kid(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    t.mint_with(TokenHeader { kid: .Some("forged-kid") }, claims.object)?
+}
+
+/// The token under this issuer's `kid`, signed by another key.
+pub fn TestIssuer.wrong_key(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    t.rotated()?.with_kid(t.kid).mint(claims)?
+}
+
+/// The token with `alg: none` and no signature.
+pub fn TestIssuer.unsigned(t: TestIssuer, claims: Claims) -> str {
+    "${encoded_header("none", TokenHeader { kid: .Some(t.kid.clone()) })}.${encoded_json(claims.object)}."
+}
+
+/// The token signed with HS256 under the public key's text as the secret: the algorithm
+/// confusion a verifier must refuse. An HMAC issuer has no public key, and signs it with the
+/// text an attacker would guess, `null`.
+pub fn TestIssuer.hmac_confusion(t: TestIssuer, claims: Claims) -> str {
+    let input: str = "${encoded_header("HS256", TokenHeader { kid: .Some(t.kid.clone()) })}.${encoded_json(claims.object)}"
+    let tag: [u8; 32] = crucible.compat_pure.hmac_sha256(crucible.wire.json_text(t.jwk()), input)
+    "$input.${base64_url(tag)}"
+}
+
+/// The token with its claims changed after signing: its subject gets a suffix, so the forged
+/// payload always differs from the signed one.
+pub fn TestIssuer.tampered(t: TestIssuer, claims: Claims) -> str fails { crucible.auth.AuthError } {
+    let subject: str = text_member(claims.object, "sub") ?? ""
+    let forged: str = encoded_json(claims.clone().subject("$subject-forged").object)
+    let parts: Vec<str> = t.mint(claims)?.split(".")
+    "${parts.get_cloned(0u64) ?? ""}.$forged.${parts.get_cloned(2u64) ?? ""}"
+}
+
+/// Every credential a verifier trusting this issuer for `claims`' audience must refuse: the
+/// malformed `Authorization` headers of `malformed_bearers`, and tokens that are expired, not
+/// yet valid, for another audience or issuer, under a forged `kid`, signed by another key,
+/// unsigned, HMAC-confused, tampered with, or without a subject or an expiry.
+pub fn TestIssuer.negative_cases(t: TestIssuer, claims: Claims) -> Vec<NegativeCase> needs { std.sys.Clock } fails { crucible.auth.AuthError } {
+    let cases: Vec<NegativeCase> = malformed_bearers(t.mint(claims)?)
+    let tokens: Vec<(str, str)> = [
+        ("expired token", t.expired(claims)?),
+        ("token not yet valid", t.not_yet_valid(claims)?),
+        ("token for another audience", t.wrong_audience(claims)?),
+        ("token naming another issuer", t.wrong_issuer(claims)?),
+        ("token under a forged kid", t.forged_kid(claims)?),
+        ("token signed by another key", t.wrong_key(claims)?),
+        ("unsigned token (alg none)", t.unsigned(claims)),
+        ("HS256 token keyed with the public key", t.hmac_confusion(claims)),
+        ("token tampered with after signing", t.tampered(claims)?),
+        ("token without a subject", t.mint(claims.clone().without("sub"))?),
+        ("token without an expiry", t.mint(claims.clone().without("exp"))?),
+    ]
+    for (name, token) in tokens {
+        cases.push(NegativeCase.bearer(name, token))
+    }
+    cases
+}
