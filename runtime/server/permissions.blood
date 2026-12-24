@@ -1,0 +1,628 @@
+/// Enforces the model's requirements through the service's `Authorizer`, once the input is
+/// validated and before the operation runs.
+///
+/// List `TypedInterceptor.Permissions` after `Core` and after the page-token and idempotency
+/// interceptors, so it wraps them: a refused request then never has its page token opened or
+/// claims an idempotency token, and every replay is authorized again. The other order refuses
+/// to start.
+namespace crucible.server
+
+priv const PERMISSIONS: str = "permissions"
+priv const PERMISSIONS_TARGET: str = "crucible.server.permissions"
+
+/// The Authorizer's answer to one check.
+@derive(std.Eq, std.Show, Copy)
+pub enum Verdict {
+    Allowed,
+    /// The caller can see the resource and lacks the permission: a 403, which may name it.
+    Denied,
+    /// The resource is outside what the caller may know exists: a 404, the same as a missing
+    /// resource's. On a check that binds nothing there is nothing to hide, so it is `Denied`.
+    Hidden,
+}
+
+/// A verdict, with the role binding that allowed it when the Authorizer names one.
+@derive(std.Eq, std.Show)
+pub struct Ruling {
+    pub verdict: Verdict
+    pub allowed_by: Option<RoleBinding> = .None
+}
+
+pub fn Ruling.of(verdict: Verdict) -> Ruling {
+    Ruling { verdict }
+}
+
+/// What a `filters` listing may show.
+@derive(std.Eq, std.Show)
+pub enum Visibility {
+    All,
+    /// Only these instances, by the listed resource's own identifier.
+    Only { ids: Vec<str> },
+    /// The parent is outside what the caller may know exists.
+    Hidden,
+    /// The caller can see the parent but may not list it at all.
+    Denied,
+}
+
+pub fn Visibility.shows(v: Visibility, id: str) -> bool {
+    match v {
+        .All => true,
+        .Only { ids } => ids.contains(id),
+        _ => false,
+    }
+}
+
+/// A `filters p on R` listing: which instances of `R` under the bound parent may the caller
+/// see? The resource's own identifier is `*`.
+@derive(std.Eq, std.Show)
+pub struct Listing {
+    pub permission: crucible.wire.PermissionInfo
+    pub resource: crucible.wire.ResourceRef
+}
+
+/// What the model says of the operation being authorized, so an Authorizer can tell what it
+/// may answer from a cache.
+@derive(std.Eq, std.Show)
+pub struct OperationFacts {
+    pub id: str
+    pub readonly: bool
+    pub idempotent: bool
+    /// At an older release, the current one's: requirements bind the current input.
+    pub requirements: crucible.wire.Requirements
+    pub assigns: Option<crucible.wire.Assignment>
+}
+
+/// The Authorizer could not tell: its store is unreachable, say. The request is answered with
+/// the service's internal error, never allowed and never refused.
+@derive(std.Eq, std.Show)
+pub struct AuthorizerUnavailable {
+    pub message: str
+}
+
+/// Decides whether the caller holds permissions: the service's grants, roles and memberships,
+/// which Crucible never stores. The caller is `ctx.principal()`, as authentication left it.
+pub service Authorizer {
+    /// One ruling per check, in order. All of a request's declared checks come at once, so a
+    /// store can answer them in one read.
+    fn decide(ctx: RequestContext, operation: OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<Ruling> fails { AuthorizerUnavailable }
+
+    /// What a `filters` listing may show.
+    fn visible(_ctx: RequestContext, _operation: OperationFacts, listing: Listing) -> Visibility fails { AuthorizerUnavailable } {
+        fail AuthorizerUnavailable { message: "the Authorizer answers no `filters` listing, and ${listing.permission.value} on ${loggable_resource(listing.resource)} needs one" }
+    }
+
+    /// Whether the caller may grant or revoke each of `roles` at `at`, in order.
+    fn may_assign(_ctx: RequestContext, operation: OperationFacts, _roles: Vec<str>, _at: ScopeRef) -> Vec<bool> fails { AuthorizerUnavailable } {
+        fail AuthorizerUnavailable { message: "the Authorizer judges no role assignment, and ${operation.id} assigns roles: use Authorizer.Roles, or implement may_assign" }
+    }
+}
+
+/// A `Denied` verdict, for a service that answers it with its own error.
+@derive(std.Eq, std.Show)
+pub struct PermissionRefusal {
+    pub check: crucible.wire.Check
+}
+
+/// The missing permission when a response may name it; `.None` for an internal one.
+pub fn PermissionRefusal.public_permission(r: PermissionRefusal) -> Option<crucible.wire.PermissionInfo> {
+    if r.check.permission.is_public() { .Some(r.check.permission.clone()) } else { .None }
+}
+
+/// The framework's 403, which names the permission unless it is internal.
+pub fn PermissionRefusal.default_failure(r: PermissionRefusal) -> Failure {
+    Failure.Framework { error: crucible.wire.FrameworkError.PermissionDenied { permission: r.check.permission.clone() } }
+}
+
+/// How a service words its refusals.
+pub service Refusals default Refusals.Framework {
+    /// Answers a `Denied` verdict. The error must be one the operation declares.
+    fn denied(refusal: PermissionRefusal) -> Failure {
+        refusal.default_failure()
+    }
+
+    /// The model's designated not-found error (`notFound` in the service) for `resource`, for
+    /// hidden and missing alike. Required when the model designates one: echo only an
+    /// identifier the caller sent.
+    fn not_found(_resource: crucible.wire.ResourceRef) -> Option<crucible.wire.ModelledErrorValue> {
+        .None
+    }
+
+    /// Answers a page token that does not open.
+    fn page_token(rejection: crucible.wire.Rejection) -> Failure {
+        Failure.rejected(rejection)
+    }
+
+    /// Answers a request `Idempotency` refused.
+    fn idempotency(refusal: IdempotencyRefusal) -> Failure {
+        refusal.default_failure()
+    }
+}
+
+/// The framework's own errors.
+pub layer Refusals.Framework: Refusals {}
+
+/// One check the Authorizer answered, and its answer.
+@derive(std.Eq, std.Show)
+pub struct Decision {
+    pub check: crucible.wire.Check
+    pub verdict: Verdict
+    pub allowed_by: Option<RoleBinding>
+}
+
+/// What became of a `by handler` obligation.
+@derive(std.Eq, std.Show)
+pub enum ObligationOutcome {
+    Open,
+    Discharged { verdict: Verdict },
+    NotApplicable { reason: str },
+    /// Still open when the operation succeeded: a handler bug.
+    Undischarged,
+    /// A replay: the operation did not run, and its checks were asked again.
+    Replayed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ObligationRecord {
+    pub obligation: crucible.wire.Obligation
+    pub outcome: ObligationOutcome
+}
+
+/// A role the handler asked to grant or revoke, and whether the caller may.
+@derive(std.Eq, std.Show)
+pub struct AssignedRole {
+    pub role: str
+    pub allowed: bool
+}
+
+/// The operation's `assigns` obligation, and what became of it.
+@derive(std.Eq, std.Show)
+pub struct AssignmentRecord {
+    pub assignment: crucible.wire.Assignment
+    pub outcome: ObligationOutcome = ObligationOutcome.Open
+    pub roles: Vec<AssignedRole> = []
+    pub at: Option<ScopeRef> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct ListingRecord {
+    pub listing: Listing
+    pub visibility: Visibility
+}
+
+/// Everything authorization decided for one request, for audit: `ctx.authorization()`.
+@derive(std.Eq, std.Show)
+pub struct AuthorizationRecord {
+    pub operation: str = ""
+    pub requirements: crucible.wire.Requirements = crucible.wire.Requirements.Undeclared
+    /// Every check the Authorizer answered, in the order they were made.
+    pub decisions: Vec<Decision> = []
+    pub listing: Option<ListingRecord> = .None
+    /// The `requires pending` reason the operation passed with.
+    pub pending: Option<str> = .None
+    /// The operation declared nothing and passed anyway.
+    pub undeclared: bool = false
+    pub obligations: Vec<ObligationRecord> = []
+    pub assignment: Option<AssignmentRecord> = .None
+    /// Verdicts were recorded and logged, never enforced.
+    pub shadow: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct PermissionOptions {
+    /// Which operations it covers. One that declares requirements and is left out refuses the
+    /// start.
+    pub scope: Scope = Scope.Every
+    /// Records and logs everything, and refuses nothing, with one exception: when a `filters`
+    /// listing cannot be answered, an operation that changes state fails, since on an empty
+    /// listing it would be a successful no-op. Checks a handler makes itself still refuse.
+    pub shadow: bool = false
+    /// Lets operations without requirement metadata run instead of refusing them.
+    pub allow_undeclared: bool = false
+    /// Whether a success with an obligation unsatisfied, or a restricted listing never read,
+    /// fails the request.
+    pub assert_obligations: bool = true
+}
+
+/// Enforces every covered operation's declared requirements.
+pub layer TypedInterceptor.Permissions(options: PermissionOptions): TypedInterceptor needs { TypedInterceptor, Authorizer, Refusals, Dispatcher, std.Log } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        prepare_permissions(spec, options, mut p)?
+        TypedInterceptor.prepare(spec, mut p)?
+    }
+
+    fn around(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput {
+        if !options.scope.applies(op.descriptor.info) {
+            return TypedInterceptor.around(spec, op, ctx, input)
+        }
+        open_session(ctx, op, options)
+        let refused: Option<Failure> = try {
+            authorize(op, ctx, options, input)?
+            .None
+        } catch { OpError { failure } => .Some(failure) }
+        let output: WireOutput = match refused {
+            .Some(failure) => WireOutput.Failed { failure },
+            .None => TypedInterceptor.around(spec, op, ctx, input),
+        }
+        let settled: WireOutput = settle_permissions(ctx, output)
+        settled = authorize_replay(spec, ctx, settled)
+        flush_notes(ctx)
+        worded(spec, ctx, settled)
+    }
+}
+
+/// The wire's clause index of a declared check; past every clause otherwise.
+priv fn clause_of(check: crucible.wire.Check) -> u64 {
+    match check.origin {
+        .Declared { index } => index.to_u64(),
+        _ => 65536u64,
+    }
+}
+
+priv fn is_anonymous(op: ServedOperation) -> bool {
+    op.descriptor.anonymous
+}
+
+priv fn prepare_permissions(spec: ServiceSpec, options: PermissionOptions, mut p: Prepare) needs { Refusals, std.Log } fails { BuildError } {
+    check_scope(options.scope)?
+    if p.registered(IDEMPOTENCY) {
+        fail BuildError.Prepare { reason: "Permissions runs inside Idempotency, so a refused request would claim its idempotency token and a replay would be answered without authorization; list TypedInterceptor.Permissions after TypedInterceptor.Idempotency" }
+    }
+    if p.registered(PAGE_TOKENS) {
+        fail BuildError.Prepare { reason: "Permissions runs inside PageTokens, so a request it refuses would have its pagination token opened first; list TypedInterceptor.Permissions after TypedInterceptor.PageTokens" }
+    }
+    p.register(PERMISSIONS)
+    probe_not_found(spec.service)?
+    let problems: Vec<str> = []
+    let undeclared: Vec<str> = []
+    for op in spec.served() {
+        if !options.scope.applies(op.descriptor.info) {
+            continue
+        }
+        p.authorized.push(op.label())
+        match op.descriptor.requirements {
+            .Undeclared => {
+                if !is_anonymous(op) && !undeclared.contains(op.descriptor.info.name) {
+                    undeclared.push(op.descriptor.info.name.clone())
+                }
+            }
+            .Pending { reason } => {
+                if std.text.trim(reason).is_empty() {
+                    problems.push("${op.label()}: a pending reason is empty")
+                }
+            }
+            .Clauses { clauses } => {
+                let filters: u64 = 0u64
+                for clause in clauses {
+                    if clause.mode == crucible.wire.Mode.Filter {
+                        filters += 1u64
+                    }
+                }
+                if filters > 1u64 {
+                    problems.push("${op.label()}: more than one `filters` clause")
+                }
+            }
+            .NoneRequired => {}
+        }
+    }
+    if !undeclared.is_empty() && !options.allow_undeclared {
+        std.Log.log(.Warn, PERMISSIONS_TARGET, "these operations have no requirement metadata, and Permissions refuses them with an internal error; declare their requirements (or `requires pending`), or set allow_undeclared", [.Str("operations", join_names(undeclared))])
+    }
+    if !problems.is_empty() {
+        fail BuildError.Prepare { reason: "Permissions: ${join_with(problems, "; ")}" }
+    }
+}
+
+/// A designated not-found error and the `Refusals` that builds it come together: one without
+/// the other would answer a hidden resource unlike a missing one. Asked once per resource, so
+/// a wrong one refuses the start rather than the first hidden request.
+priv fn probe_not_found(service: crucible.wire.ServiceInfo) needs { Refusals } fails { BuildError } {
+    let seen: Vec<str> = []
+    for permission in service.permissions {
+        let resource: crucible.wire.ResourceInfo = permission.resource.clone()
+        if seen.contains(resource.name) {
+            continue
+        }
+        seen.push(resource.name.clone())
+        let probes: Vec<crucible.wire.ResourceRef> = [crucible.wire.ResourceRef.new(resource, resource.identifiers)]
+        if resource.identifiers.len() > 1u64 {
+            let parents: Vec<str> = []
+            for i in 0u64..resource.identifiers.len() - 1u64 {
+                parents.push(resource.identifiers.get_cloned(i) ?? "")
+            }
+            probes.push(crucible.wire.ResourceRef.all(resource, parents))
+        }
+        for probe in probes {
+            let built: Option<str> = match Refusals.not_found(probe) {
+                .Some(error) => .Some(error.shape_id()),
+                .None => .None,
+            }
+            if built == service.not_found {
+                continue
+            }
+            match service.not_found {
+                .Some(shape) => fail BuildError.Prepare { reason: "Permissions: Refusals.not_found builds `${built ?? "nothing"}` for ${probe.text()}, not `$shape`, the model's not-found error: a hidden resource would read unlike a missing one" },
+                .None => fail BuildError.Prepare { reason: "Permissions: Refusals.not_found builds an error, but the model designates no not-found error of its own (`notFound <Error>` in the service)" },
+            }
+        }
+    }
+}
+
+/// The operations `Permissions` has no metadata for, and so refuses or, with
+/// `allow_undeclared`, lets through. Public operations are never among them.
+pub fn undeclared_operations(spec: ServiceSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in spec.served() {
+        if op.descriptor.requirements == crucible.wire.Requirements.Undeclared && !is_anonymous(op) && !out.contains(op.descriptor.info.name) {
+            out.push(op.descriptor.info.name.clone())
+        }
+    }
+    out
+}
+
+/// Decides the declared requirements, and opens what the handler has to close.
+priv fn authorize(op: ServedOperation, ctx: RequestContext, options: PermissionOptions, input: std.json.Value) needs { Authorizer, Dispatcher, std.Log } fails { OpError } {
+    let id: str = op.descriptor.info.id.clone()
+    match op.descriptor.requirements {
+        .NoneRequired => {}
+        .Pending { reason } => ctx.state.with { mut s => s.permissions.record.pending = .Some(reason.clone()) },
+        .Undeclared => {
+            if !is_anonymous(op) && !options.allow_undeclared {
+                if !options.shadow {
+                    fail OpError { failure: Failure.internal("$id: no requirement metadata, refused by Permissions; declare its requirements (or `requires pending`), or set allow_undeclared") }
+                }
+                std.Log.log(.Warn, PERMISSIONS_TARGET, "the operation has no requirement metadata", [.Str("operation", id), .Str("outcome", "would_refuse_undeclared")])
+            } else if !is_anonymous(op) {
+                std.Log.log(.Info, PERMISSIONS_TARGET, "the operation has no requirement metadata and passed (allow_undeclared)", [.Str("operation", id)])
+            }
+            ctx.state.with { mut s => s.permissions.record.undeclared = true }
+        }
+        .Clauses { clauses } => enforce(op, ctx, options, clauses, input)?,
+    }
+}
+
+/// A request's declared checks, in clause order, and its `filters` listing with its clause.
+priv struct BoundChecks {
+    checks: Vec<crucible.wire.Check>
+    listing: Option<BoundListing>
+}
+
+@derive(std.Eq)
+priv struct BoundListing {
+    index: u16
+    listing: Listing
+}
+
+/// The first refusal, by clause position.
+priv struct FirstRefusal {
+    check: crucible.wire.Check
+    verdict: Verdict
+}
+
+priv fn enforce(op: ServedOperation, ctx: RequestContext, options: PermissionOptions, clauses: Vec<crucible.wire.RequirementInfo>, input: std.json.Value) needs { Authorizer, Dispatcher, std.Log } fails { OpError } {
+    let id: str = op.descriptor.info.id.clone()
+    let bound: Result<BoundChecks, Failure> = try { .Ok(bind_checks(op, clauses, Dispatcher.checks(op.serving_id, input))?) } catch { OpError { failure } => .Err(failure) }
+    let settled: BoundChecks = match bound {
+        .Ok(b) => b,
+        .Err(failure) => {
+            if !options.shadow {
+                fail OpError { failure }
+            }
+            // Shadow mode refuses nothing, its own wiring errors included.
+            log_would_fail(id, failure)
+            listing_unanswered(ctx, failure)?
+            open_obligations(ctx, id, clauses)
+            return
+        }
+    }
+    let refusal: Option<FirstRefusal> = .None
+    let answered: Result<Vec<Verdict>, Failure> = try { .Ok(ask_checks(ctx, settled.checks)?) } catch { OpError { failure } => .Err(failure) }
+    match answered {
+        .Ok(verdicts) => refusal = first_refusal(settled.checks, verdicts),
+        .Err(failure) => {
+            if !options.shadow {
+                fail OpError { failure }
+            }
+            log_would_fail(id, failure)
+        }
+    }
+    // The listing competes by its clause position, so checks made at once refuse a request
+    // as checks made one by one would.
+    if settled.listing is .Some(asked) {
+        let earlier: bool = match refusal {
+            .Some(r) => clause_of(r.check) < asked.index.to_u64(),
+            .None => false,
+        }
+        if options.shadow || !earlier {
+            let shown: Result<Visibility, Failure> = try { .Ok(ask_listing(ctx, asked.listing)?) } catch { OpError { failure } => .Err(failure) }
+            let check = crucible.wire.Check.declared(asked.index, asked.listing.permission, asked.listing.resource)
+            match shown {
+                .Ok(visibility) => {
+                    if !earlier && visibility == Visibility.Hidden {
+                        refusal = .Some(FirstRefusal { check, verdict: something_to_hide(asked.listing.resource, Verdict.Hidden) })
+                    } else if !earlier && visibility == Visibility.Denied {
+                        refusal = .Some(FirstRefusal { check, verdict: Verdict.Denied })
+                    }
+                }
+                .Err(failure) => {
+                    if !options.shadow {
+                        fail OpError { failure }
+                    }
+                    log_would_fail(id, failure)
+                    listing_unanswered(ctx, failure)?
+                }
+            }
+        }
+    }
+    if refusal is .Some(r) {
+        if !options.shadow {
+            fail OpError { failure: refuse_check(ctx, r.check, r.verdict) }
+        }
+        log_would_refuse(id, r.check, r.verdict, "the declared requirements would refuse this request")
+    }
+    open_obligations(ctx, id, clauses)
+}
+
+priv fn first_refusal(checks: Vec<crucible.wire.Check>, verdicts: Vec<Verdict>) -> Option<FirstRefusal> {
+    for i in 0u64..checks.len() {
+        let .Some(check) = checks.get_cloned(i) else { break }
+        let .Some(verdict) = verdicts.get_cloned(i) else { break }
+        if verdict != Verdict.Allowed {
+            return .Some(FirstRefusal { check, verdict })
+        }
+    }
+    .None
+}
+
+priv fn wiring(op: ServedOperation, problem: str) -> OpError {
+    OpError { failure: Failure.internal("${op.descriptor.info.id}: a wiring error: $problem") }
+}
+
+/// The checks of this request in clause order. Fails closed on anything generated code should
+/// not produce, in particular an unconditional clause that bound nothing.
+priv fn bind_checks(op: ServedOperation, clauses: Vec<crucible.wire.RequirementInfo>, generated: Option<Vec<crucible.wire.Check>>) -> BoundChecks fails { OpError } {
+    let asks: bool = false
+    for clause in clauses {
+        asks = asks || clause.mode != crucible.wire.Mode.Handler
+    }
+    if !asks {
+        return BoundChecks { checks: [], listing: .None }
+    }
+    let .Some(made) = generated else {
+        fail wiring(op, "its requirements have no generated checks to bind them; regenerate the bindings")
+    }
+    for check in made {
+        check_bound(op, clauses, check)?
+    }
+    let out = BoundChecks { checks: [], listing: .None }
+    for i in 0u64..clauses.len() {
+        let .Some(clause) = clauses.get_view(i) else { break }
+        let found: Vec<crucible.wire.Check> = []
+        for check in made {
+            if clause_of(check) == i {
+                found.push(check.clone())
+            }
+        }
+        if found.len() > 1u64 {
+            fail wiring(op, "clause $i was bound twice")
+        }
+        let .Some(check) = found.get_cloned(0u64) else {
+            if clause.mode != crucible.wire.Mode.Handler && !clause.conditional {
+                fail wiring(op, "nothing was bound for clause $i (${clause.permission.value} on ${clause.permission.resource.name}), which always applies")
+            }
+            continue
+        }
+        if clause.mode == crucible.wire.Mode.Filter {
+            if out.listing.is_some() {
+                fail wiring(op, "more than one `filters` clause")
+            }
+            let .Declared { index } = check.origin else { continue }
+            out.listing = .Some(BoundListing { index, listing: Listing { permission: check.permission.clone(), resource: check.resource.clone() } })
+        } else {
+            out.checks.push(check)
+        }
+    }
+    out
+}
+
+/// One generated check against the clause it says it binds.
+priv fn check_bound(op: ServedOperation, clauses: Vec<crucible.wire.RequirementInfo>, check: crucible.wire.Check) fails { OpError } {
+    let .Declared { index } = check.origin else {
+        fail wiring(op, "the generated checks include one no clause declares")
+    }
+    let .Some(clause) = clauses.get_view(index.to_u64()) else {
+        fail wiring(op, "clause $index was bound, which the operation does not declare")
+    }
+    if clause.mode == crucible.wire.Mode.Handler {
+        fail wiring(op, "clause $index was bound, which the handler checks")
+    }
+    if clause.permission != check.permission {
+        fail wiring(op, "clause $index was bound to ${check.permission.value}, but it requires ${clause.permission.value}")
+    }
+    if !names_one_instance(check) {
+        fail wiring(op, "clause $index binds ${loggable_resource(check.resource)}, which does not name one instance of ${check.permission.resource.name}")
+    }
+    if clause.mode == crucible.wire.Mode.Filter && !names_every(check.resource) {
+        fail wiring(op, "the `filters` clause $index must bind the listed resource's own identifier to `*`")
+    }
+}
+
+priv fn names_one_instance(check: crucible.wire.Check) -> bool {
+    check.resource.resource == check.permission.resource && check.resource.is_complete()
+}
+
+/// How much of a resource a log line shows: its identifiers came from the request or a handler.
+priv const LOGGED_IDENTIFIER: u64 = 64
+priv const LOGGED_IDENTIFIERS: u64 = 8
+
+/// A resource for a log line or an internal error: each identifier escaped and cut short, and
+/// so is their count.
+pub fn loggable_resource(resource: crucible.wire.ResourceRef) -> str {
+    let out: str = resource.resource.name.clone()
+    out.push("(")
+    for i in 0u64..resource.identifiers.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        if i == LOGGED_IDENTIFIERS {
+            out.push("...")
+            break
+        }
+        match resource.identifiers.get_cloned(i) {
+            .Some(.One { id }) => out.push(escaped_text(id, LOGGED_IDENTIFIER)),
+            _ => out.push("*"),
+        }
+    }
+    out.push(")")
+    out
+}
+
+/// `text` in printable ASCII, at most `limit` characters of it.
+priv fn escaped_text(text: str, limit: u64) -> str {
+    let out: Vec<u8> = []
+    let count: u64 = 0u64
+    for code in text.chars() {
+        if count == limit {
+            push_ascii(mut out, "...")
+            break
+        }
+        count += 1u64
+        if code >= 32u32 && code < 127u32 {
+            if code == 34u32 || code == 39u32 || code == 92u32 {
+                out.push(92u8)
+            }
+            out.push(code.to_u8())
+        } else {
+            push_ascii(mut out, "\\u{")
+            push_ascii(mut out, std.text.fmt_hex_u64(code.to_u64(), 1))
+            push_ascii(mut out, "}")
+        }
+    }
+    text_of(out.view_of()) ?? ""
+}
+
+priv fn push_ascii(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    for b in bytes {
+        out.push(b)
+    }
+}
+
+priv fn log_would_fail(operation: str, failure: Failure) needs { std.Log } {
+    std.Log.log(.Warn, PERMISSIONS_TARGET, "the declared requirements could not be decided", [.Str("operation", operation), .Str("outcome", "would_fail"), .Str("cause", failure_cause(failure))])
+}
+
+priv fn failure_cause(failure: Failure) -> str {
+    match failure {
+        .Internal { error } => error.error.chain(),
+        .Modelled { error } => error.shape_id(),
+        .Framework { error } => error.message(),
+        .Rejected { rejection } => rejection.summary(),
+        .Refused { refusal } => "refused with ${refusal.status}",
+        .Missing { missing } => "no such ${missing.reference.resource.name}",
+    }
+}
+
+priv fn log_would_refuse(operation: str, check: crucible.wire.Check, verdict: Verdict, message: str) needs { std.Log } {
+    let outcome: str = if verdict == Verdict.Hidden { "would_hide" } else { "would_deny" }
+    std.Log.log(.Warn, PERMISSIONS_TARGET, message, [.Str("operation", operation), .Str("permission", check.permission.value), .Str("resource", loggable_resource(check.resource)), .Str("outcome", outcome)])
+}

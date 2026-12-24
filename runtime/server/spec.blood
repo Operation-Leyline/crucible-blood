@@ -1,0 +1,596 @@
+/// What a service serves, settled once when it starts: its operations at each release, its
+/// configuration, and the checks between them that would otherwise fail per request.
+namespace crucible.server
+
+/// Which operations an extension runs for.
+@derive(std.Eq, std.Show)
+pub enum Scope {
+    Every,
+    Only { names: Vec<str> },
+    Except { names: Vec<str> },
+    /// Operations carrying the model's own trait `id`, such as `acme#operationClass`.
+    WhenTrait { id: str },
+    ReadOnly,
+    Idempotent,
+}
+
+pub fn Scope.applies(s: Scope, op: crucible.wire.OperationInfo) -> bool {
+    match s {
+        .Every => true,
+        .Only { names } => names.contains(op.name),
+        .Except { names } => !names.contains(op.name),
+        .WhenTrait { id } => op.has_trait(id),
+        .ReadOnly => op.readonly,
+        .Idempotent => op.idempotent,
+    }
+}
+
+/// Refuses a scope that would silently apply to nothing.
+priv fn check_scope(s: Scope) fails { BuildError } {
+    let .WhenTrait { id } = s else { return }
+    if id.starts_with("smithy.api#") || id.starts_with("crucible.api#") {
+        fail BuildError.Prepare { reason: "`${id}` is built-in vocabulary, not a trait an operation carries; scope with Scope.ReadOnly or Scope.Idempotent" }
+    }
+}
+
+/// A body limit for the operations in `scope`; a later one wins.
+@derive(std.Eq, std.Show)
+pub struct BodyLimit {
+    pub scope: Scope
+    pub bytes: u64
+}
+
+/// Liveness and size limits of server streams. Heartbeats do not reset the application's idle
+/// time or the request's deadline.
+@derive(std.Eq, std.Show, Copy)
+pub struct StreamOptions {
+    pub max_event_bytes: u64 = 1048576u64
+    pub heartbeat_ms: Option<u64> = .Some(15000u64)
+    pub idle_timeout_ms: Option<u64> = .None
+}
+
+/// Bodies above this are refused, unless the configuration says otherwise.
+pub const DEFAULT_BODY_LIMIT: u64 = 10485760
+
+/// How much earlier than a host's deadline the framework stops a request, so there is time for
+/// the after phases, the log and the answer.
+pub const DEADLINE_RESERVE_NS: u64 = 250000000
+
+/// How a service is served.
+@derive(std.Eq, std.Show)
+pub struct AppConfig {
+    /// Serve `crucible.protocols#json` over HTTP.
+    pub json: bool = true
+    /// Which operations the JSON protocol serves.
+    pub json_scope: Scope = Scope.Every
+    /// Serve direct invocations.
+    pub invoke: bool = true
+    /// Serve the model's tools over MCP.
+    pub mcp: Option<McpConfig> = .None
+    /// Serve the embedded API explorer.
+    pub explorer: Option<Explorer> = .None
+    pub body_limit: u64 = DEFAULT_BODY_LIMIT
+    pub body_limits: Vec<BodyLimit> = []
+    /// How long a request may take from its arrival.
+    pub request_timeout_ms: Option<u64> = .None
+    /// The header a trusted edge names the request in. Unset, a client's header is ignored.
+    pub request_id_header: Option<str> = .None
+    pub unversioned: Unversioned = Unversioned.Model
+    pub stream: StreamOptions = StreamOptions {}
+    /// The service answers rejections itself, through `Dispatcher.reject`.
+    pub custom_rejections: bool = false
+}
+
+/// Why a service cannot start.
+@derive(std.Eq, std.Show)
+pub enum BuildError {
+    InvalidVersionHeader,
+    /// The configuration would weaken the model's required release policy.
+    UnversionedRequired,
+    NoProtocol,
+    /// The service has no validation error to answer a rejected request with.
+    NoRejection,
+    /// Operations or hooks without an implementation.
+    Missing { names: Vec<str> },
+    Routes { message: str },
+    /// An extension refused the service, saying why.
+    Prepare { reason: str },
+}
+
+pub fn BuildError.text(e: BuildError) -> str {
+    match e {
+        .InvalidVersionHeader => "the service release header is not a valid HTTP header name",
+        .UnversionedRequired => "the model requires a release header: unversioned must be Required",
+        .NoProtocol => "no protocol is registered",
+        .NoRejection => "the service names no validation error: set custom_rejections and implement Dispatcher.reject",
+        .Missing { names } => "no implementation for: ${join_names(names)}",
+        .Routes { message } => message.clone(),
+        .Prepare { reason } => reason.clone(),
+    }
+}
+
+/// Two routes that cannot be told apart, or one that cannot be read.
+@derive(std.Eq, std.Show)
+pub struct RouteConflict {
+    pub message: str
+}
+
+/// One operation at one release.
+@derive(std.Eq)
+pub struct ServedOperation {
+    /// What `Dispatcher.check` is asked with: the release's own validation.
+    pub route_id: u32
+    /// What `Dispatcher.dispatch` is asked with. It differs from `route_id` at an older
+    /// release, whose requests the current handler serves.
+    pub serving_id: u32
+    /// The release's own description; what the operation requires of its caller, and where its
+    /// tokens are, come from the operation serving it.
+    pub descriptor: crucible.wire.OperationDescriptor
+    /// The older release this entry serves; `.None` for the current one.
+    pub version: Option<str>
+    pub chain: Vec<Conversion> = []
+    /// Whether this release's clients can send the idempotency token.
+    pub idempotency_token_sent: bool
+    /// The members of the input handlers read.
+    pub serving_input: Vec<crucible.wire.MemberInfo>
+    /// The errors the serving operation declares.
+    pub declared: Vec<str>
+    pub body_limit: u64
+}
+
+/// The operation's name, with its release when an older one serves it.
+pub fn ServedOperation.label(op: ServedOperation) -> str {
+    match op.version {
+        .Some(version) => "${op.descriptor.info.name} (API version $version)",
+        .None => op.descriptor.info.name.clone(),
+    }
+}
+
+/// Whether every request the operation serves has been authenticated.
+pub fn ServedOperation.requires_authentication(op: ServedOperation) -> bool {
+    match op.descriptor.auth_schemes {
+        .Some(schemes) => !schemes.is_empty(),
+        .None => op.descriptor.auth_bearer,
+    }
+}
+
+/// Whether the operation takes a bearer credential, so a refusal carries a challenge.
+pub fn ServedOperation.bearer(op: ServedOperation) -> bool {
+    match op.descriptor.auth_schemes {
+        .Some(schemes) => schemes.contains(crucible.wire.AuthScheme.Bearer),
+        .None => op.descriptor.auth_bearer,
+    }
+}
+
+/// An older release: its routes, each served by the current implementation.
+@derive(std.Eq)
+pub struct OlderRelease {
+    pub name: str
+    /// The `sunset` header its responses carry.
+    pub sunset: Option<str>
+    pub operations: Vec<ServedOperation> = []
+}
+
+/// A channel, and the operation whose pipeline accepts its handshake.
+@derive(std.Eq)
+pub struct ServedChannel {
+    pub channel_id: u32
+    pub info: crucible.wire.ChannelInfo
+}
+
+/// Everything a request needs to know about the service. The layers of the pipeline borrow it.
+pub struct ServiceSpec {
+    pub service: crucible.wire.ServiceInfo
+    pub config: AppConfig
+    pub operations: Vec<ServedOperation>
+    pub current: Option<str>
+    /// Oldest first.
+    pub older: Vec<OlderRelease>
+    pub channels: Vec<ServedChannel>
+    /// The version header, lowercase.
+    pub version_header: str
+    pub unversioned: Unversioned
+    /// Whether some operation is signed by its sender: only then can a request that names no
+    /// release be a third party's.
+    pub signed: bool
+    priv mcp: Option<McpEndpoint>
+    priv explorer: Option<ExplorerEndpoint>
+}
+
+/// The operations of the release at `older`, or the current ones.
+priv fn release_table(spec: ServiceSpec, older: Option<u64>) -> Vec<ServedOperation> {
+    let .Some(index) = older else { return spec.operations.clone() }
+    let .Some(release) = spec.older.get_cloned(index) else { return [] }
+    release.operations
+}
+
+/// Every served entry: the current release's, then each older one's, oldest first.
+pub fn ServiceSpec.served(spec: ServiceSpec) -> Vec<ServedOperation> {
+    let out: Vec<ServedOperation> = spec.operations.clone()
+    for release in spec.older {
+        for op in release.operations {
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+/// The current entry named `name`.
+pub fn ServiceSpec.operation(spec: ServiceSpec, name: str) -> Option<ServedOperation> {
+    find_served(spec.operations, name)
+}
+
+priv fn find_served(table: Vec<ServedOperation>, name: str) -> Option<ServedOperation> {
+    for op in table {
+        if op.descriptor.info.name == name {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+/// What the runtime's own extensions record while the service is prepared, for the rules
+/// between them. Extensions prepare outermost first, which is the order requests meet them.
+@derive(std.Eq)
+pub struct Prepare {
+    priv order: Vec<str> = []
+    /// The labels of the entries a `Permissions` covers.
+    priv authorized: Vec<str> = []
+}
+
+/// Whether the built-in extension `name` was prepared already, so wraps the one asking.
+pub fn Prepare.registered(p: Prepare, name: str) -> bool {
+    p.order.contains(name)
+}
+
+pub fn Prepare.register(mut p: Prepare, name: str) {
+    p.order.push(name.clone())
+}
+
+priv struct RouteEntry {
+    id: u32
+    descriptor: crucible.wire.OperationDescriptor
+}
+
+priv struct OlderEntry {
+    version: str
+    id: u32
+    /// The route serving it: the current operation's, or a kept handler's for one a later
+    /// release removed.
+    serving: u32
+    descriptor: crucible.wire.OperationDescriptor
+    chain: Vec<Conversion>
+}
+
+priv struct ReleaseEntry {
+    name: str
+    sunset: Option<str>
+}
+
+/// What `Dispatcher.routes` fills in: the operations and channels generated code serves.
+pub struct RouteTable {
+    priv entries: Vec<RouteEntry>
+    /// Handlers kept for operations a later release removed: they serve older releases only.
+    priv legacy: Vec<RouteEntry>
+    priv older: Vec<OlderEntry>
+    priv releases: Vec<ReleaseEntry>
+    priv channels: Vec<ServedChannel>
+}
+
+pub fn RouteTable.new() -> RouteTable {
+    RouteTable { entries: [], legacy: [], older: [], releases: [], channels: [] }
+}
+
+/// Serves `descriptor` at `method` and `pattern` (`/cities/{cityId}`, `/files/{path+}`,
+/// `/search?mode=fast`) as route `id`.
+pub fn RouteTable.add(mut b: RouteTable, method: http.Method, pattern: str, id: u32, descriptor: crucible.wire.OperationDescriptor) fails { RouteConflict } {
+    let served: crucible.wire.OperationDescriptor = descriptor.clone()
+    let (path, literal_query) = parse_pattern(pattern)?
+    served.info.method = method_name(method)
+    served.info.path = path
+    served.info.literal_query = literal_query
+    b.add_operation(id, served)?
+}
+
+/// Serves `descriptor` at its own method and path as route `id`.
+pub fn RouteTable.add_operation(mut b: RouteTable, id: u32, descriptor: crucible.wire.OperationDescriptor) fails { RouteConflict } {
+    for e in b.entries {
+        if e.id == id {
+            fail RouteConflict { message: "route $id is registered twice" }
+        }
+        if e.descriptor.info.name == descriptor.info.name {
+            fail RouteConflict { message: "operation ${descriptor.info.name} is registered twice" }
+        }
+        if same_route(e.descriptor.info, descriptor.info) {
+            fail RouteConflict { message: "${e.descriptor.info.name} and ${descriptor.info.name} are served at the same method and path" }
+        }
+    }
+    b.entries.push(RouteEntry { id, descriptor: descriptor.clone() })
+}
+
+/// Keeps the handler of an operation a later release removed, for the older releases that
+/// still serve it through `add_older`.
+pub fn RouteTable.add_legacy(mut b: RouteTable, id: u32, descriptor: crucible.wire.OperationDescriptor) {
+    b.legacy.push(RouteEntry { id, descriptor: descriptor.clone() })
+}
+
+/// Names an older release still served, oldest first, with the date (`YYYY-MM-DD`) it ends.
+pub fn RouteTable.older_release(mut b: RouteTable, name: str, sunset: Option<str>) fails { RouteConflict } {
+    for r in b.releases {
+        if r.name == name {
+            fail RouteConflict { message: "release $name is registered twice" }
+        }
+    }
+    b.releases.push(ReleaseEntry { name: name.clone(), sunset: sunset.clone() })
+}
+
+/// Serves `descriptor`, the operation as release `version` described it, with the handler of
+/// route `serving`, converting along `chain` (that release's step first).
+pub fn RouteTable.add_older(mut b: RouteTable, version: str, id: u32, serving: u32, descriptor: crucible.wire.OperationDescriptor, move chain: Vec<Conversion>) {
+    b.older.push(OlderEntry { version: version.clone(), id, serving, descriptor: descriptor.clone(), chain })
+}
+
+/// Serves a channel, accepted by the operation `info.connect` names.
+pub fn RouteTable.add_channel(mut b: RouteTable, id: u32, info: crucible.wire.ChannelInfo) fails { RouteConflict } {
+    for c in b.channels {
+        if c.info.path == info.path || c.channel_id == id {
+            fail RouteConflict { message: "channels ${c.info.name} and ${info.name} share a path or an id" }
+        }
+    }
+    b.channels.push(ServedChannel { channel_id: id, info: info.clone() })
+}
+
+/// The service, checked and ready to serve.
+priv fn build_spec(config: AppConfig) -> ServiceSpec needs { Dispatcher, Middleware, EndpointGuard } fails { BuildError } {
+    let service: crucible.wire.ServiceInfo = Dispatcher.service()
+    let table: RouteTable = RouteTable.new()
+    try { Dispatcher.routes(mut table)? } catch { RouteConflict { message } => fail BuildError.Routes { message } }
+    let spec: ServiceSpec = assemble_spec(service, config, table)?
+    check_implemented(service, table)?
+    check_config(spec)?
+    let prepare: Prepare = Prepare {}
+    Middleware.prepare(spec, mut prepare)?
+    check_mcp_guard(spec)?
+    check_explorer_guard(spec)?
+    check_authorized(spec, prepare)?
+    spec
+}
+
+priv fn assemble_spec(service: crucible.wire.ServiceInfo, config: AppConfig, table: RouteTable) -> ServiceSpec fails { BuildError } {
+    if !crucible.wire.header_name_is_valid(service.version_header) {
+        fail BuildError.InvalidVersionHeader
+    }
+    let required: bool = service.unversioned_required
+    if required && config.unversioned != Unversioned.Model && config.unversioned != Unversioned.Required {
+        fail BuildError.UnversionedRequired
+    }
+    let unversioned: Unversioned = match config.unversioned {
+        .Model => if required { Unversioned.Required } else { Unversioned.Oldest },
+        other => other,
+    }
+    let operations: Vec<ServedOperation> = []
+    let signed: bool = false
+    for e in table.entries {
+        signed = signed || e.descriptor.info.sender.is_some()
+        operations.push(current_entry(config, e))
+    }
+    let older: Vec<OlderRelease> = []
+    for release in table.releases {
+        let served: Vec<ServedOperation> = []
+        for e in table.older {
+            if e.version != release.name || is_refused(e.chain) {
+                continue
+            }
+            let .Some(serving) = find_entry(table, e.serving) else {
+                fail BuildError.Missing { names: ["${e.descriptor.info.name} (API version ${release.name})"] }
+            }
+            served.push(older_entry(config, e, serving))
+        }
+        let sunset: Option<str> = match release.sunset {
+            .Some(date) => {
+                let .Some(text) = sunset_date(date) else {
+                    fail BuildError.Prepare { reason: "API version ${release.name} ends on `$date`, which is not a date" }
+                }
+                .Some(text)
+            }
+            .None => .None,
+        }
+        older.push(OlderRelease { name: release.name.clone(), sunset, operations: sorted_by_name(served) })
+    }
+    let current: Option<str> = if service.version.is_empty() { .None } else { .Some(service.version.clone()) }
+    let mcp: Option<McpEndpoint> = .None
+    if config.mcp is .Some(endpoint) {
+        mcp = .Some(build_mcp(service, endpoint)?)
+    }
+    let explorer: Option<ExplorerEndpoint> = .None
+    if config.explorer is .Some(endpoint) {
+        explorer = .Some(build_explorer(endpoint, operations, older)?)
+    }
+    ServiceSpec {
+        service: service.clone(),
+        config: config.clone(),
+        operations: sorted_by_name(operations),
+        current,
+        older,
+        channels: table.channels.clone(),
+        version_header: crucible.wire.ascii_lowercase(service.version_header),
+        unversioned,
+        signed,
+        mcp,
+        explorer,
+    }
+}
+
+priv fn current_entry(config: AppConfig, e: RouteEntry) -> ServedOperation {
+    ServedOperation {
+        route_id: e.id,
+        serving_id: e.id,
+        descriptor: e.descriptor.clone(),
+        version: .None,
+        idempotency_token_sent: e.descriptor.idempotency_token.is_some(),
+        serving_input: e.descriptor.info.input.clone(),
+        declared: e.descriptor.info.errors.clone(),
+        body_limit: body_limit_for(config, e.descriptor.info),
+    }
+}
+
+/// The older release's own authentication and members, with the serving operation's typed
+/// facts: its requirements, assignment, pagination and token are the ones its handler and the
+/// interceptors, which see the converted input, act on.
+priv fn older_entry(config: AppConfig, e: OlderEntry, serving: RouteEntry) -> ServedOperation {
+    let descriptor: crucible.wire.OperationDescriptor = e.descriptor.clone()
+    let sent: bool = descriptor.idempotency_token.is_some() && serving.descriptor.idempotency_token.is_some()
+    descriptor.pagination = serving.descriptor.pagination.clone()
+    descriptor.idempotency_token = serving.descriptor.idempotency_token.clone()
+    descriptor.requirements = serving.descriptor.requirements.clone()
+    descriptor.assigns = serving.descriptor.assigns.clone()
+    descriptor.anonymous = serving.descriptor.anonymous
+    ServedOperation {
+        route_id: e.id,
+        serving_id: serving.id,
+        descriptor,
+        version: .Some(e.version.clone()),
+        chain: e.chain.clone(),
+        idempotency_token_sent: sent,
+        serving_input: serving.descriptor.info.input.clone(),
+        declared: serving.descriptor.info.errors.clone(),
+        body_limit: body_limit_for(config, e.descriptor.info),
+    }
+}
+
+priv fn find_entry(table: RouteTable, id: u32) -> Option<RouteEntry> {
+    for e in table.entries {
+        if e.id == id {
+            return .Some(RouteEntry { id, descriptor: e.descriptor.clone() })
+        }
+    }
+    for e in table.legacy {
+        if e.id == id {
+            return .Some(RouteEntry { id, descriptor: e.descriptor.clone() })
+        }
+    }
+    .None
+}
+
+priv fn is_refused(chain: Vec<Conversion>) -> bool {
+    for step in chain {
+        if step.refused.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn body_limit_for(config: AppConfig, info: crucible.wire.OperationInfo) -> u64 {
+    let bytes: u64 = config.body_limit
+    for limit in config.body_limits {
+        if limit.scope.applies(info) {
+            bytes = limit.bytes
+        }
+    }
+    bytes
+}
+
+/// Sorted by name, so equally specific routes are always tried in one order.
+priv fn sorted_by_name(ops: Vec<ServedOperation>) -> Vec<ServedOperation> {
+    let names: Vec<str> = []
+    for op in ops {
+        names.push(op.descriptor.info.name.clone())
+    }
+    let order: Vec<str> = sorted_unique(names)
+    let out: Vec<ServedOperation> = []
+    for name in order {
+        for op in ops {
+            if op.descriptor.info.name == name {
+                out.push(op.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn check_implemented(service: crucible.wire.ServiceInfo, table: RouteTable) needs { Dispatcher } fails { BuildError } {
+    let missing: Vec<str> = []
+    for op in service.operations {
+        let found: bool = false
+        for e in table.entries {
+            found = found || e.descriptor.info.name == op.name
+        }
+        if !found {
+            missing.push(op.name.clone())
+        }
+    }
+    let hooks: Vec<str> = Dispatcher.hooks()
+    for e in table.older {
+        if is_refused(e.chain) {
+            continue
+        }
+        for step in e.chain {
+            let named: Vec<str> = conversion_hooks(step)
+            for hook in named {
+                if !hooks.contains(hook) && !missing.contains(hook) {
+                    missing.push(hook.clone())
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        fail BuildError.Missing { names: missing }
+    }
+}
+
+priv fn check_config(spec: ServiceSpec) fails { BuildError } {
+    let stream: StreamOptions = spec.config.stream
+    if stream.max_event_bytes < 256u64 || stream.heartbeat_ms == .Some(0u64) || stream.idle_timeout_ms == .Some(0u64) {
+        fail BuildError.Prepare { reason: "stream max_event_bytes must be at least 256 and configured heartbeat/idle durations must be positive" }
+    }
+    if !spec.config.json && !spec.config.invoke && spec.config.mcp.is_none() && spec.config.explorer.is_none() {
+        fail BuildError.NoProtocol
+    }
+    if spec.service.reject.is_none() && !spec.config.custom_rejections {
+        fail BuildError.NoRejection
+    }
+    for name in [spec.service.reject.clone(), spec.service.internal.clone(), spec.service.unknown.clone()] {
+        if name is .Some(error) {
+            if spec.service.error(error).is_none() {
+                fail BuildError.Prepare { reason: "the service answers with `$error`, which its model does not contain" }
+            }
+        }
+    }
+    check_scope(spec.config.json_scope)?
+    for limit in spec.config.body_limits {
+        check_scope(limit.scope)?
+    }
+    if spec.config.request_id_header is .Some(name) {
+        if !crucible.wire.header_name_is_valid(name) {
+            fail BuildError.Prepare { reason: "request_id_header is not a valid HTTP header name" }
+        }
+    }
+    for channel in spec.channels {
+        if spec.operation(channel.info.connect).is_none() {
+            fail BuildError.Missing { names: ["${channel.info.connect} (the connect operation of ${channel.info.name})"] }
+        }
+    }
+}
+
+/// Only `Permissions` enforces declared requirements and builds a designated not-found error,
+/// so a service that needs either cannot start without it.
+priv fn check_authorized(spec: ServiceSpec, prepare: Prepare) fails { BuildError } {
+    if spec.service.not_found is .Some(shape) {
+        if !prepare.registered("permissions") {
+            fail BuildError.Prepare { reason: "the model answers a missing resource with `$shape` (`notFound` in the service), which only Permissions builds: install TypedInterceptor.Permissions" }
+        }
+    }
+    let unenforced: Vec<str> = []
+    let served: Vec<ServedOperation> = spec.served()
+    for op in served {
+        if op.descriptor.requirements is .Clauses { clauses: _ } {
+            if !prepare.authorized.contains(op.label()) {
+                unenforced.push(op.label())
+            }
+        }
+    }
+    if !unenforced.is_empty() {
+        fail BuildError.Prepare { reason: "no Permissions covers ${join_names(unenforced)}, so their declared requirements would go unchecked: install TypedInterceptor.Permissions for them, or its shadow mode to record without refusing" }
+    }
+}

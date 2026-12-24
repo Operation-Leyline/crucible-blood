@@ -1,0 +1,189 @@
+/// Issued tokens at a resource server. Ports `tests/auth/mod.rs`.
+namespace crucible.oauth
+
+/// The application's policy, as a test sets it.
+priv shareable service PolicyCtrl {
+    /// `allow`, `id_token`, `wide`, `deny` or `offline`.
+    fn decide(answer: str);
+    fn asked() -> u64;
+}
+
+priv struct PolicyState {
+    priv answer: str
+    priv asked: u64
+}
+
+priv layer ScriptedPolicy: GrantAuthorizer, PolicyCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PolicyState>> = std.sync.Shared.new_mutex<PolicyState>(
+        PolicyState { answer: "allow", asked: 0 },
+    )
+    fn check_grant(grant: GrantRecord, _access: AccessTokenRecord, _h: crucible.wire.Headers) -> GrantCheck {
+        let answer: str = std.sync.Shared.with_mutex(state, { mut s =>
+            s.asked += 1
+            s.answer.clone()
+        })
+        let person = crucible.auth.Principal.new(grant.subject, ISSUER, crucible.auth.TokenKind.Access).with_client_id(grant.client_id)
+        match answer {
+            "allow" => GrantCheck.Allow { principal: person.with_scopes(grant.scopes) },
+            "wide" => GrantCheck.Allow { principal: person.with_scopes(["api/admin", READ, WRITE]) },
+            "id_token" => GrantCheck.Allow {
+                principal: crucible.auth.Principal.new(grant.subject, ISSUER, crucible.auth.TokenKind.Id),
+            },
+            "deny" => GrantCheck.Deny,
+            _ => GrantCheck.Unavailable { cause: crucible.wire.Error.internal("offline") },
+        }
+    }
+    fn decide(answer: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.answer = answer.clone() })
+    }
+    fn asked() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.asked })
+    }
+}
+
+/// The verifier's answer: the scopes of an accepted token, `refused`, or `unavailable`.
+priv fn verdict(token: str, resource: str) -> str needs { OAuthStore, GrantAuthorizer, std.sys.Clock } {
+    result_text(verify_access_token(token, resource, crucible.wire.Headers.new()))
+}
+
+priv fn result_text(r: crucible.auth.AuthenticateResult) -> str {
+    match r {
+        .Authenticated { principal } => std.text.join(principal.scopes, " "),
+        .Refused => "refused",
+        .Unavailable { cause: _ } => "unavailable",
+    }
+}
+
+priv fn access_text(t: TokenResponse) -> str {
+    t.access_token.expose().to_owned()
+}
+
+test "every call checks the resource, the policy and the family again" {
+    provide { FlowTest, ScriptedPolicy } {
+        let f = fixture()?
+        let first = f.tokens()?
+        let token: str = access_text(f.refresh(first)?)
+        assert verdict(token, RESOURCE) == "$READ $WRITE"
+        for resource in ["https://other.example/mcp", "$RESOURCE/", ""] {
+            assert verdict(token, resource) == "refused"
+        }
+        assert PolicyCtrl.asked() == 1
+        for (answer, expected) in [("deny", "refused"), ("id_token", "refused"), ("offline", "unavailable"), ("allow", "$READ $WRITE")] {
+            PolicyCtrl.decide(answer)
+            assert verdict(token, RESOURCE) == expected
+        }
+        assert problem(try f.refresh(first)) == "InvalidGrant"
+        assert verdict(token, RESOURCE) == "refused"
+    }
+}
+
+test "the policy cannot widen a narrowed token" {
+    provide { FlowTest, ScriptedPolicy } {
+        let f = fixture()?
+        let r = refresh_of(f.tokens()?)
+        r.scope = .Some(READ)
+        let narrow = f.core.refresh_token(r)?
+        PolicyCtrl.decide("wide")
+        assert verdict(access_text(narrow), RESOURCE) == READ
+        assert verdict(access_text(f.refresh(narrow)?), RESOURCE) == "$READ $WRITE"
+    }
+}
+
+test "a malformed token never reaches the store" {
+    provide { FlowTest, ScriptedPolicy } {
+        let f = fixture()?
+        let t = f.tokens()?
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        let refresh: str = t.refresh_token.expose().to_owned()
+        for bad in [refresh, "oat_${"x".repeat(253)}", "oat_${"x".repeat(100_000)}", "oat_", "", "é"] {
+            assert verdict(bad, RESOURCE) == "refused"
+        }
+        assert verdict(access_text(t), RESOURCE) == "unavailable"
+        assert PolicyCtrl.asked() == 0
+    }
+}
+
+/// `status challenge` for a refusal, or the admitted subject.
+priv fn admission(a: OpaqueMcpAuthenticator, values: Vec<str>) -> str needs { OAuthStore, GrantAuthorizer, std.sys.Clock } {
+    let headers = crucible.wire.Headers.new()
+    for value in values {
+        headers.push("authorization", value)
+    }
+    match a.admit(headers) {
+        .Authenticated { principal } => principal.subject.clone(),
+        .Rejected { rejection } => "${rejection.status} ${rejection.challenge ?? "(none)"}",
+        _ => "anonymous",
+    }
+}
+
+test "MCP admission uses the live grant and the token's own scopes" {
+    provide { FlowTest, ScriptedPolicy } {
+        let f = fixture()?
+        let a = OpaqueMcpAuthenticator.new(RESOURCE, [ISSUER], [READ, WRITE], ["api/tool"])?
+        assert a.metadata().path() == "/.well-known/oauth-protected-resource/mcp"
+        assert a.metadata().document().contains("\"scopes_supported\":[\"api/read\",\"api/tool\",\"api/write\"]")
+        let scopes: str = "scope=\"$READ $WRITE\""
+        let metadata: str = "resource_metadata=\"https://api.example/.well-known/oauth-protected-resource/mcp\""
+        let first = f.tokens()?
+        let bearer: str = "Bearer ${access_text(first)}"
+        assert admission(a, [bearer.clone()]) == "user"
+        assert admission(a, []) == "401 Bearer $scopes, $metadata"
+        let invalid: str = "401 Bearer error=\"invalid_token\", $scopes, $metadata"
+        for value in ["Bearer unknown", "Bearer", "Basic dGVzdA==", ""] {
+            assert admission(a, [value.clone()]) == invalid
+        }
+        assert admission(a, [bearer.clone(), bearer.clone()]) == invalid
+        PolicyCtrl.decide("deny")
+        assert admission(a, [bearer.clone()]) == invalid
+        PolicyCtrl.decide("offline")
+        assert admission(a, [bearer.clone()]) == "503 (none)"
+        PolicyCtrl.decide("allow")
+        let r = refresh_of(first)
+        r.scope = .Some(READ)
+        let narrow = f.core.refresh_token(r)?
+        assert admission(a, ["Bearer ${access_text(narrow)}"]) == "403 Bearer error=\"insufficient_scope\", $scopes, $metadata"
+        f.core.revoke(access_text(narrow), .None)?
+        assert admission(a, [bearer.clone()]) == invalid
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        assert admission(a, [bearer.clone()]) == "503 (none)"
+    }
+}
+
+test "MCP admission needs an issuer and scopes of its own" {
+    let cases: Vec<(Vec<str>, Vec<str>, str)> = [
+        ([], [READ], "MCP requires at least one issuer and scope"),
+        ([ISSUER], [], "MCP requires at least one issuer and scope"),
+        ([ISSUER], ["openid"], "MCP requires a service-owned resource-server scope (identifier/scope)"),
+        ([ISSUER], ["/read"], "MCP requires a service-owned resource-server scope (identifier/scope)"),
+        ([ISSUER], ["api/"], "MCP requires a service-owned resource-server scope (identifier/scope)"),
+        ([ISSUER], ["api/a b"], "MCP requires a service-owned resource-server scope (identifier/scope)"),
+    ]
+    for (servers, scopes, expected) in cases {
+        let r = try OpaqueMcpAuthenticator.new(RESOURCE, servers, scopes, [])
+        assert r is .Err(e) && e.message == expected
+    }
+}
+
+test "issued tokens authenticate in a chain" {
+    provide { FlowTest, ScriptedPolicy } {
+        provide { OAuthTokenAuthenticator } {
+            let f = fixture()?
+            let token: str = access_text(f.tokens()?)
+            let bearer = crucible.wire.AuthScheme.Bearer
+            let headers = crucible.wire.Headers.new()
+            assert !crucible.auth.ExternalAuthenticator.has_credentials(RESOURCE, headers)
+            headers.set("authorization", "Bearer $token")
+            assert crucible.auth.ExternalAuthenticator.has_credentials(RESOURCE, headers)
+            assert result_text(crucible.auth.ExternalAuthenticator.authenticate(RESOURCE, headers, bearer)) == "$READ $WRITE"
+            assert result_text(crucible.auth.ExternalAuthenticator.authenticate("https://other.example/mcp", headers, bearer)) == "refused"
+            // Malformed, but present: never anonymous.
+            for malformed in ["Bearer $token $token", "bearer", "BEARER "] {
+                headers.set("authorization", malformed)
+                assert crucible.auth.ExternalAuthenticator.has_credentials(RESOURCE, headers)
+                assert result_text(crucible.auth.ExternalAuthenticator.authenticate(RESOURCE, headers, bearer)) == "refused"
+            }
+            headers.set("authorization", "Basic dGVzdA==")
+            assert !crucible.auth.ExternalAuthenticator.has_credentials(RESOURCE, headers)
+        }
+    }
+}

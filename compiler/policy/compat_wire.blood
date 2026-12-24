@@ -1,0 +1,162 @@
+/// Wire compatibility: whether clients of the old model still work against a service of the new
+/// one (Rust `crucible_policy::checker::Checker::wire`).
+namespace crucible.policy
+
+/// Whether wire compatibility covers a feature; the others are reported unassessed.
+priv fn assessed(f: crucible.ir.Feature) -> bool {
+    f is .GreedyLabels | .Clearable | .Sparse | .IntEnum | .BigInteger | .BigDecimal | .NonBlobPayload | .ErrorPayload | .MediaTypeHeaders | .ServerStreaming
+}
+
+priv fn check_unassessed(service: crucible.ir.Service, mut d: Diff) {
+    for used in service.requirements {
+        if !assessed(used.feature) {
+            note(mut d, "compatibility.unchecked", used.shape, "wire compatibility does not yet assess ${used.feature.name()}")
+        }
+    }
+}
+
+priv fn scheme_changed(m: Models, scheme: crucible.ir.ShapeId) -> bool {
+    match m.old.auth_schemes.get(scheme) {
+        .Some(old) => match m.new.auth_schemes.get(scheme) {
+            .Some(new) => old != new
+            .None => true
+        }
+        .None => m.new.auth_schemes.contains(scheme)
+    }
+}
+
+/// Whether the credentials of any HTTP operation may have changed. Channel-only schemes do not
+/// affect HTTP operations.
+priv fn http_schemes_changed(m: Models) -> bool {
+    if m.old.channels.is_empty() && m.new.channels.is_empty() { return m.old.auth_schemes != m.new.auth_schemes }
+    for scheme in m.old.auth {
+        if scheme_changed(m, scheme) { return true }
+    }
+    for scheme in m.new.auth {
+        if scheme_changed(m, scheme) { return true }
+    }
+    false
+}
+
+priv fn compare_services(m: Models, mut d: Diff) {
+    let id = m.old.id.clone()
+    if m.old.id != m.new.id { note(mut d, "compatibility.service", id, "service identity changed") }
+    if m.old.protocol != m.new.protocol || m.old.protocol_settings != m.new.protocol_settings {
+        note(mut d, "compatibility.protocol", id, "wire protocol or its settings changed")
+    }
+    if !crucible.ir.ascii_eq_ignore_case(m.old.version_header_name(), m.new.version_header_name()) {
+        note(mut d, "compatibility.protocol", id, "the API release header name changed")
+    }
+    if m.old.unversioned is .Oldest && m.new.unversioned is .Required {
+        note(mut d, "compatibility.protocol", id, "requests must now name an API release")
+    }
+    check_unassessed(m.old, mut d)
+    check_unassessed(m.new, mut d)
+}
+
+/// The operation-level contract: HTTP shape, authentication, pagination and retry semantics.
+priv fn compare_contract(old: crucible.ir.Operation, new: crucible.ir.Operation, changed_scheme: bool, mut d: Diff) {
+    if old.method != new.method || old.uri != new.uri || old.status != new.status {
+        note(mut d, "compatibility.http", old.id, "HTTP method, URI pattern, or success status changed")
+    }
+    if old.response_mode != new.response_mode {
+        note(mut d, "compatibility.operation", old.id, "response cardinality changed between unary and streaming")
+    }
+    if old.auth != new.auth || changed_scheme {
+        note(mut d, "compatibility.auth", old.id, "authentication contract changed; assess existing credentials and callers")
+    }
+    if old.paginated != new.paginated { note(mut d, "compatibility.pagination", old.id, "existing pagination contract changed") }
+    if (old.idempotent && !new.idempotent) || old.idempotency_token != new.idempotency_token {
+        note(mut d, "compatibility.operation", old.id, "idempotency contract changed")
+    }
+    if old.readonly && !new.readonly {
+        note(mut d, "compatibility.operation", old.id, "readonly contract changed; existing clients may retry requests that now have side effects")
+    }
+}
+
+/// Errors old clients do not know, and changes to the ones they do.
+priv fn compare_errors(m: Models, old: crucible.ir.Operation, new: crucible.ir.Operation, mut d: Diff) {
+    let old_codes = crucible.ir.StrSet.new()
+    for id in old.errors {
+        if error_code(m.old, id) is .Some(code) { let _ = old_codes.insert(code) }
+    }
+    let attached = attached_not_found(m, old, new)
+    let not_found = m.new.not_found_error()
+    for id in new.errors {
+        let .Some(code) = error_code(m.new, id) else { continue }
+        // The framework NotFound a new requirement brings is part of the authorization change,
+        // reported as such.
+        if (attached && id == not_found) || old_codes.contains(code) { continue }
+        // A stream downgrade covers one declared terminal error. Give each addition its own
+        // selector so it cannot cover other newly reachable errors of the same operation.
+        let message = "new modelled error ${debug_text(code)} can reach old clients"
+        if old.response_mode is .ServerStream { note(mut d, "compatibility.error", old.id.with_member(id.name), message) }
+        else { note(mut d, "compatibility.error", old.id, message) }
+    }
+    for id in old.errors {
+        let code = error_code(m.old, id)
+        for after in new.errors {
+            if error_code(m.new, after) != code { continue }
+            if error_info(m.old, id) is .Some(a) {
+                if error_info(m.new, after) is .Some(b) {
+                    if error_changed(a, b) {
+                        note(mut d, "compatibility.error", id, "error status, fault, retryability, or wire bindings changed")
+                    }
+                }
+            }
+            compare_shape(m, id, after, .Output, mut d)
+            break
+        }
+    }
+}
+
+priv fn error_changed(a: crucible.ir.ErrorInfo, b: crucible.ir.ErrorInfo) -> bool {
+    a.status != b.status || a.fault != b.fault || a.retryable != b.retryable || a.payload != b.payload || a.headers != b.headers || a.timestamp_formats != b.timestamp_formats || a.header_encodings != b.header_encodings
+}
+
+/// Compares every operation old clients can call, and what it carries.
+priv fn compare_wire(m: Models, mut d: Diff) {
+    compare_services(m, mut d)
+    let changed_scheme = http_schemes_changed(m)
+    for old in m.old.operations {
+        let .Some(new) = m.new.operation(old.id) else {
+            note(mut d, "compatibility.operation", old.id, "operation was removed or renamed")
+            continue
+        }
+        compare_contract(old, new, changed_scheme, mut d)
+        compare_root(m, old.id, old.input, new.input, .Input, old.request, new.request, mut d)
+        compare_root(m, old.id, old.output, new.output, .Output, old.response, new.response, mut d)
+        compare_errors(m, old, new, mut d)
+    }
+}
+
+/// Compares an operation's input or output, with its bindings.
+priv fn compare_root(m: Models, operation: crucible.ir.ShapeId, old: Option<crucible.ir.ShapeId>, new: Option<crucible.ir.ShapeId>, direction: Direction, old_bindings: crucible.ir.Bindings, new_bindings: crucible.ir.Bindings, mut d: Diff) {
+    if old_bindings.payload != new_bindings.payload || old_bindings.header_encodings != new_bindings.header_encodings {
+        note(mut d, "compatibility.bindings", operation, "payload or header encoding changed")
+    }
+    match old {
+        .Some(before) => match new {
+            .Some(after) => {
+                visit(m, Pending { old: before.clone(), new: after.clone(), direction, bound: true }, old_bindings, new_bindings, mut d)
+                drain(m, mut d)
+            }
+            .None => note(mut d, "compatibility.type", operation, "operation input or output was removed")
+        }
+        .None => if new is .Some(after) && direction == .Input { added_input(m, operation, after, mut d) }
+    }
+}
+
+/// An operation that took nothing now takes `input`.
+priv fn added_input(m: Models, operation: crucible.ir.ShapeId, input: crucible.ir.ShapeId, mut d: Diff) {
+    match m.new.shape(input) {
+        .Some(.Structure(s)) => {
+            for member in s.members {
+                if !member.optional_on_server() && member.default.is_none() {
+                    note(mut d, "compatibility.required", input.with_member(member.name), "new input requires a member old callers do not send")
+                }
+            }
+        }
+        _ => note(mut d, "compatibility.type", operation, "operation now requires an input payload")
+    }
+}

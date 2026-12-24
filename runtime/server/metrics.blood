@@ -1,0 +1,125 @@
+/// Metrics: a record per request, handed to the service's `Recorder`.
+namespace crucible.server
+
+priv const METRICS: str = "metrics"
+
+/// One answered request, or one ended stream.
+@derive(std.Eq)
+pub struct RequestRecord {
+    pub request_id: str
+    /// `.None` for a request no operation serves.
+    pub operation: Option<str>
+    pub status: u16
+    /// `success`, `error` (the caller's), `fault` (the service's), or `cancelled`.
+    pub class: str
+    /// The wire name of the error answered, if any.
+    pub error: Option<str>
+    pub latency_ns: u64
+    /// Present at the end of a response stream. Its counts describe what was produced, not what
+    /// the client received.
+    pub stream: Option<StreamCompletion>
+}
+
+pub service Recorder {
+    fn record(r: RequestRecord)
+}
+
+/// Records each request once: a stream when it ends rather than when it opens. List it near
+/// last, so it sees requests an inner middleware refuses.
+pub layer Middleware.Metrics: Middleware needs { Middleware, Recorder } {
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        ctx.enter(METRICS)
+        Middleware.handle(spec, mut ctx, req)
+    }
+
+    fn complete(spec: ServiceSpec, c: Completion) {
+        Middleware.complete(spec, c)
+        if c.entered_by(METRICS) && (!c.streaming || c.stream.is_some()) {
+            Recorder.record(RequestRecord {
+                request_id: c.request_id.clone(),
+                operation: c.operation.clone(),
+                status: c.status,
+                class: c.class.clone(),
+                error: c.error.clone(),
+                latency_ns: c.latency_ns,
+                stream: c.stream,
+            })
+        }
+    }
+
+    ..
+}
+
+/// The instruments `Recorder.Registry` keeps.
+priv linear struct Instruments {
+    requests: metrics.CounterVec
+    errors: metrics.CounterVec
+    latency: metrics.HistogramVec
+    items: metrics.CounterVec
+    bytes: metrics.CounterVec
+}
+
+/// Records into `registry`, for its Prometheus or OpenMetrics export:
+///
+/// - `crucible_requests_total{operation, class}`
+/// - `crucible_errors_total{operation, error}`
+/// - `crucible_request_duration_seconds{operation, class}`
+/// - `crucible_stream_items_total{operation}` and `crucible_stream_bytes_total{operation}`
+///
+/// Every label comes from the model, so a client cannot grow the series: a request nothing
+/// serves is `operation="unknown"`.
+pub layer Recorder.Registry(registry: metrics.Registry): Recorder fails { metrics.Error } {
+    let instruments: Instruments = open_instruments(registry)?
+    defer close_instruments(move instruments)
+
+    fn record(r: RequestRecord) {
+        let kept: Result<bool, metrics.Error> = try { .Ok(record_request(instruments, r)?) } catch { e => .Err(e) }
+        // The label counts are the ones declared below, so nothing here can fail.
+        assert kept is .Ok
+    }
+}
+
+priv fn open_instruments(registry: metrics.Registry) -> Instruments fails { metrics.Error } {
+    let requests: metrics.CounterVec = registry.counter_vec("crucible_requests_total", "Requests answered, by operation and class.", ["operation", "class"])?
+    errdefer requests.close()
+    let errors: metrics.CounterVec = registry.counter_vec("crucible_errors_total", "Errors answered, by operation and wire name.", ["operation", "error"])?
+    errdefer errors.close()
+    let latency: metrics.HistogramVec = registry.histogram_vec("crucible_request_duration_seconds", "Time from receiving a request to answering it, or to its stream's end.", ["operation", "class"], metrics.default_buckets().view_of())?
+    errdefer latency.close()
+    let items: metrics.CounterVec = registry.counter_vec("crucible_stream_items_total", "Items sent on response streams.", ["operation"])?
+    errdefer items.close()
+    let bytes: metrics.CounterVec = registry.counter_vec("crucible_stream_bytes_total", "Bytes produced for response streams.", ["operation"])?
+    Instruments { requests: move requests, errors: move errors, latency: move latency, items: move items, bytes: move bytes }
+}
+
+priv fn close_instruments(move held: Instruments) {
+    let Instruments { requests, errors, latency, items, bytes } = move held
+    requests.close()
+    errors.close()
+    latency.close()
+    items.close()
+    bytes.close()
+}
+
+/// How logs and metrics name an operation, or a request none served.
+priv fn operation_label(operation: Option<str>) -> str {
+    match operation {
+        .Some(name) => name.clone(),
+        .None => "unknown",
+    }
+}
+
+priv fn record_request(held: Instruments, r: RequestRecord) -> bool fails { metrics.Error } {
+    let operation: str = operation_label(r.operation)
+    let answered: Vec<str> = [operation.clone(), r.class.clone()]
+    held.requests.inc(answered.view_of())?
+    if r.error is .Some(name) {
+        held.errors.inc([operation.clone(), name.clone()])?
+    }
+    held.latency.observe(answered.view_of(), r.latency_ns.to_f64() / 1000000000.0)?
+    if r.stream is .Some(stream) {
+        held.items.add([operation.clone()], stream.items)?
+        held.bytes.add([operation.clone()], stream.bytes)?
+    }
+    true
+}

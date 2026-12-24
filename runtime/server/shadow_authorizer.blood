@@ -1,0 +1,128 @@
+/// Moving a service from its own `Authorizer` to `Authorizer.Roles`: `Authorizer.Shadow`
+/// enforces the first and asks the second beside it, logging and counting every answer that
+/// differs. Switch once production runs clean.
+namespace crucible.server
+
+priv const SHADOW_TARGET: str = "crucible.server.roles.shadow"
+
+/// The Authorizer being tried out: asked, and never obeyed.
+pub service CandidateAuthorizer {
+    fn decide(ctx: RequestContext, operation: OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<Ruling> fails { AuthorizerUnavailable }
+
+    fn visible(ctx: RequestContext, operation: OperationFacts, listing: Listing) -> Visibility fails { AuthorizerUnavailable }
+
+    fn may_assign(ctx: RequestContext, operation: OperationFacts, roles: Vec<str>, at: ScopeRef) -> Vec<bool> fails { AuthorizerUnavailable }
+}
+
+/// `Authorizer.Roles`, as the candidate.
+pub layer CandidateAuthorizer.Roles(move catalogue: RoleCatalogue): CandidateAuthorizer needs { BindingSource, ServiceGrants, CustomRoles } {
+    fn decide(ctx: RequestContext, operation: OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<Ruling> fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        try { explain_checks(catalogue, principal, checks, !operation.readonly)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+
+    fn visible(ctx: RequestContext, operation: OperationFacts, listing: Listing) -> Visibility fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        try { visible_for(catalogue, principal, listing, !operation.readonly)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+
+    fn may_assign(ctx: RequestContext, _operation: OperationFacts, roles: Vec<str>, at: ScopeRef) -> Vec<bool> fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        try { may_assign_values(catalogue, principal, roles, at, true)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+}
+
+/// What an `Authorizer.Shadow` has compared so far, for a metrics exporter.
+@derive(std.Eq, std.Show, Copy)
+pub struct ShadowTotals {
+    /// Checks, listings and assignments both answered.
+    pub compared: u64
+    pub disagreements: u64
+    /// Batches the candidate could not answer.
+    pub candidate_failures: u64
+}
+
+pub service ShadowCounts {
+    fn totals() -> ShadowTotals
+}
+
+/// Answers as the `Authorizer` listed before it does, its errors included, and compares the
+/// candidate's answers.
+pub layer Authorizer.Shadow: Authorizer, ShadowCounts needs { Authorizer, CandidateAuthorizer, std.Log } {
+    let counts: std.sync.Mutex<ShadowTotals> = std.sync.Mutex.new(ShadowTotals { compared: 0u64, disagreements: 0u64, candidate_failures: 0u64 })
+
+    fn decide(ctx: RequestContext, operation: OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<Ruling> fails { AuthorizerUnavailable } {
+        let primary: Vec<Ruling> = Authorizer.decide(ctx, operation, checks)?
+        let candidate: Result<Vec<Ruling>, str> = try { .Ok(CandidateAuthorizer.decide(ctx, operation, checks)?) } catch { AuthorizerUnavailable { message } => .Err(message) }
+        let seen: ShadowTotals = compare_rulings(operation.id, checks, primary, candidate)
+        counts.with { mut c => add_totals(mut c, seen) }
+        primary
+    }
+
+    fn visible(ctx: RequestContext, operation: OperationFacts, listing: Listing) -> Visibility fails { AuthorizerUnavailable } {
+        let primary: Visibility = Authorizer.visible(ctx, operation, listing)?
+        let candidate: Result<Visibility, str> = try { .Ok(CandidateAuthorizer.visible(ctx, operation, listing)?) } catch { AuthorizerUnavailable { message } => .Err(message) }
+        let seen: ShadowTotals = match candidate {
+            .Err(message) => candidate_failed(operation.id, message),
+            .Ok(answer) => compared_once(operation.id, answer == primary, "a `filters` listing of ${loggable_resource(listing.resource)}"),
+        }
+        counts.with { mut c => add_totals(mut c, seen) }
+        primary
+    }
+
+    fn may_assign(ctx: RequestContext, operation: OperationFacts, roles: Vec<str>, at: ScopeRef) -> Vec<bool> fails { AuthorizerUnavailable } {
+        let primary: Vec<bool> = Authorizer.may_assign(ctx, operation, roles, at)?
+        let candidate: Result<Vec<bool>, str> = try { .Ok(CandidateAuthorizer.may_assign(ctx, operation, roles, at)?) } catch { AuthorizerUnavailable { message } => .Err(message) }
+        let seen: ShadowTotals = match candidate {
+            .Err(message) => candidate_failed(operation.id, message),
+            .Ok(answer) => compared_once(operation.id, answer == primary, "a role assignment at ${at.scope}"),
+        }
+        counts.with { mut c => add_totals(mut c, seen) }
+        primary
+    }
+
+    fn totals() -> ShadowTotals {
+        counts.with { mut c => ShadowTotals { compared: c.compared, disagreements: c.disagreements, candidate_failures: c.candidate_failures } }
+    }
+}
+
+priv fn add_totals(mut c: ShadowTotals, seen: ShadowTotals) {
+    c.compared = c.compared.saturating_add(seen.compared)
+    c.disagreements = c.disagreements.saturating_add(seen.disagreements)
+    c.candidate_failures = c.candidate_failures.saturating_add(seen.candidate_failures)
+}
+
+priv fn candidate_failed(operation: str, message: str) -> ShadowTotals needs { std.Log } {
+    std.Log.log(.Warn, SHADOW_TARGET, "the candidate Authorizer could not answer", [.Str("operation", operation), .Str("cause", message)])
+    ShadowTotals { compared: 0u64, disagreements: 0u64, candidate_failures: 1u64 }
+}
+
+priv fn compared_once(operation: str, agree: bool, what: str) -> ShadowTotals needs { std.Log } {
+    if !agree {
+        std.Log.log(.Warn, SHADOW_TARGET, "the Authorizers disagree on $what", [.Str("operation", operation)])
+    }
+    ShadowTotals { compared: 1u64, disagreements: if agree { 0u64 } else { 1u64 }, candidate_failures: 0u64 }
+}
+
+priv fn compare_rulings(operation: str, checks: Vec<crucible.wire.Check>, primary: Vec<Ruling>, candidate: Result<Vec<Ruling>, str>) -> ShadowTotals needs { std.Log } {
+    let answers: Vec<Ruling> = match candidate {
+        .Ok(rulings) => rulings.clone(),
+        .Err(message) => return candidate_failed(operation, message),
+    }
+    if answers.len() != checks.len() {
+        return candidate_failed(operation, "${answers.len()} verdicts for ${checks.len()} checks")
+    }
+    let out = ShadowTotals { compared: 0u64, disagreements: 0u64, candidate_failures: 0u64 }
+    for i in 0u64..checks.len() {
+        let .Some(check) = checks.get_view(i) else { break }
+        let .Some(ours) = primary.get_view(i) else { break }
+        let .Some(theirs) = answers.get_view(i) else { break }
+        out.compared += 1u64
+        if ours.verdict == theirs.verdict {
+            continue
+        }
+        out.disagreements += 1u64
+        std.Log.log(.Warn, SHADOW_TARGET, "the Authorizers disagree", [.Str("operation", operation), .Str("permission", check.permission.value), .Str("resource", loggable_resource(check.resource)), .Str("primary", verdict_text(ours.verdict)), .Str("candidate", verdict_text(theirs.verdict))])
+    }
+    out
+}

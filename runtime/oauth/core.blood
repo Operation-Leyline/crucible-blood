@@ -1,0 +1,282 @@
+/// Registration, authorization and the user's decision.
+///
+/// `OAuthCore` holds only configuration, so the public endpoints and the authenticated console
+/// can each have one. What they share is the `OAuthStore` they are provided.
+namespace crucible.oauth
+
+priv const MAX_STATE_BYTES: u64 = 1024
+priv const MAX_SCOPE_BYTES: u64 = 4096
+priv const MAX_SCOPE_TOKENS: u64 = 64
+
+/// The authorization code flow for public clients, with mandatory S256 and single-use refresh
+/// tokens. Rust's trait objects are services here: `OAuthStore`, `DcrRateLimiter`, the clock
+/// and the random source.
+@derive(std.Eq, std.Show)
+pub struct OAuthCore {
+    priv config: OAuthConfig
+}
+
+pub fn OAuthCore.new(config: OAuthConfig) -> OAuthCore {
+    let owned: OAuthConfig = config.clone()
+    owned.resources = string_set(config.resources)
+    owned.scopes = string_set(config.scopes)
+    OAuthCore { config: owned }
+}
+
+pub fn OAuthCore.config(c: OAuthCore) -> OAuthConfig {
+    c.config.clone()
+}
+
+/// Registers a public client. This profile always issues rotating refresh tokens: a request
+/// that names grant types must name both, so a code-only registration is not silently widened.
+pub fn OAuthCore.register_dcr(c: OAuthCore, req: DcrRegistrationRequest, rate_limit_key: str)
+    -> DcrRegistrationResponse
+    needs { OAuthStore, DcrRateLimiter, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    let admitted: bool = try { DcrRateLimiter.allow(rate_limit_key)? } catch { e => fail e.oauth() }
+    if !admitted {
+        fail OAuthError.RateLimited
+    }
+    validate_registration(req, c.config.dcr)?
+    let client_id: str = new_identifier(CLIENT_PREFIX)?
+    let now: u64 = unix_now()
+    let client = ClientRecord {
+        client_id: client_id.clone(),
+        kind: ClientKind.Dcr,
+        client_name: req.client_name.clone(),
+        redirect_uris: req.redirect_uris.clone(),
+        expires_at: now.saturating_add(c.config.dcr.client_ttl),
+    }
+    try { OAuthStore.put_client(client)? } catch { e => fail e.oauth() }
+    DcrRegistrationResponse {
+        client_id,
+        client_id_issued_at: now,
+        client_name: req.client_name.clone(),
+        redirect_uris: req.redirect_uris.clone(),
+    }
+}
+
+/// Starts an authorization. The caller takes `client` from a trusted store or from validated
+/// metadata.
+pub fn OAuthCore.authorize_start(c: OAuthCore, client: ClientRecord, req: AuthorizeRequest)
+    -> AuthorizeStart
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    let now: u64 = unix_now()
+    check_callback(client, req.client_id, req.redirect_uri, now)?
+    if req.response_type != "code" {
+        fail OAuthError.UnsupportedResponseType
+    }
+    let state_bytes: u64 = match req.state {
+        .Some(state) => state.len(),
+        .None => 0,
+    }
+    if req.code_challenge_method != PKCE_METHOD_S256 || !is_challenge(req.code_challenge) || state_bytes > MAX_STATE_BYTES {
+        fail OAuthError.InvalidRequest
+    }
+    if !c.config.resources.contains(req.resource) {
+        fail OAuthError.InvalidTarget
+    }
+    let scopes: Vec<str> = parse_scopes(req.scope, c.config.scopes)?
+    let tx_id = new_secret(TRANSACTION_PREFIX)?
+    let redirect_url: str = append_query(c.config.consent_url, [("tx", tx_id.expose().to_owned())])
+    let tx = ConsentTransaction {
+        tx_hash: token_digest(tx_id.expose()),
+        client_id: req.client_id.clone(),
+        client_expires_at: client.expires_at,
+        client_name: client.client_name.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        code_challenge: req.code_challenge.clone(),
+        resource: req.resource.clone(),
+        scopes,
+        state: req.state.clone(),
+        expires_at: expiry(now, c.config.transaction_ttl, client.expires_at),
+    }
+    try { OAuthStore.put_transaction(tx)? } catch { e => fail e.oauth() }
+    AuthorizeStart { tx_id, redirect_url }
+}
+
+/// The pending transaction, for the console to show. Treat its display name as untrusted.
+pub fn OAuthCore.inspect_transaction(_c: OAuthCore, tx_id: str)
+    -> ConsentTransaction
+    needs { OAuthStore, std.sys.Clock }
+    fails { OAuthError }
+{
+    if !is_secret_of(tx_id, TRANSACTION_PREFIX) {
+        fail OAuthError.InvalidRequest
+    }
+    let found = try { OAuthStore.get_transaction(token_digest(tx_id))? } catch { e => fail e.oauth() }
+    let .Some(tx) = found else { fail OAuthError.InvalidRequest }
+    if unix_now() >= tx.expires_at {
+        fail OAuthError.InvalidRequest
+    }
+    tx.clone()
+}
+
+/// Approves a transaction. Only the first approval or denial completes it. Bind the subject to
+/// the console session before building `approval`.
+pub fn OAuthCore.approve_transaction(c: OAuthCore, tx_id: str, approval: Approval)
+    -> ConsentDecisionRedirect
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    let tx = c.inspect_transaction(tx_id)?
+    if approval.subject.is_empty() {
+        fail OAuthError.InvalidRequest
+    }
+    if approval.approved_scopes.is_empty() || !is_subset(approval.approved_scopes, tx.scopes) {
+        fail OAuthError.InvalidScope
+    }
+    let code = new_secret(CODE_PREFIX)?
+    let redirect = decision_redirect(c, tx, "code", code.expose())?
+    let now: u64 = unix_now()
+    let record = AuthCodeRecord {
+        code_hash: token_digest(code.expose()),
+        client_id: tx.client_id.clone(),
+        client_expires_at: tx.client_expires_at,
+        redirect_uri: tx.redirect_uri.clone(),
+        code_challenge: tx.code_challenge.clone(),
+        resource: tx.resource.clone(),
+        approval: Approval {
+            subject: approval.subject.clone(),
+            approved_scopes: string_set(approval.approved_scopes),
+        },
+        expires_at: expiry(now, c.config.code_ttl, tx.client_expires_at),
+    }
+    let won: bool = try { OAuthStore.consume_transaction_and_put_code(tx.tx_hash, now, record)? } catch {
+        e => fail e.oauth()
+    }
+    if !won {
+        fail OAuthError.InvalidRequest
+    }
+    redirect
+}
+
+/// Denies a transaction: the client is told `access_denied`.
+pub fn OAuthCore.deny_transaction(c: OAuthCore, tx_id: str)
+    -> ConsentDecisionRedirect
+    needs { OAuthStore, std.sys.Clock }
+    fails { OAuthError }
+{
+    let tx = c.inspect_transaction(tx_id)?
+    let won: bool = try { OAuthStore.delete_transaction(tx.tx_hash, unix_now())? } catch { e => fail e.oauth() }
+    if !won {
+        fail OAuthError.InvalidRequest
+    }
+    decision_redirect(c, tx, "error", "access_denied")?
+}
+
+priv fn decision_redirect(c: OAuthCore, tx: ConsentTransaction, name: str, value: str) -> ConsentDecisionRedirect fails { OAuthError } {
+    let .Some(url) = callback_response(c, tx.redirect_uri, name, value, tx.state) else {
+        fail OAuthError.ServerError
+    }
+    ConsentDecisionRedirect { redirect_url: url }
+}
+
+/// `callback` with an authorization response: the result, the client's state and the issuer
+/// (RFC 9207). `.None` when it is not a URL.
+priv fn callback_response(c: OAuthCore, callback: str, name: str, value: str, state: Option<str>) -> Option<str> {
+    let url = try { std.url.parse(callback)? } catch { std.Malformed { .. } => return .None }
+    let pairs: Vec<(str, str)> = [(name.clone(), value.clone())]
+    if state is .Some(text) {
+        pairs.push(("state", text.clone()))
+    }
+    pairs.push(("iss", c.config.issuer.clone()))
+    .Some(append_query(url, pairs))
+}
+
+/// Checks a client's identity, lifetime and callback. Until this passes, no error may be sent
+/// to the callback.
+priv fn check_callback(client: ClientRecord, id: str, callback: str, now: u64) fails { OAuthError } {
+    if id.is_empty() || id != client.client_id || now >= client.expires_at {
+        fail OAuthError.InvalidClient
+    }
+    for registered in client.redirect_uris {
+        if matches_redirect_uri(registered, callback) {
+            return ()
+        }
+    }
+    fail OAuthError.InvalidRedirectUri
+}
+
+/// The set of scopes in `scope`, each allowed. Repetitions count towards the limit, which is
+/// checked before any allocation.
+priv fn parse_scopes(scope: str, allowed: Vec<str>) -> Vec<str> fails { OAuthError } {
+    let bytes: [u8] = scope
+    if bytes.len > MAX_SCOPE_BYTES {
+        fail OAuthError.InvalidScope
+    }
+    let tokens: u64 = 1
+    for i in 0..bytes.len {
+        if bytes[i] == ' ' {
+            tokens += 1
+        }
+    }
+    if tokens > MAX_SCOPE_TOKENS {
+        fail OAuthError.InvalidScope
+    }
+    let names: Vec<str> = scope.split(" ")
+    for name in names {
+        if !is_scope_token(name) || !allowed.contains(name) {
+            fail OAuthError.InvalidScope
+        }
+    }
+    string_set(names)
+}
+
+/// Whether `scope` is an RFC 6749 scope token.
+priv fn is_scope_token(scope: str) -> bool {
+    let bytes: [u8] = scope
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c <= ' ' || c > '~' || c == '"' || c == '\\' {
+            return false
+        }
+    }
+    bytes.len > 0
+}
+
+/// Checks client metadata against the public-client profile and the limits.
+priv fn validate_registration(req: DcrRegistrationRequest, policy: DcrPolicy) fails { OAuthError } {
+    let public: bool = match req.token_endpoint_auth_method {
+        .Some(method) => method == "none",
+        .None => true,
+    }
+    let named: bool = match req.client_name {
+        .Some(name) => is_display_name(name, policy.max_client_name_chars),
+        .None => true,
+    }
+    let code_only: bool = match req.response_types {
+        .Some(types) => types.len() == 1 && types.contains("code"),
+        .None => true,
+    }
+    let refreshing: bool = match req.grant_types {
+        .Some(types) => types.len() == 2 && types.contains("authorization_code") && types.contains("refresh_token"),
+        .None => true,
+    }
+    if !public || !named || !code_only || !refreshing {
+        fail OAuthError.InvalidClientMetadata
+    }
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > policy.max_redirect_uris {
+        fail OAuthError.InvalidRedirectUri
+    }
+    for uri in req.redirect_uris {
+        if validate_redirect_uri(uri).is_none() {
+            fail OAuthError.InvalidRedirectUri
+        }
+    }
+}
+
+/// Whether `name` is at most `max` characters, none of them a control character (Unicode `Cc`).
+priv fn is_display_name(name: str, max: u64) -> bool {
+    let count: u64 = 0
+    for c in name.chars() {
+        count += 1
+        if count > max || c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) {
+            return false
+        }
+    }
+    true
+}

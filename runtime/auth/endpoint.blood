@@ -1,0 +1,169 @@
+/// Admission to a whole endpoint, where no modelled operation decides: a service's private
+/// surface, or its MCP endpoint.
+namespace crucible.auth
+
+/// Requires one explicit scheme for every resource of an endpoint, including discovery and
+/// assets, which have no modelled operation. It owns its chain: close it with `close()`.
+pub struct EndpointAuthenticator {
+    priv chain: AuthenticatorChain
+    priv scheme: crucible.wire.AuthScheme
+    priv attempts: Vec<Attempt>
+}
+
+/// Guards an endpoint with the authenticators of `chain`.
+pub fn EndpointAuthenticator.new(move chain: AuthenticatorChain, scheme: crucible.wire.AuthScheme) -> EndpointAuthenticator fails { AuthError } {
+    let errors: Vec<str> = []
+    let plan = plan_schemes(chain, [scheme], "endpoint", mut errors)
+    if !errors.is_empty() {
+        AuthenticatorChain.close(move chain)
+        fail AuthError.Configuration("endpoint authenticator does not support $scheme")
+    }
+    EndpointAuthenticator { chain, scheme, attempts: plan.attempts }
+}
+
+pub fn EndpointAuthenticator.close(move e: EndpointAuthenticator) {
+    let EndpointAuthenticator { chain, scheme: _, attempts: _ } = move e
+    AuthenticatorChain.close(move chain)
+}
+
+/// Admits an authenticated request; answers 401 for no credential or a refused one and 503 when
+/// a provider cannot answer.
+pub fn EndpointAuthenticator.admit(e: EndpointAuthenticator, h: crucible.wire.Headers)
+    -> AuthOutcome
+    needs { JwksSource, ApiKeyStore, ApiKeyUsageRecorder, ExternalAuthenticator, std.sys.Clock, std.tasks.Tasks }
+{
+    let refused: bool = match try_attempts(e.chain, e.attempts, h) {
+        .Authenticated { principal } => return AuthOutcome.Authenticated(principal.clone())
+        .Unavailable { cause } => return AuthOutcome.Rejected(AuthRejection.unavailable(cause))
+        .Refused => true,
+        .Absent => false,
+    }
+    let bearer: bool = e.scheme == crucible.wire.AuthScheme.Bearer
+    AuthOutcome.Rejected(AuthRejection.unauthenticated(
+        if bearer { .Some(missing_or_invalid_challenge(refused, [])) } else { .None },
+    ))
+}
+
+/// Access-token admission for an MCP endpoint. It owns its authenticators: close it with
+/// `close()`.
+pub struct McpAuthenticator {
+    priv resource: str
+    priv authenticators: Vec<JwtAuthenticator>
+    priv required_scope: str
+    priv allow_unbound: bool
+}
+
+/// Requires an access-token verifier, the MCP resource URL and a service-owned scope. Tokens
+/// must be bound to the resource by `aud`, unless `allow_unbound_cognito_tokens` relaxes it.
+pub fn McpAuthenticator.new(resource: str, move verifier: JwtAuthenticator, required_scope: str) -> McpAuthenticator fails { AuthError } {
+    if !is_owned_scope(required_scope) {
+        JwtAuthenticator.close(move verifier)
+        fail AuthError.Configuration("MCP requires a service-owned resource-server scope (identifier/scope)")
+    }
+    let checked = access_token_verifier(move verifier)?
+    let authenticators: Vec<JwtAuthenticator> = Vec.new_linear<JwtAuthenticator>()
+    authenticators.push_linear(move checked)
+    McpAuthenticator {
+        resource: resource.clone(),
+        authenticators,
+        required_scope: required_scope.clone(),
+        allow_unbound: false,
+    }
+}
+
+/// Also accepts another issuer's access tokens, tried after the earlier ones.
+pub fn McpAuthenticator.add_verifier(mut m: McpAuthenticator, move verifier: JwtAuthenticator) fails { AuthError } {
+    let checked = access_token_verifier(move verifier)?
+    m.authenticators.push_linear(move checked)
+}
+
+/// `verifier`, or an error (having closed it) when it accepts anything but access tokens.
+priv fn access_token_verifier(move verifier: JwtAuthenticator) -> JwtAuthenticator fails { AuthError } {
+    if !accepts_only_access_tokens(verifier) {
+        JwtAuthenticator.close(move verifier)
+        fail AuthError.Configuration("MCP requires Authorization-header access-token authenticators")
+    }
+    move verifier
+}
+
+/// Whether `scope` is `identifier/scope` in RFC 6749 scope characters. A built-in scope such as
+/// `openid` cannot distinguish this service from another.
+priv fn is_owned_scope(scope: str) -> bool {
+    let bytes: [u8] = scope
+    let slash: Option<u64> = .None
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c <= ' ' || c > '~' || c == '"' || c == '\\' {
+            return false
+        }
+        if c == '/' && slash.is_none() {
+            slash = .Some(i)
+        }
+    }
+    match slash {
+        .Some(at) => at > 0 && at + 1 < bytes.len,
+        .None => false,
+    }
+}
+
+pub fn McpAuthenticator.close(move m: McpAuthenticator) {
+    let McpAuthenticator { resource: _, authenticators, required_scope: _, allow_unbound: _ } = move m
+    Vec.drain_with<JwtAuthenticator>(move authenticators) { move a => JwtAuthenticator.close(move a) }
+}
+
+/// Permits tokens without `aud`, relying on the client allowlists and the service-owned scope.
+/// An audience that is present must still be the resource. This is not RFC 8707 binding.
+pub fn McpAuthenticator.allow_unbound_cognito_tokens(mut m: McpAuthenticator) {
+    m.allow_unbound = true
+}
+
+pub fn McpAuthenticator.resource(m: McpAuthenticator) -> str {
+    m.resource.clone()
+}
+
+/// The issuers, for the protected-resource metadata document.
+pub fn McpAuthenticator.authorization_servers(m: McpAuthenticator) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..Vec.len_linear(m.authenticators) {
+        out.push(m.authenticators[i].issuer())
+    }
+    out
+}
+
+pub fn McpAuthenticator.required_scopes(m: McpAuthenticator) -> Vec<str> {
+    [m.required_scope.clone()]
+}
+
+/// Admits a request whose access token is for this resource and holds the required scope. An
+/// outage at one issuer does not stop another from accepting its own token.
+pub fn McpAuthenticator.admit(m: McpAuthenticator, h: crucible.wire.Headers) -> AuthOutcome needs { JwksSource, std.sys.Clock } {
+    let outage: Option<crucible.wire.Error> = .None
+    for i in 0..Vec.len_linear(m.authenticators) {
+        match m.authenticators[i].authenticate(h) {
+            .Refused => {}
+            .Unavailable { cause } => outage = .Some(cause.clone())
+            .Authenticated { principal } => {
+                if principal.token_kind == TokenKind.Access && is_audience(m, principal) {
+                    if !principal.has_scope(m.required_scope) {
+                        return AuthOutcome.Rejected(AuthRejection.insufficient_scope(m.required_scopes()))
+                    }
+                    return AuthOutcome.Authenticated(principal.clone())
+                }
+            }
+        }
+    }
+    if outage is .Some(cause) {
+        return AuthOutcome.Rejected(AuthRejection.unavailable(cause))
+    }
+    let challenge: str = missing_or_invalid_challenge(h.contains(AUTHORIZATION), m.required_scopes())
+    AuthOutcome.Rejected(AuthRejection.unauthenticated(.Some(challenge)))
+}
+
+/// Whether the token is for this resource alone: `aud` may be a one-member array (RFC 7519
+/// section 4.1.3), but a token for several audiences could be replayed here by any of them.
+priv fn is_audience(m: McpAuthenticator, p: Principal) -> bool {
+    match p.claim("aud") {
+        .None => m.allow_unbound,
+        .Some(v) => string_or_list(v) == .Some([m.resource.clone()]),
+    }
+}

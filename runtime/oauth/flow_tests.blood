@@ -1,0 +1,411 @@
+/// The authorization code flow end to end, over the memory store. Ports `tests/flows.rs`.
+namespace crucible.oauth
+
+test "authorize checks every binding and requires S256" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let cases: Vec<(str, AuthorizeRequest)> = []
+        let r = f.request()
+        r.code_challenge_method = "plain"
+        cases.push(("InvalidRequest", r.clone()))
+        r.code_challenge_method = ""
+        cases.push(("InvalidRequest", r.clone()))
+        r.code_challenge_method = "s256"
+        cases.push(("InvalidRequest", r.clone()))
+        r = f.request()
+        for challenge in ["", "!".repeat(43), "$CHALLENGE=", "A".repeat(42), "A".repeat(44), "${"A".repeat(42)}B"] {
+            r.code_challenge = challenge.clone()
+            cases.push(("InvalidRequest", r.clone()))
+        }
+        r = f.request()
+        r.state = .Some("é".repeat(513))
+        cases.push(("InvalidRequest", r.clone()))
+        r = f.request()
+        for scope in ["api/admin", "", " ", "$READ  $WRITE", "$READ ", "$READ\t$WRITE"] {
+            r.scope = scope.clone()
+            cases.push(("InvalidScope", r.clone()))
+        }
+        r = f.request()
+        for resource in ["other", "$RESOURCE/", ""] {
+            r.resource = resource.clone()
+            cases.push(("InvalidTarget", r.clone()))
+        }
+        r = f.request()
+        r.response_type = "token"
+        cases.push(("UnsupportedResponseType", r.clone()))
+        r = f.request()
+        r.client_id = "other"
+        cases.push(("InvalidClient", r.clone()))
+        r = f.request()
+        r.redirect_uri = "https://evil.example/"
+        cases.push(("InvalidRedirectUri", r.clone()))
+        for (expected, bad) in cases {
+            let got: str = problem(try f.core.authorize_start(f.client, bad))
+            assert got == expected
+        }
+        assert MemoryOAuthStoreCtrl.counts().transactions == 0
+        let at_limit = f.request()
+        at_limit.state = .Some("é".repeat(512))
+        assert problem(try f.core.authorize_start(f.client, at_limit)) == "ok"
+    }
+}
+
+test "an approval returns to the callback with the code, state and issuer" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let started = f.core.authorize_start(f.client, f.request())?
+        let tx: str = started.tx_id.expose().to_owned()
+        assert tx.starts_with("otx_") && tx.len() == 47
+        assert started.redirect_url == "https://console.example/approve?tx=$tx"
+        let url: str = f.core.approve_transaction(tx, approval([READ, WRITE]))?.redirect_url
+        assert url.starts_with("$CALLBACK&code=oac_")
+        assert url.ends_with("&state=a%26code%3Dfake+%2B%25%3F%23&iss=https%3A%2F%2Fissuer.example")
+        assert url_param(url, "state") == STATE && url_param(url, "iss") == ISSUER && url_param(url, "k") == "v"
+        // Without a state none is invented.
+        let r = f.request()
+        r.state = .None
+        let silent = f.core.authorize_start(f.client, r)?
+        let plain: str = f.core.approve_transaction(silent.tx_id.expose().to_owned(), approval([READ]))?.redirect_url
+        assert url_param(plain, "state") == "(absent)"
+    }
+}
+
+test "scope limits apply before deduplication on authorize and refresh" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let at_limit: str = "s".repeat(4096)
+        let oversized: str = "s".repeat(4097)
+        let config = flow_config()?
+        config.scopes = [READ, WRITE, at_limit.clone(), oversized.clone()]
+        let core = OAuthCore.new(config)
+        let r = f.request()
+        r.scope = at_limit.clone()
+        let started = core.authorize_start(f.client, r)?
+        assert core.inspect_transaction(started.tx_id.expose().to_owned())?.scopes == [at_limit.clone()]
+        let tokens = f.tokens()?
+        let again = refresh_of(tokens)
+        for scope in [oversized, std.text.join(repeated(65, READ), " ")] {
+            r.scope = scope.clone()
+            assert problem(try core.authorize_start(f.client, r)) == "InvalidScope"
+            again.scope = .Some(scope.clone())
+            assert problem(try core.refresh_token(again)) == "InvalidScope"
+        }
+        again.scope = .Some(std.text.join(repeated(64, READ), " "))
+        assert core.refresh_token(again)?.scope == READ
+    }
+}
+
+test "consent narrows, denies and expires" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let tx: str = f.start()?
+        let pending = f.core.inspect_transaction(tx)?
+        assert pending.tx_hash == token_digest(tx) && pending.scopes == [READ, WRITE]
+        assert pending.client_name == .Some("example")
+        assert problem(try f.core.approve_transaction(tx, approval([]))) == "InvalidScope"
+        assert problem(try f.core.approve_transaction(tx, approval([READ, "api/admin"]))) == "InvalidScope"
+        let nobody = Approval { subject: "", approved_scopes: [READ] }
+        assert problem(try f.core.approve_transaction(tx, nobody)) == "InvalidRequest"
+        // None of those attempts spent the transaction.
+        let denied: str = f.core.deny_transaction(tx)?.redirect_url
+        assert url_param(denied, "error") == "access_denied" && url_param(denied, "code") == "(absent)"
+        assert url_param(denied, "iss") == ISSUER && url_param(denied, "state") == STATE
+        assert problem(try f.core.inspect_transaction(tx)) == "InvalidRequest"
+        assert problem(try f.core.approve_transaction(tx, approval([READ]))) == "InvalidRequest"
+        assert f.core.exchange_code(f.exchange(f.code([READ])?))?.scope == READ
+        let expiring: str = f.start()?
+        pass(599)
+        assert problem(try f.core.inspect_transaction(expiring)) == "ok"
+        pass(1)
+        assert problem(try f.core.inspect_transaction(expiring)) == "InvalidRequest"
+        assert problem(try f.core.approve_transaction(expiring, approval([READ]))) == "InvalidRequest"
+        assert problem(try f.core.deny_transaction(expiring)) == "InvalidRequest"
+    }
+}
+
+test "an omitted redirect URI still requires the client and the verifier" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let id: str = f.client.client_id.clone()
+        for (client, verifier, expected) in [(id.clone(), VERIFIER, "ok"), ("another-client", VERIFIER, "InvalidGrant"), (id, CHALLENGE, "InvalidGrant")] {
+            let request = CodeExchange {
+                code: secret(f.code([READ])?),
+                client_id: client.clone(),
+                redirect_uri: .None,
+                code_verifier: secret(verifier),
+                resource: .None,
+            }
+            assert problem(try f.core.exchange_code(request)) == expected
+        }
+    }
+}
+
+test "a failed redemption burns the code" {
+    provide { FlowTest } {
+        let f = fixture()?
+        for i in 0..8 {
+            let code: str = f.code([READ])?
+            let bad = f.exchange(code)
+            match i {
+                0 => bad.client_id = "other",
+                1 => bad.redirect_uri = .Some("http://127.0.0.1:4243/callback?k=v"),
+                2 => bad.redirect_uri = .Some(""),
+                3 => bad.resource = .Some("other"),
+                4 => bad.code_verifier = secret("a".repeat(43)),
+                5 => bad.code_verifier = secret("a".repeat(42)),
+                6 => bad.code_verifier = secret("a".repeat(129)),
+                _ => bad.code_verifier = secret("%".repeat(43)),
+            }
+            assert problem(try f.core.exchange_code(bad)) == "InvalidGrant"
+            assert problem(try f.core.exchange_code(f.exchange(code))) == "InvalidGrant"
+        }
+        let expired: str = f.code([READ])?
+        pass(60)
+        assert problem(try f.core.exchange_code(f.exchange(expired))) == "InvalidGrant"
+        let valid: str = f.code([READ])?
+        pass(59)
+        assert problem(try f.core.exchange_code(f.exchange(valid))) == "ok"
+        assert problem(try f.core.exchange_code(f.exchange(valid))) == "InvalidGrant"
+    }
+}
+
+test "one kind of token cannot be used as another" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let t = f.tokens()?
+        let access: str = t.access_token.expose().to_owned()
+        for other in [access.clone(), t.refresh_token.expose().to_owned(), "", "oac_", "oac_${"A".repeat(42)}", "oac_${"A".repeat(42)}B"] {
+            assert problem(try f.core.exchange_code(f.exchange(other))) == "InvalidGrant"
+            assert problem(try f.core.inspect_transaction(other)) == "InvalidRequest"
+        }
+        let r = refresh_of(t)
+        r.refresh_token = secret(access)
+        assert problem(try f.core.refresh_token(r)) == "InvalidGrant"
+        assert problem(try f.core.refresh_token(refresh_of(t))) == "ok"
+    }
+}
+
+test "rotation narrows only the access token, and reuse ends every token of the family" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let original = f.tokens()?
+        assert original.expires_in == 300 && original.scope == "$READ $WRITE"
+        assert original.refresh_token.expose().starts_with("ort_") && original.access_token.expose().starts_with("oat_")
+        let r = refresh_of(original)
+        r.client_id = .Some("wrong")
+        assert problem(try f.core.refresh_token(r)) == "InvalidGrant"
+        r = refresh_of(original)
+        r.resource = .Some("wrong")
+        assert problem(try f.core.refresh_token(r)) == "InvalidGrant"
+        for scope in ["api/admin", ""] {
+            r = refresh_of(original)
+            r.scope = .Some(scope.clone())
+            assert problem(try f.core.refresh_token(r)) == "InvalidScope"
+        }
+        // None of those attempts spent the token.
+        r = refresh_of(original)
+        r.client_id = .Some(f.client.client_id.clone())
+        r.resource = .Some(RESOURCE)
+        r.scope = .Some(READ)
+        let next = f.core.refresh_token(r)?
+        assert next.refresh_token.expose() != original.refresh_token.expose() && next.scope == READ
+        assert is_live(original)? && is_live(next)?
+        let last = f.refresh(next)?
+        assert last.scope == "$READ $WRITE"
+
+        assert problem(try f.refresh(original)) == "InvalidGrant"
+        let old = family_of(original)?
+        assert old.token.status == RefreshTokenStatus.Rotated && old.grant.status == GrantStatus.Revoked
+        assert old.grant.revocation_reason == .Some("refresh_token_reuse")
+        assert !is_live(original)? && !is_live(next)? && !is_live(last)?
+        assert problem(try f.refresh(last)) == "InvalidGrant"
+    }
+}
+
+test "replaying a spent token after its idle expiry revokes the live successor" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let first = f.tokens()?
+        pass(f.core.config().refresh_idle_ttl - 1)
+        let next = f.refresh(first)?
+        pass(2)
+        let spent = family_of(first)?
+        assert spent.token.status == RefreshTokenStatus.Rotated
+        assert spent.token.expires_at < unix_now() && spent.grant.active(unix_now())
+        // Looking, or asking for a revocation as another client, is not a replay.
+        f.core.revoke(first.refresh_token.expose().to_owned(), .Some("wrong-client"))?
+        assert is_live(next)?
+        assert problem(try f.refresh(first)) == "InvalidGrant"
+        assert !is_live(next)?
+    }
+}
+
+test "a losing rotation is revoked by the store itself" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let first = f.tokens()?
+        let next = f.refresh(first)?
+        let refresh = family_of(next)?.token
+        let held = OAuthStore.lookup_active_access_token(token_digest(next.access_token.expose()), unix_now())?
+        let .Some(pair) = held else { fail OAuthStoreError.Internal }
+        let access = pair.token
+        refresh.token_hash = token_digest("losing refresh")
+        access.token_hash = token_digest("losing access")
+        let outcome = OAuthStore.rotate_refresh_token(token_digest(first.refresh_token.expose()), unix_now(), refresh, access)?
+        assert outcome == RotateOutcome.Conflict
+        assert !is_live(next)?
+        assert family_of(next)?.grant.revocation_reason == .Some("refresh_token_reuse")
+        assert OAuthStore.access_token_grant(token_digest("losing access"))?.is_none()
+        assert OAuthStore.rotate_refresh_token(token_digest("unknown"), unix_now(), refresh, access)? == RotateOutcome.NotFound
+    }
+}
+
+test "expiry is exclusive, and rotation cannot extend the absolute lifetime" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let idle = f.tokens()?
+        let active = f.tokens()?
+        pass(299)
+        assert is_live(active)?
+        pass(1)
+        assert !is_live(active)?
+        pass(29 * DAY - 300)
+        active = f.refresh(active)?
+        pass(DAY)
+        assert problem(try f.refresh(idle)) == "InvalidGrant"
+        // Too late is not a replay: nothing was revoked.
+        assert family_of(idle)?.grant.status == GrantStatus.Active
+        for wait in [28 * DAY, 29 * DAY, 3 * DAY - 1] {
+            pass(wait)
+            active = f.refresh(active)?
+        }
+        assert active.expires_in == 1 && is_live(active)?
+        pass(1)
+        assert !is_live(active)?
+        assert problem(try f.refresh(active)) == "InvalidGrant"
+    }
+}
+
+test "a registration that ends in mid flow bounds consent, codes and grants" {
+    provide { FlowTest } {
+        let f = fixture()?
+        pass(f.client.expires_at - unix_now() - 1)
+        let pending: str = f.start()?
+        assert f.core.inspect_transaction(pending)?.expires_at == f.client.expires_at
+        let code: str = f.code([READ])?
+        let tokens = f.tokens()?
+        assert tokens.expires_in == 1
+        pass(1)
+        assert problem(try f.core.inspect_transaction(pending)) == "InvalidRequest"
+        assert problem(try f.core.approve_transaction(pending, approval([READ]))) == "InvalidRequest"
+        assert problem(try f.core.authorize_start(f.client, f.request())) == "InvalidClient"
+        assert problem(try f.core.exchange_code(f.exchange(code))) == "InvalidGrant"
+        assert !is_live(tokens)?
+        assert problem(try f.refresh(tokens)) == "InvalidGrant"
+    }
+}
+
+test "revocation is idempotent, silent, and checks a client it is given" {
+    provide { FlowTest } {
+        let f = fixture()?
+        for by_access in [true, false] {
+            let t = f.tokens()?
+            let token: str = if by_access { t.access_token.expose().to_owned() } else { t.refresh_token.expose().to_owned() }
+            f.core.revoke("unknown", .None)?
+            f.core.revoke("oat_${"A".repeat(43)}", .None)?
+            f.core.revoke(token, .Some("someone else"))?
+            assert is_live(t)?
+            f.core.revoke(token, .Some(f.client.client_id.clone()))?
+            f.core.revoke(token, .None)?
+            assert !is_live(t)?
+            assert family_of(t)?.grant.revocation_reason == .Some("revoked")
+            assert problem(try f.refresh(t)) == "InvalidGrant"
+        }
+    }
+}
+
+/// Admits every caller but one.
+priv layer BlocksOneKey: DcrRateLimiter {
+    fn allow(key: str) -> bool fails { OAuthStoreError } {
+        key != "blocked"
+    }
+}
+
+priv layer LimiterDown: DcrRateLimiter {
+    fn allow(_key: str) -> bool fails { OAuthStoreError } {
+        fail OAuthStoreError.Unavailable
+    }
+}
+
+test "registration enforces the public-client profile, its limits and its lifetime" {
+    provide { FlowTest } {
+        let f = fixture()?
+        provide { BlocksOneKey } {
+            assert problem(try f.core.register_dcr(registration(), "blocked")) == "RateLimited"
+            assert problem(try f.core.register_dcr(registration(), "key")) == "ok"
+        }
+        provide { LimiterDown } {
+            assert problem(try f.core.register_dcr(registration(), "key")) == "TemporarilyUnavailable"
+        }
+        let cases: Vec<(str, DcrRegistrationRequest)> = []
+        let r = registration()
+        r.token_endpoint_auth_method = .Some("client_secret_basic")
+        cases.push(("InvalidClientMetadata", r.clone()))
+        r = registration()
+        for name in ["é".repeat(129), "a\nb", "a\u{7f}", "\u{85}"] {
+            r.client_name = .Some(name.clone())
+            cases.push(("InvalidClientMetadata", r.clone()))
+        }
+        let grants: Vec<Vec<str>> = [["authorization_code", "password"], ["refresh_token"], ["authorization_code"], []]
+        r = registration()
+        for types in grants {
+            r.grant_types = .Some(types.clone())
+            cases.push(("InvalidClientMetadata", r.clone()))
+        }
+        r = registration()
+        r.response_types = .Some(["token"])
+        cases.push(("InvalidClientMetadata", r.clone()))
+        let callbacks: Vec<Vec<str>> = [[], repeated(6, CALLBACK), [CALLBACK, "http://evil.com/"]]
+        r = registration()
+        for uris in callbacks {
+            r.redirect_uris = uris.clone()
+            cases.push(("InvalidRedirectUri", r.clone()))
+        }
+        let before: u64 = MemoryOAuthStoreCtrl.counts().clients
+        for (expected, bad) in cases {
+            assert problem(try f.core.register_dcr(bad, "key")) == expected
+        }
+        assert MemoryOAuthStoreCtrl.counts().clients == before
+        let full = DcrRegistrationRequest {
+            client_name: .Some("é".repeat(128)),
+            redirect_uris: repeated(5, CALLBACK),
+            token_endpoint_auth_method: .Some("none"),
+            grant_types: .Some(["refresh_token", "authorization_code"]),
+            response_types: .Some(["code"]),
+        }
+        let id: str = f.core.register_dcr(full, "key")?.client_id
+        assert OAuthStore.get_client(id, f.client.expires_at - 1)?.is_some()
+        assert OAuthStore.get_client(id, f.client.expires_at)?.is_none()
+    }
+}
+
+test "no credential shows up in text output" {
+    provide { FlowTest } {
+        let f = fixture()?
+        let started = f.core.authorize_start(f.client, f.request())?
+        let id: str = started.tx_id.expose().to_owned()
+        let tx = f.core.inspect_transaction(id)?
+        let decided = f.core.approve_transaction(id, approval([READ]))?
+        let record = OAuthStore.consume_auth_code(token_digest(url_param(decided.redirect_url, "code")))?
+        let request = f.exchange(f.code([READ])?)
+        let tokens = f.core.exchange_code(request)?
+        let r = refresh_of(tokens)
+        let family = family_of(tokens)?
+        let sent = f.request()
+        let text: str = "$started$tx$decided$record$request$tokens$r$family$sent${f.client}${registration()}"
+        for leaked in ["otx_", "oac_", "ort_", "oat_", "dcr_", VERIFIER, STATE, CHALLENGE, CALLBACK, "user", token_digest(id)] {
+            assert !text.contains(leaked)
+        }
+        assert text.starts_with("AuthorizeStart [redacted]ConsentTransaction [redacted]")
+    }
+}

@@ -1,0 +1,564 @@
+/// The service over `pkg/http`. `HttpExchange` is the real host: buffered requests, response
+/// streams and WebSocket channels on one reactor. `HttpApp` adapts the service to `http.App`
+/// for hosts and tests that take whole responses alone, `http.Call.Loopback` among them.
+///
+/// The reactor is one thread and runs the handlers, so a service scales by processes that
+/// share its port with `SO_REUSEPORT` (`HostConfig.reuseport`). `pkg/http` cannot serve an
+/// `Exchange` from several threads.
+namespace crucible.server
+
+/// How often open channels and quiet streams are looked at.
+priv const HOST_TICK_MS: u64 = 20
+/// The most channels open at once. `pkg/http` stops counting a connection it hands over, so
+/// `HostConfig.max_connections` does not bound them.
+priv const MAX_CHANNELS: u64 = 10000
+/// How long a socket may take none of what waits for it.
+priv const CHANNEL_WRITE_TIMEOUT_NS: u64 = 30000000000
+/// How long a closed channel waits for the client to close its side.
+priv const CHANNEL_LINGER_NS: u64 = 2000000000
+/// How long an accepted handshake may take to become a socket.
+priv const CHANNEL_UPGRADE_NS: u64 = 30000000000
+/// The most read from one socket in a turn, so a busy one does not starve the rest.
+priv const CHANNEL_READ_BUDGET: u64 = 262144
+priv const CHANNEL_READ: u64 = 65536
+/// The most segments of a path with a `%2F` in it: as many as `pkg/http` captures.
+priv const MAX_ENCODED_DEPTH: u64 = 16
+
+/// A header value that is not text: refused wherever a value matters, but not lost.
+priv const NOT_TEXT: str = "\u{fffd}"
+
+/// The service's request for one `pkg/http` read.
+priv fn request_from_http(req: http.Request) -> ServerRequest {
+    let head = RequestHead {
+        method: http.method_name(req.method()),
+        path: text_of(req.path()) ?? NOT_TEXT,
+        query: text_of(req.query()) ?? NOT_TEXT,
+        headers: http_request_headers(req),
+    }
+    // `pkg/http` leaves the body off the answer to a `HEAD`, and needs it for the length.
+    ServerRequest { head, body: req.body_bytes().to_vec(), meta: RequestMeta { keeps_head_body: true } }
+}
+
+/// Every header line, in order. `pkg/http` has checked their syntax.
+priv fn http_request_headers(req: http.Request) -> crucible.wire.Headers {
+    let out: crucible.wire.Headers = crucible.wire.Headers.new()
+    let rx: [u8] = req.rx.view_of()
+    let from: u64 = req.head.headers.off.to_u64()
+    let end: u64 = std.num.min(from.saturating_add(req.head.headers.len.to_u64()), rx.len)
+    let line: u64 = from
+    while line < end {
+        let stop: u64 = line
+        while stop < end && rx[stop] != '\r' && rx[stop] != '\n' {
+            stop += 1u64
+        }
+        let colon: u64 = line
+        while colon < stop && rx[colon] != ':' {
+            colon += 1u64
+        }
+        if colon < stop {
+            let name: str = text_of(rx[line..colon]) ?? ""
+            let value: str = text_of(rx[colon + 1u64..stop]) ?? NOT_TEXT
+            if crucible.wire.header_name_is_valid(name) {
+                out.push(name, value.trim())
+            }
+        }
+        line = stop + 1u64
+    }
+    out
+}
+
+/// The headers `pkg/http` writes itself, from the response it is given.
+priv fn is_framing_header(name: str) -> bool {
+    match name {
+        "content-length" | "transfer-encoding" | "connection" | "date" | "content-type" => true,
+        _ => false,
+    }
+}
+
+/// `response` as `pkg/http` sends it. A stream has no whole body; hosts that cannot stream say
+/// so in `RequestMeta.buffered_only`, and the pipeline refuses the operation instead.
+priv fn http_response(response: ServerResponse) -> http.Response {
+    let body: http.Body = match response.body {
+        .Bytes { bytes } => http.Body.Bytes(bytes.clone()),
+        .Empty => http.Body.Empty,
+        .Stream { session: _ } => http.Body.Empty,
+    }
+    let content_type: str = response.headers.get("content-type") ?? ""
+    let out = http.Response { status: response.status, content_type, headers: "", body }
+    for f in response.headers.fields {
+        if !is_framing_header(crucible.wire.ascii_lowercase(f.name)) {
+            out = out.with_added_header(f.name, f.value)
+        }
+    }
+    out
+}
+
+/// `pkg/http` refuses `%2F` in a path unless a route of its own takes it, and a label may hold a
+/// slash. So every depth of path is a route, for every method; the service still routes the
+/// request itself, and a path these miss reaches it all the same.
+priv fn accept_every_path(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let pattern: str = ""
+    let id: u32 = 0u32
+    for depth in 0u64..MAX_ENCODED_DEPTH {
+        pattern.push("/{p$depth}")
+        for method in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete, http.Method.Options] {
+            b.add(method, pattern, id, http.RoutePolicy { encoding: http.ParamEncoding.Encoded })?
+            id += 1u32
+        }
+    }
+}
+
+/// The service as an `http.App`. Whole responses alone: an operation that streams is refused.
+pub layer HttpApp: http.App needs { App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        accept_every_path(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let request: ServerRequest = request_from_http(req)
+        request.meta.buffered_only = true
+        http_response(App.handle(request))
+    }
+}
+
+/// A response stream being sent.
+priv struct OpenPull {
+    request_id: u64
+    session: StreamSession
+}
+
+/// An accepted handshake whose `101` is on its way.
+priv struct PendingChannel {
+    request_id: u64
+    connection: Connection
+    since_ns: u64
+}
+
+/// An open socket. The descriptor is the host's own once `pkg/http` detaches it.
+priv struct ChannelSocket {
+    fd: i32
+    session: ChannelSession
+    /// Framed bytes the socket has not taken.
+    unsent: Vec<u8> = []
+    /// Since when it has taken none of them.
+    stalled_ns: Option<u64> = .None
+    /// Closed on this side: until when the client may still close its own.
+    linger_until_ns: Option<u64> = .None
+}
+
+/// What the host keeps between turns.
+priv struct HostState {
+    pulls: Vec<OpenPull> = []
+    pending: Vec<PendingChannel> = []
+    sockets: Vec<ChannelSocket> = []
+}
+
+/// The service as an `http.Exchange`, with the `http.Ticker` that drives its channels. Every
+/// path reaches the service, which routes it itself.
+pub layer HttpExchange: http.Exchange, http.Ticker needs { App, ChannelHub, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    let limits: AppLimits = host_limits()
+    let state: std.sync.Mutex<HostState> = std.sync.Mutex.new(HostState {})
+    defer close_host(state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        accept_every_path(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.head.content_length <= limits.body_limit {
+            return http.ExchangeHeadVerdict.Proceed
+        }
+        // Answered from the head, so the body is never read; the pipeline words the refusal.
+        let request: ServerRequest = request_from_http(req)
+        request.body = []
+        request.meta.declared_length = req.head.content_length
+        request.meta.buffered_only = true
+        http.ExchangeHeadVerdict.Reply(http_response(App.handle(request)))
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        exchange_handle(state, limits, meta, req)
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        exchange_pull(state, meta.request_id, mut out)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        adopt_socket(state, meta.request_id, move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        // Ended already, or left by its client.
+        let left: Option<OpenPull> = state.with { mut s => take_pull(mut s, meta.request_id) }
+        if left is .Some(open) {
+            let session: StreamSession = open.session.clone()
+            App.abandon(mut session)
+        }
+    }
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        tick_channels(state)
+        http.TickAction.Continue
+    }
+}
+
+priv fn host_limits() -> AppLimits needs { App } {
+    App.limits()
+}
+
+priv fn take_pull(mut s: HostState, request_id: u64) -> Option<OpenPull> {
+    let at: Option<u64> = .None
+    for i in 0u64..s.pulls.len() {
+        if s.pulls.get_view(i) is .Some(open) && open.request_id == request_id {
+            at = .Some(i)
+        }
+    }
+    let .Some(index) = at else { return .None }
+    try { .Some(s.pulls.swap_remove(index)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn take_pending(mut s: HostState, request_id: u64) -> Option<PendingChannel> {
+    let at: Option<u64> = .None
+    for i in 0u64..s.pending.len() {
+        if s.pending.get_view(i) is .Some(open) && open.request_id == request_id {
+            at = .Some(i)
+        }
+    }
+    let .Some(index) = at else { return .None }
+    try { .Some(s.pending.swap_remove(index)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn exchange_handle(state: std.sync.Mutex<HostState>, limits: AppLimits, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { App, ChannelHub, std.sys.Clock, std.sys.Random } {
+    let request: ServerRequest = request_from_http(req)
+    if limits.channels.contains(request.head.path) {
+        return open_socket(state, meta.request_id, request)
+    }
+    let response: ServerResponse = App.handle(request)
+    let .Stream { session } = response.body else { return http.Outcome.Reply(http_response(response)) }
+    let opened: StreamSession = session.clone()
+    state.with { mut s => s.pulls.push(OpenPull { request_id: meta.request_id, session: opened.clone() }) }
+    http.Outcome.Pull { head: http_head(response), flight: http.FlightId.new(meta.request_id) }
+}
+
+/// A response's head alone, for one whose body follows in parts.
+priv fn http_head(response: ServerResponse) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.new(response.status)
+    for f in response.headers.fields {
+        let name: str = crucible.wire.ascii_lowercase(f.name)
+        if name == "content-type" || !is_framing_header(name) {
+            // The pipeline dropped any a header line cannot carry.
+            head.headers.append(f.name, f.value) ?? ()
+        }
+    }
+    head
+}
+
+priv fn exchange_pull(state: std.sync.Mutex<HostState>, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { App } {
+    let found: Option<OpenPull> = state.with { mut s => take_pull(mut s, request_id) }
+    let .Some(open) = found else { return http.PullStep.Done }
+    let session: StreamSession = open.session.clone()
+    let chunk: StreamChunk = App.pull(mut session)
+    if chunk is .End {
+        return http.PullStep.Done
+    }
+    state.with { mut s => s.pulls.push(OpenPull { request_id, session: session.clone() }) }
+    match chunk {
+        .Frame { bytes } => {
+            out.push_bytes(bytes.view_of())
+            http.PullStep.More
+        }
+        _ => http.PullStep.Wait,
+    }
+}
+
+/// Why a request on a channel's path is no WebSocket handshake: refused before any handler or
+/// authenticator runs.
+priv fn handshake_problem(head: RequestHead) -> Option<ServerResponse> {
+    if head.method != "GET" {
+        return .Some(ServerResponse.text(405u16, "text/plain; charset=utf-8", "Request method must be `GET`").with_header("allow", "GET"))
+    }
+    let problem: str = if !lists_token(head.headers, "connection", "upgrade") {
+        "Connection header did not include 'upgrade'"
+    } else if !lists_token(head.headers, "upgrade", "websocket") {
+        "`Upgrade` header did not include 'websocket'"
+    } else if head.headers.get("sec-websocket-version") != .Some("13") {
+        "`Sec-WebSocket-Version` header did not include '13'"
+    } else if http.websocket_accept_key(head.headers.get("sec-websocket-key") ?? "").is_empty() {
+        "`Sec-WebSocket-Key` header missing"
+    } else {
+        ""
+    }
+    if problem.is_empty() { .None } else { .Some(ServerResponse.text(400u16, "text/plain; charset=utf-8", problem)) }
+}
+
+/// Whether a comma-separated header names `token`, in any case.
+priv fn lists_token(headers: crucible.wire.Headers, name: str, token: str) -> bool {
+    for value in headers.get_all(name) {
+        for part in value.split(",") {
+            if crucible.wire.ascii_lowercase(part.trim()) == token {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn open_socket(state: std.sync.Mutex<HostState>, request_id: u64, request: ServerRequest) -> http.Outcome needs { App, ChannelHub, std.sys.Clock, std.sys.Random } {
+    if handshake_problem(request.head) is .Some(refusal) {
+        return http.Outcome.Reply(http_response(refusal))
+    }
+    let accept: str = http.websocket_accept_key(request.head.headers.get("sec-websocket-key") ?? "")
+    // An id is what pushes go by, so one that is not unique would send them to a stranger.
+    let id: str = fresh_id()
+    if id == std.Uuid.nil().text() || ChannelHub.len() >= MAX_CHANNELS {
+        return http.Outcome.Reply(http_response(ServerResponse.text(503u16, "text/plain; charset=utf-8", "no more channels can be opened")))
+    }
+    // Registered before the pipeline runs, so a push to the id (a welcome from the connect
+    // handler) waits for the socket instead of reading `Gone`.
+    ChannelHub.register(id)
+    let opening: ChannelOpening = App.connect(request, id)
+    let .Some(connection) = opening.connection else {
+        ChannelHub.forget(id)
+        return http.Outcome.Reply(http_response(opening.response))
+    }
+    let pending = PendingChannel { request_id, connection: connection.clone(), since_ns: std.sys.Clock.now() }
+    state.with { mut s => s.pending.push(PendingChannel { request_id, connection: pending.connection.clone(), since_ns: pending.since_ns }) }
+    let head: http.ResponseHead = http.ResponseHead.new(101u16)
+    head.headers.append("upgrade", "websocket") ?? ()
+    head.headers.append("connection", "upgrade") ?? ()
+    head.headers.append("sec-websocket-accept", accept) ?? ()
+    if opening.response.headers.get("x-request-id") is .Some(request_id_text) {
+        head.headers.append("x-request-id", request_id_text) ?? ()
+    }
+    http.Outcome.Upgrade { head, flight: http.FlightId.new(request_id) }
+}
+
+/// Takes the socket of an accepted handshake; one nothing asked for goes back to be closed.
+priv fn adopt_socket(state: std.sync.Mutex<HostState>, request_id: u64, move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { App, ChannelHub, std.Log } {
+    let found: Option<PendingChannel> = state.with { mut s => take_pending(mut s, request_id) }
+    let .Some(pending) = found else { return .Some(move detached) }
+    let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = detached.into_fd()
+    let socket = ChannelSocket { fd: std.os.into_raw(move fd), session: ChannelSession.new(pending.connection) }
+    // What the client sent on the heels of its handshake.
+    socket.session.receive(buffered.view_of())
+    state.with { mut s => s.sockets.push(clone_socket(socket)) }
+    .None
+}
+
+priv fn clone_socket(c: ChannelSocket) -> ChannelSocket {
+    ChannelSocket { fd: c.fd, session: c.session.clone(), unsent: c.unsent.clone(), stalled_ns: c.stalled_ns, linger_until_ns: c.linger_until_ns }
+}
+
+/// One turn over every open channel.
+priv fn tick_channels(state: std.sync.Mutex<HostState>) needs { App, ChannelHub, std.sys.Net, std.sys.Clock, std.Log } {
+    let now: u64 = std.sys.Clock.now()
+    // Handlers run with the state unlocked; a socket opened meanwhile joins the next turn.
+    let sockets: Vec<ChannelSocket> = state.with { mut s => take_sockets(mut s) }
+    let kept: Vec<ChannelSocket> = []
+    for socket in sockets {
+        let c: ChannelSocket = clone_socket(socket)
+        if step_socket(mut c, now) {
+            kept.push(c)
+        }
+    }
+    state.with { mut s => return_sockets(mut s, kept) }
+    // A handshake accepted whose connection failed before it became a socket.
+    let lost_ones: Vec<PendingChannel> = state.with { mut s => take_lost(mut s, now) }
+    for lost in lost_ones {
+        end_connection(lost.connection)
+    }
+}
+
+priv fn take_sockets(mut s: HostState) -> Vec<ChannelSocket> {
+    let out: Vec<ChannelSocket> = []
+    for c in s.sockets {
+        out.push(clone_socket(c))
+    }
+    s.sockets = []
+    out
+}
+
+priv fn return_sockets(mut s: HostState, kept: Vec<ChannelSocket>) {
+    for c in kept {
+        s.sockets.push(clone_socket(c))
+    }
+}
+
+priv fn take_lost(mut s: HostState, now: u64) -> Vec<PendingChannel> {
+    let lost: Vec<PendingChannel> = []
+    let kept: Vec<PendingChannel> = []
+    for p in s.pending {
+        let one = PendingChannel { request_id: p.request_id, connection: p.connection.clone(), since_ns: p.since_ns }
+        if now.saturating_sub(p.since_ns) > CHANNEL_UPGRADE_NS {
+            lost.push(one)
+        } else {
+            kept.push(one)
+        }
+    }
+    s.pending = kept
+    lost
+}
+
+/// Reads, runs and writes one socket. False once it is closed.
+priv fn step_socket(mut c: ChannelSocket, now: u64) -> bool needs { App, ChannelHub, std.sys.Net, std.Log } {
+    if c.linger_until_ns is .Some(until) {
+        let finished: bool = now >= until || drain_socket(c.fd)
+        if finished {
+            close_socket(c.fd)
+        }
+        return !finished
+    }
+    // A client that does not keep up is neither read nor written for until it does, so what
+    // waits for it stays bounded, its own pings included, and pushes to it fail.
+    let backed_up: bool = c.unsent.len() >= CHANNEL_BACKLOG
+    if !backed_up {
+        c.session.flush_outbox()
+    }
+    let gone: bool = false
+    let read: u64 = 0u64
+    while !backed_up && !gone && !c.session.is_closing() && read < CHANNEL_READ_BUDGET {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        match read_socket(c.fd, mut bytes) {
+            .Moved { n } => {
+                read = read.saturating_add(n)
+                c.session.receive(bytes.view_of())
+            }
+            .Blocked => break,
+            .Gone => gone = true,
+        }
+    }
+    if !gone {
+        gone = !write_socket(mut c, now)
+    }
+    if gone {
+        c.session.end()
+        close_socket(c.fd)
+        return false
+    }
+    if c.session.is_closing() && c.unsent.is_empty() {
+        c.session.end()
+        half_close(c.fd)
+        c.linger_until_ns = .Some(now.saturating_add(CHANNEL_LINGER_NS))
+    }
+    true
+}
+
+@derive(Copy)
+priv enum SocketFlow {
+    Moved { n: u64 },
+    Blocked,
+    Gone,
+}
+
+priv fn would_block(error: std.sys.IoError) -> bool {
+    let code: i32 = match error.kind {
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code: raw } => raw,
+        _ => 0i32,
+    }
+    code == std.os.EAGAIN || code == std.os.EINTR
+}
+
+/// The descriptor is lent to each call and taken back: `HostState` owns it.
+priv fn read_socket(raw: i32, mut into: std.bytes.Bytes) -> SocketFlow needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let flow: SocketFlow = try {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut into, CHANNEL_READ)?
+        if n == 0u64 { SocketFlow.Gone } else { SocketFlow.Moved { n } }
+    } catch { error => if would_block(error) { SocketFlow.Blocked } else { SocketFlow.Gone } }
+    let _ = std.os.into_raw(move fd)
+    flow
+}
+
+/// Discards what a closing client still sends; true once it is done.
+priv fn drain_socket(raw: i32) -> bool needs { std.sys.Net } {
+    let read: u64 = 0u64
+    while read < CHANNEL_READ_BUDGET {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        match read_socket(raw, mut bytes) {
+            .Moved { n } => read = read.saturating_add(n),
+            .Blocked => return false,
+            .Gone => return true,
+        }
+    }
+    false
+}
+
+/// Sends what waits. False when the socket failed or stalled.
+priv fn write_socket(mut c: ChannelSocket, now: u64) -> bool needs { std.sys.Net } {
+    c.unsent.push_bytes(c.session.take_output().view_of())
+    let fd: std.os.Fd = std.os.from_raw(c.fd)
+    let sent: u64 = 0u64
+    let failed: bool = false
+    while !failed && sent < c.unsent.len() {
+        let flow: SocketFlow = try {
+            let n: u64 = std.sys.Net.send_vectored2(fd, tail_of(c.unsent.view_of(), sent), b"")?
+            if n == 0u64 { SocketFlow.Gone } else { SocketFlow.Moved { n } }
+        } catch { error => if would_block(error) { SocketFlow.Blocked } else { SocketFlow.Gone } }
+        match flow {
+            .Moved { n } => sent = sent.saturating_add(n),
+            .Blocked => break,
+            .Gone => failed = true,
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent > 0u64 {
+        c.unsent = tail_of(c.unsent.view_of(), sent).to_vec()
+    }
+    if c.unsent.is_empty() {
+        c.stalled_ns = .None
+        return !failed
+    }
+    let since: u64 = if sent > 0u64 { now } else { c.stalled_ns ?? now }
+    c.stalled_ns = .Some(since)
+    !failed && now.saturating_sub(since) <= CHANNEL_WRITE_TIMEOUT_NS
+}
+
+priv fn half_close(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    // A client that already went makes this fail, and the drain that follows ends it.
+    let _ = try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// The host stopped: every open channel is told so and its disconnect handler runs.
+priv fn close_host(state: std.sync.Mutex<HostState>) needs { App, ChannelHub, std.sys.Net, std.sys.Clock, std.Log } {
+    let now: u64 = std.sys.Clock.now()
+    let sockets: Vec<ChannelSocket> = state.with { mut s => take_sockets(mut s) }
+    for socket in sockets {
+        let c: ChannelSocket = clone_socket(socket)
+        if c.linger_until_ns.is_none() {
+            c.session.flush_outbox()
+            close_with(mut c.session, CLOSE_GOING_AWAY, "the service is stopping")
+            let _ = write_socket(mut c, now)
+            c.session.end()
+        }
+        close_socket(c.fd)
+    }
+    let lost_ones: Vec<PendingChannel> = state.with { mut s => take_lost(mut s, std.u64.MAX) }
+    for lost in lost_ones {
+        end_connection(lost.connection)
+    }
+    let pulls: Vec<StreamSession> = state.with { mut s => take_pulls(mut s) }
+    for open in pulls {
+        let session: StreamSession = open.clone()
+        App.abandon(mut session)
+    }
+}
+
+priv fn take_pulls(mut s: HostState) -> Vec<StreamSession> {
+    let out: Vec<StreamSession> = []
+    for open in s.pulls {
+        out.push(open.session.clone())
+    }
+    s.pulls = []
+    out
+}

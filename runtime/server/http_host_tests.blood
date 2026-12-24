@@ -1,0 +1,245 @@
+/// The service through `pkg/http`'s own framing, without a socket.
+namespace crucible.server
+
+priv bundle WeatherExchange = { WeatherHost, App.JsonProtocol, ChannelHub.Memory, std.Log.Null, std.sys.Net.Live, HttpExchange }
+
+priv bundle ChatExchange = { ChatHost, std.sys.Net.Live, HttpExchange }
+
+priv fn handshake(target: str) -> http.TestReq {
+    http.TestReq.get(target)
+        .header("connection", "keep-alive, Upgrade")
+        .header("upgrade", "WebSocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+test "the host serves operations, their headers and their errors" {
+    provide { WeatherExchange } {
+        let server = http.TestServer.new()?
+        let ok: http.TestRes = server.get("/cities/paris")
+        assert ok.status == 200u16
+        assert ok.body_text()? == "{\"name\":\"Paris\"}"
+        assert ok.header("content-type") == .Some("application/json")
+        assert ok.header("etag") == .Some("\"v1\"")
+        assert ok.header("x-handled-by") == .Some("cities")
+        assert ok.has_header("x-request-id")
+        assert ok.headers_all("content-type").len() == 1u64
+        assert ok.headers_all("content-length").len() == 1u64
+        let created: http.TestRes = server.call(http.TestReq.post("/cities").body_json("{\"name\":\"Oslo\"}"))
+        assert created.status == 201u16
+        let missing: http.TestRes = server.get("/cities/atlantis")
+        assert missing.status == 404u16
+        assert missing.body_text()?.contains("no such city")
+        assert server.get("/nowhere").status == 400u16
+        assert server.call(http.TestReq.delete("/cities")).status == 405u16
+        // Percent escapes, a query and an empty label reach the service as they were sent.
+        assert server.get("/files/a%2Fb/c").body_text()? == "{\"path\":\"a/b/c\"}"
+    }
+}
+
+test "an answer without a body has no content type, and a HEAD keeps the length" {
+    provide { WeatherExchange } {
+        let server = http.TestServer.new()?
+        let empty: http.TestRes = server.get("/status")
+        assert empty.status == 204u16
+        assert empty.body.is_empty()
+        assert !empty.has_header("content-type")
+        assert !empty.has_header("content-length")
+        let head: http.TestRes = server.call(http.TestReq.head("/cities/paris"))
+        assert head.status == 200u16
+        assert head.body.is_empty()
+        assert head.header("content-length") == .Some("16")
+    }
+}
+
+test "a stream arrives as server-sent events, and a failed one says so" {
+    provide { WeatherExchange } {
+        let server = http.TestServer.new()?
+        let whole: http.TestRes = server.get("/watch")
+        assert whole.status == 200u16
+        assert (whole.header("content-type") ?? "none") == "text/event-stream; charset=utf-8; crucible-stream=1"
+        let body: str = whole.body_text()?
+        assert body.contains("data: {\"tick\":\"0\"}\n\n")
+        assert body.contains("data: {\"tick\":\"2\"}\n\n")
+        let broken: str = server.get("/watch?mode=breaks").body_text()?
+        assert broken.contains("data: {\"tick\":\"0\"}\n\n")
+        assert !broken.contains("secret")
+        assert broken.contains("event: ")
+        assert server.call(http.TestReq.head("/watch")).body.is_empty()
+    }
+}
+
+test "a body over the limit is refused in the service's own words before it is read" {
+    provide { WeatherHost, App.With(AppConfig { body_limit: 64u64 }), ChannelHub.Memory, std.Log.Null, std.sys.Net.Live, HttpExchange } {
+        let server = http.TestServer.new(http.Config { max_body: 4096u64 })?
+        let within: http.TestRes = server.call(http.TestReq.post("/cities").body_json("{\"name\":\"Oslo\"}"))
+        assert within.status == 201u16
+        let over: http.TestRes = server.call(http.TestReq.post("/cities").body_json("{\"name\":\"${"x".repeat(200u64)}\"}"))
+        assert over.status == 400u16
+        assert over.body_text()?.contains("the body is larger than 64 bytes")
+        let asked: http.TestRes = server.call(http.TestReq.post("/cities").body_json("{\"name\":\"${"x".repeat(200u64)}\"}").expect_continue())
+        assert asked.status == 400u16
+        assert !asked.saw_continue
+    }
+}
+
+test "a request that is no WebSocket handshake is refused before the service sees it" {
+    provide { ChatExchange } {
+        let server = http.TestServer.new()?
+        let plain: http.TestRes = server.get("/chat?user=ann")
+        assert plain.status == 400u16
+        assert plain.body_text()? == "Connection header did not include 'upgrade'"
+        let posted: http.TestRes = server.call(http.TestReq.post("/chat"))
+        assert posted.status == 405u16
+        assert posted.header("allow") == .Some("GET")
+        let cases: Vec<(str, str, str)> = [
+            ("connection", "close", "Connection header did not include 'upgrade'"),
+            ("upgrade", "h2c", "`Upgrade` header did not include 'websocket'"),
+            ("sec-websocket-version", "8", "`Sec-WebSocket-Version` header did not include '13'"),
+            ("sec-websocket-key", "short", "`Sec-WebSocket-Key` header missing"),
+        ]
+        for (name, value, want) in cases {
+            let req: http.TestReq = http.TestReq.get("/chat?user=ann")
+            for (header, usual) in [("connection", "upgrade"), ("upgrade", "websocket"), ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")] {
+                req = req.header(header, if header == name { value } else { usual })
+            }
+            let res: http.TestRes = server.call(req)
+            assert res.status == 400u16
+            assert res.body_text()? == want
+        }
+        assert diary() == ""
+        assert ChannelHub.len() == 0u64
+    }
+}
+
+test "an accepted handshake upgrades, and a refused one is an ordinary answer" {
+    provide { ChatExchange } {
+        let server = http.TestServer.new()?
+        let refused: http.TestRes = server.call(handshake("/chat?user=stranger"))
+        assert refused.status == 401u16
+        assert ChannelHub.len() == 0u64
+        let opened: http.TestRes = server.call(handshake("/chat?user=ann"))
+        assert opened.status == 101u16
+        assert opened.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert opened.has_header("x-request-id")
+        assert ChannelHub.len() == 1u64
+        assert diary().starts_with("connect ann ")
+    }
+}
+
+test "a handshake whose connection never opens still ends in one disconnect" {
+    provide { ChatHost } {
+        provide { std.sys.Net.Live, HttpExchange } {
+            let server = http.TestServer.new()?
+            assert server.call(handshake("/chat?user=ann")).status == 101u16
+        }
+        assert ChannelHub.len() == 0u64
+        assert diary().ends_with("; disconnect the connection is closed")
+    }
+}
+
+test "the service is an http.App for a host that takes whole answers" {
+    provide { WeatherHost, App.JsonProtocol, HttpApp, http.Call.Loopback } {
+        let ok: http.TestRes = http.call_req(http.TestReq.get("/cities/paris"))
+        assert ok.status == 200u16
+        assert ok.body_text()? == "{\"name\":\"Paris\"}"
+        // It cannot stream, and says so.
+        let stream: http.TestRes = http.call_req(http.TestReq.get("/watch"))
+        assert stream.status == 500u16
+        assert !stream.body_text()?.contains("Lambda")
+        // A client in the same process reaches the service without a socket.
+        let answer: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://weather.test/cities/paris"))?
+        assert answer.status == 200u16
+    }
+}
+
+test "malformed HTTP is refused, and never reaches the service or ends the process" {
+    let cases: Vec<(str, u16)> = [
+        ("GET /cities/paris HTTP/1.1\r\n\r\n", 400u16),
+        ("GET /cities/paris HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n", 400u16),
+        ("GET cities HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        ("GET /cities/paris HTTP/9.9\r\nhost: a\r\n\r\n", 505u16),
+        ("GET /cities/paris\r\n\r\n", 400u16),
+        ("G@T /cities/paris HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        ("GET /cities/paris HTTP/1.1\r\nhost: a\r\nbad header: x\r\n\r\n", 400u16),
+        ("GET /cities/paris HTTP/1.1\r\nhost: a\r\nx: 1\r\n folded\r\n\r\n", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\ncontent-length: 3\r\n\r\n{}", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ncontent-length: -1\r\n\r\n", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ncontent-length: 99999999999999999999999999\r\n\r\n", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n{}\r\n0\r\n\r\n", 400u16),
+        ("POST /cities HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffffffff\r\n{}\r\n0\r\n\r\n", 400u16),
+    ]
+    provide { WeatherHost, App.JsonProtocol, HttpApp } {
+        for (raw, want) in cases {
+            let res: http.TestRes = http.call_raw(raw, http.Config {})
+            assert "$raw ${res.status}" == "$raw $want"
+            assert res.closed
+        }
+    }
+}
+
+test "hostile but well-formed requests are answered by the service" {
+    let cases: Vec<([u8], u16)> = [
+        (b"GET /files/%zz HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        (b"GET /files/%ff%fe HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        (b"GET /files/../../etc/passwd HTTP/1.1\r\nhost: a\r\n\r\n", 200u16),
+        (b"GET /cities?limit=99999999999999999999999999 HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        (b"GET /cities?limit=%00 HTTP/1.1\r\nhost: a\r\n\r\n", 400u16),
+        (b"GET /cities/paris HTTP/1.1\r\nhost: a\r\nx-request-id: \xff\xfe\r\ntraceparent: 00-zz\r\n\r\n", 200u16),
+        (b"POST /cities HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: 4\r\n\r\n\xff\xfe{}", 400u16),
+        (b"POST /cities HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: 9\r\n\r\n{\"name\":1", 400u16),
+        (b"POST /cities HTTP/1.1\r\nhost: a\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\n{}", 415u16),
+        (b"POST /cities HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n8\r\n{\"name\":\r\n7\r\n\"Oslo\"}\r\n0\r\n\r\n", 201u16),
+    ]
+    provide { WeatherHost, App.JsonProtocol, HttpApp } {
+        for (raw, want) in cases {
+            let res: http.TestRes = http.call_raw(raw, http.Config {})
+            let line: str = text_of(raw) ?? "bytes"
+            assert "$line ${res.status}" == "$line $want"
+        }
+        // Nesting past the reader's limit is a rejection, not a stack overflow.
+        let deep: str = "[".repeat(100000u64)
+        let nested: http.TestRes = http.call_req(http.TestReq.post("/cities").body_json("{\"name\":$deep"))
+        assert nested.status == 400u16
+    }
+}
+
+/// A process that holds as many channels as it may.
+priv layer ChannelHub.Crowded: ChannelHub {
+    fn register(_id: str) {}
+
+    fn forget(_id: str) {}
+
+    fn send(_id: str, _what: Outbound) fails { PushError } {
+        fail PushError.Gone
+    }
+
+    fn take(_id: str) -> Vec<Outbound> {
+        []
+    }
+
+    fn len() -> u64 {
+        MAX_CHANNELS
+    }
+}
+
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_count: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+}
+
+test "a channel is refused when too many are open, or it cannot be told from another" {
+    provide { ChatHost } {
+        provide { std.sys.Net.Live, ChannelHub.Crowded, HttpExchange } {
+            let server = http.TestServer.new()?
+            assert server.call(handshake("/chat?user=ann")).status == 503u16
+        }
+        provide { std.sys.Net.Live, NoRandom, HttpExchange } {
+            let server = http.TestServer.new()?
+            assert server.call(handshake("/chat?user=ann")).status == 503u16
+        }
+        assert diary() == ""
+    }
+}

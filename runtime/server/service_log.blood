@@ -1,0 +1,301 @@
+/// The service log: one structured record per request. By default only failures are written;
+/// per operation, a policy chooses whether successes are, and which input, output and error
+/// members appear. `@sensitive` members are never written.
+namespace crucible.server
+
+priv const SERVICE_LOG: str = "service_log"
+priv const SERVICE_LOG_TARGET: str = "crucible.server.service_log"
+
+/// Which members of a structure a record carries.
+@derive(std.Eq, std.Show)
+pub enum Fields {
+    None,
+    All,
+    Only { names: Vec<str> },
+}
+
+priv fn Fields.keeps(f: Fields, name: str) -> bool {
+    match f {
+        .None => false,
+        .All => true,
+        .Only { names } => names.contains(name),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct LogPolicy {
+    pub successes: bool
+    pub failures: bool
+    /// Severity for expected client rejections (4xx).
+    pub client_error_level: std.log.Level = std.log.Level.Info
+    pub input: Fields = Fields.None
+    pub output: Fields = Fields.None
+    /// Members of a modelled error.
+    pub error: Fields = Fields.None
+}
+
+/// Failures only, with their error's members and no input.
+pub fn LogPolicy.errors_only() -> LogPolicy {
+    LogPolicy { successes: false, failures: true, error: Fields.All }
+}
+
+/// Every request, every member that is not sensitive.
+pub fn LogPolicy.everything() -> LogPolicy {
+    LogPolicy { successes: true, failures: true, input: Fields.All, output: Fields.All, error: Fields.All }
+}
+
+pub fn LogPolicy.off() -> LogPolicy {
+    LogPolicy { successes: false, failures: false }
+}
+
+/// The policy of one operation.
+@derive(std.Eq, std.Show)
+pub struct OperationLogPolicy {
+    pub operation: str
+    pub policy: LogPolicy
+}
+
+@derive(std.Eq, std.Show)
+pub struct LogOptions {
+    pub policy: LogPolicy = LogPolicy.errors_only()
+    /// Operations with a policy of their own.
+    pub operations: Vec<OperationLogPolicy> = []
+}
+
+priv fn LogOptions.policy_for(o: LogOptions, operation: Option<str>) -> LogPolicy {
+    if operation is .Some(name) {
+        for own in o.operations {
+            if own.operation == name {
+                return own.policy.clone()
+            }
+        }
+    }
+    o.policy.clone()
+}
+
+/// Whether any policy reads what the context keeps only when asked.
+priv fn log_wants_values(o: LogOptions) -> bool {
+    for own in o.operations {
+        if own.policy.input != Fields.None || own.policy.output != Fields.None {
+            return true
+        }
+    }
+    o.policy.input != Fields.None || o.policy.output != Fields.None
+}
+
+/// One answered request, or one ended stream. Payload members are already redacted.
+@derive(std.Eq)
+pub struct LogRecord {
+    pub level: std.log.Level
+    pub request_id: str
+    /// `unknown` when none served the request.
+    pub operation: str
+    pub status: u16
+    /// `success`, `error`, `fault`, or `cancelled` for a stream its client left.
+    pub outcome: str
+    pub latency_ns: u64
+    pub error: Option<str> = .None
+    pub input: Option<std.json.Value> = .None
+    pub output: Option<std.json.Value> = .None
+    pub error_fields: Option<std.json.Value> = .None
+    pub violations: Option<std.json.Value> = .None
+    pub cause: Option<str> = .None
+    pub trace: Option<std.log.SpanContext> = .None
+}
+
+pub fn LogRecord.latency_ms(r: LogRecord) -> f64 {
+    r.latency_ns.to_f64() / 1000000.0
+}
+
+/// The record as one JSON object, for a sink that writes lines of its own.
+pub fn LogRecord.json(r: LogRecord) -> std.json.Value {
+    let b = std.json.object()
+    b.push("requestId", crucible.wire.json_str(r.request_id))
+    b.push("operation", crucible.wire.json_str(r.operation))
+    b.push("status", crucible.wire.json_number("${r.status}"))
+    b.push("outcome", crucible.wire.json_str(r.outcome))
+    b.push("latencyMs", crucible.wire.json_number("${r.latency_ms()}"))
+    if r.error is .Some(name) {
+        b.push("error", crucible.wire.json_str(name))
+    }
+    for (name, value) in [("input", r.input.clone()), ("output", r.output.clone()), ("errorFields", r.error_fields.clone()), ("violations", r.violations.clone())] {
+        if value is .Some(payload) {
+            b.push(name, payload)
+        }
+    }
+    if r.cause is .Some(cause) {
+        b.push("cause", crucible.wire.json_str(cause))
+    }
+    b.finish()
+}
+
+/// Receives request records as they are made. A sink doing slow I/O should queue them: it
+/// runs before the response is sent.
+pub service LogSink default LogSink.Structured {
+    fn write(record: LogRecord)
+}
+
+/// Writes records to `std.Log`, which `log.Stderr` and the other `pkg/log` layers render. The
+/// core members are fields; redacted payloads are JSON text.
+pub layer LogSink.Structured: LogSink needs { std.Log } {
+    fn write(record: LogRecord) {
+        write_structured(record)
+    }
+}
+
+priv fn write_structured(r: LogRecord) needs { std.Log } {
+    let error: str = r.error ?? ""
+    let cause: str = r.cause ?? ""
+    let input: str = payload_text(r.input)
+    let output: str = payload_text(r.output)
+    let error_fields: str = payload_text(r.error_fields)
+    let violations: str = payload_text(r.violations)
+    let fields: Vec<std.log.Field> = [
+        .Str("request_id", r.request_id),
+        .Str("operation", r.operation),
+        .Uint("status", r.status.to_u64()),
+        .Str("outcome", r.outcome),
+        .Float("latency_ms", r.latency_ms()),
+    ]
+    if r.error.is_some() {
+        fields.push(.Str("error_type", error))
+    }
+    if r.cause.is_some() {
+        fields.push(.Str("cause", cause))
+    }
+    if r.input.is_some() {
+        fields.push(.Str("input", input))
+    }
+    if r.output.is_some() {
+        fields.push(.Str("output", output))
+    }
+    if r.error_fields.is_some() {
+        fields.push(.Str("error_fields", error_fields))
+    }
+    if r.violations.is_some() {
+        fields.push(.Str("violations", violations))
+    }
+    if std.Log.enabled(r.level, SERVICE_LOG_TARGET) {
+        std.Log.emit(r.level, SERVICE_LOG_TARGET, r.trace, "request completed", fields.view_of())
+    }
+}
+
+priv fn payload_text(value: Option<std.json.Value>) -> str {
+    let .Some(v) = value else { return "" }
+    crucible.wire.json_text(v)
+}
+
+/// Writes a record for each request its policy covers. List it near last, so it sees requests
+/// an inner middleware refuses.
+pub layer Middleware.ServiceLog(move options: LogOptions): Middleware needs { Middleware, LogSink } {
+    let wants: bool = log_wants_values(options)
+
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        ctx.enter(SERVICE_LOG)
+        if wants {
+            ctx.snapshot_input()
+        }
+        Middleware.handle(spec, mut ctx, req)
+    }
+
+    fn complete(spec: ServiceSpec, c: Completion) {
+        Middleware.complete(spec, c)
+        if c.entered_by(SERVICE_LOG) {
+            log_completion(spec, options, c)
+        }
+    }
+
+    ..
+}
+
+priv fn log_completion(spec: ServiceSpec, options: LogOptions, c: Completion) needs { LogSink } {
+    // A stream is logged when it ends, not when it opens.
+    if c.streaming && c.stream.is_none() {
+        return
+    }
+    let policy: LogPolicy = options.policy_for(c.operation)
+    let succeeded: bool = c.class == "success"
+    if succeeded && policy.successes || !succeeded && policy.failures {
+        LogSink.write(log_record(spec, policy, c))
+    }
+}
+
+priv fn log_record(spec: ServiceSpec, policy: LogPolicy, c: Completion) -> LogRecord {
+    let level: std.log.Level = match c.class {
+        "success" => std.log.Level.Info,
+        "fault" => std.log.Level.Error,
+        _ => policy.client_error_level,
+    }
+    let record = LogRecord {
+        level,
+        request_id: c.request_id.clone(),
+        operation: operation_label(c.operation),
+        status: c.status,
+        outcome: c.class.clone(),
+        latency_ns: c.latency_ns,
+        error: c.error.clone(),
+        cause: c.cause.clone(),
+        trace: c.trace,
+    }
+    if c.operation is .Some(name) {
+        if c.input is .Some(input) {
+            record.input = pick_members(spec.service, policy.input, input, served_input(spec, name, c.api_version))
+        }
+        if c.output is .Some(output) {
+            if spec.service.operation(name) is .Some(info) {
+                record.output = pick_members(spec.service, policy.output, output, info.output)
+            }
+        }
+    }
+    if c.error is .Some(name) && c.error_fields.is_some() {
+        if spec.service.error(name) is .Some(info) {
+            record.error_fields = pick_members(spec.service, policy.error, c.error_fields ?? std.json.Value.Null, info.members)
+        }
+    }
+    if !c.violations.is_empty() {
+        let all: Vec<std.json.Value> = []
+        for v in c.violations {
+            let b = std.json.object()
+            b.push("path", crucible.wire.json_str(v.path))
+            b.push("message", crucible.wire.json_str(v.message))
+            all.push(b.finish())
+        }
+        record.violations = .Some(crucible.wire.list_from(all))
+    }
+    record
+}
+
+/// The input members of `operation` as the release that read it declares them.
+priv fn served_input(spec: ServiceSpec, operation: str, version: Option<str>) -> Vec<crucible.wire.MemberInfo> {
+    let current: Vec<crucible.wire.MemberInfo> = []
+    let served: Vec<ServedOperation> = spec.served()
+    for op in served {
+        if op.descriptor.info.name != operation {
+            continue
+        }
+        if op.version.is_some() && op.version == version {
+            return op.descriptor.info.input.clone()
+        }
+        if op.version.is_none() {
+            current = op.descriptor.info.input.clone()
+        }
+    }
+    current
+}
+
+/// The members of `value` a record may carry: known, chosen and not sensitive.
+priv fn pick_members(service: crucible.wire.ServiceInfo, fields: Fields, value: std.json.Value, members: Vec<crucible.wire.MemberInfo>) -> Option<std.json.Value> {
+    let b = std.json.object()
+    let kept: bool = false
+    for member in members {
+        if !fields.keeps(member.name) {
+            continue
+        }
+        let .Some(held) = crucible.wire.json_get(value, member.name) else { continue }
+        let .Some(shown) = service.redactions.redact(held, member.redaction) else { continue }
+        b.push(member.name, shown)
+        kept = true
+    }
+    let out: std.json.Value = b.finish()
+    if kept { .Some(out) } else { .None }
+}

@@ -1,0 +1,384 @@
+/// Sealed pagination tokens. A `@paginated` operation hands its caller a token that says where
+/// the listing resumes; `TypedInterceptor.PageTokens` seals the service's cursor so the caller
+/// can neither read nor change it, nor use it for another listing, caller or filter, nor keep
+/// it forever. Nothing is stored: a token is checked by opening it.
+///
+/// The format is the reference runtime's, `p1.<key id>.<base64url(nonce ‖ ciphertext ‖ tag)>`
+/// with a 24-byte nonce and the same associated data, but not its cipher. Blood 0.0.20 has no
+/// XChaCha20, so each token's key is derived with HKDF-SHA256 from the first 16 nonce bytes and
+/// used once with ChaCha20-Poly1305 over the last 8. A random nonce is as safe here as there;
+/// a token of one runtime does not open in the other, and its caller starts the listing again.
+///
+/// A handler reads where to resume with `resume_page`, and seals the next cursor with
+/// `issue_page_token`.
+namespace crucible.server
+
+priv const PAGE_TOKENS: str = "page_tokens"
+priv const PAGE_KEY_DERIVATION: str = "crucible page tokens v1"
+priv const PAGE_KEY_FINGERPRINT: str = "crucible page tokens v1 fingerprint"
+priv const PAGE_TOKEN_SUBKEY: str = "crucible page tokens v1 token"
+/// The shortest secret a key is derived from.
+pub const PAGE_SECRET_MIN: u64 = 32
+priv const PAGE_TTL_MAX_S: u64 = 2592000
+
+/// Why page token keys, or their lifetime, cannot be used.
+@derive(std.Eq, std.Show, Copy)
+pub enum PageKeyError {
+    SecretTooShort,
+    InvalidId,
+    DuplicateId,
+    ReusedSecret,
+}
+
+pub fn PageKeyError.text(e: PageKeyError) -> str {
+    match e {
+        .SecretTooShort => "a page token secret is at least 32 bytes",
+        .InvalidId => "a page token key id is 1 to 16 characters of A-Z, a-z, 0-9, '_' and '-'",
+        .DuplicateId => "two page token keys share an id",
+        .ReusedSecret => "two page token keys share a secret: rotating a key means a new secret",
+    }
+}
+
+/// One derived key. Neither the secret nor the key is ever shown.
+priv struct PageKey {
+    id: str
+    key: [u8; 32]
+    fingerprint: [u8; 32]
+}
+
+/// The keys tokens are sealed and opened with: one current, and retired ones still accepted
+/// until the tokens they sealed expire. `PageSealer.Keys` wipes them when it ends.
+pub struct PageKeys {
+    priv keys: Vec<PageKey>
+}
+
+/// The current key. `secret` is at least 32 bytes from a cryptographic random source; it is
+/// not kept.
+pub fn PageKeys.new(id: str, secret: [u8]) -> PageKeys fails { PageKeyError } {
+    PageKeys { keys: [derive_page_key(id, secret)?] }
+}
+
+/// Also opens tokens that a retired key sealed.
+pub fn PageKeys.accept(mut keys: PageKeys, id: str, secret: [u8]) fails { PageKeyError } {
+    let key: PageKey = derive_page_key(id, secret)?
+    for other in keys.keys {
+        if other.id == key.id {
+            fail PageKeyError.DuplicateId
+        }
+        if crucible.compat_pure.ct_eq(other.fingerprint, key.fingerprint) {
+            fail PageKeyError.ReusedSecret
+        }
+    }
+    keys.keys.push(key)
+}
+
+priv fn page_key_id_is_valid(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len == 0u64 || bytes.len > crucible.wire.PAGE_KEY_MAX_ID {
+        return false
+    }
+    for b in bytes {
+        let letter: bool = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !letter && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn derive_page_key(id: str, secret: [u8]) -> PageKey fails { PageKeyError } {
+    if !page_key_id_is_valid(id) {
+        fail PageKeyError.InvalidId
+    }
+    if secret.len < PAGE_SECRET_MIN {
+        fail PageKeyError.SecretTooShort
+    }
+    PageKey { id: id.clone(), key: derive_32([], secret, PAGE_KEY_DERIVATION), fingerprint: derive_32([], secret, PAGE_KEY_FINGERPRINT) }
+}
+
+/// 32 bytes of HKDF-SHA256. That length always derives, so the failure cannot happen.
+priv fn derive_32(salt: [u8], secret: [u8], info: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let derived: Vec<u8> = try { crucible.compat_pure.hkdf_sha256_derive(salt, secret, info, 32u64)? } catch { crucible.compat_pure.HkdfError.OutputTooLong => [] }
+    let _ = std.slice.copy_bytes(mut out, derived.view_of())
+    crucible.compat_pure.wipe_slice(mut derived.view_of_mut())
+    out
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PageLimits {
+    /// How long a token is good for, in seconds: from one to 30 days.
+    pub ttl_s: u64 = 86400u64
+    /// The largest cursor, at most 4096 bytes.
+    pub max_cursor: u64 = 4096u64
+}
+
+/// The shape of the tokens a sealer writes.
+@derive(std.Eq, std.Show, Copy)
+pub struct PageShape {
+    pub limits: PageLimits
+    pub key_id: u64
+}
+
+/// Seals and opens page tokens. It alone holds the keys.
+pub service PageSealer {
+    fn shape() -> PageShape
+
+    /// `cursor` sealed to `binding`; `.None` when it is over the limit or there is no
+    /// randomness.
+    fn seal(binding: [u8], cursor: [u8]) -> Option<str>
+
+    /// The cursor `token` seals, if it opens with `binding` and has not expired.
+    fn open(binding: [u8], token: str) -> Option<Vec<u8>>
+}
+
+pub layer PageSealer.Keys(move keys: PageKeys, limits: PageLimits): PageSealer needs { std.sys.Clock, std.sys.Random } {
+    let held: PageKeyRing = hold_page_keys(move keys)
+    defer wipe_page_keys(move held)
+
+    fn shape() -> PageShape {
+        let id: u64 = match held.keys.get_view(0u64) {
+            .Some(key) => key.id.len(),
+            .None => 0u64,
+        }
+        PageShape { limits, key_id: id }
+    }
+
+    fn seal(binding: [u8], cursor: [u8]) -> Option<str> {
+        let nonce: Vec<u8> = try { std.sys.Random.bytes(crucible.wire.PAGE_TOKEN_NONCE)? } catch { std.os.Errno { .. } => return .None }
+        seal_page(held, limits, nonce.view_of(), epoch_seconds(), binding, cursor)
+    }
+
+    fn open(binding: [u8], token: str) -> Option<Vec<u8>> {
+        open_page(held, epoch_seconds(), binding, token)
+    }
+}
+
+/// Keys that must be wiped before they go.
+priv linear struct PageKeyRing {
+    keys: Vec<PageKey>
+}
+
+priv fn hold_page_keys(move keys: PageKeys) -> PageKeyRing {
+    PageKeyRing { keys: keys.keys }
+}
+
+priv fn wipe_page_keys(move ring: PageKeyRing) {
+    let PageKeyRing { keys } = move ring
+    for held in mut keys {
+        held.key = [0u8; 32]
+    }
+}
+
+priv fn epoch_seconds() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 { 0u64 } else { ns.to_u64() / 1000000000u64 }
+}
+
+/// A token's own key and the 12-byte nonce it is used with once.
+@derive(Copy)
+priv struct TokenKey {
+    key: [u8; 32]
+    nonce: [u8; 12]
+}
+
+priv fn token_key(key: PageKey, nonce: [u8]) -> Option<TokenKey> {
+    if nonce.len != crucible.wire.PAGE_TOKEN_NONCE {
+        return .None
+    }
+    let short: [u8; 12] = [0u8; 12]
+    for i in 0u64..8u64 {
+        short[i + 4u64] = nonce[i + 16u64]
+    }
+    .Some(TokenKey { key: derive_32(nonce[0u64..16u64], key.key, PAGE_TOKEN_SUBKEY), nonce: short })
+}
+
+priv fn seal_page(ring: PageKeyRing, limits: PageLimits, nonce: [u8], now_s: u64, binding: [u8], cursor: [u8]) -> Option<str> {
+    if cursor.len > std.num.min(limits.max_cursor, crucible.wire.PAGE_TOKEN_MAX_CURSOR) {
+        return .None
+    }
+    let .Some(key) = ring.keys.get_view(0u64) else { return .None }
+    let .Some(once) = token_key(key, nonce) else { return .None }
+    let plain: Vec<u8> = crucible.wire.page_token_plaintext(now_s.saturating_add(limits.ttl_s), cursor)
+    let aad: Vec<u8> = crucible.wire.page_token_aad(key.id, binding)
+    let done: Result<Vec<u8>, crucible.compat_pure.AeadError> = try { .Ok(crucible.compat_pure.chacha20_poly1305_seal_slice(once.key, once.nonce, aad.view_of(), plain.view_of())?) } catch { error => .Err(error) }
+    crucible.compat_pure.wipe_slice(mut once.key)
+    let .Ok(sealed) = done else { return .None }
+    let out: Vec<u8> = nonce.to_vec()
+    for b in sealed {
+        out.push(b)
+    }
+    .Some(crucible.wire.page_token_text(key.id, out.view_of()))
+}
+
+priv fn open_page(ring: PageKeyRing, now_s: u64, binding: [u8], token: str) -> Option<Vec<u8>> {
+    let .Some(parts) = crucible.wire.page_token_parts(token) else { return .None }
+    for key in ring.keys {
+        if key.id != parts.key_id {
+            continue
+        }
+        let .Some(once) = token_key(key, parts.nonce.view_of()) else { return .None }
+        let aad: Vec<u8> = crucible.wire.page_token_aad(key.id, binding)
+        let opened: Result<Vec<u8>, crucible.compat_pure.AeadError> = try { .Ok(crucible.compat_pure.chacha20_poly1305_open_slice(once.key, once.nonce, aad.view_of(), parts.sealed.view_of())?) } catch { error => .Err(error) }
+        crucible.compat_pure.wipe_slice(mut once.key)
+        let .Ok(plain) = opened else { return .None }
+        let .Some((expires, cursor)) = crucible.wire.page_token_open_plaintext(plain.view_of()) else { return .None }
+        return if now_s > expires { .None } else { .Some(cursor) }
+    }
+    .None
+}
+
+/// Part of a request's context: what its tokens are bound to, and where it resumes.
+@derive(std.Eq)
+priv struct PageSession {
+    active: bool = false
+    binding: Vec<u8> = []
+    resumed: Option<Vec<u8>> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct PageOptions {
+    /// Which operations it covers, of those with pagination.
+    pub scope: Scope = Scope.Every
+    /// Lets requests that name no caller share one binding, on operations that admit them.
+    pub allow_anonymous: bool = false
+}
+
+/// Opens the page token of every covered `@paginated` operation before its handler runs. One
+/// that does not open is the service's validation error, or what `Refusals.page_token` says.
+pub layer TypedInterceptor.PageTokens(options: PageOptions): TypedInterceptor needs { TypedInterceptor, PageSealer, CallerBinding, Refusals } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        prepare_pages(spec, options)?
+        p.register(PAGE_TOKENS)
+        TypedInterceptor.prepare(spec, mut p)?
+    }
+
+    fn around(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput {
+        if !options.scope.applies(op.descriptor.info) {
+            return TypedInterceptor.around(spec, op, ctx, input)
+        }
+        let refused: Option<Failure> = try {
+            open_scope(spec, op, ctx, options, input)?
+            .None
+        } catch { OpError { failure } => .Some(failure) }
+        match refused {
+            .Some(failure) => WireOutput.Failed { failure },
+            .None => TypedInterceptor.around(spec, op, ctx, input),
+        }
+    }
+}
+
+priv fn open_scope(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, options: PageOptions, input: std.json.Value) needs { PageSealer, CallerBinding, Refusals } fails { OpError } {
+    let .Some(pagination) = op.descriptor.pagination else { return }
+    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
+    let member: str = pagination.input_token.name.clone()
+    if !json_is_object(input) {
+        fail OpError { failure: Failure.internal("${info.name}: the input is not an object, so its page token cannot be read") }
+    }
+    let bound: std.json.Value = json_without(input, member)
+    if pagination.page_size is .Some(size) {
+        bound = json_without(bound, size.name)
+    }
+    let caller: Option<str> = bind_caller("PageTokens", ctx, op, options.allow_anonymous)?
+    let preimage: Vec<u8> = crucible.wire.page_binding_preimage(spec.service.id, info.id, caller, bound)
+    let digest: [u8; 32] = crucible.compat_pure.sha256(preimage.view_of())
+    let session = PageSession { active: true, binding: slice_bytes(digest) }
+    let sent: std.json.Value = crucible.wire.json_get(input, member) ?? std.json.Value.Null
+    if sent != std.json.Value.Null {
+        let .Some(token) = crucible.wire.json_as_str(sent) else {
+            fail OpError { failure: Failure.internal("${info.name}: the page token member `$member` is not a string") }
+        }
+        if !token.is_empty() {
+            let .Some(cursor) = PageSealer.open(digest, token) else {
+                fail OpError { failure: Refusals.page_token(crucible.wire.Rejection.constraint(member, "the pagination token is not valid for this request; start the listing again")) }
+            }
+            session.resumed = .Some(cursor)
+        }
+    }
+    ctx.state.with { mut s => s.page = session.clone() }
+}
+
+priv fn slice_bytes(bytes: [u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
+priv fn page_session(ctx: RequestContext) -> PageSession fails { OpError } {
+    let session: PageSession = ctx.state.with { mut s => s.page.clone() }
+    if !session.active {
+        fail OpError { failure: Failure.internal("no page token scope on the request: install TypedInterceptor.PageTokens, and call this from a @paginated operation") }
+    }
+    session
+}
+
+/// The cursor the request resumes from; `.None` on the first page.
+pub fn resume_page(ctx: RequestContext) -> Option<Vec<u8>> fails { OpError } {
+    page_session(ctx)?.resumed
+}
+
+/// The token that resumes this request's listing at `cursor`.
+pub fn issue_page_token(ctx: RequestContext, cursor: [u8]) -> str needs { PageSealer } fails { OpError } {
+    let session: PageSession = page_session(ctx)?
+    let max: u64 = PageSealer.shape().limits.max_cursor
+    if cursor.len > max {
+        fail OpError { failure: Failure.internal("a page cursor is at most $max bytes, and this one is ${cursor.len}") }
+    }
+    let .Some(token) = PageSealer.seal(session.binding.view_of(), cursor) else {
+        fail OpError { failure: Failure.internal("a page token could not be sealed") }
+    }
+    token
+}
+
+priv fn prepare_pages(spec: ServiceSpec, options: PageOptions) needs { PageSealer } fails { BuildError } {
+    check_scope(options.scope)?
+    let shape: PageShape = PageSealer.shape()
+    if shape.limits.ttl_s < 1u64 || shape.limits.ttl_s > PAGE_TTL_MAX_S {
+        fail BuildError.Prepare { reason: "a page token lifetime is from one second to 30 days, not ${shape.limits.ttl_s} s" }
+    }
+    let max: u64 = shape.limits.max_cursor
+    if max < 1u64 || max > crucible.wire.PAGE_TOKEN_MAX_CURSOR {
+        fail BuildError.Prepare { reason: "a page cursor is from 1 to ${crucible.wire.PAGE_TOKEN_MAX_CURSOR} bytes, not $max" }
+    }
+    let longest: u64 = crucible.wire.page_token_length(shape.key_id, max) ?? std.u64.MAX
+    let problems: Vec<str> = []
+    let open: Vec<str> = []
+    for op in spec.served() {
+        let .Some(pagination) = op.descriptor.pagination else { continue }
+        if !options.scope.applies(op.descriptor.info) {
+            continue
+        }
+        if !options.allow_anonymous && !op.requires_authentication() {
+            open.push(op.label())
+        }
+        let member: str = pagination.input_token.name.clone()
+        if pagination.input_token_map {
+            problems.push("${op.label()}: PageTokens seals string tokens, and the page token `$member` is a map; leave the operation out of its scope")
+        }
+        // A token the model's `@length` refuses on the way back would fail only for a long
+        // cursor, at run time.
+        let .Some(limit) = pagination.input_token_max_length else { continue }
+        if longest > limit {
+            let remedy: str = match crucible.wire.page_cursor_capacity(shape.key_id, limit) {
+                .Some(fit) => "lower max_cursor to $fit or raise the model's `@length`",
+                .None => "no cursor fits that limit; raise the model's `@length`",
+            }
+            problems.push("${op.label()}: the longest page token PageTokens issues is $longest characters (a cursor of $max bytes), and the page token `$member` allows $limit; $remedy")
+        }
+    }
+    if !open.is_empty() {
+        problems.push(anonymous_problem("PageTokens", open))
+    }
+    if !problems.is_empty() {
+        fail BuildError.Prepare { reason: join_with(problems, "; ") }
+    }
+}
+
+priv fn join_with(parts: Vec<str>, separator: str) -> str {
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(separator)
+        }
+        out.push(parts.get_cloned(i) ?? "")
+    }
+    out
+}

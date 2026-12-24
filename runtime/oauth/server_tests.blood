@@ -1,0 +1,487 @@
+/// The endpoints as a browser, a client and an attacker see them. Ports the public-client
+/// session of `e2e/weather-service/tests/mcp_oauth_server.rs`.
+namespace crucible.oauth
+
+priv const API: str = "https://api.example.com"
+priv const API_RESOURCE: str = "https://api.example.com/mcp"
+priv const WEB_CALLBACK: str = "https://client.example/callback"
+priv const WEB_ORIGIN: str = "https://client.example"
+priv const WEB_CLIENT: str = "https://client.example/metadata"
+priv const FORM: str = "application/x-www-form-urlencoded"
+priv const JSON: str = "application/json"
+
+/// What `OAuthServer.handle` needs.
+pub bundle ServerEnv = {
+    OAuthStore, CimdStore, CimdSource, DcrRateLimiter, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+}
+
+/// Every service of a server under test.
+pub bundle ServerTest = { FlowTest, CimdSource.None }
+
+priv fn api_core() -> OAuthCore fails { OAuthSetupError } {
+    let config = OAuthConfig.new(API, "https://console.example/consent")?
+    config.resources = [API_RESOURCE]
+    config.scopes = ["weather/photos:write", "weather/mcp"]
+    OAuthCore.new(config)
+}
+
+priv fn api_options() -> OAuthServerOptions {
+    OAuthServerOptions { allowed_hosts: .Some(["api.example.com"]), allowed_origins: [WEB_ORIGIN], dcr: true }
+}
+
+/// With registration, and metadata documents of one trusted origin.
+priv fn api_server() -> OAuthServer needs { std.sys.Random } fails { OAuthError, OAuthSetupError } {
+    OAuthServer.with_cimd(api_core()?, api_options(), CimdPolicy.allowlist(["https://client.example/"])?)?
+}
+
+priv fn header(r: OAuthHttpResponse, name: str) -> str {
+    r.headers.get(name) ?? "(absent)"
+}
+
+/// A request with these headers, to the allowed host unless they name one.
+priv fn sent(method: str, target: str, headers: Vec<(str, str)>, body: str) -> OAuthHttpRequest {
+    let (path, query) = split_at_first(target, "?") ?? (target.clone(), "")
+    let list = crucible.wire.Headers.new()
+    for (name, value) in headers {
+        list.push(name, value)
+    }
+    if !list.contains("host") {
+        list.set("host", "API.example.com")
+    }
+    let bytes: [u8] = body
+    OAuthHttpRequest {
+        method: method.clone(),
+        path,
+        query: if target.contains("?") { .Some(query) } else { .None },
+        headers: list,
+        body: bytes.to_vec(),
+        peer: .Some("192.0.2.1"),
+    }
+}
+
+/// The response to a request the server owns. One it does not own gets status 404.
+priv fn send(s: OAuthServer, r: OAuthHttpRequest) -> OAuthHttpResponse needs { ServerEnv } {
+    s.handle(r) ?? empty_response(404u16)
+}
+
+priv fn get(s: OAuthServer, target: str) -> OAuthHttpResponse needs { ServerEnv } {
+    send(s, sent("GET", target, [], ""))
+}
+
+/// A POST from the allowed page: `status body`, or a note about a missing header.
+priv fn post(s: OAuthServer, path: str, media: str, body: str) -> str needs { ServerEnv } {
+    let r = send(s, sent("POST", path, [("content-type", media.clone()), ("origin", WEB_ORIGIN)], body))
+    if header(r, "cache-control") != "no-store" || header(r, "pragma") != "no-cache" {
+        return "may be cached"
+    }
+    if header(r, "access-control-allow-origin") != WEB_ORIGIN || header(r, "vary") != "Origin" {
+        return "not readable by the page"
+    }
+    "${r.status} ${r.body}"
+}
+
+/// A text member of a JSON body.
+priv fn member(answer: str, name: str) -> str {
+    let at: u64 = answer.find("{") ?? return "(no body)"
+    let body: view str = answer[at..]
+    let root = crucible.wire.parse_json_opt(body.to_owned()) ?? return "(bad body)"
+    match crucible.wire.json_get(root, name) {
+        .Some(v) => crucible.wire.json_as_str(v) ?? "(not text)",
+        .None => "(absent)",
+    }
+}
+
+priv fn authorization(id: str, callback: str) -> str {
+    let query: str = ""
+    let pairs: Vec<(str, str)> = [
+        ("client_id", id.clone()),
+        ("redirect_uri", callback.clone()),
+        ("resource", API_RESOURCE),
+        ("scope", "weather/mcp weather/photos:write"),
+        ("response_type", "code"),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", CHALLENGE),
+        ("state", "one & two"),
+    ]
+    for (name, value) in pairs {
+        if !query.is_empty() {
+            query.push("&")
+        }
+        query.push(name)
+        query.push("=")
+        std.url.encode_form(mut query, value)
+    }
+    "/oauth/authorize?$query"
+}
+
+/// Registers the web client through the endpoint.
+priv fn registered_id(s: OAuthServer) -> str needs { ServerEnv } {
+    member(post(s, "/oauth/register", JSON, "{\"redirect_uris\":[\"$WEB_CALLBACK\"]}"), "client_id")
+}
+
+/// The token request that follows an approved visit to `target`.
+priv fn approved_form(s: OAuthServer, target: str, id: str) -> str needs { ServerEnv } fails { OAuthError } {
+    let visit = get(s, target)
+    let tx: str = url_param(header(visit, "location"), "tx")
+    let pending = s.core().inspect_transaction(tx)?
+    let decision = Approval { subject: "service-account", approved_scopes: pending.scopes.clone() }
+    let code: str = url_param(s.core().approve_transaction(tx, decision)?.redirect_url, "code")
+    "grant_type=authorization_code&client_id=$id&code=$code&code_verifier=$VERIFIER&redirect_uri=$WEB_CALLBACK&resource=$API_RESOURCE"
+}
+
+test "discovery is public, cacheable and answers GET and HEAD only" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        for method in ["GET", "HEAD"] {
+            let r = send(s, sent(method, "/.well-known/oauth-authorization-server", [("origin", "https://any.example")], ""))
+            assert r.status == 200u16 && header(r, "cache-control") == "public, max-age=3600"
+            assert header(r, "access-control-allow-origin") == "*" && header(r, "content-type") == JSON
+            assert header(r, "pragma") == "(absent)" && member(r.body, "issuer") == API
+            assert r.body.contains("\"client_id_metadata_document_supported\":true")
+        }
+        let r = send(s, sent("POST", "/.well-known/oauth-authorization-server", [], ""))
+        assert r.status == 405u16 && header(r, "allow") == "GET, HEAD"
+        assert send(s, sent("GET", "/.well-known/oauth-authorization-server", [("host", "evil.example")], "")).status == 403u16
+    }
+}
+
+test "only configured paths are owned, and they match exactly" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let config = OAuthConfig.new("https://api.example:8443/tenant/", "https://console.example/consent")?
+        let s = OAuthServer.new(OAuthCore.new(config), OAuthServerOptions { allowed_hosts: .Some(["api.example:8443"]) })?
+        for (path, status) in [
+            ("/.well-known/oauth-authorization-server/tenant", 200u16),
+            ("/.well-known/oauth-authorization-server", 404u16),
+            ("/oauth/register", 404u16),
+            ("/oauth/token", 405u16),
+            ("/oauth/revoke", 405u16),
+            ("/oauth/authorize", 400u16),
+            ("/oauth/token/", 404u16),
+            ("/OAuth/token", 404u16),
+            ("/oauth/%74oken", 404u16),
+            ("/", 404u16),
+        ] {
+            let r = sent("GET", path, [("host", "API.EXAMPLE:8443")], "")
+            assert send(s, r).status == status && s.owns(path) == (status != 404u16)
+        }
+    }
+}
+
+test "ambiguous or foreign hosts, origins and media types are refused before the body" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        for (path, media, other) in [("/oauth/register", JSON, FORM), ("/oauth/token", FORM, JSON), ("/oauth/revoke", FORM, JSON)] {
+            let typed: (str, str) = ("content-type", media.clone())
+            let cases: Vec<(u16, Vec<(str, str)>)> = [
+                (403u16, [typed.clone(), ("host", "api.example.com:443")]),
+                (403u16, [typed.clone(), ("host", "")]),
+                (403u16, [typed.clone(), ("host", "api.example.com"), ("host", "api.example.com")]),
+                (403u16, [typed.clone(), ("origin", "https://other.example")]),
+                (403u16, [typed.clone(), ("origin", "null")]),
+                (403u16, [typed.clone(), ("origin", "https://CLIENT.example")]),
+                (403u16, [typed.clone(), ("origin", WEB_ORIGIN), ("origin", WEB_ORIGIN)]),
+                (415u16, []),
+                (415u16, [("content-type", other.clone())]),
+                (415u16, [typed.clone(), typed.clone()]),
+                (415u16, [("content-type", "$media, $other")]),
+            ]
+            for (status, headers) in cases {
+                let r = send(s, sent("POST", path, headers, "bad"))
+                assert r.status == status && header(r, "cache-control") == "no-store" && header(r, "pragma") == "no-cache"
+                assert header(r, "access-control-allow-origin") == "(absent)"
+            }
+            assert post(s, path, "text/plain", "bad") == "415 {\"error\":\"invalid_request\",\"error_description\":\"Expected Content-Type $media\"}"
+            let oversized: str = "token=unknown&grant_type=password&pad=${"x".repeat(16_385)}"
+            assert post(s, path, media, oversized) == "400 {\"error\":\"invalid_request\"}"
+        }
+        let refused = s.refuse_body(sent("POST", "/oauth/token", [("content-type", FORM), ("origin", WEB_ORIGIN)], ""))
+        assert refused.status == 400u16 && refused.body == "{\"error\":\"invalid_request\"}" && header(refused, "vary") == "Origin"
+        assert s.refuse_body(sent("POST", "/oauth/token", [], "")).status == 415u16
+    }
+}
+
+test "a preflight allows a POST with a content type from an allowed page" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        let ask: Vec<(str, str)> = [("origin", WEB_ORIGIN), ("access-control-request-method", "POST")]
+        for path in ["/oauth/register", "/oauth/token", "/oauth/revoke"] {
+            for names in ["Content-Type", "content-type", ""] {
+                let headers: Vec<(str, str)> = ask.clone()
+                if !names.is_empty() {
+                    headers.push(("access-control-request-headers", names.clone()))
+                }
+                let r = send(s, sent("OPTIONS", path, headers, ""))
+                assert r.status == 204u16 && header(r, "access-control-allow-origin") == WEB_ORIGIN && header(r, "vary") == "Origin"
+                assert header(r, "access-control-allow-methods") == "POST, OPTIONS"
+                assert header(r, "access-control-allow-headers") == "Content-Type" && header(r, "access-control-max-age") == "600"
+            }
+        }
+        let refused: Vec<Vec<(str, str)>> = [
+            [("origin", WEB_ORIGIN), ("access-control-request-method", "PUT"), ("access-control-request-headers", "Content-Type")],
+            [("origin", WEB_ORIGIN), ("access-control-request-method", "POST"), ("access-control-request-headers", "Content-Type, X-Example")],
+            [("origin", WEB_ORIGIN), ("access-control-request-method", "POST"), ("access-control-request-headers", "Authorization")],
+            [("origin", WEB_ORIGIN)],
+            [("origin", "https://other.example"), ("access-control-request-method", "POST")],
+            [("access-control-request-method", "POST")],
+        ]
+        for headers in refused {
+            let r = send(s, sent("OPTIONS", "/oauth/token", headers, ""))
+            assert r.status == 403u16 && header(r, "access-control-allow-methods") == "(absent)"
+        }
+        // Without allowed origins the method simply does not exist.
+        let closed = OAuthServer.new(api_core()?, OAuthServerOptions {})?
+        let r = send(closed, sent("OPTIONS", "/oauth/token", [], ""))
+        assert r.status == 405u16 && header(r, "allow") == "POST"
+        let visit = send(s, sent("POST", "/oauth/authorize", [], ""))
+        assert visit.status == 405u16 && header(visit, "allow") == "GET"
+    }
+}
+
+/// Admits two registrations from the expected peer.
+priv layer TwoRegistrations: DcrRateLimiter {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn allow(key: str) -> bool fails { OAuthStoreError } {
+        if key != "192.0.2.1" {
+            fail OAuthStoreError.Internal
+        }
+        std.sync.Shared.with_mutex(count, { mut c =>
+            c += 1
+            c <= 2
+        })
+    }
+}
+
+test "registration echoes the profile, and is limited by peer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        provide { TwoRegistrations } {
+            let s = api_server()?
+            pass(100)
+            let uris: str = "\"redirect_uris\":[\"$WEB_CALLBACK\"]"
+            let first: str = post(s, "/oauth/register", JSON, "{$uris,\"token_endpoint_auth_method\":\"none\"}")
+            let id: str = member(first, "client_id")
+            assert id.starts_with("dcr_")
+            assert first == "201 {\"client_id\":\"$id\",\"client_id_issued_at\":100,\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"redirect_uris\":[\"$WEB_CALLBACK\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+            assert member(post(s, "/oauth/register", JSON, "{$uris,\"client_name\":\"Example client\"}"), "client_name") == "Example client"
+            assert post(s, "/oauth/register", JSON, "{$uris}") == "429 {\"error\":\"temporarily_unavailable\"}"
+            // Malformed metadata is refused before the limiter counts it.
+            for body in ["", "[]", "{$uris,\"token_endpoint_auth_method\":null}", "{\"redirect_uris\":1}", "{$uris,$uris}"] {
+                assert post(s, "/oauth/register", JSON, body) == "400 {\"error\":\"invalid_client_metadata\"}"
+            }
+            let anonymous = sent("POST", "/oauth/register", [("content-type", JSON)], "{$uris}")
+            anonymous.peer = .None
+            assert send(s, anonymous).status == 500u16
+        }
+        let s = api_server()?
+        assert post(s, "/oauth/register", JSON, "{\"redirect_uris\":[\"http://evil.example/\"]}") == "400 {\"error\":\"invalid_redirect_uri\"}"
+    }
+}
+
+test "authorization errors go to the callback only once it is verified" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        let id: str = registered_id(s)
+        let path: str = authorization(id, WEB_CALLBACK)
+        let direct: Vec<(str, str)> = [
+            (authorization("dcr_unknown", WEB_CALLBACK), "invalid_client"),
+            (authorization("https://other.example/id", WEB_CALLBACK), "invalid_client"),
+            (authorization("", WEB_CALLBACK), "invalid_client"),
+            (authorization(id, "https://other.example/callback"), "invalid_redirect_uri"),
+            (authorization(id, ""), "invalid_redirect_uri"),
+            ("$path&state=second", "invalid_request"),
+            ("$path&state=", "invalid_request"),
+            ("$path&x=%FF", "invalid_request"),
+            ("/oauth/authorize", "invalid_request"),
+            (path.replace("response_type=code&", "").replace("one+%26+two", "x".repeat(1025)), "invalid_request"),
+        ]
+        for (target, code) in direct {
+            let r = get(s, target)
+            assert r.status == 400u16 && r.body == "{\"error\":\"$code\"}" && header(r, "location") == "(absent)"
+        }
+        let returned: Vec<(str, str)> = [
+            (path.replace("weather%2Fmcp", "forbidden"), "invalid_scope"),
+            (path.replace("response_type=code&", ""), "invalid_request"),
+            (path.replace("response_type=code&", "response_type=token&"), "unsupported_response_type"),
+            (path.replace("=S256", "=plain"), "invalid_request"),
+            (path.replace("%2Fmcp&scope", "%2Fother&scope"), "invalid_target"),
+            ("$path&response_mode=fragment", "invalid_request"),
+        ]
+        for (target, code) in returned {
+            let r = get(s, target)
+            let location: str = header(r, "location")
+            assert r.status == 302u16 && r.body == "" && location == "$WEB_CALLBACK?error=$code&state=one+%26+two&iss=https%3A%2F%2Fapi.example.com"
+            assert header(r, "referrer-policy") == "no-referrer" && header(r, "cache-control") == "no-store"
+            // The same mistake with another callback is answered here instead.
+            assert get(s, target.replace("client.example", "evil.example")).status == 400u16
+        }
+        assert MemoryOAuthStoreCtrl.counts().transactions == 0
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        let down = get(s, path)
+        assert down.status == 503u16 && down.body == "{\"error\":\"temporarily_unavailable\"}"
+    }
+}
+
+test "the query has the same byte limit as a body" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        let prefix: str = "${authorization(registered_id(s), WEB_CALLBACK)}&pad="
+        let used: u64 = prefix.len() - "/oauth/authorize?".len()
+        assert get(s, "$prefix${"x".repeat(16_384 - used)}").status == 302u16
+        let r = get(s, "$prefix${"x".repeat(16_385 - used)}")
+        assert r.status == 400u16 && r.body == "{\"error\":\"invalid_request\"}" && header(r, "location") == "(absent)"
+    }
+}
+
+test "a client URL is resolved through the cache, and its consent outlives the cache" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        pass(100)
+        let record = ClientRecord {
+            client_id: WEB_CLIENT,
+            kind: ClientKind.Cimd,
+            client_name: .None,
+            redirect_uris: [WEB_CALLBACK],
+            expires_at: std.u64.MAX,
+        }
+        let _ = CimdStore.put_cimd(WEB_CLIENT, 100, CimdEntry { client: .Some(record), fresh_until: 400 })?
+        let tx: str = url_param(header(get(s, authorization(WEB_CLIENT, WEB_CALLBACK)), "location"), "tx")
+        let pending = s.core().inspect_transaction(tx)?
+        assert pending.client_id == WEB_CLIENT && pending.expires_at == 700
+        assert url_param(s.core().deny_transaction(tx)?.redirect_url, "error") == "access_denied"
+        // Stale, and the source refuses: this client cannot start another.
+        pass(300)
+        assert get(s, authorization(WEB_CLIENT, WEB_CALLBACK)).body == "{\"error\":\"invalid_client\"}"
+        // A server without metadata documents never treats a URL as a client.
+        let plain = OAuthServer.new(api_core()?, api_options())?
+        assert get(plain, authorization(WEB_CLIENT, WEB_CALLBACK)).status == 400u16
+    }
+}
+
+test "the token endpoint refuses client authentication" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        let id: str = registered_id(s)
+        let exchange: str = approved_form(s, authorization(id, WEB_CALLBACK), id)?
+        for field in ["client_secret", "client_assertion"] {
+            assert post(s, "/oauth/token", FORM, "$exchange&$field=secret") == "400 {\"error\":\"invalid_client\"}"
+        }
+        let typed: (str, str) = ("content-type", FORM)
+        let basic: (str, str) = ("authorization", "Basic dGVzdA==")
+        let mixed: Vec<(Vec<(str, str)>, str)> = [
+            ([typed.clone(), basic.clone()], "client_secret=s"),
+            ([typed.clone(), basic.clone()], "client_assertion=a"),
+            ([typed.clone()], "client_secret=s&client_assertion=a"),
+            ([typed.clone(), ("authorization", "malformed")], "x=1"),
+            ([typed.clone(), ("authorization", "B@d x")], "x=1"),
+            ([typed.clone(), ("authorization", "")], "x=1"),
+            ([typed.clone(), basic.clone(), basic.clone()], "x=1"),
+        ]
+        for (headers, extra) in mixed {
+            let r = send(s, sent("POST", "/oauth/token", headers, "$exchange&$extra"))
+            assert r.status == 400u16 && r.body == "{\"error\":\"invalid_request\"}" && header(r, "www-authenticate") == "(absent)"
+        }
+        for scheme in ["Basic", "Bearer"] {
+            let r = send(s, sent("POST", "/oauth/token", [typed.clone(), ("authorization", "$scheme dGVzdA==")], exchange))
+            assert r.status == 401u16 && r.body == "{\"error\":\"invalid_client\"}"
+            assert header(r, "www-authenticate") == "$scheme realm=\"oauth\""
+        }
+        // None of those attempts spent the code.
+        assert post(s, "/oauth/token", FORM, exchange).starts_with("200 ")
+    }
+}
+
+test "malformed token and revocation forms are refused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        for (path, form, code) in [
+            ("/oauth/token", "", "invalid_request"),
+            ("/oauth/token", "grant_type=", "invalid_request"),
+            ("/oauth/token", "grant_type=refresh_token&grant%5ftype=password", "invalid_request"),
+            ("/oauth/token", "grant_type=password", "unsupported_grant_type"),
+            ("/oauth/token", "grant_type=client_credentials&client_id=a&client_secret=b", "unsupported_grant_type"),
+            ("/oauth/token", "grant_type=authorization_code&code=x", "invalid_request"),
+            ("/oauth/token", "grant_type=authorization_code&code=x&client_id=y&code_verifier=z", "invalid_grant"),
+            ("/oauth/token", "grant_type=refresh_token", "invalid_request"),
+            ("/oauth/token", "grant_type=refresh_token&refresh_token=unknown", "invalid_grant"),
+            ("/oauth/revoke", "", "invalid_request"),
+            ("/oauth/revoke", "token=", "invalid_request"),
+            ("/oauth/revoke", "token=a&token=b", "invalid_request"),
+            ("/oauth/revoke", "token=a&extra=%FF", "invalid_request"),
+        ] {
+            assert post(s, path, FORM, form) == "400 {\"error\":\"$code\"}"
+        }
+        assert post(s, "/oauth/revoke", FORM, "token=unknown") == "200 "
+        MemoryOAuthStoreCtrl.set_unavailable(true)
+        assert post(s, "/oauth/revoke", FORM, "token=oat_${"A".repeat(43)}") == "503 {\"error\":\"temporarily_unavailable\"}"
+    }
+}
+
+/// Allows every grant with the scopes of its token.
+priv layer AllowGrants: GrantAuthorizer {
+    fn check_grant(grant: GrantRecord, access: AccessTokenRecord, _h: crucible.wire.Headers) -> GrantCheck {
+        GrantCheck.Allow {
+            principal: crucible.auth.Principal.new(grant.subject, API, crucible.auth.TokenKind.Access).with_scopes(access.scopes),
+        }
+    }
+}
+
+/// Whether the resource server accepts `token` now.
+priv fn admits(token: str) -> bool needs { OAuthStore, GrantAuthorizer, std.sys.Clock } {
+    verify_access_token(token, API_RESOURCE, crucible.wire.Headers.new()) is .Authenticated(_)
+}
+
+test "a public client signs in, refreshes, is caught replaying, and revokes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest, AllowGrants } {
+        let s = api_server()?
+        pass(100)
+        let id: str = registered_id(s)
+        let path: str = authorization(id, WEB_CALLBACK)
+        let exchange: str = approved_form(s, path, id)?
+        let first: str = post(s, "/oauth/token", FORM, exchange)
+        let access: str = member(first, "access_token")
+        let spent: str = member(first, "refresh_token")
+        assert first == "200 {\"access_token\":\"$access\",\"expires_in\":300,\"refresh_token\":\"$spent\",\"scope\":\"weather/mcp weather/photos:write\",\"token_type\":\"Bearer\"}"
+        assert admits(access)
+        assert post(s, "/oauth/token", FORM, exchange) == "400 {\"error\":\"invalid_grant\"}"
+
+        let refresh: str = "grant_type=refresh_token&client_id=$id&refresh_token=$spent"
+        assert post(s, "/oauth/token", FORM, "$refresh&scope=&scope=weather/mcp") == "400 {\"error\":\"invalid_request\"}"
+        // Empty parameters count as omitted.
+        let next: str = post(s, "/oauth/token", FORM, "$refresh&scope=&resource")
+        assert next.starts_with("200 ") && member(next, "scope") == member(first, "scope") && member(next, "refresh_token") != spent
+        let active: str = member(next, "access_token")
+        assert admits(active)
+        assert post(s, "/oauth/token", FORM, refresh) == "400 {\"error\":\"invalid_grant\"}"
+        assert !admits(access) && !admits(active)
+        assert post(s, "/oauth/revoke", FORM, "token=$active") == "200 "
+
+        let again: str = post(s, "/oauth/token", FORM, approved_form(s, "$path&response_mode=query", id)?)
+        let live: str = member(again, "access_token")
+        assert post(s, "/oauth/revoke", FORM, "token=$live&client_id=dcr_other") == "200 " && admits(live)
+        assert post(s, "/oauth/revoke", FORM, "token=$live&client_id=$id") == "200 " && !admits(live)
+    }
+}
+
+test "a refusal by the host's middleware keeps its status in the OAuth form" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, ServerTest } {
+        let s = api_server()?
+        let r = sent("POST", "/oauth/token", [("content-type", FORM), ("origin", WEB_ORIGIN)], "")
+        let missing = s.refuse(r, crucible.wire.FrameworkError.UnknownOperation)
+        assert missing.status == 404u16 && missing.body == "{\"error\":\"invalid_request\"}" && header(missing, "cache-control") == "no-store"
+        let unknown = s.refuse(r, crucible.wire.FrameworkError.Unauthenticated)
+        assert unknown.status == 401u16 && header(unknown, "www-authenticate") == "Bearer" && header(unknown, "vary") == "Origin"
+        let method = s.refuse(r, crucible.wire.FrameworkError.MethodNotAllowed { allowed: ["GET", "HEAD"] })
+        assert method.status == 405u16 && header(method, "allow") == "GET, HEAD"
+        // A method that would split the header is left out.
+        let hostile = s.refuse(r, crucible.wire.FrameworkError.MethodNotAllowed { allowed: ["GET\r\nx: y"] })
+        assert hostile.status == 405u16 && header(hostile, "allow") == "(absent)"
+        let broken = s.refuse(r, crucible.wire.FrameworkError.InternalFailure)
+        assert broken.status == 500u16 && broken.body == "{\"error\":\"server_error\"}" && header(broken, "cache-control") == "no-store"
+    }
+}
+
+test "requests and responses do not print what they carry" {
+    let r = sent("POST", "/oauth/token", [("authorization", "Basic c2VjcmV0")], "code=oac_secret")
+    let answer = json_response(200u16, crucible.wire.json_str("oat_secret"))
+    assert "$r$answer" == "OAuthHttpRequest [redacted]OAuthHttpResponse 200 [redacted]"
+}

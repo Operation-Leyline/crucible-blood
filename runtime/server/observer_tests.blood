@@ -1,0 +1,241 @@
+/// The middleware that comes with the runtime: the service log, metrics, CORS and health.
+namespace crucible.server
+
+/// The records written, as JSON lines.
+priv service Kept {
+    fn add(line: str)
+    fn lines() -> Vec<str>
+}
+
+priv layer Kept.Memory: Kept {
+    let held: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn add(line: str) {
+        held.with { mut v => v.push(line.clone()) }
+    }
+
+    fn lines() -> Vec<str> {
+        held.with { mut v => v.clone() }
+    }
+}
+
+priv layer LogSink.Kept: LogSink needs { Kept } {
+    fn write(r: LogRecord) {
+        Kept.add("${r.operation} ${r.status} ${r.outcome} ${r.level.as_str()} ${r.error ?? "-"} in=${payload_text(r.input)} out=${payload_text(r.output)} err=${payload_text(r.error_fields)} bad=${payload_text(r.violations)} why=${r.cause ?? "-"}")
+    }
+}
+
+priv layer Recorder.Kept: Recorder needs { Kept } {
+    fn record(r: RequestRecord) {
+        let items: u64 = match r.stream {
+            .Some(stream) => stream.items,
+            .None => 99u64,
+        }
+        Kept.add("${r.operation ?? "none"} ${r.status} ${r.class} ${r.error ?? "-"} ${items}")
+    }
+}
+
+/// Answers without calling on when asked.
+priv layer Middleware.Gate(answers: bool): Middleware needs { Middleware, Kept } {
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        ctx.enter("gate")
+        if answers {
+            return ServerResponse.new(429u16)
+        }
+        Middleware.handle(spec, mut ctx, req)
+    }
+
+    fn complete(spec: ServiceSpec, c: Completion) {
+        Middleware.complete(spec, c)
+        Kept.add("gate ${c.status}")
+    }
+
+    ..
+}
+
+test "the service log writes failures alone by default" {
+    provide { Kept.Memory, LogSink.Kept, WeatherHost, Middleware.ServiceLog(LogOptions {}), App.JsonProtocol } {
+        assert get("/cities/paris").status == 200u16
+        assert Kept.lines().is_empty()
+        assert get("/cities/atlantis").status == 404u16
+        assert get("/cities/broken").status == 500u16
+        assert post("/cities", "{}").status == 400u16
+        assert get("/nowhere").status == 400u16
+        let lines: Vec<str> = Kept.lines()
+        assert lines.len() == 4u64
+        assert (lines.get_cloned(0u64) ?? "").starts_with("GetCity 404 error info NotFoundError in= out= err={\"message\":\"no such city\",\"cityId\":\"atlantis\"} bad= why=-")
+        let fault: str = lines.get_cloned(1u64) ?? ""
+        assert fault.starts_with("GetCity 500 fault error InternalFailure in=")
+        assert fault.contains("connection refused")
+        assert (lines.get_cloned(2u64) ?? "").contains("CreateCity 400 error info ValidationError in= out= err= bad=[{\"path\":\"name\",\"message\":\"is required\"}]")
+        assert (lines.get_cloned(3u64) ?? "").starts_with("unknown 400 error")
+    }
+}
+
+test "a log record is one JSON object" {
+    let r = LogRecord { level: std.log.Level.Info, request_id: "r-1", operation: "GetCity", status: 404u16, outcome: "error", latency_ns: 1500000u64, error: .Some("NotFoundError"), input: .Some(json_of("{\"cityId\":\"x\"}")) }
+    assert crucible.wire.json_text(r.json()) == "{\"requestId\":\"r-1\",\"operation\":\"GetCity\",\"status\":404,\"outcome\":\"error\",\"latencyMs\":1.5,\"error\":\"NotFoundError\",\"input\":{\"cityId\":\"x\"}}"
+}
+
+test "a policy chooses what each operation logs" {
+    let own = OperationLogPolicy { operation: "GetCity", policy: LogPolicy { successes: true, failures: false, input: Fields.All, output: Fields.Only { names: ["name"] } } }
+    let options = LogOptions { policy: LogPolicy.off(), operations: [own] }
+    provide { Kept.Memory, LogSink.Kept, WeatherHost, Middleware.ServiceLog(options), App.JsonProtocol } {
+        assert get("/cities/paris").status == 200u16
+        assert get("/cities/atlantis").status == 404u16
+        assert get("/status").status == 204u16
+        assert Kept.lines() == ["GetCity 200 success info - in={\"cityId\":\"paris\"} out={\"name\":\"Paris\"} err= bad= why=-"]
+    }
+}
+
+test "sensitive members never reach the log" {
+    let service: crucible.wire.ServiceInfo = weather_service()
+    let hidden = body_member("secret")
+    hidden.redaction = 1u64
+    let picked = pick_members(service, Fields.All, json_of("{\"secret\":\"s\",\"name\":\"n\",\"stray\":1}"), [hidden.clone(), body_member("name")])
+    assert payload_text(picked) == "{\"name\":\"n\"}"
+    assert pick_members(service, Fields.All, json_of("{\"secret\":\"s\"}"), [hidden]) is .None
+    assert pick_members(service, Fields.None, json_of("{\"name\":\"n\"}"), [body_member("name")]) is .None
+}
+
+test "the structured sink writes fields to the log" {
+    let buffer = log.Ring.Buffer.new(8u64)
+    defer buffer.close()
+    provide { std.Log.Null, WeatherHost, log.Ring(buffer), LogSink.Structured, Middleware.ServiceLog(LogOptions { policy: LogPolicy.everything() }), App.JsonProtocol } {
+        assert get("/cities/paris").status == 200u16
+    }
+    let records = buffer.snapshot()
+    assert records.len() == 1u64
+    for r in records {
+        assert r.msg == "request completed"
+        let seen: Vec<str> = []
+        for f in r.fields {
+            seen.push(f.key.clone())
+        }
+        assert seen == ["request_id", "operation", "status", "outcome", "latency_ms", "input", "output"]
+    }
+}
+
+test "a stream is observed when it ends, once" {
+    provide { Kept.Memory, Recorder.Kept, WeatherHost, Middleware.Metrics, App.JsonProtocol } {
+        let _ = drain_stream(get("/watch"))
+        let _ = drain_stream(get("/watch?mode=fails"))
+        let _ = drain_stream(get("/watch?mode=breaks"))
+        let left = get("/watch")
+        if left.body is .Stream { session } {
+            let s: StreamSession = session.clone()
+            App.abandon(mut s)
+            App.abandon(mut s)
+        }
+        assert Kept.lines() == ["Watch 200 success - 3", "Watch 200 error NotFoundError 1", "Watch 200 fault InternalFailure 1", "Watch 200 cancelled - 0"]
+    }
+}
+
+test "observers see what an inner middleware refuses, and not what an outer one does" {
+    provide { Kept.Memory, Recorder.Kept, WeatherHost, Middleware.Gate(true), Middleware.Metrics, App.JsonProtocol } {
+        assert get("/cities/paris").status == 429u16
+        assert Kept.lines() == ["gate 429", "none 429 error - 99"]
+    }
+    provide { Kept.Memory, Recorder.Kept, WeatherHost, Middleware.Metrics, Middleware.Gate(true), App.JsonProtocol } {
+        assert get("/cities/paris").status == 429u16
+        assert Kept.lines() == ["gate 429"]
+    }
+}
+
+test "the registry recorder exports counters and latencies" {
+    let registry = metrics.Registry.new()
+    defer registry.close()
+    provide { Recorder.Registry(registry), WeatherHost, Middleware.Metrics, App.JsonProtocol } {
+        assert get("/cities/paris").status == 200u16
+        assert get("/cities/paris").status == 200u16
+        assert get("/cities/atlantis").status == 404u16
+        assert get("/nowhere").status == 400u16
+        let _ = drain_stream(get("/watch"))
+    }
+    let text: str = registry.export_prometheus()
+    assert text.contains("crucible_requests_total{operation=\"GetCity\",class=\"success\"} 2")
+    assert text.contains("crucible_requests_total{operation=\"unknown\",class=\"error\"} 1")
+    assert text.contains("crucible_errors_total{operation=\"GetCity\",error=\"NotFoundError\"} 1")
+    assert text.contains("crucible_request_duration_seconds_count{operation=\"GetCity\",class=\"success\"} 2")
+    assert text.contains("crucible_stream_items_total{operation=\"Watch\"} 3")
+}
+
+priv fn from_origin(method: str, target: str, origin: str) -> ServerRequest {
+    ServerRequest.new(method, target).with_header("origin", origin)
+}
+
+test "an allowed origin may preflight and read" {
+    let options = CorsOptions { origins: ["https://app.example.com"], credentials: true }
+    provide { WeatherHost, Middleware.Cors(options), App.JsonProtocol } {
+        let asked = from_origin("OPTIONS", "/cities", "https://app.example.com").with_header("access-control-request-method", "POST")
+        let preflight = App.handle(asked)
+        assert preflight.status == 204u16
+        assert preflight.headers.get("access-control-allow-origin") == .Some("https://app.example.com")
+        assert preflight.headers.get("access-control-allow-credentials") == .Some("true")
+        assert (preflight.headers.get("access-control-allow-methods") ?? "").contains("DELETE")
+        assert (preflight.headers.get("access-control-allow-headers") ?? "").contains("idempotency-key")
+        assert preflight.headers.get("access-control-max-age") == .Some("600")
+        assert preflight.headers.contains("x-request-id")
+        let read = App.handle(from_origin("GET", "/cities/paris", "https://app.example.com"))
+        assert read.status == 200u16
+        assert read.headers.get("vary") == .Some("crucible-version, origin")
+        assert read.headers.get("access-control-expose-headers") == .Some("x-request-id, x-crucible-error")
+        let other = App.handle(from_origin("GET", "/cities/paris", "https://evil.example.com"))
+        assert !other.headers.contains("access-control-allow-origin")
+        assert (other.headers.get("vary") ?? "").contains("origin")
+        let refused = App.handle(from_origin("OPTIONS", "/cities", "https://app.example.com.evil.net").with_header("access-control-request-method", "POST"))
+        assert !refused.headers.contains("access-control-allow-methods")
+        // Without the preflight's own header it is an ordinary request.
+        assert App.handle(ServerRequest.new("OPTIONS", "/cities")).status == 405u16
+    }
+}
+
+test "any origin is allowed without credentials alone" {
+    provide { WeatherHost, Middleware.Cors(CorsOptions { origins: ["*"] }), App.JsonProtocol } {
+        let r = App.handle(from_origin("GET", "/cities/paris", "https://any.example.com"))
+        assert r.headers.get("access-control-allow-origin") == .Some("*")
+        assert r.headers.get("vary") == .Some("crucible-version")
+    }
+    // An origin also named gets the shared answer, which a cache may give any other.
+    provide { WeatherHost, Middleware.Cors(CorsOptions { origins: ["https://any.example.com", "*"] }), App.JsonProtocol } {
+        let r = App.handle(from_origin("GET", "/cities/paris", "https://any.example.com"))
+        assert r.headers.get("access-control-allow-origin") == .Some("*")
+        assert r.headers.get("vary") == .Some("crucible-version")
+    }
+    for options in [CorsOptions { origins: [] }, CorsOptions { origins: ["*"], credentials: true }, CorsOptions { origins: ["https://a.com/"] }, CorsOptions { origins: ["a.com"] }, CorsOptions { origins: ["https://a.com"], request_headers: ["a b"] }] {
+        let built: str = try {
+            provide { WeatherHost, Middleware.Cors(options.clone()), App.JsonProtocol } {
+                "started"
+            }
+        } catch {
+            BuildError.Prepare { reason } => reason,
+            other => "${other}",
+        }
+        assert built.starts_with("Cors: ")
+    }
+}
+
+priv layer HealthCheck.Failing: HealthCheck {
+    fn problems() -> Vec<HealthProblem> {
+        [HealthProblem { name: "database", cause: "refused by 10.0.0.1" }]
+    }
+}
+
+test "health endpoints answer before the service" {
+    provide { std.Log.Null, HealthCheck.Always, WeatherHost, Middleware.Health(HealthPaths {}), App.JsonProtocol } {
+        let live = get("/healthz")
+        assert live.status == 200u16
+        assert live.body_text() == "{\"status\":\"ok\"}"
+        assert live.headers.get("cache-control") == .Some("no-store")
+        assert get("/readyz").status == 200u16
+        assert App.handle(ServerRequest.new("HEAD", "/readyz")).body_text() == ""
+        assert post("/healthz", "{}").status == 405u16
+        assert get("/cities/paris").status == 200u16
+    }
+    provide { std.Log.Null, HealthCheck.Failing, WeatherHost, Middleware.Health(HealthPaths { ready: "/ready" }), App.JsonProtocol } {
+        assert get("/healthz").status == 200u16
+        let ready = get("/ready")
+        assert ready.status == 503u16
+        assert ready.body_text() == "{\"status\":\"unavailable\",\"failing\":[\"database\"]}"
+    }
+}

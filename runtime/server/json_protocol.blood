@@ -1,0 +1,265 @@
+/// `crucible.protocols#json`: members bound to the path, query and headers, the rest in a
+/// JSON object body, or a payload member as the whole body; errors carry `x-crucible-error`
+/// and `__type`.
+namespace crucible.server
+
+/// The input of a JSON request, not yet validated by the operation's own rules.
+priv fn read_json_input(service: crucible.wire.ServiceInfo, info: crucible.wire.OperationInfo, call: OperationCall) -> std.json.Value fails { OpError } {
+    check_content_type(info, call)?
+    let body: [u8] = call.request.body.view_of()
+    let bound: bool = false
+    for m in info.input {
+        bound = bound || !m.location.is_body()
+    }
+    if !bound {
+        return read_whole_body(service, info, body)?
+    }
+    let entries: Vec<crucible.wire.BoundEntry> = bound_members(info, call)?
+    let rest: [u8] = if crucible.wire.payload_member(info.input).is_some() { body[0u64..0u64] } else { body }
+    try { crucible.wire.merge_bound(rest, entries, info.input)? } catch {
+        error => fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, info.input, service.redactions) } },
+    }
+}
+
+priv fn read_whole_body(service: crucible.wire.ServiceInfo, info: crucible.wire.OperationInfo, body: [u8]) -> std.json.Value fails { OpError } {
+    try { crucible.wire.read_body(body)? } catch {
+        error => fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, info.input, service.redactions) } },
+    }
+}
+
+/// A blob or text payload takes any media type; a document payload its own; every other
+/// input, JSON, even when all its members are bound elsewhere.
+priv fn check_content_type(info: crucible.wire.OperationInfo, call: OperationCall) fails { OpError } {
+    if call.request.body.is_empty() {
+        return
+    }
+    let expected: str = crucible.wire.JSON_MEDIA_TYPE
+    if crucible.wire.payload_member(info.input) is .Some(member) {
+        let .DocumentPayload { media_type } = member.location else { return }
+        expected = media_type
+    }
+    if !crucible.wire.content_type_is(call.request.head.headers, expected) {
+        fail OpError { failure: Failure.Framework { error: crucible.wire.FrameworkError.UnsupportedMediaType } }
+    }
+}
+
+/// The bound members, checked against their kinds. Every violation is reported at once.
+priv fn bound_members(info: crucible.wire.OperationInfo, call: OperationCall) -> Vec<crucible.wire.BoundEntry> fails { OpError } {
+    let out: Vec<crucible.wire.BoundEntry> = []
+    let violations: crucible.wire.Violations = crucible.wire.Violations.new()
+    for m in info.input {
+        let value: Option<Result<crucible.wire.BoundValue, str>> = bound_member(m, call)
+        let .Some(read) = value else { continue }
+        match read {
+            .Ok(v) => out.push(crucible.wire.BoundEntry { name: m.name.clone(), value: v }),
+            .Err(message) => violations.push(malformed_at(member_wire_name(m), message)),
+        }
+    }
+    if violations.into_rejection() is .Some(rejection) {
+        fail OpError { failure: Failure.Rejected { rejection } }
+    }
+    out
+}
+
+/// The name a member goes by on the wire, for a violation's path.
+priv fn member_wire_name(m: crucible.wire.MemberInfo) -> str {
+    match m.location {
+        .Query { name } => name.clone(),
+        .Header { name } => name.clone(),
+        _ => m.name.clone(),
+    }
+}
+
+/// One bound member; `.None` when the request does not carry it.
+priv fn bound_member(m: crucible.wire.MemberInfo, call: OperationCall) -> Option<Result<crucible.wire.BoundValue, str>> {
+    let body: [u8] = call.request.body.view_of()
+    match m.location {
+        .Body => .None,
+        .Payload { media_type: _ } => {
+            if body.is_empty() {
+                return .None
+            }
+            .Some(.Ok(crucible.wire.BoundValue.Bytes { bytes: call.request.body.clone() }))
+        }
+        .TextPayload { media_type: _ } => {
+            match text_of(body) {
+                .Some(value) => .Some(.Ok(crucible.wire.BoundValue.Text { value })),
+                .None => .Some(.Err("must be UTF-8 text")),
+            }
+        }
+        .DocumentPayload { media_type: _ } => {
+            if crucible.wire.empty_json_body(body) {
+                return .None
+            }
+            .Some(.Ok(crucible.wire.BoundValue.RawJson { bytes: call.request.body.clone() }))
+        }
+        .Label => {
+            for label in call.labels {
+                if label.name == m.name {
+                    return .Some(parse_bound(label.value, m.scalar))
+                }
+            }
+            .None
+        }
+        .Query { name } => bound_query(call.request.head.query, name, m.scalar),
+        .Header { name } => bound_header(call.request.head.headers, name, m.scalar),
+    }
+}
+
+priv fn parse_bound(text: str, scalar: crucible.wire.Scalar) -> Result<crucible.wire.BoundValue, str> {
+    try { .Ok(crucible.wire.BoundValue.parse(text, scalar)?) } catch { crucible.wire.TextError { message } => .Err(message) }
+}
+
+/// A list takes every value of the parameter; anything else its first.
+priv fn bound_query(query: str, name: str, scalar: crucible.wire.Scalar) -> Option<Result<crucible.wire.BoundValue, str>> {
+    let values: Vec<Result<str, str>> = crucible.wire.query_values(query, name)
+    let .List { item } = scalar else {
+        let .Some(first) = values.get_cloned(0u64) else { return .None }
+        return match first {
+            .Ok(text) => .Some(parse_bound(text, scalar)),
+            .Err(message) => .Some(.Err(message)),
+        }
+    }
+    if values.is_empty() {
+        return .None
+    }
+    let items: Vec<crucible.wire.BoundValue> = []
+    for value in values {
+        match value {
+            .Err(message) => return .Some(.Err(message.clone())),
+            .Ok(text) => {
+                match parse_bound(text, item) {
+                    .Ok(v) => items.push(v),
+                    .Err(message) => return .Some(.Err(message)),
+                }
+            }
+        }
+    }
+    .Some(.Ok(crucible.wire.BoundValue.List { items }))
+}
+
+/// A list header repeated is one list; any other header is read once.
+priv fn bound_header(headers: crucible.wire.Headers, name: str, scalar: crucible.wire.Scalar) -> Option<Result<crucible.wire.BoundValue, str>> {
+    let fields: Vec<str> = headers.get_all(name)
+    let .Some(first) = fields.get_cloned(0u64) else { return .None }
+    let .List { item: _ } = scalar else {
+        if !crucible.wire.header_value_is_text(first) {
+            return .Some(.Err("is not visible ASCII"))
+        }
+        return .Some(parse_bound(first, scalar))
+    }
+    let items: Vec<crucible.wire.BoundValue> = []
+    for field in fields {
+        if !crucible.wire.header_value_is_text(field) {
+            return .Some(.Err("is not visible ASCII"))
+        }
+        match parse_bound(field, scalar) {
+            .Err(message) => return .Some(.Err(message)),
+            .Ok(read) => {
+                if read is .List { items: more } {
+                    for v in more {
+                        items.push(v.clone())
+                    }
+                }
+            }
+        }
+    }
+    .Some(.Ok(crucible.wire.BoundValue.List { items }))
+}
+
+/// A response, or why it could not be written: then the caller sees an internal failure, and
+/// the log its cause.
+@derive(std.Eq)
+priv struct Written {
+    response: ServerResponse
+    broken: Option<str>
+}
+
+priv fn written(move response: ServerResponse) -> Written {
+    Written { response, broken: .None }
+}
+
+priv fn broken_response(why: str) -> Written {
+    let response = json_framework_response(crucible.wire.FrameworkError.InternalFailure)
+    Written { response, broken: .Some(why.clone()) }
+}
+
+/// An output: its header members as headers, and its payload or remaining members as the
+/// body. An output with no body members has no body.
+priv fn json_output_response(info: crucible.wire.OperationInfo, value: std.json.Value) -> Written {
+    let split: Result<crucible.wire.SplitOutput, str> = try { .Ok(crucible.wire.split_write(value, info.output, .None)?) } catch { crucible.wire.TextError { message } => .Err(message) }
+    match split {
+        .Err(message) => broken_response("the output does not encode: $message"),
+        .Ok(out) => {
+            let has_body: bool = false
+            for m in info.output {
+                has_body = has_body || m.location.is_body()
+            }
+            let media_type: Option<str> = .None
+            if crucible.wire.payload_member(info.output) is .Some(payload) {
+                if !out.body.is_empty() {
+                    media_type = payload.location.media_type()
+                }
+            } else if has_body {
+                media_type = .Some(crucible.wire.JSON_MEDIA_TYPE)
+            }
+            respond_with(info.status, out.headers, media_type, out.body)
+        }
+    }
+}
+
+priv fn json_error_response(error: crucible.wire.ModelledErrorValue) -> Written {
+    let split: Result<crucible.wire.SplitOutput, str> = try { .Ok(error.response()?) } catch { crucible.wire.TextError { message } => .Err(message) }
+    match split {
+        .Err(message) => broken_response("the error ${error.info.name} does not encode: $message"),
+        .Ok(out) => {
+            let media_type: str = crucible.wire.JSON_MEDIA_TYPE
+            if crucible.wire.payload_member(error.info.members) is .Some(payload) {
+                media_type = payload.location.media_type() ?? media_type
+            }
+            respond_with(error.info.status, out.headers, .Some(media_type), out.body)
+        }
+    }
+}
+
+priv fn json_framework_response(error: crucible.wire.FrameworkError) -> ServerResponse {
+    let response = ServerResponse.json(error.status(), error.json_body())
+    let headers: crucible.wire.Headers = error.headers()
+    for f in headers.fields {
+        response.headers.set(f.name, f.value)
+    }
+    response
+}
+
+priv fn respond_with(status: u16, headers: Vec<crucible.wire.HeaderField>, media_type: Option<str>, body: Vec<u8>) -> Written {
+    let response: ServerResponse = match media_type {
+        .Some(kind) => ServerResponse.bytes(status, kind, body.clone()),
+        .None => ServerResponse.new(status),
+    }
+    for f in headers {
+        if !crucible.wire.header_name_is_valid(f.name) {
+            return broken_response("invalid response header name")
+        }
+        if !crucible.wire.header_value_is_valid(f.value) {
+            return broken_response("invalid response header value for ${f.name}")
+        }
+        response.headers.set(f.name, f.value)
+    }
+    written(move response)
+}
+
+priv fn json_answer_error(answer: ErrorAnswer) -> Written {
+    match answer {
+        .Modelled { error } => json_error_response(error),
+        .Framework { error } => written(json_framework_response(error)),
+        .Refused { refusal } => written(refusal_response(refusal)),
+    }
+}
+
+priv fn refusal_response(refusal: AuthRefusal) -> ServerResponse {
+    let response = ServerResponse.new(refusal.status)
+    for f in refusal.headers.fields {
+        response.headers.push(f.name, f.value)
+    }
+    response
+}

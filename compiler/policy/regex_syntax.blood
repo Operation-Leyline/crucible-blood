@@ -1,0 +1,512 @@
+/// A reader of Rust `regex` patterns: the same grammar and the same refusals as `regex-syntax` 0.8,
+/// whose messages policies quote.
+///
+/// Reading a pattern also writes it out again in a plain spelling, which `name_pattern.blood`
+/// compiles with Blood's `regex` package. It prefers the same match, laziness included: a pattern
+/// such as `a+?)|(?:b` closes the group it is wrapped in, and then which match is preferred decides
+/// whether a whole name matches. Only captures are dropped.
+namespace crucible.policy
+
+/// How deep groups, classes and repetitions nest.
+priv const REGEX_NEST_LIMIT: u64 = 250
+
+/// Part of a pattern that counts toward the nesting limit.
+priv struct RegexNode {
+    pub at: RegexExtent
+    pub kids: Vec<u64> = []
+}
+
+/// One item of a sequence: what a following `*` repeats.
+priv struct RegexItem {
+    pub at: RegexExtent
+    /// Its node, when it counts toward the nesting limit.
+    pub node: Option<u64> = .None
+    /// `(?i)` and the like, which cannot be repeated.
+    pub sets_flags: bool = false
+    /// Where its plain spelling starts.
+    pub written: u64
+    /// Whether that spelling is one character, class or group, which can be repeated as it is.
+    pub unit: bool = false
+}
+
+priv struct RegexSequence {
+    pub at: RegexExtent
+    pub items: Vec<RegexItem> = []
+}
+
+/// A group or alternation still open.
+priv enum RegexOpen {
+    Group { before: RegexSequence, at: RegexExtent, written: u64, verbose: bool, unicode: bool }
+    Choice { at: RegexExtent, kids: Vec<u64> }
+}
+
+/// The items of a class read so far, up to a set operator.
+priv struct RegexUnion {
+    pub at: RegexExtent
+    pub count: u64 = 0
+    pub kids: Vec<u64> = []
+}
+
+/// One side of a set operator, or all of a class.
+@derive(Copy)
+priv struct RegexSet {
+    pub at: RegexExtent
+    pub node: Option<u64>
+}
+
+/// A class or set operator still open.
+priv enum RegexClass {
+    Bracket { outer: RegexUnion, at: RegexExtent, negated: bool }
+    Operator { left: RegexSet }
+}
+
+/// What a flag group says about the flags the reader itself follows.
+priv struct RegexFlags {
+    pub count: u64 = 0
+    pub verbose: Option<bool> = .None
+    pub unicode: Option<bool> = .None
+    /// The flags that change what matches, as written.
+    pub plain: str = ""
+}
+
+/// The smallest part of a pattern.
+@derive(Eq)
+priv enum RegexAtom {
+    Literal { c: u32, byte: bool }
+    /// `\d`, `\W`, `\p{..}`; its plain spelling.
+    Class { plain: str }
+    /// An assertion or `.`; its plain spelling.
+    Other { plain: str }
+}
+
+priv struct RegexPrimitive {
+    pub atom: RegexAtom
+    pub at: RegexExtent
+}
+
+priv struct RegexReader {
+    pub text: str
+    pub pos: RegexMark = RegexMark {}
+    pub verbose: bool = false
+    pub unicode: bool = true
+    pub nodes: Vec<RegexNode> = []
+    pub open: Vec<RegexOpen> = []
+    pub classes: Vec<RegexClass> = []
+    pub names: crucible.ir.StrMap<RegexExtent> = crucible.ir.StrMap.new()
+    /// The first thing that reads but has no meaning, which Rust reports only once all reads.
+    pub meaningless: Option<RegexFault> = .None
+    pub plain: str = ""
+}
+
+/// `pattern` in a plain spelling with the same matches, or why Rust refuses it.
+priv fn plain_regex(pattern: str) -> str fails { RegexFault } {
+    let r = RegexReader { text: pattern.clone() }
+    let seq = RegexSequence { at: here(r) }
+    loop {
+        skip_blanks(mut r)
+        if at_end(r) { break }
+        let c = current(r)
+        if c == '(' { seq = open_group(mut r, move seq)? }
+        else if c == ')' { seq = close_group(mut r, move seq)? }
+        else if c == '|' {
+            seq.at.end = r.pos
+            add_choice(mut r, seq)
+            r.plain.push("|")
+            let _ = bump(mut r)
+            seq = RegexSequence { at: here(r) }
+        }
+        else if c == '[' {
+            let written = r.plain.len()
+            let class = read_class(mut r)?
+            seq.items.push(RegexItem { at: class.at, node: class.node, written, unit: true })
+        }
+        else if c == '?' || c == '*' || c == '+' { repeat_simply(mut r, mut seq)? }
+        else if c == '{' { repeat_counted(mut r, mut seq)? }
+        else {
+            let written = r.plain.len()
+            let p = read_primitive(mut r)?
+            note_meaningless(mut r, p, false)
+            r.plain.push(match p.atom {
+                .Literal { c: value, .. } => plain_char(value)
+                .Class { plain } => plain.clone()
+                .Other { plain } => plain.clone()
+            })
+            seq.items.push(RegexItem { at: p.at, written, unit: !(p.atom is .Other { .. }) })
+        }
+    }
+    let root = finish_groups(mut r, move seq)?
+    if root is .Some(node) { check_nesting(r, node)? }
+    if r.meaningless is .Some(f) { fail RegexFault { message: f.message.clone(), at: f.at } }
+    r.plain
+}
+
+priv fn refuse(at: RegexExtent, message: str) fails { RegexFault } {
+    fail RegexFault { message: message.clone(), at }
+}
+
+priv fn at_end(r: RegexReader) -> bool { r.pos.offset >= r.text.len() }
+
+/// The character at `at`, or a line feed past the end.
+priv fn char_at(text: str, at: u64) -> u32 {
+    if at < text.len() && text.is_char_boundary(at) { std.text.decode_char(text, at).c } else { '\n' }
+}
+
+priv fn current(r: RegexReader) -> u32 { char_at(r.text, r.pos.offset) }
+
+/// How many bytes of UTF-8 `c` takes.
+priv fn char_width(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn after(m: RegexMark, c: u32) -> RegexMark {
+    let offset = m.offset + char_width(c)
+    if c == '\n' { RegexMark { offset, line: m.line + 1, column: 1 } } else { RegexMark { offset, line: m.line, column: m.column + 1 } }
+}
+
+priv fn here(r: RegexReader) -> RegexExtent { RegexExtent { start: r.pos, end: r.pos } }
+
+priv fn since(r: RegexReader, start: RegexMark) -> RegexExtent { RegexExtent { start, end: r.pos } }
+
+priv fn over_char(r: RegexReader) -> RegexExtent { RegexExtent { start: r.pos, end: after(r.pos, current(r)) } }
+
+/// Steps over one character; whether another follows.
+priv fn bump(mut r: RegexReader) -> bool {
+    if at_end(r) { return false }
+    r.pos = after(r.pos, current(r))
+    !at_end(r)
+}
+
+/// Steps over `prefix`, which is ASCII, if it is next.
+priv fn bump_if(mut r: RegexReader, prefix: str) -> bool {
+    let end = r.pos.offset + prefix.len()
+    if end > r.text.len() || !r.text.is_char_boundary(end) || r.text[r.pos.offset..end] != prefix { return false }
+    for _ in 0..prefix.len() { let _ = bump(mut r) }
+    true
+}
+
+/// Steps over white space and comments, in verbose mode.
+priv fn skip_blanks(mut r: RegexReader) {
+    if !r.verbose { return }
+    while !at_end(r) {
+        let c = current(r)
+        if is_white_space(c) {
+            let _ = bump(mut r)
+        } else if c == '#' {
+            while !at_end(r) {
+                let ends = current(r) == '\n'
+                let _ = bump(mut r)
+                if ends { break }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Steps over one character and what `skip_blanks` skips; whether another follows.
+priv fn step(mut r: RegexReader) -> bool {
+    if !bump(mut r) { return false }
+    skip_blanks(mut r)
+    !at_end(r)
+}
+
+/// The character after this one.
+priv fn peek(r: RegexReader) -> Option<u32> {
+    if at_end(r) { return .None }
+    let next = r.pos.offset + char_width(current(r))
+    if next < r.text.len() { .Some(char_at(r.text, next)) } else { .None }
+}
+
+/// The next character that verbose mode does not skip. Like Rust, this looks past `#` alone rather
+/// than past the whole comment.
+priv fn peek_past_blanks(r: RegexReader) -> Option<u32> {
+    if !r.verbose { return peek(r) }
+    if at_end(r) { return .None }
+    let start = r.pos.offset + char_width(current(r))
+    let at = start
+    let in_comment = false
+    while at < r.text.len() {
+        let c = char_at(r.text, at)
+        if !in_comment && c == '#' { in_comment = true }
+        else if !is_white_space(c) { return .Some(c) }
+        at += char_width(c)
+    }
+    if start < r.text.len() { .Some(char_at(r.text, start)) } else { .None }
+}
+
+priv fn add_regex_node(mut r: RegexReader, at: RegexExtent, move kids: Vec<u64>) -> u64 {
+    r.nodes.push(RegexNode { at, kids })
+    r.nodes.len() - 1
+}
+
+/// The node of a finished sequence: a sequence of one is that one, and an empty one has none.
+priv fn sequence_node(mut r: RegexReader, seq: RegexSequence) -> Option<u64> {
+    if seq.items.is_empty() { return .None }
+    if seq.items.len() == 1 { return seq.items[0].node }
+    let kids: Vec<u64> = []
+    for item in seq.items {
+        if item.node is .Some(n) { kids.push(n) }
+    }
+    .Some(add_regex_node(mut r, seq.at, move kids))
+}
+
+/// Adds a finished sequence to the alternation it belongs to.
+priv fn add_choice(mut r: RegexReader, seq: RegexSequence) {
+    let node = sequence_node(mut r, seq)
+    let last = r.open.len().saturating_sub(1)
+    if !r.open.is_empty() {
+        if r.open[last] is .Choice { at, kids } {
+            let all = kids.clone()
+            if node is .Some(n) { all.push(n) }
+            r.open[last] = .Choice { at, kids: all }
+            return
+        }
+    }
+    let kids: Vec<u64> = if node is .Some(n) { [n] } else { [] }
+    r.open.push(.Choice { at: RegexExtent { start: seq.at.start, end: r.pos }, kids })
+}
+
+/// The alternation on top of the stack closed with its last branch, or that branch alone.
+priv fn close_choice(mut r: RegexReader, seq: RegexSequence) -> Option<u64> {
+    let last = r.open.len().saturating_sub(1)
+    let choice = !r.open.is_empty() && r.open[last] is .Choice { .. }
+    if !choice { return sequence_node(mut r, seq) }
+    add_choice(mut r, seq)
+    let top = r.open.pop() catch { NotFound { .. } => return .None }
+    let .Choice { at, kids } = top else { return .None }
+    .Some(add_regex_node(mut r, RegexExtent { start: at.start, end: seq.at.end }, kids.clone()))
+}
+
+/// `(`: a group, or flags for the rest of the group it is in.
+priv fn open_group(mut r: RegexReader, move seq: RegexSequence) -> RegexSequence fails { RegexFault } {
+    let opening = over_char(r)
+    let written = r.plain.len()
+    let _ = bump(mut r)
+    skip_blanks(mut r)
+    if bump_if(mut r, "?=") || bump_if(mut r, "?!") || bump_if(mut r, "?<=") || bump_if(mut r, "?<!") {
+        refuse(since(r, opening.start), "look-around, including look-ahead and look-behind, is not supported")?
+    }
+    let inner = here(r)
+    let verbose = r.verbose
+    let unicode = r.unicode
+    if bump_if(mut r, "?P<") || bump_if(mut r, "?<") {
+        read_group_name(mut r)?
+        r.plain.push("(?:")
+    } else if bump_if(mut r, "?") {
+        if at_end(r) { refuse(opening, "unclosed group")? }
+        let flags = read_flags(mut r)?
+        let ends = current(r) == ')'
+        let _ = bump(mut r)
+        if ends && flags.count == 0 { refuse(inner, "repetition operator missing expression")? }
+        r.verbose = flags.verbose ?? r.verbose
+        r.unicode = flags.unicode ?? r.unicode
+        if ends {
+            if !flags.plain.is_empty() { r.plain.push("(?${flags.plain})") }
+            seq.items.push(RegexItem { at: since(r, opening.start), sets_flags: true, written })
+            return seq
+        }
+        r.plain.push("(?${flags.plain}:")
+    } else {
+        r.plain.push("(?:")
+    }
+    r.open.push(.Group { before: seq, at: opening, written, verbose, unicode })
+    RegexSequence { at: here(r) }
+}
+
+/// `)`: the sequence the group stands in, with the group added.
+priv fn close_group(mut r: RegexReader, move seq: RegexSequence) -> RegexSequence fails { RegexFault } {
+    let closing = over_char(r)
+    seq.at.end = r.pos
+    let body = close_choice(mut r, seq)
+    let top = r.open.pop() catch { NotFound { .. } => {
+        refuse(closing, "unopened group")?
+        return seq
+    } }
+    let .Group { before, at, written, verbose, unicode } = top else {
+        refuse(closing, "unopened group")?
+        return seq
+    }
+    r.verbose = verbose
+    r.unicode = unicode
+    let _ = bump(mut r)
+    r.plain.push(")")
+    let kids: Vec<u64> = if body is .Some(n) { [n] } else { [] }
+    let whole = since(r, at.start)
+    let node = add_regex_node(mut r, whole, move kids)
+    let out = RegexSequence { at: before.at, items: [RegexItem { at: i.at, node: i.node, sets_flags: i.sets_flags, written: i.written, unit: i.unit } for i in before.items] }
+    out.items.push(RegexItem { at: whole, node: .Some(node), written, unit: true })
+    out
+}
+
+/// The end of the pattern: every group must be closed.
+priv fn finish_groups(mut r: RegexReader, move seq: RegexSequence) -> Option<u64> fails { RegexFault } {
+    seq.at.end = r.pos
+    let root = close_choice(mut r, seq)
+    let last = r.open.len().saturating_sub(1)
+    if !r.open.is_empty() {
+        if r.open[last] is .Group { at, .. } { refuse(at, "unclosed group")? }
+    }
+    root
+}
+
+/// Refuses the first part, outermost and leftmost first, that nests too deep.
+priv fn check_nesting(r: RegexReader, root: u64) fails { RegexFault } {
+    let pending: Vec<(u64, u64)> = [(root, 1)]
+    loop {
+        let (node, depth) = pending.pop() catch { NotFound { .. } => break }
+        if depth > REGEX_NEST_LIMIT {
+            refuse(r.nodes[node].at, "exceed the maximum number of nested parentheses/brackets ($REGEX_NEST_LIMIT)")?
+        }
+        let count = r.nodes[node].kids.len()
+        for i in 0..count { pending.push((r.nodes[node].kids[count - 1 - i], depth + 1)) }
+    }
+}
+
+/// The name of a capture, after `(?P<`.
+priv fn read_group_name(mut r: RegexReader) fails { RegexFault } {
+    if at_end(r) { refuse(here(r), "unclosed capture group name")? }
+    let start = r.pos
+    loop {
+        let c = current(r)
+        if c == '>' { break }
+        let letter = std.text.Char(c)
+        let first = r.pos.offset == start.offset
+        let allowed = c == '_' || if first { std.text.is_alphabetic(letter) } else { c == '.' || c == '[' || c == ']' || std.text.is_alphanumeric(letter) }
+        if !allowed { refuse(over_char(r), "invalid capture group character")? }
+        if !bump(mut r) { break }
+    }
+    if at_end(r) { refuse(here(r), "unclosed capture group name")? }
+    let whole = since(r, start)
+    let name = r.text[start.offset..r.pos.offset].clone()
+    let _ = bump(mut r)
+    if name.is_empty() { refuse(whole, "empty capture group name")? }
+    if r.names.get(name) is .Some(earlier) {
+        fail RegexFault { message: "duplicate capture group name", at: whole, earlier: .Some(RegexExtent { start: earlier.start, end: earlier.end }) }
+    }
+    let _ = r.names.insert(move name, whole)
+}
+
+/// Flags, after `(?` and up to `:` or `)`.
+priv fn read_flags(mut r: RegexReader) -> RegexFlags fails { RegexFault } {
+    let flags = RegexFlags {}
+    let seen: Vec<(u32, RegexExtent)> = []
+    let dangling: Option<RegexExtent> = .None
+    let enabled = true
+    while current(r) != ':' && current(r) != ')' {
+        let c = current(r)
+        let at = over_char(r)
+        let known = c == '-' || c == 'i' || c == 'm' || c == 's' || c == 'U' || c == 'u' || c == 'R' || c == 'x'
+        if !known { refuse(at, "unrecognized flag")? }
+        for (other, earlier) in seen {
+            if other == c {
+                fail RegexFault { message: if c == '-' { "flag negation operator repeated" } else { "duplicate flag" }, at, earlier: .Some(earlier) }
+            }
+        }
+        seen.push((c, at))
+        dangling = if c == '-' { .Some(at) } else { .None }
+        if c == '-' { enabled = false }
+        else if c == 'x' { flags.verbose = .Some(enabled) }
+        else if c == 'u' { flags.unicode = .Some(enabled) }
+        if !bump(mut r) { refuse(here(r), "expected flag but got end of regex")? }
+    }
+    if dangling is .Some(at) { refuse(at, "dangling flag negation operator")? }
+    flags.count = seen.len()
+    // `x` is spent in reading.
+    let off: str = ""
+    let on = true
+    for (c, _) in seen {
+        if c == '-' { on = false }
+        else if c != 'x' { if on { flags.plain.push(std.text.from_scalar(c)) } else { off.push(std.text.from_scalar(c)) } }
+    }
+    if !off.is_empty() { flags.plain.push("-$off") }
+    flags
+}
+
+/// The item a repetition applies to.
+priv fn repeated_item(r: RegexReader, mut seq: RegexSequence) -> RegexItem fails { RegexFault } {
+    let missing = RegexFault { message: "repetition operator missing expression", at: here(r) }
+    let item = seq.items.pop() catch { NotFound { .. } => fail missing }
+    if item.sets_flags { fail missing }
+    item
+}
+
+/// Replaces `item` with its repetition, `plain` being how often.
+priv fn add_repetition(mut r: RegexReader, mut seq: RegexSequence, item: RegexItem, plain: str) {
+    let kids: Vec<u64> = if item.node is .Some(n) { [n] } else { [] }
+    let at = since(r, item.at.start)
+    let node = add_regex_node(mut r, at, move kids)
+    if !item.unit {
+        // Grouped, so that a repetition of a repetition is not read as a lazy or possessive one.
+        let body = r.plain[item.written..r.plain.len()].clone()
+        r.plain = "${r.plain[0..item.written]}(?:$body)"
+    }
+    r.plain.push(plain)
+    seq.items.push(RegexItem { at, node: .Some(node), written: item.written })
+}
+
+/// The `?` that makes the repetition before it prefer fewer, if it is next.
+priv fn read_laziness(mut r: RegexReader) -> str {
+    if current(r) != '?' { return "" }
+    let _ = bump(mut r)
+    "?"
+}
+
+/// `?`, `*` and `+`, lazy or not.
+priv fn repeat_simply(mut r: RegexReader, mut seq: RegexSequence) fails { RegexFault } {
+    let item = repeated_item(r, mut seq)?
+    let plain = std.text.from_scalar(current(r))
+    if bump(mut r) { plain.push(read_laziness(mut r)) }
+    add_repetition(mut r, mut seq, item, plain)
+}
+
+/// `{n}`, `{n,}` and `{n,m}`, lazy or not.
+priv fn repeat_counted(mut r: RegexReader, mut seq: RegexSequence) fails { RegexFault } {
+    let start = r.pos
+    let item = repeated_item(r, mut seq)?
+    let unclosed = "unclosed counted repetition"
+    if !step(mut r) { refuse(since(r, start), unclosed)? }
+    let first = try read_count(mut r)
+    if at_end(r) { refuse(since(r, start), unclosed)? }
+    let plain: str = ""
+    let backwards = false
+    if current(r) == ',' {
+        if !step(mut r) { refuse(since(r, start), unclosed)? }
+        let least = first?
+        if current(r) != '}' {
+            let most = read_count(mut r)?
+            backwards = least > most
+            plain = "{$least,$most}"
+        } else {
+            plain = "{$least,}"
+        }
+    } else {
+        plain = "{${first?}}"
+    }
+    if at_end(r) || current(r) != '}' { refuse(since(r, start), unclosed)? }
+    if step(mut r) { plain.push(read_laziness(mut r)) }
+    if backwards { refuse(since(r, start), "invalid repetition count range, the start must be <= the end")? }
+    add_repetition(mut r, mut seq, item, plain)
+}
+
+/// A repetition count, with the white space around it.
+priv fn read_count(mut r: RegexReader) -> u64 fails { RegexFault } {
+    while !at_end(r) && is_white_space(current(r)) { let _ = bump(mut r) }
+    let start = r.pos
+    let value: u64 = 0
+    let digits: u64 = 0
+    while !at_end(r) && current(r) >= '0' && current(r) <= '9' {
+        value = add_digit(value, 10, (current(r) - '0').to_u64())
+        digits += 1
+        let _ = step(mut r)
+    }
+    let at = since(r, start)
+    while !at_end(r) && is_white_space(current(r)) { let _ = step(mut r) }
+    if digits == 0 { refuse(at, "repetition quantifier expects a valid decimal")? }
+    if value > std.u32.MAX.to_u64() { refuse(at, "decimal literal invalid")? }
+    value
+}
+
+/// `value` with one more digit, held where it is once it is past every 32-bit number.
+priv fn add_digit(value: u64, base: u64, digit: u64) -> u64 {
+    if value > std.u32.MAX.to_u64() { value } else { value * base + digit }
+}

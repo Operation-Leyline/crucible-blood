@@ -1,0 +1,279 @@
+/// The pipeline over HTTP/JSON and direct invocation: what goes on the wire.
+namespace crucible.server
+
+priv fn get(target: str) -> ServerResponse needs { App } {
+    App.handle(ServerRequest.new("GET", target))
+}
+
+priv fn post(target: str, body: str) -> ServerResponse needs { App } {
+    App.handle(ServerRequest.new("POST", target).with_json(body))
+}
+
+test "an operation answers with its output, headers and request id" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = get("/cities/paris")
+        assert r.status == 200u16
+        assert r.body_text() == "{\"name\":\"Paris\"}"
+        assert r.headers.get("content-type") == .Some("application/json")
+        assert r.headers.get("etag") == .Some("\"v1\"")
+        assert r.headers.get("x-handled-by") == .Some("cities")
+        assert r.headers.get("crucible-version") == .Some("2026-10-01")
+        assert r.headers.get("vary") == .Some("crucible-version")
+        assert (r.headers.get("x-request-id") ?? "").len() == 36u64
+    }
+}
+
+test "a modelled error keeps its status, members and discriminator" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = get("/cities/atlantis")
+        assert r.status == 404u16
+        assert r.body_text() == "{\"message\":\"no such city\",\"cityId\":\"atlantis\",\"__type\":\"NotFoundError\"}"
+        assert r.headers.get("x-crucible-error") == .Some("NotFoundError")
+    }
+}
+
+test "a modelled error's header member travels as a header" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = post("/raise", "{\"kind\":\"throttled\"}")
+        assert r.status == 429u16
+        assert r.headers.get("retry-after") == .Some("7")
+        assert r.body_text() == "{\"message\":\"slow down\",\"__type\":\"ThrottlingError\"}"
+    }
+}
+
+test "an internal failure says nothing of its cause" {
+    provide { WeatherHost, App.JsonProtocol } {
+        for r in [get("/cities/broken"), post("/raise", "{\"kind\":\"internal\"}"), post("/raise", "{\"kind\":\"undeclared\"}")] {
+            assert r.status == 500u16
+            assert r.headers.get("x-crucible-error") == .Some("InternalFailure")
+            assert r.body_text() == "{\"__type\":\"InternalFailure\",\"message\":\"the request failed; quote the request id when reporting it\"}"
+        }
+    }
+}
+
+test "framework errors have their own envelope" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let conflict = post("/raise", "{\"kind\":\"conflict\"}")
+        assert conflict.status == 409u16
+        assert conflict.body_text() == "{\"__type\":\"ConflictException\",\"message\":\"already there\"}"
+        let refused = post("/raise", "{\"kind\":\"refused\"}")
+        assert refused.status == 401u16
+        assert refused.body_text() == ""
+        assert refused.headers.get("www-authenticate") == .Some("Bearer realm=\"x\"")
+        let relayed = post("/raise", "{\"kind\":\"answered\"}")
+        assert relayed.status == 299u16
+        assert relayed.body_text() == "relayed"
+        assert relayed.headers.contains("x-request-id")
+    }
+}
+
+test "a rejected request is the service's validation error" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = post("/cities", "{}")
+        assert r.status == 400u16
+        assert r.headers.get("x-crucible-error") == .Some("ValidationError")
+        assert r.body_text().contains("\"reason\":\"fieldValidationFailed\"")
+        assert r.body_text().contains("\"fieldList\":[{\"path\":\"name\",\"message\":\"is required\"}]")
+        assert r.body_text().contains("\"requestId\":\"${r.headers.get("x-request-id") ?? "none"}\"")
+        let garbled = post("/cities", "{\"name\"")
+        assert garbled.status == 400u16
+        assert garbled.body_text().contains("\"reason\":\"cannotParse\"")
+        let listed = post("/cities", "[1]")
+        assert listed.status == 400u16
+    }
+}
+
+test "an unknown path is the service's unknown-operation error" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = get("/nowhere")
+        // The configured error is the validation error, whose status is its own.
+        assert r.status == 400u16
+        assert r.body_text().contains("\"reason\":\"unknownOperation\"")
+        assert r.body_text().contains("No operation matches the request's method and path.")
+        assert get("cities/paris").status == 400u16
+    }
+}
+
+test "a known path with another method lists what it allows" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = App.handle(ServerRequest.new("DELETE", "/cities"))
+        assert r.status == 405u16
+        assert r.headers.get("allow") == .Some("GET, HEAD, POST")
+        assert r.headers.get("x-crucible-error") == .Some("MethodNotAllowed")
+    }
+}
+
+test "labels decode within their segment" {
+    provide { WeatherHost, App.JsonProtocol } {
+        assert get("/files/a/b%2Fc/d").body_text() == "{\"path\":\"a/b/c/d\"}"
+        assert get("/files/a%20b/").body_text() == "{\"path\":\"a b\"}"
+        assert get("/files//x").body_text() == "{\"path\":\"/x\"}"
+        assert get("/files/").status == 400u16
+        let bad = get("/cities/%zz")
+        assert bad.status == 400u16
+        assert bad.body_text().contains("\"path\":\"cityId\"")
+        assert bad.body_text().contains("\"reason\":\"cannotParse\"")
+    }
+}
+
+test "query members parse to their kinds" {
+    provide { WeatherHost, App.JsonProtocol } {
+        assert get("/cities?limit=10&country=fr&country=de").body_text() == "{\"limit\":10,\"country\":\"fr\"}"
+        let bad = get("/cities?limit=ten&country=%f")
+        assert bad.status == 400u16
+        assert bad.body_text().contains("\"path\":\"country\"")
+        let typed = get("/cities?limit=ten")
+        assert typed.body_text().contains("{\"path\":\"limit\",\"message\":\"must be an integer\"}")
+        let hidden = get("/cities?se%zzcret=1")
+        assert hidden.body_text().contains("\"path\":\"query\"")
+        assert !hidden.body_text().contains("cret")
+    }
+}
+
+test "a payload is the body, raw" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let request = ServerRequest.new("PUT", "/cities/paris/photo").with_header("content-type", "image/png").with_body("raw bytes")
+        let r = App.handle(request)
+        assert r.status == 200u16
+        assert r.body_text() == "raw bytes"
+        assert r.headers.get("content-type") == .Some("application/octet-stream")
+    }
+}
+
+test "a JSON body needs one JSON content type" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let body = "{\"name\":\"Lyon\"}"
+        let bare = App.handle(ServerRequest.new("POST", "/cities").with_body(body))
+        assert bare.status == 415u16
+        assert bare.headers.get("x-crucible-error") == .Some("UnsupportedMediaTypeException")
+        let twice = ServerRequest.new("POST", "/cities").with_json(body).with_header("content-type", "application/json")
+        assert App.handle(twice).status == 415u16
+        let charset = ServerRequest.new("POST", "/cities").with_header("content-type", "Application/JSON; charset=utf-8").with_body(body)
+        assert App.handle(charset).status == 201u16
+    }
+}
+
+test "an output without body members has no body" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = get("/status")
+        assert r.status == 204u16
+        assert r.body_len() == .Some(0u64)
+        assert !r.headers.contains("content-type")
+    }
+}
+
+test "HEAD answers with the length and no body" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = App.handle(ServerRequest.new("HEAD", "/cities/paris"))
+        assert r.status == 200u16
+        assert r.body_len() == .Some(0u64)
+        assert r.headers.get("content-length") == .Some("16")
+        let empty = App.handle(ServerRequest.new("HEAD", "/status"))
+        assert !empty.headers.contains("content-length")
+    }
+}
+
+test "a body over the limit is refused" {
+    let config = AppConfig { body_limit: 8u64, body_limits: [BodyLimit { scope: Scope.Only { names: ["Raise"] }, bytes: 64u64 }] }
+    provide { WeatherHost, App.With(config) } {
+        let r = post("/cities", "{\"name\":\"Marseille\"}")
+        assert r.status == 400u16
+        assert r.body_text().contains("the body is larger than 8 bytes")
+        assert post("/raise", "{\"kind\":\"conflict\"}").status == 409u16
+        assert App.limits().body_limit == 64u64
+    }
+}
+
+test "a request id is taken only from a trusted place" {
+    let request = ServerRequest.new("GET", "/status").with_header("x-edge-id", "edge-1")
+    provide { WeatherHost, App.JsonProtocol } {
+        assert App.handle(request).headers.get("x-request-id") != .Some("edge-1")
+        let hosted: ServerRequest = request.clone()
+        hosted.meta.request_id = .Some("lambda-9")
+        assert App.handle(hosted).headers.get("x-request-id") == .Some("lambda-9")
+        hosted.meta.request_id = .Some("bad\nid")
+        assert (App.handle(hosted).headers.get("x-request-id") ?? "").len() == 36u64
+    }
+    provide { WeatherHost, App.With(AppConfig { request_id_header: .Some("x-edge-id") }) } {
+        assert App.handle(request).headers.get("x-request-id") == .Some("edge-1")
+        let long: str = "a".repeat(129u64)
+        let r = App.handle(ServerRequest.new("GET", "/status").with_header("x-edge-id", long))
+        assert (r.headers.get("x-request-id") ?? "").len() == 36u64
+    }
+}
+
+test "a request past its deadline is stopped" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let request = ServerRequest.new("GET", "/status")
+        request.meta.deadline_ns = .Some(std.sys.Clock.now())
+        assert App.handle(request).status == 500u16
+        request.meta.deadline_ns = .Some(std.sys.Clock.now() + 10000000000u64)
+        assert App.handle(request).status == 204u16
+    }
+}
+
+test "an invocation answers in its own envelope" {
+    provide { WeatherHost, App.JsonProtocol } {
+        assert invoke_json("GetCity", "{\"cityId\":\"paris\"}", RequestMeta {}) == "{\"output\":{\"name\":\"Paris\",\"etag\":\"\\\"v1\\\"\"}}"
+        let missing = invoke_json("GetCity", "{\"cityId\":\"atlantis\"}", RequestMeta {})
+        assert missing == "{\"error\":{\"__type\":\"NotFoundError\",\"cityId\":\"atlantis\",\"message\":\"no such city\"}}"
+        assert invoke_json("Nope", "{}", RequestMeta {}).contains("unknownOperation")
+        assert invoke_json("Raise", "{\"kind\":\"conflict\"}", RequestMeta {}) == "{\"error\":{\"__type\":\"ConflictException\",\"message\":\"already there\"}}"
+        assert invoke_json("Watch", "{}", RequestMeta {}).contains("InternalFailure")
+    }
+}
+
+test "a release the service does not serve is refused" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = App.handle(ServerRequest.new("GET", "/status").with_header("crucible-version", "1999-01-01"))
+        assert r.status == 400u16
+        assert r.body_text().contains("Crucible-Version names an unsupported API version; this service serves 2026-10-01")
+        let named = App.handle(ServerRequest.new("GET", "/status").with_header("crucible-version", " 2026-10-01 "))
+        assert named.status == 204u16
+    }
+}
+
+test "a stream sends its items, then says it is complete" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let r = get("/watch")
+        assert r.status == 200u16
+        assert r.headers.get("content-type") == .Some("text/event-stream; charset=utf-8; crucible-stream=1")
+        assert r.headers.get("cache-control") == .Some("no-store")
+        assert drain_stream(r) == "event: message\ndata: {\"tick\":\"0\"}\n\nevent: message\ndata: {\"tick\":\"1\"}\n\nevent: message\ndata: {\"tick\":\"2\"}\n\nevent: crucible.complete\ndata: {}\n\n"
+    }
+}
+
+test "a stream's failure is its last event" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let modelled = drain_stream(get("/watch?mode=fails"))
+        assert modelled.ends_with("event: crucible.error\ndata: {\"type\":\"NotFoundError\",\"status\":404,\"error\":{\"message\":\"no such city\",\"cityId\":\"tick\"}}\n\n")
+        let internal = drain_stream(get("/watch?mode=breaks"))
+        assert internal.ends_with(crucible.wire.SSE_INTERNAL_ERROR)
+        assert !internal.contains("secret")
+    }
+}
+
+test "a quiet stream sends heartbeats until its idle limit" {
+    let config = AppConfig { stream: StreamOptions { heartbeat_ms: .Some(10u64), idle_timeout_ms: .Some(25u64) } }
+    provide { WeatherHost, App.With(config) } {
+        let .Stream { session } = get("/watch?mode=quiet").body else { return assert false }
+        let s: StreamSession = session.clone()
+        assert App.pull(mut s) == StreamChunk.Wait { ms: STREAM_POLL_MS }
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        assert App.pull(mut s) == StreamChunk.Frame { bytes: bytes_of(crucible.wire.SSE_HEARTBEAT) }
+        std.sys.Clock.Test.advance(std.time.millis(15))
+        assert App.pull(mut s) == StreamChunk.Frame { bytes: bytes_of(crucible.wire.SSE_INTERNAL_ERROR) }
+        assert App.pull(mut s) == StreamChunk.End
+    }
+}
+
+test "a stream is refused where it cannot be sent" {
+    provide { WeatherHost, App.JsonProtocol } {
+        let request = ServerRequest.new("GET", "/watch")
+        request.meta.buffered_only = true
+        assert App.handle(request).status == 500u16
+        let head = App.handle(ServerRequest.new("HEAD", "/watch"))
+        assert head.status == 200u16
+        assert head.body_len() == .Some(0u64)
+    }
+}

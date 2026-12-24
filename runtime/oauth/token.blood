@@ -1,0 +1,173 @@
+/// The token endpoint's flows: code exchange, refresh rotation and revocation.
+///
+/// Every refresh spends the refresh token and issues another. A second use of a spent one, even
+/// a concurrent retry, means a copy exists: the whole family is revoked, access tokens included
+/// (RFC 9700 section 4.14).
+namespace crucible.oauth
+
+/// New tokens with the records that stand for them.
+priv struct MintedTokens {
+    priv refresh: RefreshTokenRecord
+    priv access: AccessTokenRecord
+    priv response: TokenResponse
+}
+
+/// Exchanges a code. The code is spent by the attempt itself: a wrong verifier or binding
+/// requires a new authorization.
+pub fn OAuthCore.exchange_code(c: OAuthCore, req: CodeExchange)
+    -> TokenResponse
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    if !is_secret_of(req.code.expose(), CODE_PREFIX) {
+        fail OAuthError.InvalidGrant
+    }
+    let found = try { OAuthStore.consume_auth_code(token_digest(req.code.expose()))? } catch { e => fail e.oauth() }
+    let .Some(record) = found else { fail OAuthError.InvalidGrant }
+    let now: u64 = unix_now()
+    if now >= record.expires_at
+        || req.client_id != record.client_id
+        || !absent_or_equal(req.redirect_uri, record.redirect_uri)
+        || !absent_or_equal(req.resource, record.resource)
+        || !verify_pkce(req.code_verifier.expose(), record.code_challenge)
+    {
+        fail OAuthError.InvalidGrant
+    }
+    let grant = GrantRecord {
+        grant_id: new_identifier(GRANT_PREFIX)?,
+        client_id: record.client_id.clone(),
+        subject: record.approval.subject.clone(),
+        resource: record.resource.clone(),
+        scopes: record.approval.approved_scopes.clone(),
+        current_refresh_hash: "",
+        max_expires_at: expiry(now, c.config.grant_ttl, record.client_expires_at),
+        status: GrantStatus.Active,
+        revocation_reason: .None,
+    }
+    let minted = mint_tokens(c.config, grant, grant.scopes, now)?
+    grant.current_refresh_hash = minted.refresh.token_hash.clone()
+    try { OAuthStore.create_grant(grant, minted.refresh, minted.access)? } catch { e => fail e.oauth() }
+    issue_tokens(move minted)?
+}
+
+/// Rotates a refresh token.
+pub fn OAuthCore.refresh_token(c: OAuthCore, req: RefreshRequest)
+    -> TokenResponse
+    needs { OAuthStore, std.sys.Clock, std.sys.Random }
+    fails { OAuthError }
+{
+    if !is_secret_of(req.refresh_token.expose(), REFRESH_PREFIX) {
+        fail OAuthError.InvalidGrant
+    }
+    let hash: str = token_digest(req.refresh_token.expose())
+    let found = try { OAuthStore.lookup_refresh_token(hash, RefreshLookup.Redeem)? } catch { e => fail e.oauth() }
+    let .Some(held) = found else { fail OAuthError.InvalidGrant }
+    let now: u64 = unix_now()
+    if !held.grant.current(held.token)
+        || !held.grant.active(now)
+        || now >= held.token.expires_at
+        || !absent_or_equal(req.client_id, held.grant.client_id)
+        || !absent_or_equal(req.resource, held.grant.resource)
+    {
+        fail OAuthError.InvalidGrant
+    }
+    // RFC 6749 section 6 narrows this access token only. The replacement refresh token keeps
+    // the scopes the user approved.
+    let scopes: Vec<str> = match req.scope {
+        .Some(scope) => parse_scopes(scope, held.grant.scopes)?,
+        .None => held.grant.scopes.clone(),
+    }
+    let minted = mint_tokens(c.config, held.grant, scopes, now)?
+    let outcome: RotateOutcome = try { OAuthStore.rotate_refresh_token(hash, now, minted.refresh, minted.access)? } catch {
+        e => fail e.oauth()
+    }
+    if outcome != RotateOutcome.Rotated {
+        fail OAuthError.InvalidGrant
+    }
+    issue_tokens(move minted)?
+}
+
+/// Revokes a family by either of its tokens (RFC 7009). Whether the token was known is not
+/// disclosed, and another client's token is left alone.
+pub fn OAuthCore.revoke(_c: OAuthCore, token: str, client_id: Option<str>) needs { OAuthStore } fails { OAuthError } {
+    let grant = try { grant_of(token)? } catch { e => fail e.oauth() }
+    if grant is .Some(g) && absent_or_equal(client_id, g.client_id) {
+        try { OAuthStore.revoke_grant(g.grant_id, "revoked")? } catch { e => fail e.oauth() }
+    }
+}
+
+/// The family of a refresh or access token.
+priv fn grant_of(token: str) -> Option<GrantRecord> needs { OAuthStore } fails { OAuthStoreError } {
+    if is_secret_of(token, REFRESH_PREFIX) {
+        let held = OAuthStore.lookup_refresh_token(token_digest(token), RefreshLookup.Inspect)?
+        return match held {
+            .Some(pair) => .Some(pair.grant.clone()),
+            .None => .None,
+        }
+    }
+    if is_secret_of(token, ACCESS_PREFIX) {
+        return OAuthStore.access_token_grant(token_digest(token))?
+    }
+    .None
+}
+
+priv fn absent_or_equal(given: Option<str>, expected: str) -> bool {
+    match given {
+        .Some(text) => text == expected,
+        .None => true,
+    }
+}
+
+priv fn mint_tokens(config: OAuthConfig, grant: GrantRecord, scopes: Vec<str>, now: u64)
+    -> MintedTokens
+    needs { std.sys.Random }
+    fails { OAuthError }
+{
+    let access_token = new_secret(ACCESS_PREFIX)?
+    let refresh_token = new_secret(REFRESH_PREFIX)?
+    MintedTokens {
+        refresh: RefreshTokenRecord {
+            token_hash: token_digest(refresh_token.expose()),
+            grant_id: grant.grant_id.clone(),
+            expires_at: expiry(now, config.refresh_idle_ttl, grant.max_expires_at),
+            status: RefreshTokenStatus.Active,
+        },
+        access: AccessTokenRecord {
+            token_hash: token_digest(access_token.expose()),
+            grant_id: grant.grant_id.clone(),
+            resource: grant.resource.clone(),
+            scopes: scopes.clone(),
+            expires_at: expiry(now, config.access_ttl, grant.max_expires_at),
+        },
+        // `issue_tokens` fills in the lifetime once the write has committed.
+        response: TokenResponse {
+            access_token,
+            refresh_token,
+            expires_in: 0,
+            scope: std.text.join(scopes, " "),
+        },
+    }
+}
+
+/// The response for tokens already stored, with the lifetime they have left.
+priv fn issue_tokens(move minted: MintedTokens)
+    -> TokenResponse
+    needs { OAuthStore, std.sys.Clock }
+    fails { OAuthError }
+{
+    let now: u64 = unix_now()
+    if now >= minted.refresh.expires_at {
+        // The refresh deadline is capped at the grant's. When neither can sustain the session,
+        // retire the committed family, even after a first exchange. The client is refused in the
+        // same way when that write fails.
+        try { OAuthStore.revoke_grant(minted.refresh.grant_id, "expired_during_issuance")? } catch {
+            _ => fail OAuthError.InvalidGrant
+        }
+        fail OAuthError.InvalidGrant
+    }
+    let MintedTokens { refresh: _, access, response } = move minted
+    // The old refresh token is already spent. Deliver its live successor even if the client must
+    // ask for a fresh access token at once.
+    response.expires_in = access.expires_at.saturating_sub(now)
+    response
+}

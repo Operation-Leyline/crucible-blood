@@ -1,0 +1,595 @@
+/// Server-side idempotency for every operation with an idempotency token.
+///
+/// `TypedInterceptor.Idempotency` requires the token, claims it in the service's
+/// `IdempotencyStore` before the operation runs, answers a retry with the first success, and
+/// refuses a token reused with other input or whose first request still runs. A failure
+/// releases the claim, so a retry runs again, unless the operation had passed a point of no
+/// return.
+///
+/// A handler calls `commit_claim` right before a step that is not safe to repeat: sending mail,
+/// charging a card. From then on a failure is recorded for the whole retention, and a retry is
+/// refused rather than repeating the step. When the step provably did not happen, it calls
+/// `abandon_commit` before failing; an ambiguous failure, such as a timeout, is returned
+/// without it.
+///
+/// Records keep the output as JSON in plaintext, sensitive members included.
+namespace crucible.server
+
+priv const IDEMPOTENCY: str = "idempotency"
+priv const IDEMPOTENCY_TARGET: str = "crucible.server.idempotency"
+/// The longest token accepted. SDKs send a UUID.
+priv const MAX_IDEMPOTENCY_TOKEN: u64 = 256
+/// Past its deadline a request has been stopped; this leaves time to settle its claim.
+priv const CLAIM_GRACE_MS: u64 = 60000
+
+/// Why a request was refused.
+@derive(std.Eq, std.Show)
+pub enum IdempotencyRefusal {
+    /// The request carries no token, or an empty one, at `member`.
+    Missing { member: str },
+    /// The token is over 256 characters, or not visible ASCII.
+    Invalid { member: str },
+    /// The caller used the token on this operation for a request with other input.
+    Mismatch,
+    /// The token's first request still runs, or its outcome could not be recorded.
+    InFlight,
+    /// This request outlived its claim before a point of no return, so it stopped there:
+    /// another attempt may have taken the token.
+    Lapsed,
+    /// The first request succeeded, but its response cannot be replayed.
+    Unreplayable,
+    /// The first request failed after a point of no return, so it may have taken effect.
+    Failed,
+}
+
+pub fn IdempotencyRefusal.message(r: IdempotencyRefusal) -> str {
+    match r {
+        .Missing { member: _ } => "an idempotency token is required: send a unique value for each intended operation, and the same value when retrying it",
+        .Invalid { member: _ } => "an idempotency token must be at most 256 visible ASCII characters",
+        .Mismatch => "the idempotency token was already used for a different request; send a new token for a new request",
+        .InFlight => "a request with this idempotency token is still in progress, so its response cannot be replayed yet; retry after it finishes",
+        .Lapsed => "this request took longer than its idempotency claim lasts, so it was stopped before its irreversible step; retry with the same token",
+        .Unreplayable => UNREPLAYABLE.clone(),
+        .Failed => "a request with this idempotency token failed after it may have taken effect, so it is not run again; check whether it took effect before sending a new token",
+    }
+}
+
+/// The service's validation error for a missing or malformed token, and a 409 otherwise.
+pub fn IdempotencyRefusal.default_failure(r: IdempotencyRefusal) -> Failure {
+    match r {
+        .Missing { member } => Failure.rejected(crucible.wire.Rejection.constraint(member, r.message())),
+        .Invalid { member } => Failure.rejected(crucible.wire.Rejection.constraint(member, r.message())),
+        _ => Failure.conflict(r.message()),
+    }
+}
+
+/// Whose token a claim is for. Two callers that send the same token hold two keys.
+@derive(std.Eq, std.Show)
+pub struct IdempotencyKey {
+    pub service: str
+    pub operation: str
+    /// `.None` for an anonymous caller.
+    pub caller: Option<str>
+    pub token: str
+}
+
+/// One fixed-length text for the whole key (64 hex digits). Each part is length-prefixed, and
+/// an anonymous caller never reads like one named "".
+pub fn IdempotencyKey.digest(k: IdempotencyKey) -> str {
+    let bytes: Vec<u8> = bytes_of("crucible idempotency key v1\0")
+    push_part(mut bytes, k.service)
+    push_part(mut bytes, k.operation)
+    push_part(mut bytes, k.caller ?? "")
+    push_part(mut bytes, k.token)
+    bytes.push(if k.caller.is_some() { 1u8 } else { 0u8 })
+    crucible.compat_pure.sha256_hex(bytes.view_of())
+}
+
+priv fn push_part(mut out: Vec<u8>, part: str) {
+    let n: u64 = part.len()
+    for i in 0u64..8u64 {
+        out.push(((n >> ((7u64 - i) * 8u64)) & 255u64).to_u8())
+    }
+    push_ascii(mut out, part)
+}
+
+/// What a request asked for: its input without the token, in canonical JSON, digested. The
+/// same input reads alike whichever protocol or member order carried it.
+pub fn idempotency_fingerprint(input: std.json.Value) -> str {
+    let bytes: Vec<u8> = bytes_of("crucible idempotency fingerprint v1\0")
+    push_ascii(mut bytes, crucible.wire.canonical_json(input))
+    crucible.compat_pure.sha256_hex(bytes.view_of())
+}
+
+/// What `IdempotencyStore.claim` found.
+@derive(std.Eq, std.Show)
+pub enum Claim {
+    /// This attempt holds the key now.
+    Fresh,
+    /// An earlier attempt finished and left `response`.
+    Replay { fingerprint: str, response: str },
+    /// An earlier attempt holds the key and has not finished.
+    InFlight { fingerprint: str },
+}
+
+/// Whether a record was still the attempt's to change.
+@derive(std.Eq, std.Show, Copy)
+pub enum Ownership {
+    Held,
+    Lost,
+}
+
+/// The store could not answer: an outage. The message reaches the service log, so it must not
+/// carry the token.
+@derive(std.Eq, std.Show)
+pub struct StoreUnavailable {
+    pub message: str
+}
+
+/// Where a service keeps its idempotency records: a table with conditional writes. Times are
+/// milliseconds since the epoch.
+///
+/// `claim` is one atomic write: when no record of `key` is unexpired at `now_ms` it writes one
+/// in flight for `attempt`, and otherwise changes nothing and answers what is there. `hold`,
+/// `complete` and `release` change a record only while it is `attempt`'s and in flight, expired
+/// or not, and answer `Lost` otherwise. On DynamoDB, with `IdempotencyKey.digest` as the
+/// partition key, `claim` is a `PutItem` conditioned on `attribute_not_exists(pk) OR expires <=
+/// :now` that returns the old item on failure, never a separate read. A store bounds its own
+/// calls: Blood cannot stop one that does not return.
+pub service IdempotencyStore {
+    fn claim(key: IdempotencyKey, fingerprint: str, attempt: str, now_ms: u64, expires_ms: u64) -> Claim fails { StoreUnavailable }
+
+    /// Keeps the in-flight record until `expires_ms`.
+    fn hold(key: IdempotencyKey, attempt: str, expires_ms: u64) -> Ownership fails { StoreUnavailable }
+
+    /// Finishes the record with `response`, which the store keeps as it is.
+    fn complete(key: IdempotencyKey, attempt: str, response: str, expires_ms: u64) -> Ownership fails { StoreUnavailable }
+
+    fn release(key: IdempotencyKey, attempt: str) -> Ownership fails { StoreUnavailable }
+}
+
+priv struct MemoryRecord {
+    fingerprint: str
+    attempt: str
+    expires_ms: u64
+    response: Option<str>
+}
+
+priv struct MemoryRecords {
+    records: std.SecureMap<str, MemoryRecord>
+    /// Expired records are swept when this many are kept, so a claim does not scan them all.
+    sweep_at: u64
+}
+
+/// Records in memory, for tests and local use, never for a deployment: they are one process's
+/// and gone when it exits, and nothing bounds them but their expiry, so callers sending fresh
+/// tokens make them grow for as long as `retention_ms`.
+pub layer IdempotencyStore.Memory: IdempotencyStore needs { std.sys.Random } fails { std.os.Errno } {
+    let kept: std.sync.Mutex<MemoryRecords> = memory_records()?
+
+    fn claim(key: IdempotencyKey, fingerprint: str, attempt: str, now_ms: u64, expires_ms: u64) -> Claim fails { StoreUnavailable } {
+        let id: str = key.digest()
+        kept.with { mut m => memory_claim(mut m, id, fingerprint, attempt, now_ms, expires_ms) }
+    }
+
+    fn hold(key: IdempotencyKey, attempt: str, expires_ms: u64) -> Ownership fails { StoreUnavailable } {
+        let id: str = key.digest()
+        kept.with { mut m => memory_update(mut m, id, attempt, expires_ms, .None) }
+    }
+
+    fn complete(key: IdempotencyKey, attempt: str, response: str, expires_ms: u64) -> Ownership fails { StoreUnavailable } {
+        let id: str = key.digest()
+        kept.with { mut m => memory_update(mut m, id, attempt, expires_ms, .Some(response.clone())) }
+    }
+
+    fn release(key: IdempotencyKey, attempt: str) -> Ownership fails { StoreUnavailable } {
+        let id: str = key.digest()
+        kept.with { mut m => memory_release(mut m, id, attempt) }
+    }
+}
+
+priv const MEMORY_SWEEP: u64 = 1024
+
+priv fn memory_records() -> std.sync.Mutex<MemoryRecords> needs { std.sys.Random } fails { std.os.Errno } {
+    let records: std.SecureMap<str, MemoryRecord> = crucible.compat_pure.secure_map_with_key(crucible.compat.random_sip_key()?)
+    std.sync.Mutex.new(MemoryRecords { records, sweep_at: MEMORY_SWEEP })
+}
+
+priv fn memory_claim(mut m: MemoryRecords, id: str, fingerprint: str, attempt: str, now_ms: u64, expires_ms: u64) -> Claim {
+    if m.records.get_view_str(id) is .Some(record) {
+        if record.expires_ms > now_ms {
+            return match record.response {
+                .Some(response) => Claim.Replay { fingerprint: record.fingerprint.clone(), response: response.clone() },
+                .None => Claim.InFlight { fingerprint: record.fingerprint.clone() },
+            }
+        }
+    }
+    if m.records.len() >= m.sweep_at {
+        m.records.retain(|_id, record| record.expires_ms > now_ms)
+        m.sweep_at = std.num.max(MEMORY_SWEEP, m.records.len().saturating_mul(2u64))
+    }
+    m.records.insert(id.clone(), MemoryRecord { fingerprint: fingerprint.clone(), attempt: attempt.clone(), expires_ms, response: .None })
+    Claim.Fresh
+}
+
+priv fn memory_holds(m: MemoryRecords, id: str, attempt: str) -> bool {
+    let .Some(record) = m.records.get_view_str(id) else { return false }
+    record.attempt == attempt && record.response.is_none()
+}
+
+priv fn memory_update(mut m: MemoryRecords, id: str, attempt: str, expires_ms: u64, response: Option<str>) -> Ownership {
+    if !memory_holds(m, id, attempt) {
+        return Ownership.Lost
+    }
+    let .Some(record) = m.records.get_view_str(id) else { return Ownership.Lost }
+    let fingerprint: str = record.fingerprint.clone()
+    m.records.insert(id.clone(), MemoryRecord { fingerprint, attempt: attempt.clone(), expires_ms, response: response.clone() })
+    Ownership.Held
+}
+
+priv fn memory_release(mut m: MemoryRecords, id: str, attempt: str) -> Ownership {
+    if !memory_holds(m, id, attempt) {
+        return Ownership.Lost
+    }
+    let _ = m.records.remove(id)
+    Ownership.Held
+}
+
+@derive(std.Eq, std.Show)
+pub struct IdempotencyOptions {
+    /// Which operations it covers, of those with a token.
+    pub scope: Scope = Scope.Every
+    /// Lets requests that name no caller share one binding, on operations that admit them: any
+    /// anonymous caller's retry then replays any other's success.
+    pub allow_anonymous: bool = false
+    /// Lets a request without a token run unclaimed instead of refusing it.
+    pub optional_tokens: bool = false
+    /// How long a success answers its retries, and a failure past a point of no return is
+    /// refused.
+    pub retention_ms: u64 = 86400000u64
+    /// How long a claim stays in flight when nothing settles it. Set it above the longest an
+    /// operation runs.
+    pub lease_ms: u64 = 900000u64
+    /// The largest response a record keeps. A larger success is noted without it, so a retry
+    /// is refused rather than run again.
+    pub max_stored: u64 = 262144u64
+}
+
+/// Part of a request's context: the claim it runs under.
+@derive(std.Eq)
+priv struct IdempotencyClaim {
+    active: bool = false
+    /// `.None` when the request runs unclaimed: it carried no token and that is allowed, or
+    /// its release has none.
+    key: Option<IdempotencyKey> = .None
+    attempt: str = ""
+    retention_ms: u64 = 0u64
+    /// The commits standing; a failure keeps the claim while any does.
+    commits: u64 = 0u64
+    /// The refusal the request is being answered with, for `Refusals` to word.
+    refusal: Option<IdempotencyRefusal> = .None
+}
+
+/// Claims each covered operation's token, and replays or refuses its retries.
+pub layer TypedInterceptor.Idempotency(options: IdempotencyOptions): TypedInterceptor needs { TypedInterceptor, IdempotencyStore, CallerBinding, Refusals, std.sys.Clock, std.sys.Random, std.Log } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        prepare_idempotency(spec, options)?
+        p.register(IDEMPOTENCY)
+        TypedInterceptor.prepare(spec, mut p)?
+    }
+
+    fn around(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput {
+        if op.descriptor.idempotency_token.is_none() || !options.scope.applies(op.descriptor.info) {
+            return TypedInterceptor.around(spec, op, ctx, input)
+        }
+        let begun: Result<Option<std.json.Value>, Failure> = try { .Ok(begin_claim(spec, op, ctx, options, input)?) } catch { OpError { failure } => .Err(failure) }
+        match begun {
+            .Err(failure) => WireOutput.Failed { failure },
+            .Ok(.Some(replayed)) => WireOutput.Output { value: replayed },
+            .Ok(.None) => {
+                let output: WireOutput = TypedInterceptor.around(spec, op, ctx, input)
+                // A success with an obligation unsatisfied fails here, before it is stored.
+                let settled: WireOutput = settle_permissions(ctx, output)
+                finish_claim(spec, ctx, options, settled)
+                reworded_refusal(ctx, settled)
+            }
+        }
+    }
+}
+
+priv fn refused(refusal: IdempotencyRefusal) -> OpError needs { Refusals } {
+    OpError { failure: Refusals.idempotency(refusal) }
+}
+
+/// A store outage is opaque: a service's rule for its own client's errors must not answer it
+/// as a modelled one.
+priv fn store_outage(message: str) -> OpError {
+    OpError { failure: Failure.opaque("idempotency store unavailable", message) }
+}
+
+priv fn epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 { 0u64 } else { ns.to_u64() / 1000000u64 }
+}
+
+/// Visible ASCII, which a store can key and a log can show.
+priv fn token_is_valid(token: str) -> bool {
+    let bytes: [u8] = token
+    if bytes.len > MAX_IDEMPOTENCY_TOKEN {
+        return false
+    }
+    for b in bytes {
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Claims the request's token. The output to replay, when an earlier attempt succeeded;
+/// `.None` when the operation is this request's to run.
+priv fn begin_claim(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, options: IdempotencyOptions, input: std.json.Value) -> Option<std.json.Value> needs { IdempotencyStore, CallerBinding, Refusals, std.sys.Clock, std.sys.Random } fails { OpError } {
+    let .Some(member) = op.descriptor.idempotency_token else { return .None }
+    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
+    let earlier: IdempotencyClaim = claim_of(ctx)
+    if earlier.active {
+        fail OpError { failure: Failure.internal("two Idempotency interceptors cover ${info.name}; give them scopes that do not overlap") }
+    }
+    ctx.state.with { mut s => s.claim.active = true }
+    // An older release without the token: its clients cannot send one.
+    if !op.idempotency_token_sent {
+        return .None
+    }
+    let token: str = json_text_member(input, member.name) ?? ""
+    if token.is_empty() {
+        if options.optional_tokens {
+            return .None
+        }
+        fail refused(IdempotencyRefusal.Missing { member: member.name.clone() })
+    }
+    if !token_is_valid(token) {
+        fail refused(IdempotencyRefusal.Invalid { member: member.name.clone() })
+    }
+    let caller: Option<str> = bind_caller("Idempotency", ctx, op, options.allow_anonymous)?
+    let fingerprint: str = idempotency_fingerprint(json_without(input, member.name))
+    let key = IdempotencyKey { service: spec.service.id.clone(), operation: info.id.clone(), caller, token }
+    let attempt: str = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => fail OpError { failure: Failure.internal("no randomness to name an idempotency attempt with") } }
+    let now: u64 = epoch_ms()
+    let expires: u64 = now.saturating_add(lease_for(ctx, options))
+    let found: Claim = try { IdempotencyStore.claim(key, fingerprint, attempt, now, expires)? } catch {
+        StoreUnavailable { message } => {
+            // The write may have landed: give the token back rather than block its retry.
+            let _ = try { IdempotencyStore.release(key, attempt)? } catch { StoreUnavailable { message: _ } => Ownership.Lost }
+            fail store_outage(message)
+        }
+    }
+    match found {
+        .Fresh => {
+            let held = IdempotencyClaim { active: true, key: .Some(key), attempt, retention_ms: options.retention_ms }
+            ctx.state.with { mut s => s.claim = held.clone() }
+            .None
+        }
+        .InFlight { fingerprint: first } => fail refused(if first == fingerprint { IdempotencyRefusal.InFlight } else { IdempotencyRefusal.Mismatch }),
+        .Replay { fingerprint: first, response } => {
+            if first != fingerprint {
+                fail refused(IdempotencyRefusal.Mismatch)
+            }
+            .Some(replay_output(spec, ctx, response)?)
+        }
+    }
+}
+
+priv fn claim_of(ctx: RequestContext) -> IdempotencyClaim {
+    ctx.state.with { mut s => s.claim.clone() }
+}
+
+/// How long this request's claim stays in flight unsettled.
+priv fn lease_for(ctx: RequestContext, options: IdempotencyOptions) -> u64 needs { std.sys.Clock } {
+    let lease: u64 = std.num.min(options.lease_ms, options.retention_ms)
+    match ctx.remaining_ns() {
+        .Some(remaining) => std.num.min(lease, (remaining / 1000000u64).saturating_add(CLAIM_GRACE_MS)),
+        .None => lease,
+    }
+}
+
+/// The first success's output, from what its attempt stored. `Permissions`, which wraps this
+/// interceptor, asks again for what the first request's handler was allowed before the replay
+/// leaves.
+priv fn replay_output(spec: ServiceSpec, ctx: RequestContext, response: str) -> std.json.Value needs { Refusals } fails { OpError } {
+    let .Some(stored) = crucible.wire.parse_json_opt(response) else { fail refused(IdempotencyRefusal.Unreplayable) }
+    let outcome: Option<str> = json_text_member(stored, "outcome")
+    if outcome == .Some("failed") {
+        fail refused(IdempotencyRefusal.Failed)
+    }
+    // An output written before a deploy that changed the release could answer in a shape the
+    // model no longer has.
+    if outcome.is_some() || json_text_member(stored, "apiVersion") != .Some(spec.service.version.clone()) {
+        fail refused(IdempotencyRefusal.Unreplayable)
+    }
+    let .Some(output) = crucible.wire.json_get(stored, "output") else { fail refused(IdempotencyRefusal.Unreplayable) }
+    if !json_is_object(output) {
+        fail refused(IdempotencyRefusal.Unreplayable)
+    }
+    begin_replay(ctx, crucible.wire.json_get(stored, "authorization") ?? std.json.Value.Null)
+    output
+}
+
+/// What a finished attempt leaves: its output with what `Permissions` allowed its handler, or
+/// a note that there is nothing to replay.
+priv fn stored_success(version: str, output: std.json.Value, authorization: Option<std.json.Value>) -> str {
+    let b = std.json.object()
+    b.push("apiVersion", crucible.wire.json_str(version))
+    if authorization is .Some(allowed) {
+        b.push("authorization", allowed)
+    }
+    b.push("output", output)
+    crucible.wire.json_text(b.finish())
+}
+
+priv fn stored_note(version: str, outcome: str) -> str {
+    let b = std.json.object()
+    b.push("apiVersion", crucible.wire.json_str(version))
+    b.push("outcome", crucible.wire.json_str(outcome))
+    crucible.wire.json_text(b.finish())
+}
+
+/// Settles the claim once the outcome is known. Nothing here changes the request's answer, so
+/// a store that fails is logged.
+priv fn finish_claim(spec: ServiceSpec, ctx: RequestContext, options: IdempotencyOptions, output: WireOutput) needs { IdempotencyStore, std.sys.Clock, std.Log } {
+    let claim: IdempotencyClaim = claim_of(ctx)
+    let .Some(key) = claim.key else { return }
+    let version: str = spec.service.version.clone()
+    match output {
+        .Output { value } => {
+            let response: str = stored_success(version, value, stored_checks(ctx))
+            if response.len() > options.max_stored {
+                log_claim(.Warn, key, "the response is larger than an idempotency record keeps; retries are refused instead of replayed", "${response.len()} bytes")
+                keep_unkept(key, claim, version)
+                return
+            }
+            let done: Result<Ownership, str> = complete_claim(key, claim, response)
+            match done {
+                .Ok(.Held) => {}
+                .Ok(.Lost) => log_lost(key, "succeeded; its response is not stored"),
+                .Err(cause) => {
+                    log_claim(.Error, key, "the operation succeeded but its idempotency record was not completed; recording the success without its response", cause)
+                    keep_unkept(key, claim, version)
+                }
+            }
+        }
+        _ => {
+            if output.is_success() {
+                log_claim(.Warn, key, "a relayed response is not kept; retries are refused instead of replayed", "")
+                keep_unkept(key, claim, version)
+            } else if claim.commits > 0u64 {
+                log_claim(.Warn, key, "the operation failed after its point of no return; a retry is refused rather than repeated, until the retention ends", "")
+                record_failed(key, claim, version)
+            } else {
+                release_claim(key, claim)
+            }
+        }
+    }
+}
+
+priv fn log_claim(level: std.log.Level, key: IdempotencyKey, message: str, detail: str) needs { std.Log } {
+    std.Log.log(level, IDEMPOTENCY_TARGET, message, [.Str("operation", key.operation), .Str("detail", detail)])
+}
+
+priv fn log_lost(key: IdempotencyKey, outcome: str) needs { std.Log } {
+    log_claim(.Warn, key, "the operation finished after its idempotency claim lapsed; if the lease is shorter than the operation runs, another attempt may have run it too", outcome)
+}
+
+priv fn complete_claim(key: IdempotencyKey, claim: IdempotencyClaim, response: str) -> Result<Ownership, str> needs { IdempotencyStore, std.sys.Clock } {
+    let expires: u64 = epoch_ms().saturating_add(claim.retention_ms)
+    try { .Ok(IdempotencyStore.complete(key, claim.attempt, response, expires)?) } catch { StoreUnavailable { message } => .Err(message) }
+}
+
+/// Records a success whose response is not kept, so a retry is refused rather than run again.
+/// When that fails the claim is held in flight for the retention instead.
+priv fn keep_unkept(key: IdempotencyKey, claim: IdempotencyClaim, version: str) needs { IdempotencyStore, std.sys.Clock, std.Log } {
+    match complete_claim(key, claim, stored_note(version, "unkept")) {
+        .Ok(.Held) => return,
+        // Completed already, by a write that failed ambiguously, or taken over.
+        .Ok(.Lost) => return log_lost(key, "succeeded; its response is not stored"),
+        .Err(cause) => log_claim(.Warn, key, "a success whose response is not stored could not be recorded; holding its claim instead", cause),
+    }
+    let expires: u64 = epoch_ms().saturating_add(claim.retention_ms)
+    let held: Result<Ownership, str> = try { .Ok(IdempotencyStore.hold(key, claim.attempt, expires)?) } catch { StoreUnavailable { message } => .Err(message) }
+    match held {
+        .Ok(.Held) => {}
+        .Ok(.Lost) => log_lost(key, "succeeded; its claim could not be held"),
+        .Err(cause) => log_claim(.Error, key, "the idempotency claim of a succeeded operation could not be recorded or held; a retry after its lease runs it again", cause),
+    }
+}
+
+/// `commit_claim` held the claim for the retention already, so when the note does not land
+/// retries are refused as in flight.
+priv fn record_failed(key: IdempotencyKey, claim: IdempotencyClaim, version: str) needs { IdempotencyStore, std.sys.Clock, std.Log } {
+    match complete_claim(key, claim, stored_note(version, "failed")) {
+        .Ok(.Held) => {}
+        .Ok(.Lost) => log_lost(key, "failed after its point of no return"),
+        .Err(cause) => log_claim(.Warn, key, "the failure was not recorded on the idempotency claim; retries are refused as in flight until the retention ends", cause),
+    }
+}
+
+priv fn release_claim(key: IdempotencyKey, claim: IdempotencyClaim) needs { IdempotencyStore, std.Log } {
+    let released: Result<Ownership, str> = try { .Ok(IdempotencyStore.release(key, claim.attempt)?) } catch { StoreUnavailable { message } => .Err(message) }
+    match released {
+        .Ok(.Held) => {}
+        .Ok(.Lost) => log_lost(key, "failed"),
+        .Err(cause) => log_claim(.Warn, key, "the operation failed and its idempotency claim was not released; retries are refused as in flight until it expires", cause),
+    }
+}
+
+/// The request's claim, for a call a handler makes.
+priv fn current_claim(ctx: RequestContext) -> IdempotencyClaim fails { OpError } {
+    let claim: IdempotencyClaim = claim_of(ctx)
+    if !claim.active {
+        fail OpError { failure: Failure.internal("no idempotency claim on the request: install TypedInterceptor.Idempotency, and call this from an operation with an idempotency token") }
+    }
+    claim
+}
+
+/// Marks the request as past its point of no return: call it right before each step that is
+/// not safe to repeat. From then on a failure keeps the claim for the whole retention, and a
+/// retry is refused. The claim is extended in the store before this returns, so a process that
+/// stops after the step is covered too. When it fails, the step must not be taken.
+///
+/// A request that runs unclaimed has no claim, and this does nothing.
+pub fn commit_claim(ctx: RequestContext) needs { IdempotencyStore, std.sys.Clock } fails { OpError } {
+    // No permission obligation may still be open.
+    before_commit(ctx)?
+    let claim: IdempotencyClaim = current_claim(ctx)?
+    let .Some(key) = claim.key else { return }
+    let expires: u64 = epoch_ms().saturating_add(claim.retention_ms)
+    let held: Ownership = try { IdempotencyStore.hold(key, claim.attempt, expires)? } catch { StoreUnavailable { message } => fail store_outage(message) }
+    if held == Ownership.Lost {
+        ctx.state.with { mut s => s.claim.refusal = .Some(IdempotencyRefusal.Lapsed) }
+        fail OpError { failure: IdempotencyRefusal.Lapsed.default_failure() }
+    }
+    ctx.state.with { mut s => s.claim.commits = s.claim.commits.saturating_add(1u64) }
+}
+
+/// Takes back the latest `commit_claim`: the step after it provably did not happen. Earlier
+/// commits stand. Once none does, a failure releases the claim, so a retry runs again.
+pub fn abandon_commit(ctx: RequestContext) fails { OpError } {
+    current_claim(ctx)?
+    ctx.state.with { mut s => s.claim.commits = s.claim.commits.saturating_sub(1u64) }
+}
+
+/// The service's own words for a claim `commit_claim` found lapsed.
+priv fn reworded_refusal(ctx: RequestContext, output: WireOutput) -> WireOutput needs { Refusals } {
+    let .Some(refusal) = claim_of(ctx).refusal else { return output.clone() }
+    let .Failed { failure } = output else { return output.clone() }
+    if failure == refusal.default_failure() { WireOutput.Failed { failure: Refusals.idempotency(refusal) } } else { output.clone() }
+}
+
+priv fn prepare_idempotency(spec: ServiceSpec, options: IdempotencyOptions) fails { BuildError } {
+    check_scope(options.scope)?
+    if options.retention_ms == 0u64 || options.lease_ms == 0u64 {
+        fail BuildError.Prepare { reason: "an idempotency retention and lease must be positive" }
+    }
+    let streams: Vec<str> = []
+    let open: Vec<str> = []
+    for op in spec.served() {
+        if op.descriptor.idempotency_token.is_none() || !options.scope.applies(op.descriptor.info) {
+            continue
+        }
+        if op.descriptor.info.server_stream && !streams.contains(op.descriptor.info.name) {
+            streams.push(op.descriptor.info.name.clone())
+        }
+        if op.idempotency_token_sent && !options.allow_anonymous && !op.requires_authentication() {
+            open.push(op.label())
+        }
+    }
+    let problems: Vec<str> = []
+    if !streams.is_empty() {
+        problems.push("Idempotency cannot replay response streams: ${join_names(streams)}. Keep transactional business deduplication in the service")
+    }
+    if !open.is_empty() {
+        problems.push(anonymous_problem("Idempotency", open))
+    }
+    if !problems.is_empty() {
+        fail BuildError.Prepare { reason: join_with(problems, "; ") }
+    }
+}

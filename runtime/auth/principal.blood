@@ -1,0 +1,239 @@
+/// Who a request is: a verified principal, and the registered claims of its token.
+namespace crucible.auth
+
+/// What kind of credential proved the identity.
+@derive(std.Eq, std.Show)
+pub enum TokenKind {
+    Id,
+    Access,
+    ApiKey,
+    Other { name: str },
+}
+
+/// How the credential was verified.
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthMethod {
+    /// A signature checked with a published key.
+    JwtPublicKey,
+    /// An HMAC checked with a shared secret.
+    JwtSharedSecret,
+    ApiKey,
+    /// An `ExternalAuthenticator`.
+    External,
+}
+
+/// Proof of identity; grants and authorization remain application policy.
+@derive(std.Eq)
+pub struct Principal {
+    pub subject: str
+    pub issuer: str
+    pub client_id: Option<str> = .None
+    pub token_kind: TokenKind
+    /// The modelled scheme the credential was presented for.
+    pub scheme: crucible.wire.AuthScheme = crucible.wire.AuthScheme.Bearer
+    pub method: AuthMethod = AuthMethod.External
+    /// Sorted, without repeats.
+    pub scopes: Vec<str> = []
+    /// Sorted, without repeats.
+    pub groups: Vec<str> = []
+    /// Every signed claim, or an API key's attributes.
+    pub claims: std.json.Value = std.json.Value.Null
+    /// The workspace or organization the credential itself is bound to, set only from a
+    /// credential store. A token claim never sets it: tenant membership for token callers
+    /// remains the service's check.
+    pub tenant: Option<str> = .None
+}
+
+/// A principal with no client, scopes, groups, tenant or claims.
+pub fn Principal.new(subject: str, issuer: str, token_kind: TokenKind) -> Principal {
+    Principal { subject: subject.clone(), issuer: issuer.clone(), token_kind: token_kind.clone() }
+}
+
+pub fn Principal.with_client_id(move p: Principal, client_id: str) -> Principal {
+    let out = p
+    out.client_id = .Some(client_id.clone())
+    out
+}
+
+pub fn Principal.with_method(move p: Principal, method: AuthMethod) -> Principal {
+    let out = p
+    out.method = method
+    out
+}
+
+pub fn Principal.with_scopes(move p: Principal, scopes: Vec<str>) -> Principal {
+    let out = p
+    out.scopes = string_set(scopes)
+    out
+}
+
+pub fn Principal.with_groups(move p: Principal, groups: Vec<str>) -> Principal {
+    let out = p
+    out.groups = string_set(groups)
+    out
+}
+
+pub fn Principal.with_claims(move p: Principal, claims: std.json.Value) -> Principal {
+    let out = p
+    out.claims = claims.clone()
+    out
+}
+
+pub fn Principal.with_tenant(move p: Principal, tenant: str) -> Principal {
+    let out = p
+    out.tenant = .Some(tenant.clone())
+    out
+}
+
+pub fn Principal.has_scope(p: Principal, scope: str) -> bool {
+    p.scopes.contains(scope)
+}
+
+/// Whether the principal holds every scope of `scopes`.
+pub fn Principal.has_scopes(p: Principal, scopes: Vec<str>) -> bool {
+    for scope in scopes {
+        if !p.scopes.contains(scope) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Principal.has_group(p: Principal, group: str) -> bool {
+    p.groups.contains(group)
+}
+
+/// The signed claim (or key attribute) `name`.
+pub fn Principal.claim(p: Principal, name: str) -> Option<std.json.Value> {
+    crucible.wire.json_get(p.claims, name)
+}
+
+/// The strings of the signed `roles` claim, sorted: what the issuer says, not a grant.
+pub fn Principal.roles(p: Principal) -> Vec<str> {
+    match p.claim("roles") {
+        .Some(v) => string_set(string_list(v) ?? []),
+        .None => [],
+    }
+}
+
+/// The audiences of the token, or none when it names no usable audience.
+pub fn Principal.audiences(p: Principal) -> Vec<str> {
+    match p.claim("aud") {
+        .Some(v) => string_or_list(v) ?? [],
+        .None => [],
+    }
+}
+
+/// Who this principal is, as idempotency keys and page tokens bind to their caller: issuer,
+/// subject and tenant as a JSON array, so no two principals encode alike. The tenant is part
+/// of it because one subject may hold keys bound to two tenants.
+pub fn Principal.caller_binding(p: Principal) -> str {
+    let tenant = match p.tenant {
+        .Some(t) => crucible.wire.json_str(t),
+        .None => std.json.Value.Null,
+    }
+    let parts: Vec<std.json.Value> = [crucible.wire.json_str(p.issuer), crucible.wire.json_str(p.subject), tenant]
+    crucible.wire.json_text(crucible.wire.list_from(parts))
+}
+
+/// The registered claims of a token whose signature was verified.
+@derive(std.Eq, std.Show)
+pub struct TokenClaims {
+    pub issuer: str
+    pub subject: str
+    pub expires: u64
+    pub not_before: Option<u64> = .None
+    pub issued_at: Option<u64> = .None
+}
+
+/// Reads the registered claims of a JSON object, or `.None` when a required one is missing or
+/// any has the wrong type. Dates are unsigned integers, except that an informational `iat` may
+/// carry a fraction, which some issuers send.
+pub fn TokenClaims.read(claims: std.json.Value) -> Option<TokenClaims> {
+    let .Some(issuer) = claim_text(claims, "iss") else { return .None }
+    let .Some(subject) = claim_text(claims, "sub") else { return .None }
+    if subject.is_empty() {
+        return .None
+    }
+    let .Some(exp) = crucible.wire.json_get(claims, "exp") else { return .None }
+    let .Some(expires) = json_u64(exp) else { return .None }
+    let out = TokenClaims { issuer, subject, expires }
+    if crucible.wire.json_get(claims, "nbf") is .Some(v) {
+        let .Some(at) = json_u64(v) else { return .None }
+        out.not_before = .Some(at)
+    }
+    if crucible.wire.json_get(claims, "iat") is .Some(v) {
+        let .Some(at) = json_whole_seconds(v) else { return .None }
+        out.issued_at = .Some(at)
+    }
+    .Some(out)
+}
+
+/// Whether the token may be used at `now` (Unix seconds), allowing `leeway` seconds of skew.
+pub fn TokenClaims.valid_at(c: TokenClaims, now: u64, leeway: u64) -> bool {
+    let latest: u64 = now.saturating_add(leeway)
+    now < c.expires.saturating_add(leeway) && latest >= (c.not_before ?? 0) && latest >= (c.issued_at ?? 0)
+}
+
+/// The string claim `name`.
+priv fn claim_text(claims: std.json.Value, name: str) -> Option<str> {
+    let .Some(v) = crucible.wire.json_get(claims, name) else { return .None }
+    crucible.wire.json_as_str(v)
+}
+
+/// A JSON number that is an unsigned 64-bit integer as written (serde's `as_u64`).
+priv fn json_u64(v: std.json.Value) -> Option<u64> {
+    let .Some(text) = crucible.wire.json_number_text(v) else { return .None }
+    let bytes: [u8] = text
+    for i in 0..bytes.len {
+        if bytes[i] < '0' || bytes[i] > '9' {
+            return .None
+        }
+    }
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// The whole seconds of a nonnegative JSON number.
+priv fn json_whole_seconds(v: std.json.Value) -> Option<u64> {
+    let exact = json_u64(v)
+    if exact.is_some() {
+        return exact
+    }
+    let .Some(text) = crucible.wire.json_number_text(v) else { return .None }
+    let parsed: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    if parsed >= 0.0 { .Some(parsed.to_u64()) } else { .None }
+}
+
+/// An array holding only strings.
+priv fn string_list(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let .Some(text) = crucible.wire.json_as_str(items.get(i)) else { return .None }
+                out.push(text)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// One string, or an array holding only strings (RFC 7519's audience form).
+priv fn string_or_list(v: std.json.Value) -> Option<Vec<str>> {
+    match crucible.wire.json_as_str(v) {
+        .Some(text) => .Some([text]),
+        .None => string_list(v),
+    }
+}
+
+/// `items` sorted, without repeats.
+priv fn string_set(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = items.clone()
+    out.sort()
+    out.dedup()
+    out
+}

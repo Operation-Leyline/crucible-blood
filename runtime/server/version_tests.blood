@@ -1,0 +1,214 @@
+/// Older releases served from the current implementation.
+namespace crucible.server
+
+priv const OLD_READ: u32 = 101
+priv const OLD_MAKE: u32 = 102
+priv const READ: u32 = 1
+priv const MAKE: u32 = 2
+priv const NOTIFY: u32 = 3
+
+priv fn town_read(label: str, output: Vec<crucible.wire.MemberInfo>, errors: Vec<str>) -> crucible.wire.OperationDescriptor {
+    let op = weather_operation("ReadTown", "GET", [string_member(label, crucible.wire.Location.Label)], output)
+    op.info.path = [crucible.wire.Segment.Literal { text: "towns" }, crucible.wire.Segment.Label { name: label.clone() }]
+    op.info.errors = errors.clone()
+    op
+}
+
+priv fn town_make(input: Vec<str>) -> crucible.wire.OperationDescriptor {
+    let members: Vec<crucible.wire.MemberInfo> = []
+    for name in input {
+        members.push(body_member(name))
+    }
+    let op = weather_operation("MakeTown", "POST", members, [body_member("seen")])
+    op.info.path = [crucible.wire.Segment.Literal { text: "towns" }]
+    op
+}
+
+/// Called by a third party, which signs its requests and knows nothing of releases.
+priv fn town_notify() -> crucible.wire.OperationDescriptor {
+    let op = weather_operation("NotifyTown", "POST", [], [body_member("seen")])
+    op.info.path = [crucible.wire.Segment.Literal { text: "hooks" }]
+    op.info.sender = .Some("example.census")
+    op
+}
+
+priv fn missing_town() -> crucible.wire.ErrorInfo {
+    crucible.wire.error_info("NoSuchTown", 410u16, crucible.wire.Fault.Client, false, false, [body_member("text")])
+}
+
+/// 2025-01-01 calls the label `code`, the output's `name` `title`, and the not-found error
+/// `NoSuchTown`.
+priv fn read_chain() -> Vec<Conversion> {
+    [Conversion {
+        upgrade: [Transform.Rename { at: [], from: "code", to: "cityId" }],
+        downgrade: [
+            Transform.Rename { at: [], from: "name", to: "title" },
+            Transform.Map { at: [Place.Field { name: "kind" }], values: [Swap { from: "city", to: "town" }] },
+        ],
+        errors: [ErrorDowngrade { from: "NotFoundError", to: missing_town(), members: [Swap { from: "message", to: "text" }] }],
+    }]
+}
+
+/// Its input lacks `size`, writes tags as one string each, and spells `mode` another way.
+priv fn make_chain() -> Vec<Conversion> {
+    [Conversion {
+        upgrade: [
+            Transform.Fill { at: [], member: "size", hook: "guessSize" },
+            Transform.Default { at: [], member: "country", value: "\"FR\"" },
+            Transform.MapVariant { at: [Place.Field { name: "mode" }], tags: [Swap { from: "quick", to: "fast" }] },
+            Transform.Hook { at: [Place.Field { name: "tags" }, Place.Items], hook: "splitTag" },
+            Transform.Rename { at: [Place.Field { name: "links" }, Place.Values], from: "href", to: "url" },
+        ],
+    }]
+}
+
+priv fn town_hook(name: str, value: std.json.Value) -> Result<std.json.Value, Failure> {
+    match name {
+        // Given the input as it arrived: `country` is not there yet.
+        "guessSize" => .Ok(crucible.wire.json_str(if crucible.wire.json_get(value, "country").is_some() { "late" } else { "small" })),
+        "splitTag" => .Ok(json_field("key", crucible.wire.json_as_str(value) ?? "")),
+        _ => .Err(Failure.internal("no hook $name")),
+    }
+}
+
+priv layer Dispatcher.Towns(sunset: Option<str>, required: bool): Dispatcher needs {} {
+    fn service() -> crucible.wire.ServiceInfo {
+        let service: crucible.wire.ServiceInfo = weather_service()
+        service.operations = [town_read("cityId", [body_member("name"), body_member("kind")], ["NotFoundError"]).info, town_make(["name", "country"]).info, town_notify().info]
+        service.mcp_tools = .None
+        service.unversioned_required = required
+        service
+    }
+
+    fn routes(mut b: RouteTable) fails { RouteConflict } {
+        b.add_operation(READ, town_read("cityId", [body_member("name"), body_member("kind")], ["NotFoundError"]))?
+        b.add_operation(MAKE, town_make(["name", "country", "size", "mode", "tags", "links"]))?
+        b.add_operation(NOTIFY, town_notify())?
+        b.older_release("2025-01-01", sunset)?
+        b.add_older("2025-01-01", OLD_READ, READ, town_read("code", [body_member("title"), body_member("kind")], ["NoSuchTown"]), read_chain())
+        b.add_older("2025-01-01", OLD_MAKE, MAKE, town_make(["name", "mode", "tags", "links"]), make_chain())
+    }
+
+    fn hooks() -> Vec<str> {
+        ["guessSize", "splitTag"]
+    }
+
+    fn hook(name: str, value: std.json.Value) -> Result<std.json.Value, Failure> {
+        town_hook(name, value)
+    }
+
+    fn dispatch(route_id: u32, ctx: RequestContext, req: WireInput) -> WireOutput {
+        if route_id == MAKE || route_id == NOTIFY {
+            return WireOutput.Output { value: json_field("seen", "${ctx.api_version ?? "-"} ${crucible.wire.canonical_json(req.value)}") }
+        }
+        let id: str = json_text_member(req.value, "cityId") ?? "no cityId"
+        if id == "atlantis" {
+            return WireOutput.Failed { failure: city_not_found(id) }
+        }
+        WireOutput.Output { value: json_of("{\"name\":\"$id\",\"kind\":\"city\"}") }
+    }
+}
+
+priv bundle VersionHost = { std.sys.Clock.Test, std.sys.Random.Fixed }
+
+priv fn at_release(method: str, target: str, version: str, body: str) -> ServerResponse needs { App } {
+    let req: ServerRequest = ServerRequest.new(method, target)
+    if !version.is_empty() {
+        req = req.with_header("crucible-version", version)
+    }
+    if !body.is_empty() {
+        req = req.with_json(body)
+    }
+    App.handle(req)
+}
+
+test "an older release is routed, converted and answered as itself" {
+    provide { VersionHost, Dispatcher.Towns(.Some("2027-01-31"), false), Core, App.JsonProtocol } {
+        let now: ServerResponse = at_release("GET", "/towns/paris", "2026-10-01", "")
+        assert now.body_text() == "{\"name\":\"paris\",\"kind\":\"city\"}"
+        assert now.headers.get("crucible-version") == .Some("2026-10-01")
+        assert now.headers.get("sunset").is_none()
+        let old: ServerResponse = at_release("GET", "/towns/paris", "2025-01-01", "")
+        assert old.status == 200u16
+        assert old.body_text() == "{\"title\":\"paris\",\"kind\":\"town\"}"
+        assert old.headers.get("crucible-version") == .Some("2025-01-01")
+        assert old.headers.get("sunset") == .Some("Sun, 31 Jan 2027 00:00:00 GMT")
+        assert old.headers.get("vary") == .Some("crucible-version")
+        let gone: ServerResponse = at_release("GET", "/towns/atlantis", "2025-01-01", "")
+        assert gone.status == 410u16
+        assert gone.body_text().contains("\"text\":\"no such city\"")
+        assert at_release("GET", "/towns/atlantis", "2026-10-01", "").status == 404u16
+    }
+}
+
+test "an older input is filled, defaulted, renamed and mapped wherever its places reach" {
+    provide { VersionHost, Dispatcher.Towns(.None, false), Core, App.JsonProtocol } {
+        let sent = "{\"name\":\"n\",\"mode\":{\"quick\":1},\"tags\":[\"a\",\"b\"],\"links\":{\"x\":{\"href\":\"u\"}}}"
+        let seen: ServerResponse = at_release("POST", "/towns", "2025-01-01", sent)
+        assert seen.status == 200u16
+        let text: str = json_text_member(json_of(seen.body_text()), "seen") ?? ""
+        assert text.starts_with("2025-01-01 ")
+        assert text.contains("\"size\":\"small\"")
+        assert text.contains("\"country\":\"FR\"")
+        assert text.contains("\"mode\":{\"fast\":1}")
+        assert text.contains("\"tags\":[{\"key\":\"a\"},{\"key\":\"b\"}]")
+        assert text.contains("\"links\":{\"x\":{\"url\":\"u\"}}")
+    }
+}
+
+test "a request that names no release gets the oldest, unless the model wants one named" {
+    provide { VersionHost, Dispatcher.Towns(.None, false), Core, App.JsonProtocol } {
+        assert at_release("GET", "/towns/paris", "", "").headers.get("crucible-version") == .Some("2025-01-01")
+        let unknown: ServerResponse = at_release("GET", "/towns/paris", "2020-01-01", "")
+        assert unknown.status == 400u16
+        assert unknown.body_text().contains("this service serves 2025-01-01, 2026-10-01")
+        assert !unknown.body_text().contains("2020-01-01")
+    }
+    provide { VersionHost, Dispatcher.Towns(.None, true), Core, App.JsonProtocol } {
+        let refused: ServerResponse = at_release("GET", "/towns/paris", "", "")
+        assert refused.status == 400u16
+        assert refused.body_text().contains("this service requires Crucible-Version")
+    }
+}
+
+test "a request its sender signs is served at the current release when it names none" {
+    for required in [false, true] {
+        provide { VersionHost, Dispatcher.Towns(.None, required), Core, App.JsonProtocol } {
+            let r: ServerResponse = at_release("POST", "/hooks", "", "")
+            assert r.status == 200u16
+            assert r.headers.get("crucible-version") == .Some("2026-10-01")
+            assert r.body_text().contains("2026-10-01")
+            // One that names a release gets that one, which has no such operation.
+            assert at_release("POST", "/hooks", "2025-01-01", "").body_text().contains("unknownOperation")
+        }
+    }
+}
+
+priv layer VersionResolver.ByAccount: VersionResolver {
+    fn resolve(head: RequestHead) -> Option<str> {
+        head.headers.get("x-pinned")
+    }
+}
+
+test "a resolver picks the release of a request that names none" {
+    provide { VersionHost, Dispatcher.Towns(.None, false), ExceptionTranslator.None, VersionResolver.ByAccount, EndpointGuard.None, Stages, App.With(AppConfig { unversioned: Unversioned.Resolve }) } {
+        let pinned: ServerResponse = App.handle(ServerRequest.new("GET", "/towns/paris").with_header("x-pinned", "2026-10-01"))
+        assert pinned.headers.get("crucible-version") == .Some("2026-10-01")
+        assert at_release("GET", "/towns/paris", "", "").headers.get("crucible-version") == .Some("2025-01-01")
+        // The header wins over the resolver.
+        let named: ServerResponse = App.handle(ServerRequest.new("GET", "/towns/paris").with_header("x-pinned", "2026-10-01").with_header("crucible-version", "2025-01-01"))
+        assert named.headers.get("crucible-version") == .Some("2025-01-01")
+    }
+}
+
+test "a release that ends on no date refuses to start" {
+    let why: str = try {
+        provide { VersionHost, Dispatcher.Towns(.Some("2027-02-30"), false), Core, App.JsonProtocol } {
+            "started"
+        }
+    } catch {
+        BuildError.Prepare { reason } => reason,
+        other => "${other}",
+    }
+    assert why == "API version 2025-01-01 ends on `2027-02-30`, which is not a date"
+}

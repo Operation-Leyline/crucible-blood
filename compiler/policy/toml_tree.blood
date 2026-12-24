@@ -1,0 +1,298 @@
+/// `crucible.toml` as a tree of spanned values, built over the `toml` package's lossless CST.
+///
+/// Rust `crucible-policy` reads the file with `toml` 0.8 and `serde`, whose errors point at the
+/// value or key they are about. The tree keeps what that reader sees: each value's kind and
+/// span, tables that have no span (those made by a dotted key or by a deeper header), and
+/// members in the order written.
+namespace crucible.policy
+
+/// A byte range of the text a policy was read from.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Why a policy did not load, and where in the file, when that is known.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+    pub span: Option<ByteSpan> = .None
+}
+
+/// What a TOML value is. Rust tells an array written `[..]` from one of `[[tables]]`, and an
+/// inline table from the other kinds, in what it reports.
+@derive(Copy, Eq)
+priv enum TomlKind {
+    Text
+    Integer
+    Float
+    Boolean
+    DateTime
+    Array
+    ArrayOfTables
+    InlineTable
+    Table
+}
+
+/// One value.
+priv struct TomlNode {
+    pub kind: TomlKind
+    /// `.None` for a table made by a dotted key or a deeper header.
+    pub span: Option<ByteSpan>
+    /// A string's value, or how Rust displays a number, boolean or date-time.
+    pub text: str = ""
+    /// An integer's value.
+    pub number: i64 = 0
+    /// An array's items, or a table's member values.
+    pub items: Vec<u64> = []
+    /// A table's member names, one per item.
+    pub keys: Vec<TomlKey> = []
+}
+
+priv struct TomlKey {
+    pub name: str
+    /// Where the key is written, quotes included.
+    pub span: ByteSpan
+}
+
+/// The values of a document; the root table is the first.
+priv struct TomlTree {
+    pub nodes: Vec<TomlNode> = []
+}
+
+/// The digits a fraction of a second keeps: nanoseconds.
+priv const MAX_FRACTION: u64 = 9
+
+priv fn byte_span(s: toml.Span) -> ByteSpan {
+    ByteSpan { start: s.start, end: s.end }
+}
+
+priv fn add_node(mut t: TomlTree, move node: TomlNode) -> u64 {
+    t.nodes.push(node)
+    t.nodes.len() - 1
+}
+
+/// The member `key` of table `table`.
+priv fn find_member(t: TomlTree, table: u64, key: str) -> Option<u64> {
+    for i in 0..t.nodes[table].keys.len() {
+        if t.nodes[table].keys[i].name == key { return t.nodes[table].items.get_cloned(i) }
+    }
+    .None
+}
+
+priv fn add_member(mut t: TomlTree, table: u64, key: toml.KeySegment, node: u64) {
+    t.nodes[table].keys.push(TomlKey { name: key.name.clone(), span: byte_span(key.span) })
+    t.nodes[table].items.push(node)
+}
+
+/// The table `key` names under `table`, made without a span when it does not exist yet. A path
+/// through an array of tables continues in its last table.
+priv fn descend(mut t: TomlTree, table: u64, key: toml.KeySegment) -> u64 {
+    if find_member(t, table, key.name) is .Some(node) {
+        if t.nodes[node].kind is .ArrayOfTables {
+            return t.nodes[node].items.get_cloned(t.nodes[node].items.len().saturating_sub(1)) ?? node
+        }
+        return node
+    }
+    let made = add_node(mut t, TomlNode { kind: .Table, span: .None })
+    add_member(mut t, table, key, made)
+    made
+}
+
+/// A date-time as Rust displays it: `T` between date and time, `Z` in upper case, and at most
+/// nine fraction digits, without trailing zeros.
+priv fn date_time_text(raw: str) -> str {
+    let out: str = ""
+    let fraction: str = ""
+    let in_fraction = false
+    for c in raw.chars() {
+        let v: u32 = c
+        if in_fraction && v >= '0' && v <= '9' {
+            if fraction.len() < MAX_FRACTION { fraction.push(std.text.from_scalar(v)) }
+            continue
+        }
+        if in_fraction {
+            out.push(fraction_text(fraction))
+            in_fraction = false
+        }
+        if v == '.' { in_fraction = true }
+        else if v == 't' || v == ' ' { out.push("T") }
+        else if v == 'z' { out.push("Z") }
+        else { out.push(std.text.from_scalar(v)) }
+    }
+    if in_fraction { out.push(fraction_text(fraction)) }
+    if out.ends_with("-00:00") && out.contains("T") { "${out[0..out.len() - 6]}+00:00" } else { out }
+}
+
+priv fn fraction_text(digits: str) -> str {
+    let end: u64 = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    if end == 0 { "" } else { ".${digits[0..end]}" }
+}
+
+/// A float as `serde` quotes it: every digit written out, with `.0` when there is no fraction.
+priv fn float_text(v: f64, raw: str) -> str {
+    let shown = "$v"
+    if shown == "NaN" || shown == "inf" || shown == "-inf" { return shown }
+    let sign = if raw.starts_with("-") { "-" } else { "" }
+    let parsed = crucible.ir.Decimal.from_text(shown)
+    let .Some(d) = parsed else { return shown }
+    let text = d.to_text()
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    if digits.contains(".") { "$sign$digits" } else { "$sign$digits.0" }
+}
+
+/// The node for one scalar, read by the `toml` package itself.
+priv fn add_scalar(mut t: TomlTree, raw: str, span: ByteSpan) -> u64 {
+    let parsed = (try toml.parse_with("v = $raw\n", .V1_0)).ok()
+    let value: Option<toml.Value> = if parsed is .Some(root) { root.get("v") } else { .None }
+    let node = match value {
+        .Some(.Str(s)) => TomlNode { kind: .Text, span: .Some(span), text: s.clone() }
+        .Some(.Int(n)) => TomlNode { kind: .Integer, span: .Some(span), text: "$n", number: n }
+        .Some(.Float(f)) => TomlNode { kind: .Float, span: .Some(span), text: float_text(f, raw) }
+        .Some(.Bool(b)) => TomlNode { kind: .Boolean, span: .Some(span), text: "$b" }
+        .Some(.DateTime { .. }) => TomlNode { kind: .DateTime, span: .Some(span), text: date_time_text(raw) }
+        _ => TomlNode { kind: .Text, span: .Some(span), text: raw.clone() }
+    }
+    add_node(mut t, node)
+}
+
+/// The node for one CST value. The `toml` package bounds how deep values nest.
+priv fn add_value(mut t: TomlTree, source: str, value: toml.CstValue, span: ByteSpan) -> u64 {
+    match value {
+        .Scalar(at) => add_scalar(mut t, source[at.start..at.end].clone(), byte_span(at))
+        .Array(array) => {
+            let node = add_node(mut t, TomlNode { kind: .Array, span: .Some(byte_span(array.span)) })
+            for item in array.items {
+                let kid = add_value(mut t, source, item.value, byte_span(item.value_span))
+                t.nodes[node].items.push(kid)
+            }
+            node
+        }
+        .InlineTable(table) => {
+            let node = add_node(mut t, TomlNode { kind: .InlineTable, span: .Some(byte_span(table.span)) })
+            for entry in table.entries {
+                add_entry(mut t, source, node, entry.keys, entry.value, byte_span(entry.value_span))
+            }
+            node
+        }
+    }
+}
+
+/// `keys = value` inside `table`: dotted keys make tables without spans on the way.
+priv fn add_entry(mut t: TomlTree, source: str, table: u64, keys: Vec<toml.KeySegment>, value: toml.CstValue, span: ByteSpan) {
+    let owner = table
+    for i in 0..keys.len() {
+        if i + 1 < keys.len() {
+            owner = descend(mut t, owner, keys[i])
+        } else {
+            let node = add_value(mut t, source, value, span)
+            add_member(mut t, owner, keys[i], node)
+        }
+    }
+}
+
+/// Where a header's closing bracket ends: past the last key, blanks and `]` (or `]]`).
+priv fn header_end(source: str, keys: Vec<toml.KeySegment>, brackets: u64) -> u64 {
+    let at: u64 = match keys.get_view(keys.len().saturating_sub(1)) {
+        .Some(last) => last.span.end
+        .None => 0
+    }
+    while at < source.len() && (source.byte(at) == ' ' || source.byte(at) == '\t') { at += 1 }
+    std.num.min(at.saturating_add(brackets), source.len())
+}
+
+/// The table a `[header]` or `[[header]]` section fills, and the array of tables it joins.
+priv fn open_section(mut t: TomlTree, source: str, section: toml.CstSection) -> (u64, Option<u64>) {
+    let keys = section.header_keys.clone()
+    let .Some(last) = keys.get_view(keys.len().saturating_sub(1)) else { return (0, .None) }
+    let repeated = section.kind is .ArrayTable
+    let span = ByteSpan { start: section.header_indent_span.end, end: header_end(source, keys, if repeated { 2 } else { 1 }) }
+    let owner: u64 = 0
+    for i in 0..keys.len() - 1 { owner = descend(mut t, owner, keys[i]) }
+    let found = find_member(t, owner, last.name)
+    if repeated {
+        let array: u64 = match found {
+            .Some(node) => node
+            .None => {
+                let made = add_node(mut t, TomlNode { kind: .ArrayOfTables, span: .Some(span) })
+                add_member(mut t, owner, last, made)
+                made
+            }
+        }
+        let table = add_node(mut t, TomlNode { kind: .Table, span: .Some(span) })
+        t.nodes[array].items.push(table)
+        return (table, .Some(array))
+    }
+    if found is .Some(node) {
+        // A deeper header made this table first; this header gives it its span, and its place
+        // among its siblings.
+        t.nodes[node].span = .Some(span)
+        for i in 0..t.nodes[owner].keys.len() {
+            if t.nodes[owner].items[i] == node {
+                let _ = t.nodes[owner].keys.try_remove(i)
+                let _ = t.nodes[owner].items.try_remove(i)
+                break
+            }
+        }
+        add_member(mut t, owner, last, node)
+        return (node, .None)
+    }
+    let table = add_node(mut t, TomlNode { kind: .Table, span: .Some(span) })
+    add_member(mut t, owner, last, table)
+    (table, .None)
+}
+
+/// Moves the end of `node`'s span to `end`, when that is further.
+priv fn extend_span(mut t: TomlTree, node: u64, end: u64) {
+    if t.nodes[node].span is .Some(s) {
+        if end > s.end { t.nodes[node].span = .Some(ByteSpan { start: s.start, end }) }
+    }
+}
+
+/// The tree of a document the `toml` package already accepted.
+priv fn build_tree(source: str, doc: toml.CstDoc) -> TomlTree {
+    let t = TomlTree {}
+    let root = add_node(mut t, TomlNode { kind: .Table, span: .None })
+    for section in doc.sections {
+        let (table, array): (u64, Option<u64>) = if section.kind is .Root { (root, .None) } else { open_section(mut t, source, section) }
+        for item in section.items {
+            if item is .Entry(entry) {
+                add_entry(mut t, source, table, entry.keys, entry.value, byte_span(entry.value_span))
+                // A header table's span runs from `[` to the end of its last value.
+                extend_span(mut t, table, entry.value_span.end)
+            }
+        }
+        // An array of tables spans from its first table to its last.
+        if array is .Some(a) {
+            if t.nodes[table].span is .Some(s) { extend_span(mut t, a, s.end) }
+        }
+    }
+    t
+}
+
+/// `source` with a leading byte-order mark blanked to three spaces: Rust's reader skips the mark
+/// but counts its bytes in spans, and blanks keep every offset where it was.
+priv fn without_bom(source: str) -> str {
+    if source.starts_with("\u{FEFF}") { "   ${source[3..source.len()]}" } else { source.clone() }
+}
+
+/// The document's tree. A syntax error keeps the `toml` package's wording and position, which
+/// differ from Rust's; every document either reader accepts means the same.
+priv fn read_toml(text: str) -> TomlTree fails { ConfigError } {
+    let source = without_bom(text)
+    let doc = toml.parse_cst_bytes_with(source, .V1_0) catch { toml.Error { msg, offset, .. } => fail syntax_error(source, msg, offset) }
+    build_tree(source, doc)
+}
+
+/// A syntax error, over the whole character at `offset`.
+priv fn syntax_error(source: str, message: str, offset: u64) -> ConfigError {
+    let start = source.floor_char_boundary(std.num.min(offset, source.len()))
+    let end = start
+    if start < source.len() {
+        end += 1
+        while end < source.len() && !source.is_char_boundary(end) { end += 1 }
+    }
+    ConfigError { message: message.clone(), span: .Some(ByteSpan { start, end }) }
+}

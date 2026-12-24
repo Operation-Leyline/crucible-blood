@@ -1,0 +1,453 @@
+namespace crucible.auth
+
+priv const KEY: str = "pgn_live_0123456789"
+
+priv fn active(id: str) -> ApiKeyRecord {
+    ApiKeyRecord.new(id, "workspace-1", ApiKeyState.Active)
+}
+
+/// What the tests' API-key authenticator says about a key, in one word.
+priv fn check_key(a: ApiKeyAuthenticator, key: str) -> str needs { ApiKeyStore, ApiKeyUsageRecorder, std.sys.Clock, std.tasks.Tasks } {
+    match a.authenticate(bearer_headers(key)) {
+        .Authenticated { principal: _ } => "admitted",
+        .Refused => "refused",
+        .Unavailable { cause: _ } => "unavailable",
+    }
+}
+
+priv fn bearer_headers(token: str) -> crucible.wire.Headers {
+    headers_of([("authorization", "Bearer $token")])
+}
+
+priv fn headers_of(pairs: Vec<(str, str)>) -> crucible.wire.Headers {
+    let h = crucible.wire.Headers.new()
+    for (name, value) in pairs {
+        h.push(name, value)
+    }
+    h
+}
+
+priv fn keys_with(move policy: ApiKeyPolicy) -> ApiKeyAuthenticator fails { AuthError } {
+    ApiKeyAuthenticator.new(move policy, CacheSeed.fixed())?
+}
+
+priv fn advance(seconds: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(seconds))
+}
+
+test "digests are lowercase hex SHA-256 of the whole credential, or an HMAC under a pepper" {
+    assert api_key_digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert api_key_digest(KEY) != api_key_digest("live_0123456789")
+    // RFC 4231 test case 1.
+    let pepper = crucible.compat_pure.redact_bytes(Vec.filled<u8>(20, 0x0bu8))
+    assert api_key_digest_with_pepper(pepper, "Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+}
+
+/// Why `policy` builds no authenticator, or "built".
+priv fn policy_problem(move policy: ApiKeyPolicy) -> str {
+    try {
+        ApiKeyAuthenticator.close(keys_with(move policy)?)
+        "built"
+    } catch { e => e.message() }
+}
+
+/// A policy whose refusal windows are `initial` and `ceiling` seconds.
+priv fn backoff_policy(initial: i64, ceiling: i64) -> ApiKeyPolicy {
+    let p = ApiKeyPolicy.new("pgn_")
+    p.refusal_initial = std.time.seconds(initial)
+    p.refusal_ceiling = std.time.seconds(ceiling)
+    p
+}
+
+test "inconsistent configuration is an error" {
+    assert policy_problem(ApiKeyPolicy.new("pgn_")) == "built"
+    for prefix in ["", "pg n_", "pgn\t", "pgné"] {
+        assert policy_problem(ApiKeyPolicy.new(prefix)).contains("prefix")
+    }
+    assert policy_problem(backoff_policy(1, 1)) == "built"
+    assert policy_problem(backoff_policy(0, 0)) == "built"
+    for (initial, ceiling) in [(0i64, 1i64), (2, 1), (1, 0), (-1, 1)] {
+        assert policy_problem(backoff_policy(initial, ceiling)).contains("backoff")
+    }
+    let no_headers = ApiKeyPolicy.new("pgn_")
+    no_headers.headers = []
+    assert policy_problem(move no_headers).contains("headers must not be empty")
+    let instant = ApiKeyPolicy.new("pgn_")
+    instant.lookup_timeout = std.time.seconds(0)
+    assert policy_problem(move instant).contains("lookup timeout")
+    let rushed = ApiKeyPolicy.new("pgn_")
+    rushed.last_used_timeout = std.time.seconds(0)
+    assert policy_problem(move rushed).contains("last-used timeout")
+    let negative = ApiKeyPolicy.new("pgn_")
+    negative.valid_ttl = std.time.seconds(-1)
+    assert policy_problem(move negative).contains("negative")
+    let weak = ApiKeyPolicy.new("pgn_")
+    weak.pepper = crucible.compat_pure.redact_bytes([1u8, 2u8])
+    assert policy_problem(move weak).contains("pepper")
+}
+
+/// Claims only keys that end in "789", and fails the test that reads one.
+priv layer ChecksumStore: ApiKeyStore {
+    fn lookup(_store: str, _digest: str) -> Option<ApiKeyRecord> fails { ApiKeyStoreError } {
+        fail ApiKeyStoreError { message: "an unrecognized credential was looked up" }
+    }
+    fn well_formed(_store: str, credential: str) -> bool {
+        credential.ends_with("789")
+    }
+}
+
+test "only recognized credentials are claimed, before any read" {
+    provide { ChecksumStore } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        assert auth.presented(bearer_headers(KEY)).presence == Presence.Present
+        for value in [
+            "Bearer eyJhbGciOiJSUzI1NiJ9.e30.sig", "Bearer pgn_", "Bearer pgn_live_0123456780", "Bearer xpgn_live_0123456789",
+            "Basic pgn_live_0123456789", "Bearer pgn_live 0123456789", "Bearer", "Bearer pgn_${std.text.repeat("a", 1100)}789",
+            "Bearer pgn_\u{0}789", "Bearer pgn_é789",
+        ] {
+            assert auth.presented(headers_of([("authorization", value.clone())])).presence == Presence.Absent
+        }
+        assert auth.presented(crucible.wire.Headers.new()).presence == Presence.Absent
+    }
+}
+
+test "bare keys, repeated headers and header order" {
+    provide { ApiKeyStore.Memory } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let bare = headers_of([("authorization", KEY)])
+        assert auth.presented(bare).presence == Presence.Absent
+        // A repeated key is refused, never taken for an absent one.
+        let twice = headers_of([("authorization", "Bearer $KEY"), ("authorization", "Bearer other")])
+        assert auth.presented(twice).presence == Presence.Ambiguous
+        let foreign = headers_of([("authorization", "Bearer a"), ("authorization", "Bearer b")])
+        assert auth.presented(foreign).presence == Presence.Absent
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.allow_bare = true
+        policy.headers = ["x-service-authorization", "authorization"]
+        let relaxed = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move relaxed)
+        assert relaxed.presented(bare).presence == Presence.Present
+        assert relaxed.presented(headers_of([("X-Service-Authorization", "Bearer $KEY"), ("authorization", "AWS4-HMAC-SHA256 x")])).presence == Presence.Present
+        assert relaxed.presented(headers_of([("x-service-authorization", "Bearer eyJ.jwt.sig"), ("authorization", "Bearer $KEY")])).presence == Presence.Absent
+    }
+}
+
+test "the principal carries the key ID, tenant and attributes" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.issuer = "pigeon-keys"
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        let attributes = crucible.wire.parse_json_opt(r#"{"name":"ci","rate":10}"#) ?? std.json.Value.Null
+        let record = active("key-1")
+        record.expires = .Some(std.time.Timestamp { ns: 3600 * 1_000_000_000 })
+        record.attributes = attributes.clone()
+        ApiKeyStoreMemoryCtrl.insert(auth.digest(KEY), record)
+        let AuthenticateResult.Authenticated { principal } = auth.authenticate(bearer_headers(KEY)) else {
+            assert false
+            return
+        }
+        assert principal.subject == "key-1"
+        assert principal.tenant == .Some("workspace-1")
+        assert principal.issuer == "pigeon-keys"
+        assert principal.token_kind == TokenKind.ApiKey && principal.method == AuthMethod.ApiKey
+        assert principal.client_id.is_none() && principal.scopes.is_empty() && principal.groups.is_empty()
+        assert principal.claims == attributes
+    }
+}
+
+test "revoked, disabled, expired and unknown keys are refused" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        advance(100)
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_revoked"), ApiKeyRecord.new("r", "t", ApiKeyState.Revoked))
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_disabled"), ApiKeyRecord.new("d", "t", ApiKeyState.Disabled))
+        let expired = active("e")
+        expired.expires = .Some(std.sys.Clock.wall())
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_expired"), expired)
+        for key in ["pgn_revoked", "pgn_disabled", "pgn_expired", "pgn_unknown"] {
+            assert check_key(auth, key) == "refused"
+        }
+    }
+}
+
+test "a row whose own digest differs from the one looked up is refused" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let record = active("key-1")
+        record.digest = .Some(api_key_digest(KEY))
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), record)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_other"), record)
+        assert check_key(auth, KEY) == "admitted"
+        assert check_key(auth, "pgn_other") == "refused"
+    }
+}
+
+test "a pepper changes which rows are found" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.pepper = crucible.compat_pure.redact_bytes(Vec.filled<u8>(32, 9u8))
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_plain"), active("plain"))
+        ApiKeyStoreMemoryCtrl.insert(auth.digest(KEY), active("peppered"))
+        assert check_key(auth, "pgn_plain") == "refused"
+        assert check_key(auth, KEY) == "admitted"
+    }
+}
+
+test "expiry is checked again on cache hits" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        let record = active("key-1")
+        record.expires = .Some(std.time.Timestamp { ns: 60 * 1_000_000_000 })
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), record)
+        assert check_key(auth, KEY) == "admitted"
+        advance(59)
+        assert check_key(auth, KEY) == "admitted"
+        advance(1)
+        assert check_key(auth, KEY) == "refused"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+    }
+}
+
+test "a valid key is read once per TTL, measured from its read" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.refresh_ahead = .Some(std.time.seconds(0))
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        for _ in 0..3 {
+            assert check_key(auth, KEY) == "admitted"
+        }
+        advance(299)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+        // The hit at 299 s did not extend the entry.
+        advance(1)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 2
+        // A revocation elsewhere is seen within the TTL.
+        assert ApiKeyStoreMemoryCtrl.revoke(api_key_digest(KEY))
+        advance(299)
+        assert check_key(auth, KEY) == "admitted"
+        advance(1)
+        assert check_key(auth, KEY) == "refused"
+        assert auth.run_refreshes() == 0
+    }
+}
+
+test "refresh-ahead reads once, moves the entry forward and evicts a revoked key" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted"
+        advance(239)
+        assert check_key(auth, KEY) == "admitted"
+        assert auth.run_refreshes() == 0
+        advance(1)
+        for _ in 0..5 {
+            assert check_key(auth, KEY) == "admitted"
+        }
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+        assert auth.run_refreshes() == 1
+        assert ApiKeyStoreMemoryCtrl.lookups() == 2
+        // The entry now dates from 240 s, so 470 s is still fresh.
+        advance(230)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 2
+        assert ApiKeyStoreMemoryCtrl.revoke(api_key_digest(KEY))
+        advance(20)
+        assert check_key(auth, KEY) == "admitted"
+        assert auth.run_refreshes() == 1
+        assert check_key(auth, KEY) == "refused"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 3
+    }
+}
+
+test "a queued refresh is skipped when its entry is gone, and a failed one keeps the entry until its TTL" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted"
+        advance(250)
+        assert check_key(auth, KEY) == "admitted"
+        auth.forget_credential(KEY)
+        assert auth.run_refreshes() == 0
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+        assert check_key(auth, KEY) == "admitted"
+        advance(250)
+        ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        assert check_key(auth, KEY) == "admitted"
+        assert auth.run_refreshes() == 1
+        advance(49)
+        assert check_key(auth, KEY) == "admitted"
+        advance(1)
+        assert check_key(auth, KEY) == "unavailable"
+    }
+}
+
+/// The seconds each refusal of `key` lasted. A read ends one window and starts the next.
+priv fn refusal_windows(a: ApiKeyAuthenticator, key: str, count: u64)
+    -> Vec<u64>
+    needs { ApiKeyStore, ApiKeyUsageRecorder, ApiKeyStoreMemoryCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks }
+{
+    let windows: Vec<u64> = []
+    let waited: u64 = 0
+    let reads: u64 = ApiKeyStoreMemoryCtrl.lookups() + 1
+    let refused: bool = check_key(a, key) == "refused" && ApiKeyStoreMemoryCtrl.lookups() == reads
+    while refused && windows.len() < count && waited <= 60 {
+        advance(1)
+        waited += 1
+        refused = check_key(a, key) == "refused"
+        if ApiKeyStoreMemoryCtrl.lookups() > reads {
+            reads = ApiKeyStoreMemoryCtrl.lookups()
+            windows.push(waited)
+            waited = 0
+        }
+    }
+    windows
+}
+
+test "unknown keys back off, and dead rows go straight to the ceiling" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        assert refusal_windows(auth, "pgn_forged", 7) == [2, 4, 8, 16, 32, 60, 60]
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), ApiKeyRecord.new("dead", "t", ApiKeyState.Revoked))
+        assert refusal_windows(auth, KEY, 3) == [60, 60, 60]
+    }
+}
+
+test "a valid read clears a refusal, and its history" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        assert check_key(auth, KEY) == "refused"
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "refused"
+        advance(2)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.remove(api_key_digest(KEY))
+        auth.forget_credential(KEY)
+        assert refusal_windows(auth, KEY, 1) == [2]
+    }
+}
+
+test "a flood of forged keys cannot evict valid ones" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.valid_capacity = 2
+        policy.refused_capacity = 4
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted"
+        for n in 0..100 {
+            assert check_key(auth, "pgn_forged_$n") == "refused"
+        }
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 101
+    }
+}
+
+test "a zero valid TTL reads for every valid request but still caches refusals" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = ApiKeyPolicy.new("pgn_")
+        policy.valid_ttl = std.time.seconds(0)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted" && check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 2
+        assert ApiKeyStoreMemoryCtrl.revoke(api_key_digest(KEY))
+        for key in [KEY, "pgn_forged", "pgn_forged"] {
+            assert check_key(auth, key) == "refused"
+        }
+        assert ApiKeyStoreMemoryCtrl.lookups() == 4
+    }
+}
+
+test "with both caches off nothing is cached" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let policy = backoff_policy(0, 0)
+        policy.valid_ttl = std.time.seconds(0)
+        let auth = keys_with(move policy)?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted" && check_key(auth, KEY) == "admitted"
+        assert check_key(auth, "pgn_forged") == "refused" && check_key(auth, "pgn_forged") == "refused"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 4
+    }
+}
+
+test "an outage is unavailable, names no key and is never cached" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        ApiKeyStoreMemoryCtrl.set_unavailable(true)
+        let AuthenticateResult.Unavailable { cause } = auth.authenticate(bearer_headers(KEY)) else {
+            assert false
+            return
+        }
+        assert cause.chain() == "API key store unavailable: in-memory API key store unavailable"
+        ApiKeyStoreMemoryCtrl.set_unavailable(false)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 2
+    }
+}
+
+test "a fence is an outage for every key, cached ones too, without reading" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted"
+        ApiKeyStoreMemoryCtrl.set_fenced(true)
+        assert check_key(auth, KEY) == "unavailable" && check_key(auth, "pgn_other") == "unavailable"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 1
+        ApiKeyStoreMemoryCtrl.set_fenced(false)
+        assert check_key(auth, KEY) == "admitted"
+    }
+}
+
+test "forget drops a digest from both caches" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.revoke(api_key_digest(KEY))
+        assert check_key(auth, KEY) == "admitted"
+        auth.forget(api_key_digest(KEY))
+        assert check_key(auth, KEY) == "refused"
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest(KEY), active("key-1"))
+        assert check_key(auth, KEY) == "refused"
+        auth.forget_credential(KEY)
+        assert check_key(auth, KEY) == "admitted"
+        assert ApiKeyStoreMemoryCtrl.lookups() == 3
+    }
+}
+
+test "an active record without a key ID or tenant is an outage, and is not cached" {
+    provide { ApiKeyStore.Memory, ApiKeyUsageRecorder.Null, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let auth = keys_with(ApiKeyPolicy.new("pgn_"))?
+        defer ApiKeyAuthenticator.close(move auth)
+        for (key, id, tenant) in [("pgn_a", "key-1", ""), ("pgn_b", "", "workspace-1"), ("pgn_c", "key-1", " ")] {
+            ApiKeyStoreMemoryCtrl.insert(api_key_digest(key), ApiKeyRecord.new(id, tenant, ApiKeyState.Active))
+            assert check_key(auth, key) == "unavailable" && check_key(auth, key) == "unavailable"
+        }
+        assert ApiKeyStoreMemoryCtrl.lookups() == 6
+        ApiKeyStoreMemoryCtrl.insert(api_key_digest("pgn_d"), ApiKeyRecord.new("key-2", "", ApiKeyState.Revoked))
+        assert check_key(auth, "pgn_d") == "refused"
+    }
+}

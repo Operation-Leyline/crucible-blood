@@ -1,0 +1,173 @@
+/// The order of the stages, and what a service refuses to start with.
+namespace crucible.server
+
+priv layer Middleware.Traced(name: str): Middleware needs { Middleware, Diary } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        Middleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: ServiceSpec, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse {
+        Diary.note("$name in")
+        if (req.head.headers.get("x-stop") ?? "") == name {
+            return ServerResponse.new(429u16)
+        }
+        let response: ServerResponse = Middleware.handle(spec, mut ctx, req)
+        Diary.note("$name out ${response.status}")
+        response
+    }
+
+    fn complete(spec: ServiceSpec, c: Completion) {
+        Middleware.complete(spec, c)
+        Diary.note("$name saw ${c.operation ?? "-"}")
+    }
+}
+
+priv layer OperationAwareMiddleware.Traced: OperationAwareMiddleware needs { OperationAwareMiddleware, Diary } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        OperationAwareMiddleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: ServiceSpec, op: ServedOperation, mut ctx: RequestContext, call: OperationCall) -> WireOutput {
+        Diary.note("operation ${op.descriptor.info.name}")
+        if call.request.head.headers.get("x-stop") == .Some("operation") {
+            return WireOutput.Failed { failure: Failure.Framework { error: crucible.wire.FrameworkError.Unauthenticated } }
+        }
+        OperationAwareMiddleware.handle(spec, op, mut ctx, call)
+    }
+}
+
+priv layer TypedInterceptor.Traced(name: str): TypedInterceptor needs { TypedInterceptor, Diary } {
+    fn prepare(spec: ServiceSpec, mut p: Prepare) fails { BuildError } {
+        TypedInterceptor.prepare(spec, mut p)?
+    }
+
+    fn around(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput {
+        Diary.note("$name before ${crucible.wire.canonical_json(input)}")
+        let output: WireOutput = TypedInterceptor.around(spec, op, ctx, input)
+        Diary.note("$name after")
+        output
+    }
+}
+
+priv bundle Traced = { std.sys.Clock.Test, std.sys.Random.Fixed, Pages, WeatherModel, Core }
+
+test "stages nest in the order they are listed, and each unwinds what it entered" {
+    provide { Traced, TypedInterceptor.Traced("typed a"), TypedInterceptor.Traced("typed b"), OperationAwareMiddleware.Traced, Middleware.Traced("inner"), Middleware.Traced("outer"), App.JsonProtocol } {
+        assert App.handle(ServerRequest.new("GET", "/cities/paris")).status == 200u16
+        assert diary() == "outer in; inner in; operation GetCity; typed b before {\"cityId\":\"paris\"}; typed a before {\"cityId\":\"paris\"}; typed a after; typed b after; inner out 200; outer out 200; inner saw GetCity; outer saw GetCity"
+    }
+}
+
+test "a stage that answers keeps the ones beneath it from running" {
+    provide { Traced, TypedInterceptor.Traced("typed"), OperationAwareMiddleware.Traced, Middleware.Traced("inner"), Middleware.Traced("outer"), App.JsonProtocol } {
+        assert App.handle(ServerRequest.new("GET", "/cities/paris").with_header("x-stop", "inner")).status == 429u16
+        assert diary().starts_with("outer in; inner in; outer out 429; ")
+    }
+    provide { Traced, TypedInterceptor.Traced("typed"), OperationAwareMiddleware.Traced, Middleware.Traced("outer"), App.JsonProtocol } {
+        // Authentication refuses before a bad input is read, and before any interceptor.
+        let req: ServerRequest = ServerRequest.new("POST", "/cities").with_json("{").with_header("x-stop", "operation")
+        assert App.handle(req).status == 401u16
+        assert diary() == "outer in; operation CreateCity; outer out 401; outer saw CreateCity"
+    }
+}
+
+test "an invalid input never reaches an interceptor" {
+    provide { Traced, TypedInterceptor.Traced("typed"), App.JsonProtocol } {
+        assert App.handle(ServerRequest.new("POST", "/cities").with_json("{\"name\":\"${"x".repeat(21u64)}\"}")).status == 400u16
+        assert diary() == ""
+    }
+}
+
+test "fixed headers reach every answer, and never replace one's own" {
+    let fixed = crucible.wire.Headers.new()
+    fixed.push("x-frame-options", "DENY")
+    fixed.push("etag", "\"fixed\"")
+    provide { WeatherHost, Middleware.ResponseHeaders(move fixed), App.JsonProtocol } {
+        let city: ServerResponse = App.handle(ServerRequest.new("GET", "/cities/paris"))
+        assert city.headers.get("x-frame-options") == .Some("DENY")
+        assert city.headers.get_all("etag") == ["\"v1\""]
+        assert App.handle(ServerRequest.new("GET", "/nowhere")).headers.get("x-frame-options") == .Some("DENY")
+    }
+}
+
+priv fn small_explorer() -> Explorer {
+    Explorer { description_json: "{\"d\":1}", description_script: "globalThis.D = 1;" }
+}
+
+priv fn from_peer(target: str, peer: str) -> ServerRequest {
+    let req: ServerRequest = ServerRequest.new("GET", target)
+    req.head.peer = .Some(peer.clone())
+    req
+}
+
+test "the explorer answers this machine alone, with a page that loads nothing else" {
+    provide { WeatherHost, App.With(AppConfig { explorer: .Some(small_explorer()) }) } {
+        let page: ServerResponse = App.handle(from_peer("/explorer/", "127.0.0.1:50000"))
+        assert page.status == 200u16
+        assert page.headers.get("content-type") == .Some("text/html; charset=utf-8")
+        assert (page.headers.get("content-security-policy") ?? "").starts_with("default-src 'none'")
+        assert page.headers.get("cache-control") == .Some("no-store")
+        assert App.handle(from_peer("/explorer/", "[::1]:50000")).status == 200u16
+        assert App.handle(from_peer("/explorer/describe.json", "::ffff:127.0.0.1")).body_text() == "{\"d\":1}"
+        assert App.handle(from_peer("/explorer/config.js", "127.0.0.1")).body_text().contains("\"readOnly\":false")
+        let bare: ServerResponse = App.handle(from_peer("/explorer", "127.0.0.1"))
+        assert bare.status == 307u16
+        assert bare.headers.get("location") == .Some("/explorer/")
+        assert App.handle(from_peer("/explorer/../secret", "127.0.0.1")).status == 404u16
+        // Another machine, a name that only looks local, and an unknown address are refused.
+        for peer in ["10.0.0.1:1", "127.evil.example:1", "::1.evil", "", "[", "]", ":"] {
+            assert App.handle(from_peer("/explorer/", peer)).status == 403u16
+        }
+        assert App.handle(ServerRequest.new("GET", "/explorer/")).status == 403u16
+        // Its prefix ends at a segment.
+        assert App.handle(from_peer("/explorers", "10.0.0.1")).status == 400u16
+    }
+}
+
+test "a configuration that cannot serve refuses to start" {
+    let shadowing: Explorer = small_explorer()
+    shadowing.path = "/files"
+    let rooted: Explorer = small_explorer()
+    rooted.path = "/"
+    let guarded: Explorer = small_explorer()
+    guarded.guarded = true
+    let cases: Vec<(AppConfig, str)> = [
+        (AppConfig { json: false, invoke: false }, "no protocol is registered"),
+        (AppConfig { json_scope: Scope.WhenTrait { id: "smithy.api#readonly" } }, "built-in vocabulary"),
+        (AppConfig { request_id_header: .Some("bad header") }, "not a valid HTTP header name"),
+        (AppConfig { stream: StreamOptions { max_event_bytes: 1u64 } }, "max_event_bytes must be at least 256"),
+        (AppConfig { explorer: .Some(shadowing) }, "overlaps modeled routes: example.weather#GetFile"),
+        (AppConfig { explorer: .Some(rooted) }, "must not own the service root"),
+        (AppConfig { explorer: .Some(guarded) }, "no EndpointGuard guards `explorer`"),
+    ]
+    for (config, want) in cases {
+        let why: str = try {
+            provide { WeatherHost, App.With(config.clone()) } {
+                "started"
+            }
+        } catch { error => error.text() }
+        assert "$want: ${why.contains(want)} $why" == "$want: true $why"
+    }
+}
+
+test "two routes for one request, or one name twice, are a conflict" {
+    let b: RouteTable = RouteTable.new()
+    b.add_operation(1u32, get_city_op())?
+    let same: str = try {
+        b.add(.Get, "/cities/{id}", 2u32, status_op())?
+        "added"
+    } catch { RouteConflict { message } => message }
+    assert same == "GetCity and Status are served at the same method and path"
+    let twice: str = try {
+        b.add_operation(3u32, get_city_op())?
+        "added"
+    } catch { RouteConflict { message } => message }
+    assert twice == "operation GetCity is registered twice"
+    for pattern in ["cities", "/a/{x", "/a/{}", "/a/x{y}", "/a/{x+}/{y+}"] {
+        let bad: str = try {
+            b.add(.Get, pattern, 9u32, status_op())?
+            "added"
+        } catch { RouteConflict { message: _ } => "refused" }
+        assert "$pattern $bad" == "$pattern refused"
+    }
+}

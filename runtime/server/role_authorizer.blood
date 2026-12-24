@@ -1,0 +1,439 @@
+/// The framework's `Authorizer` for a model with roles: it decides from the generated
+/// `RoleCatalogue` and the bindings the service's `BindingSource` reads.
+///
+/// Per check it keeps the well-formed bindings (under the target's tenant, at a scope the
+/// catalogue knows, naming a role valid there for the caller's kind), allows when one whose
+/// scope covers the target grants the permission outright, then asks `ServiceGrants` for each
+/// `by service` grant, and otherwise refuses as `BindingSource.refusal` chooses. An
+/// `Unavailable` anywhere fails the whole batch: never an allow, never a refusal.
+namespace crucible.server
+
+/// The tenant a check's target lies in, which bindings are read under: its first identifier.
+@derive(std.Eq, std.Show)
+pub enum Root {
+    /// The target names no instance: only a binding that names no identifier lies under it.
+    Service,
+    Instance { identifier: str, id: str },
+    /// Every tenant: a listing of a root resource, whose instances are each one.
+    Every,
+}
+
+pub fn Root.of(target: crucible.wire.ResourceRef) -> Root {
+    let .Some(first) = target.identifiers.get_cloned(0u64) else { return Root.Service }
+    let .Some(identifier) = target.resource.identifiers.get_cloned(0u64) else { return Root.Service }
+    match first.as_one() {
+        .Some(id) => Root.Instance { identifier, id },
+        .None => Root.Service,
+    }
+}
+
+/// Whether a binding whose scope instance names `identifiers` lies under this root.
+pub fn Root.holds(r: Root, identifiers: Vec<str>) -> bool {
+    let .Some(first) = identifiers.get_view(0u64) else { return true }
+    match r {
+        .Every => true,
+        .Service => false,
+        .Instance { identifier: _, id } => first == id,
+    }
+}
+
+/// A store could not answer.
+@derive(std.Eq, std.Show)
+pub struct Unavailable {
+    pub message: str
+}
+
+/// What only the service knows: who the caller is, and the role bindings it holds. Storage,
+/// caching and tenancy stay here.
+pub service BindingSource {
+    /// Every binding `principal` holds under `root`, in one read; asked once per root per
+    /// batch. Returning more is harmless; returning fewer refuses what they would allow.
+    /// `fresh` asks for no cached answer: the operation is not read-only.
+    fn bindings(principal: Principal, root: Root, fresh: bool) -> Vec<RoleBinding> fails { Unavailable }
+
+    /// The caller, whom authentication left on the context.
+    fn principal(ctx: RequestContext) -> Option<Principal> {
+        ctx.principal()
+    }
+
+    /// The principal's kind, a value of the model's `principals`. `.None` when the service
+    /// cannot say, so a role limited to some kinds grants it nothing.
+    fn kind(_principal: Principal) -> Option<str> {
+        .None
+    }
+
+    /// How a check no binding allows is refused. `covered`: some valid binding covers the
+    /// target. By default a target the caller holds nothing over is hidden.
+    fn refusal(covered: bool) -> Verdict {
+        if covered { Verdict.Denied } else { Verdict.Hidden }
+    }
+}
+
+/// A `by service` grant that may apply. The binding need not cover the target: whether its
+/// scope instance reaches it is exactly what the service decides.
+pub struct ByService {
+    pub role: str
+    pub binding: RoleBinding
+    pub permission: crucible.wire.PermissionInfo
+    pub target: crucible.wire.ResourceRef
+}
+
+/// `grants .. by service`: whether a binding's relationship reaches the target. A model
+/// without such grants uses `ServiceGrants.None`.
+pub service ServiceGrants {
+    fn decide(principal: Principal, grant: ByService) -> bool fails { Unavailable }
+
+    /// What of the listed collection `grant.target` the relationship reaches. `Hidden` and
+    /// `Denied` count as nothing.
+    fn visible(principal: Principal, grant: ByService) -> Visibility fails { Unavailable }
+}
+
+pub layer ServiceGrants.None: ServiceGrants {
+    fn decide(_principal: Principal, _grant: ByService) -> bool fails { Unavailable } {
+        false
+    }
+
+    fn visible(_principal: Principal, _grant: ByService) -> Visibility fails { Unavailable } {
+        Visibility.Only { ids: [] }
+    }
+}
+
+/// `roles [..] custom`: the permissions of a role the model does not declare. A model without
+/// custom roles uses `CustomRoles.None`.
+pub service CustomRoles {
+    /// The custom role `role` as `root`, the tenant its binding lies in, defines it; `.None`
+    /// when there is no such role there. Only grantable permissions count.
+    fn custom_role(principal: Principal, root: Root, role: str) -> Option<PermissionSet> fails { Unavailable }
+}
+
+pub layer CustomRoles.None: CustomRoles {
+    fn custom_role(_principal: Principal, _root: Root, _role: str) -> Option<PermissionSet> fails { Unavailable } {
+        .None
+    }
+}
+
+/// Both hatches closed, for a model that opens neither.
+pub bundle NoHatches = { ServiceGrants.None, CustomRoles.None }
+
+/// Decides from `catalogue`. The generated `roles::catalogue()` is what to pass.
+pub layer Authorizer.Roles(move catalogue: RoleCatalogue): Authorizer needs { BindingSource, ServiceGrants, CustomRoles } {
+    fn decide(ctx: RequestContext, operation: OperationFacts, checks: Vec<crucible.wire.Check>) -> Vec<Ruling> fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        try { explain_checks(catalogue, principal, checks, !operation.readonly)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+
+    fn visible(ctx: RequestContext, operation: OperationFacts, listing: Listing) -> Visibility fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        try { visible_for(catalogue, principal, listing, !operation.readonly)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+
+    fn may_assign(ctx: RequestContext, _operation: OperationFacts, roles: Vec<str>, at: ScopeRef) -> Vec<bool> fails { AuthorizerUnavailable } {
+        let principal: Principal = role_principal(ctx)?
+        // An assignment is part of a write: never from a cache.
+        try { may_assign_values(catalogue, principal, roles, at, true)? } catch { Unavailable { message } => fail bindings_unread(message) }
+    }
+}
+
+priv fn bindings_unread(message: str) -> AuthorizerUnavailable {
+    AuthorizerUnavailable { message: "the role bindings could not be read: $message" }
+}
+
+priv fn role_principal(ctx: RequestContext) -> Principal needs { BindingSource } fails { AuthorizerUnavailable } {
+    let .Some(principal) = BindingSource.principal(ctx) else {
+        fail AuthorizerUnavailable { message: "the request carries no principal, so authentication did not run before authorization" }
+    }
+    principal
+}
+
+/// A binding kept for a decision: the index of its scope, and what its role grants there.
+priv struct KeptBinding {
+    binding: RoleBinding
+    scope: u64
+    grants: PermissionSet
+    by_service: PermissionSet
+}
+
+/// The bindings under one root that grant anything.
+priv struct RootBindings {
+    root: Root
+    kept: Vec<KeptBinding>
+}
+
+/// A custom role resolved in a tenant.
+priv struct ResolvedCustom {
+    root: Root
+    role: str
+    set: Option<PermissionSet>
+}
+
+/// The scope of a binding that is under `root`, at a scope the catalogue knows, with that
+/// scope's count of identifiers.
+priv fn well_formed(catalogue: RoleCatalogue, binding: RoleBinding, root: Root) -> Option<u64> {
+    if !root.holds(binding.identifiers) {
+        return .None
+    }
+    let .Some(index) = catalogue.find_scope(binding.scope) else { return .None }
+    let .Some(scope) = catalogue.scopes.get_view(index) else { return .None }
+    if scope.identifiers.len() == binding.identifiers.len() { .Some(index) } else { .None }
+}
+
+/// The tenant whose custom roles a binding read under `root` names: a role id is the tenant's
+/// own, so a listing of every tenant resolves each binding in its own.
+priv fn custom_root(catalogue: RoleCatalogue, binding: RoleBinding, scope: u64, root: Root) -> Root {
+    if root != Root.Every {
+        return root.clone()
+    }
+    let .Some(info) = catalogue.scopes.get_view(scope) else { return Root.Service }
+    let .Some(identifier) = info.identifiers.get_cloned(0u64) else { return Root.Service }
+    let .Some(id) = binding.identifiers.get_cloned(0u64) else { return Root.Service }
+    Root.Instance { identifier, id }
+}
+
+/// The bindings under `root` that grant anything, their custom roles resolved once each.
+/// A binding under another root or at an unknown scope is never looked up, so its failure
+/// cannot fail this batch.
+priv fn read_bindings(catalogue: RoleCatalogue, principal: Principal, root: Root, fresh: bool) -> Vec<KeptBinding> needs { BindingSource, CustomRoles } fails { Unavailable } {
+    let kind: Option<str> = BindingSource.kind(principal)
+    let customs: Vec<ResolvedCustom> = []
+    let kept: Vec<KeptBinding> = []
+    for binding in BindingSource.bindings(principal, root, fresh)? {
+        let .Some(scope) = well_formed(catalogue, binding, root) else { continue }
+        if catalogue.find_role(binding.role) is .Some(index) {
+            if catalogue.valid_for(index, scope, kind) {
+                let .Some(role) = catalogue.roles.get_view(index) else { continue }
+                kept.push(KeptBinding { binding: binding.clone(), scope, grants: role.grants.clone(), by_service: role.by_service.clone() })
+            }
+            continue
+        }
+        if !catalogue.custom {
+            continue
+        }
+        let tenant: Root = custom_root(catalogue, binding, scope, root)
+        let known: Option<u64> = resolved_custom(customs, tenant, binding.role)
+        let at: u64 = known ?? customs.len()
+        if known.is_none() {
+            let set: Option<PermissionSet> = CustomRoles.custom_role(principal, tenant, binding.role)?
+            customs.push(ResolvedCustom { root: tenant, role: binding.role.clone(), set })
+        }
+        let .Some(custom) = customs.get_view(at) else { continue }
+        if custom.set is .Some(set) {
+            kept.push(KeptBinding { binding: binding.clone(), scope, grants: set.intersection(catalogue.grantable), by_service: PermissionSet {} })
+        }
+    }
+    kept
+}
+
+priv fn resolved_custom(customs: Vec<ResolvedCustom>, root: Root, role: str) -> Option<u64> {
+    for i in 0u64..customs.len() {
+        let .Some(c) = customs.get_view(i) else { break }
+        if c.root == root && c.role == role {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn covers_target(catalogue: RoleCatalogue, kept: KeptBinding, target: crucible.wire.ResourceRef) -> bool {
+    let .Some(scope) = catalogue.scopes.get_view(kept.scope) else { return false }
+    scope.covers(kept.binding.identifiers, target)
+}
+
+priv fn holds_bit(set: PermissionSet, bit: Option<u64>) -> bool {
+    let .Some(b) = bit else { return false }
+    set.contains(b)
+}
+
+/// One ruling per check for `principal`, with the binding that allowed each: "allowed by
+/// graphReader at allGraphs(o-1)". Bindings are read once per tenant.
+pub fn explain_checks(catalogue: RoleCatalogue, principal: Principal, checks: Vec<crucible.wire.Check>, fresh: bool) -> Vec<Ruling> needs { BindingSource, ServiceGrants, CustomRoles } fails { Unavailable } {
+    let read: Vec<RootBindings> = []
+    let out: Vec<Ruling> = []
+    for check in checks {
+        let root: Root = Root.of(check.resource)
+        let at: u64 = read.len()
+        for i in 0u64..read.len() {
+            let .Some(r) = read.get_view(i) else { break }
+            if r.root == root {
+                at = i
+            }
+        }
+        if at == read.len() {
+            read.push(RootBindings { root: root.clone(), kept: read_bindings(catalogue, principal, root, fresh)? })
+        }
+        let .Some(under) = read.get_view(at) else { break }
+        out.push(rule_check(catalogue, principal, under.kept, check)?)
+    }
+    out
+}
+
+priv fn rule_check(catalogue: RoleCatalogue, principal: Principal, kept: Vec<KeptBinding>, check: crucible.wire.Check) -> Ruling needs { BindingSource, ServiceGrants } fails { Unavailable } {
+    if !check.resource.is_complete() {
+        return Ruling { verdict: refusal_for(false) }
+    }
+    let bit: Option<u64> = catalogue.bit(check.permission)
+    let covered: bool = false
+    for k in kept {
+        if covers_target(catalogue, k, check.resource) {
+            covered = true
+            if holds_bit(k.grants, bit) {
+                return Ruling { verdict: Verdict.Allowed, allowed_by: .Some(k.binding.clone()) }
+            }
+        }
+    }
+    for k in kept {
+        if holds_bit(k.by_service, bit) && ServiceGrants.decide(principal, by_service_grant(k, check.permission, check.resource))? {
+            return Ruling { verdict: Verdict.Allowed, allowed_by: .Some(k.binding.clone()) }
+        }
+    }
+    Ruling { verdict: refusal_for(covered) }
+}
+
+/// The service's refusal. It chooses between a 403 and a 404, never to allow.
+priv fn refusal_for(covered: bool) -> Verdict needs { BindingSource } {
+    let verdict: Verdict = BindingSource.refusal(covered)
+    if verdict == Verdict.Allowed { Verdict.Denied } else { verdict }
+}
+
+priv fn by_service_grant(k: KeptBinding, permission: crucible.wire.PermissionInfo, target: crucible.wire.ResourceRef) -> ByService {
+    ByService { role: k.binding.role.clone(), binding: k.binding.clone(), permission: permission.clone(), target: target.clone() }
+}
+
+/// What a principal may do at one resource instance: the permissions of its resource a check
+/// there would allow.
+pub struct Capabilities {
+    pub allowed: Vec<crucible.wire.PermissionInfo>
+    /// Whether some valid binding covers the target.
+    pub covered: bool
+}
+
+pub fn Capabilities.allows(c: Capabilities, permission: crucible.wire.PermissionInfo) -> bool {
+    for p in c.allowed {
+        if p.value == permission.value && p.resource.name == permission.resource.name {
+            return true
+        }
+    }
+    false
+}
+
+/// "What may I do here?": a check of every permission of the target's resource at once.
+pub fn capabilities_at(catalogue: RoleCatalogue, principal: Principal, target: crucible.wire.ResourceRef, fresh: bool) -> Capabilities needs { BindingSource, ServiceGrants, CustomRoles } fails { Unavailable } {
+    if !target.is_complete() {
+        return Capabilities { allowed: [], covered: false }
+    }
+    let kept: Vec<KeptBinding> = read_bindings(catalogue, principal, Root.of(target), fresh)?
+    let allowed = PermissionSet {}
+    let covered: bool = false
+    let bits: Vec<u64> = catalogue.bits_of(target.resource)
+    for k in kept {
+        if covers_target(catalogue, k, target) {
+            covered = true
+            allowed = allowed.union(k.grants)
+        }
+    }
+    for bit in bits {
+        let .Some(permission) = catalogue.permissions.get_view(bit) else { continue }
+        for k in kept {
+            if !allowed.contains(bit) && k.by_service.contains(bit) && ServiceGrants.decide(principal, by_service_grant(k, permission, target))? {
+                allowed.insert(bit)
+            }
+        }
+    }
+    Capabilities { allowed: catalogue.permissions_in(allowed.intersection(PermissionSet.with_bits(bits))), covered }
+}
+
+/// What a `filters` listing may show: everything when a binding that covers the collection
+/// grants the permission; otherwise the instances single bindings name and the service's
+/// answers, together; and a refusal when that is nothing.
+pub fn visible_for(catalogue: RoleCatalogue, principal: Principal, listing: Listing, fresh: bool) -> Visibility needs { BindingSource, ServiceGrants, CustomRoles } fails { Unavailable } {
+    let collection: crucible.wire.ResourceRef = listing.resource.clone()
+    if !collection.is_complete() || !names_every(collection) {
+        return refused_listing(refusal_for(false))
+    }
+    let root: Root = if collection.identifiers.len() == 1u64 { Root.Every } else { Root.of(collection) }
+    let bit: Option<u64> = catalogue.bit(listing.permission)
+    let kept: Vec<KeptBinding> = read_bindings(catalogue, principal, root, fresh)?
+    let only: Vec<str> = []
+    let covered: bool = false
+    for k in kept {
+        let grants: bool = holds_bit(k.grants, bit)
+        if covers_target(catalogue, k, collection) {
+            covered = true
+            if grants {
+                return Visibility.All
+            }
+        } else if instance_in(catalogue, k, collection) is .Some(id) {
+            covered = true
+            if grants {
+                only.push(id)
+            }
+        }
+    }
+    for k in kept {
+        if !holds_bit(k.by_service, bit) {
+            continue
+        }
+        match ServiceGrants.visible(principal, by_service_grant(k, listing.permission, collection))? {
+            .All => return Visibility.All,
+            .Only { ids } => {
+                for id in ids {
+                    only.push(id.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    if only.is_empty() {
+        return refused_listing(refusal_for(covered))
+    }
+    Visibility.Only { ids: sorted_unique(only) }
+}
+
+priv fn refused_listing(verdict: Verdict) -> Visibility {
+    if verdict == Verdict.Hidden { Visibility.Hidden } else { Visibility.Denied }
+}
+
+/// The one instance of the listed resource, under the listing's parents, that a binding is on.
+priv fn instance_in(catalogue: RoleCatalogue, k: KeptBinding, collection: crucible.wire.ResourceRef) -> Option<str> {
+    let .Some(scope) = catalogue.scopes.get_view(k.scope) else { return .None }
+    let ids: Vec<str> = k.binding.identifiers.clone()
+    if ids.len() != collection.identifiers.len() || !scope.instances.contains(collection.resource.name) {
+        return .None
+    }
+    let own: str = try { ids.pop()? } catch { std.NotFound => return .None }
+    if target_starts_with(collection, ids) { .Some(own) } else { .None }
+}
+
+/// Whether `principal` may grant or revoke each of `roles` at `at`, on one read of its
+/// bindings: a role the catalogue declares by its assigners; a custom role, which names none,
+/// when `at` is well formed; any other value never.
+pub fn may_assign_values(catalogue: RoleCatalogue, principal: Principal, roles: Vec<str>, at: ScopeRef, fresh: bool) -> Vec<bool> needs { BindingSource } fails { Unavailable } {
+    let out: Vec<bool> = []
+    let place: Option<Root> = assignment_root(catalogue, at)
+    let .Some(root) = place else {
+        for _role in roles {
+            out.push(false)
+        }
+        return out
+    }
+    let bindings: Vec<RoleBinding> = BindingSource.bindings(principal, root, fresh)?
+    let kind: Option<str> = BindingSource.kind(principal)
+    for role in roles {
+        out.push(match catalogue.find_role(role) {
+            .Some(index) => catalogue.may_assign(bindings, kind, index, at),
+            .None => catalogue.custom,
+        })
+    }
+    out
+}
+
+/// The tenant of a well-formed scope instance.
+priv fn assignment_root(catalogue: RoleCatalogue, at: ScopeRef) -> Option<Root> {
+    let .Some(index) = catalogue.find_scope(at.scope) else { return .None }
+    let .Some(scope) = catalogue.scopes.get_view(index) else { return .None }
+    if scope.identifiers.len() != at.identifiers.len() {
+        return .None
+    }
+    let .Some(identifier) = scope.identifiers.get_cloned(0u64) else { return .Some(Root.Service) }
+    let .Some(id) = at.identifiers.get_cloned(0u64) else { return .Some(Root.Service) }
+    .Some(Root.Instance { identifier, id })
+}
