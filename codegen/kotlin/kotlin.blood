@@ -1,0 +1,181 @@
+/// The Kotlin client target (Rust `crucible-codegen-kotlin`): Kotlin Multiplatform models and a
+/// coroutine client, packaged for Gradle and Maven. Under `src/commonMain/kotlin/<package>`:
+/// - `<Service>Client.kt`: the client class
+/// - `model/*.kt`: a declaration per structure, union, error, enum, list and map
+/// - `ModelCodecs.kt`: the conversion of each shape to and from JSON
+/// - `WireSchema.kt`: the wire schema the runtime reads
+/// - `permissions/*.kt` and `roles/*.kt`: the authorization catalogue, where there is one
+/// - the bundled runtime (transport, wire conversion, retries, streaming, telemetry)
+namespace crucible.codegen.kotlin
+
+/// Generates the package.
+pub layer crucible.codegen.kotlin.Kotlin: crucible.codegen.Generator {
+    fn kind() -> crucible.codegen.TargetKind { .Kotlin }
+    fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { kotlin_capabilities() }
+    fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+        kotlin_package(kotlin_target(model, opts))?
+    }
+}
+
+/// Describes what the package shows its callers.
+pub layer crucible.codegen.kotlin.KotlinSurface: crucible.codegen.SurfaceGenerator {
+    fn surface(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.common.Surface fails { crucible.codegen.CodegenError } {
+        let target = kotlin_target(model, opts)
+        let out = kotlin_surface(target)
+        out.guide = .Some(crucible.codegen.common.guide_document(target.service, out, kotlin_guide(target)))
+        out
+    }
+}
+
+/// One service and what its package is called: every file and the surface read the same names.
+priv struct KotlinTarget {
+    priv service: crucible.ir.Service
+    /// The client class.
+    priv client: str
+    /// The exception class of every service error.
+    priv exception: str
+    /// The Kotlin package: `example.weather`.
+    priv package: str
+    priv group_id: str
+    priv artifact_id: str
+    priv version: str
+    priv endpoint: Option<str>
+    priv metadata: crucible.codegen.common.PackageMetadata
+    /// The names a caller's star import of the models brings in, which shadow Kotlin's own.
+    priv models: crucible.ir.StrSet
+}
+
+priv fn kotlin_target(service: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> KotlinTarget {
+    let models = crucible.ir.StrSet.new()
+    for entry in service.shapes.entries {
+        if !entry.key.is_prelude() { models.insert(service.name_of(entry.key)) }
+    }
+    KotlinTarget {
+        service: service.clone(),
+        client: "${service.id.name}Client",
+        exception: crucible.codegen.common.service_exception_name(service),
+        package: opts.package_name.clone() ?? "",
+        group_id: opts.group_id.clone() ?? "",
+        artifact_id: opts.artifact_id.clone() ?? "",
+        version: opts.version_for(.Kotlin),
+        endpoint: opts.endpoint.clone(),
+        metadata: opts.metadata.clone(),
+        models,
+    }
+}
+
+/// Everything a model can use but channels and reason-dependent retries.
+priv fn kotlin_capabilities() -> crucible.ir.Capabilities {
+    let features: Vec<crucible.ir.Feature> = [f for f in crucible.ir.Feature.all() if f != .Channels && f != .RetryableReasons]
+    crucible.ir.Capabilities.new(features)
+}
+
+/// Refuses the unsupported uses lowering records nowhere: channels, and errors retryable for some
+/// reasons only. `crucible.codegen.emit` has checked the recorded ones.
+priv fn check_derived_uses(service: crucible.ir.Service) fails { crucible.codegen.CodegenError } {
+    let uses: Vec<crucible.ir.FeatureUse> = []
+    for channel in service.channels {
+        uses.push(crucible.ir.FeatureUse { feature: .Channels, shape: channel.id.clone(), source: crucible.ir.ShapeId.prelude("channel") })
+    }
+    for entry in service.shapes.entries {
+        let .Some(info) = error_info(entry.value) else { continue }
+        if info.retryable_reasons.is_none() { continue }
+        uses.push(crucible.ir.FeatureUse { feature: .RetryableReasons, shape: entry.key.clone(), source: crucible.ir.ShapeId.prelude("retryable") })
+    }
+    let diagnostics = kotlin_capabilities().check(uses)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+}
+
+/// The package's files, or every reason it cannot be generated.
+priv fn kotlin_package(target: KotlinTarget) -> crucible.codegen.GeneratedTree fails { crucible.codegen.CodegenError } {
+    let service = target.service
+    check_derived_uses(service)?
+    let exception_clash = crucible.codegen.common.check_service_exception_name(service)
+    if !exception_clash.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics: exception_clash } }
+    let diagnostics = crucible.ir.Diagnostics.new()
+    check_transport(service, mut diagnostics)
+    check_coordinates(target, mut diagnostics)
+    check_models(target, mut diagnostics)
+    check_operations(service, mut diagnostics)
+    check_permissions(service, mut diagnostics)
+    check_roles(service, mut diagnostics)
+    if !diagnostics.is_empty() { fail crucible.codegen.CodegenError.Refused { diagnostics } }
+
+    let source = "src/commonMain/kotlin/${target.package.replace(".", "/")}"
+    let resource = "src/commonMain/resources/${target.package.replace(".", "/")}"
+    let header = kotlin_header(target.package)
+    let schema = crucible.ir.json_compact(crucible.codegen.common.wire_schema(service, { name => kotlin_field(name) }))
+    let surface = kotlin_surface(target)
+    let guide = kotlin_guide(target)
+    let files: Vec<crucible.codegen.GeneratedFile> = [
+        kotlin_file("pom.xml", build_file(target, POM_TEMPLATE)),
+        kotlin_file("build.gradle.kts", build_file(target, BUILD_GRADLE_TEMPLATE)),
+        kotlin_file("settings.gradle.kts", build_file(target, SETTINGS_GRADLE_TEMPLATE)),
+        kotlin_file("$source/${target.client}.kt", "$header${client_class(target)}"),
+        kotlin_file("$source/ModelCodecs.kt", "$header${codecs_object(target)}"),
+        kotlin_file("$source/WireSchema.kt", "$header${schema_function(schema)}"),
+        kotlin_file("$resource/crucible.json", provenance_file(service, schema)),
+        kotlin_file("$resource/schema.json", schema),
+        kotlin_file(crucible.codegen.common.README_FILE, crucible.codegen.common.readme(service, surface, guide)),
+        kotlin_file(crucible.codegen.common.AGENTS_FILE, crucible.codegen.common.agents(service, surface, guide)),
+    ]
+    push_models(mut files, target, "$source/model")
+    push_permissions(mut files, target, "$source/permissions")
+    push_roles(mut files, target, "$source/roles")
+    push_runtime(mut files, target, source)
+    crucible.codegen.GeneratedTree.of(files) catch {
+        crucible.codegen.TreeError { message } => fail crucible.codegen.CodegenError.Output { message }
+    }
+}
+
+priv fn kotlin_file(path: str, contents: str) -> crucible.codegen.GeneratedFile {
+    crucible.codegen.GeneratedFile { path: path.clone(), contents: contents.clone() }
+}
+
+/// The start of a source file in `package`.
+priv fn kotlin_header(package: str) -> str {
+    "// Generated by Crucible. DO NOT EDIT.\n@file:Suppress(\"DEPRECATION\")\npackage $package\n\n"
+}
+
+/// The start of a file whose top-level values Java reads as `class.NAME`.
+priv fn registry_header(package: str, class: str) -> str {
+    "// Generated by Crucible. DO NOT EDIT.\n@file:Suppress(\"DEPRECATION\")\n@file:kotlin.jvm.JvmName(\"$class\")\npackage $package\n\n"
+}
+
+/// A build file from its template. The coordinate holds no character a template would have to
+/// escape: `check_coordinates` has refused any.
+priv fn build_file(target: KotlinTarget, template: str) -> str {
+    template.replace("@GROUP@", target.group_id).replace("@ARTIFACT@", target.artifact_id).replace("@VERSION@", target.version).replace("@PACKAGE@", target.package)
+}
+
+/// How many characters of the schema one string literal holds: the JVM limits a constant's size.
+priv const SCHEMA_CHUNK: u64 = 6000
+
+/// `WireSchema.kt`: common code has no resources, so the schema is source.
+priv fn schema_function(schema: str) -> str {
+    let chunks: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let held: u64 = 0
+    for c in schema.chars() {
+        if held == SCHEMA_CHUNK {
+            chunks.push(literal(crucible.codegen.common.slice_text(schema, start, at)))
+            start = at
+            held = 0
+        }
+        at += crucible.codegen.common.scalar_width(c)
+        held += 1
+    }
+    chunks.push(literal(crucible.codegen.common.slice_text(schema, start, at)))
+    "internal fun loadSchema(): kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.Json.parseToJsonElement(listOf(${std.text.join(chunks, ",\n")}).joinToString(\"\")) as kotlinx.serialization.json.JsonObject\n"
+}
+
+/// `crucible.json`: the generator and the schema the package was written from.
+priv fn provenance_file(service: crucible.ir.Service, schema: str) -> str {
+    let out = crucible.codegen.common.JsonObject.new()
+    out.text("generatorVersion", crucible.revision.VERSION)
+    out.text("service", service.id.text())
+    out.text("serviceVersion", service.version)
+    out.text("schemaSha256", crucible.compat_pure.sha256_hex(schema))
+    crucible.ir.json_pretty(out.build())
+}

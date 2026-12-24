@@ -1,0 +1,301 @@
+/// Call snippets (`crucible.sdks/1`'s `snippet` and `paginatedSnippet`): a file with a
+/// `suspend fun main()` a caller can paste into a JVM project, with the client built from its
+/// token, the input from the models' builder blocks, the call, the output's properties, and one
+/// modelled error caught (Rust `crucible-codegen-kotlin` `snippet.rs`).
+namespace crucible.codegen.kotlin
+
+priv const INDENT: str = "    "
+
+/// How deep a sample value is written out.
+priv const MAX_DEPTH: u64 = 128
+
+/// What a snippet's values need beside the package's own imports.
+priv struct ValueImports {
+    priv names: crucible.ir.StrSet = crucible.ir.StrSet { items: [] }
+    /// The values use `kotlin.time.Instant`, which needs an opt-in.
+    priv time: bool = false
+}
+
+/// The platform type `qualified` as the snippet writes it: imported by its simple name, unless a
+/// model takes that name.
+priv fn ValueImports.platform(mut i: ValueImports, target: KotlinTarget, qualified: str) -> str {
+    let .Some(parts) = crucible.codegen.common.rsplit_once(qualified, ".") else { return qualified.clone() }
+    let (_, simple) = parts
+    if target.models.contains(simple) { return qualified.clone() }
+    i.names.insert(qualified.clone())
+    simple
+}
+
+/// A name Kotlin imports by default (`Unit`, `System`), qualified when a model shadows it.
+priv fn default_import(target: KotlinTarget, simple: str, qualified: str) -> str {
+    if target.models.contains(simple) { qualified.clone() } else { simple.clone() }
+}
+
+priv fn model_name(target: KotlinTarget, id: crucible.ir.ShapeId) -> str {
+    escape(target.service.name_of(id))
+}
+
+/// The value as a Kotlin expression over the models' builder blocks; its continuation lines are
+/// indented one level past `indent`, the indentation of the line it starts on.
+priv fn value_expr(target: KotlinTarget, mut imports: ValueImports, node: crucible.codegen.common.ValueNode, indent: str, depth: u64) -> str {
+    if depth > MAX_DEPTH { return "null" }
+    let inner = "$indent$INDENT"
+    let class = model_name(target, node.target)
+    match node.kind {
+        .Null => "null"
+        .Unit => default_import(target, "Unit", "kotlin.Unit")
+        .Boolean(value) => "$value"
+        .String(text) => {
+            // A value the open enum does not declare.
+            if target.service.shape(node.target) is .Some(shape) {
+                if shape is .Enum(_) { return "$class(${literal(text)})" }
+            }
+            literal(text)
+        }
+        .Number { kind, text } => number_expr(target, mut imports, node.target, kind, text)
+        .Timestamp(instant) => {
+            imports.time = true
+            let name = imports.platform(target, "kotlin.time.Instant")
+            // Outside years 0001 to 9999, from its epoch seconds.
+            if instant.calendar() { "$name.parse(${literal(instant.rfc3339)})" } else { "$name.fromEpochSeconds(${instant.seconds}L, ${instant.nanos})" }
+        }
+        .Blob(bytes) => match plain_text(bytes) {
+            .Some(text) => "${literal(text)}.encodeToByteArray()"
+            .None => byte_array(bytes)
+        }
+        .Document(value) => "${imports.platform(target, "kotlinx.serialization.json.Json")}.parseToJsonElement(${literal(crucible.ir.json_compact(value))})"
+        .Enum(value) => "$class.${escape(enum_constant(value.name))}"
+        .IntEnum(value) => "$class.${escape(enum_constant(value.name))}"
+        .List(items) => {
+            let rendered: Vec<str> = []
+            for item in items { rendered.push(value_expr(target, mut imports, item, inner, depth + 1)) }
+            // A recursive list is declared as a class.
+            if is_recursive_collection(target.service, node.target) {
+                return if rendered.is_empty() { "$class()" } else { "$class().apply { addAll(listOf(${arguments(rendered, indent)})) }" }
+            }
+            if rendered.is_empty() { "emptyList()" } else { "listOf(${arguments(rendered, indent)})" }
+        }
+        .Map(entries) => {
+            let rendered: Vec<str> = []
+            for e in entries {
+                let key = value_expr(target, mut imports, e.key, inner, depth + 1)
+                rendered.push("$key to ${value_expr(target, mut imports, e.value, inner, depth + 1)}")
+            }
+            if is_recursive_collection(target.service, node.target) {
+                return if rendered.is_empty() { "$class()" } else { "$class().apply { putAll(mapOf(${arguments(rendered, indent)})) }" }
+            }
+            if rendered.is_empty() { "emptyMap()" } else { "mapOf(${arguments(rendered, indent)})" }
+        }
+        .Structure(fields) => {
+            if fields.is_empty() { return "$class()" }
+            let stems: Vec<HelperStem> = match crucible.codegen.common.structure_of(target.service, .Some(node.target.clone())) {
+                .Some(s) => helper_stems(s)
+                .None => []
+            }
+            let out = "$class {\n"
+            for f in fields {
+                if f.member.clearable && f.value.kind is .Null {
+                    out.push("${inner}clear${helper_stem(stems, f.member.name)}()\n")
+                    continue
+                }
+                let name = escape(kotlin_field(f.member.name))
+                // A local variable shadows the builder's property of the same name: `client` is
+                // the snippet's.
+                let property = if name == "client" { "this.$name" } else { name }
+                out.push("$inner$property = ${value_expr(target, mut imports, f.value, inner, depth + 1)}\n")
+            }
+            out.push("$indent}")
+            out
+        }
+        .Union(field) => {
+            let set = field.view()
+            "$class.${escape(variant(set.member.name))}(${value_expr(target, mut imports, set.value, indent, depth + 1)})"
+        }
+    }
+}
+
+/// The text `bytes` spell, when it is UTF-8 without control characters.
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() {
+        if crucible.codegen.common.is_control(c) { return .None }
+    }
+    .Some(text)
+}
+
+priv fn byte_array(bytes: Vec<u8>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("byteArrayOf(")
+    for i in 0..bytes.len() {
+        out.push_str(if i > 0 { ", 0x" } else { "0x" })
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+        // Kotlin's literal is an `Int` past 0x7f.
+        if bytes[i] >= 0x80 { out.push_str(".toByte()") }
+    }
+    out.push_str(")")
+    out.finish()
+}
+
+priv fn number_expr(target: KotlinTarget, mut imports: ValueImports, id: crucible.ir.ShapeId, kind: crucible.ir.SimpleKind, text: str) -> str {
+    if target.service.shape(id) is .Some(shape) {
+        if shape is .IntEnum(_) { return "${model_name(target, id)}($text)" }
+    }
+    match kind {
+        .Float | .Double => {
+            let class = if kind == .Float { "Float" } else { "Double" }
+            match text {
+                "NaN" => "$class.NaN"
+                "Infinity" => "$class.POSITIVE_INFINITY"
+                "-Infinity" => "$class.NEGATIVE_INFINITY"
+                _ => if kind == .Float { "${fraction_text(text)}f" } else { fraction_text(text) }
+            }
+        }
+        .BigInteger => "${imports.platform(target, "com.ionspin.kotlin.bignum.integer.BigInteger")}.parseString(${literal(text)})"
+        .BigDecimal => "${imports.platform(target, "com.ionspin.kotlin.bignum.decimal.BigDecimal")}.parseString(${literal(text)})"
+        .Byte => "($text).toByte()"
+        .Short => "($text).toShort()"
+        // `-9223372036854775808L` is out of range: the literal is negated after it is read.
+        .Long => if text == "-9223372036854775808" { "Long.MIN_VALUE" } else { "${text}L" }
+        _ => text.clone()
+    }
+}
+
+/// Call arguments: on one line when they are short and single-line, else one per line with a
+/// trailing comma.
+priv fn arguments(items: Vec<str>, indent: str) -> str {
+    let width: u64 = 0
+    let single = true
+    for item in items {
+        width += item.len() + 2
+        if item.contains("\n") { single = false }
+    }
+    if single && width <= 60 { return std.text.join(items, ", ") }
+    let lines: Vec<str> = ["$indent$INDENT$item,\n" for item in items]
+    "\n${std.text.join(lines, "")}$indent"
+}
+
+/// The statement constructing the client with its token, at `indent`, for a snippet and the
+/// README.
+priv fn construct_statement(target: KotlinTarget, indent: str) -> str {
+    let service = target.service
+    let system = default_import(target, "System", "java.lang.System")
+    let settings: Vec<str> = []
+    if target.endpoint.is_none() { settings.push("endpoint = $system.getenv(${literal(crucible.codegen.common.env_var(service, "ENDPOINT"))})") }
+    if crucible.codegen.common.has_bearer(service, service.auth) {
+        settings.push("token = { $system.getenv(${literal(crucible.codegen.common.env_var(service, "TOKEN"))}) }")
+    }
+    let config = default_import(target, "ClientConfig", "${target.package}.ClientConfig")
+    let start = "${indent}val client = ${target.client}("
+    if settings.len() <= 1 { return "$start$config(${std.text.join(settings, "")}))\n" }
+    let out = "$start\n$indent$INDENT$config(\n"
+    for setting in settings { out.push("$indent$INDENT$INDENT$setting,\n") }
+    out.push("$indent$INDENT),\n$indent)\n")
+    out
+}
+
+/// Declares `input` in `body` and returns the call's argument.
+priv fn push_input(mut body: str, target: KotlinTarget, mut imports: ValueImports, call: crucible.codegen.common.SnippetCall) -> str {
+    let .Some(node) = call.input else { return "" }
+    let empty = match node.kind {
+        .Structure(fields) => fields.is_empty()
+        _ => false
+    }
+    if !empty {
+        match call.example {
+            .Some(title) => body.push("$INDENT// Values from the model's example ${crucible.codegen.common.comment_line("\"$title\"")}.\n")
+            .None => body.push("$INDENT// Sample values generated from the model's types and constraints.\n")
+        }
+    }
+    body.push("${INDENT}val input = ${value_expr(target, mut imports, node, INDENT, 0)}\n\n")
+    "input"
+}
+
+/// The file: the package's imports and the values', sorted, and `main`.
+priv fn snippet_file(target: KotlinTarget, values: ValueImports, body: str) -> str {
+    let names = values.names.clone()
+    names.insert("${target.package}.${target.client}")
+    names.insert("${target.package}.ClientConfig")
+    names.insert("${target.package}.model.*")
+    let opt_in = ""
+    if values.time {
+        names.insert("kotlin.time.ExperimentalTime")
+        opt_in = "@OptIn(ExperimentalTime::class)\n"
+    }
+    let lines: Vec<str> = ["import $name\n" for name in names.items]
+    "${std.text.join(lines, "")}\n${opt_in}suspend fun main() {\n$body}\n"
+}
+
+/// An operation's snippets.
+priv struct Snippets {
+    priv call: str
+    priv paginated: Option<str>
+}
+
+/// The operation's snippet, and its paginated variant where it pages.
+priv fn snippets(target: KotlinTarget, middleware: Vec<crucible.codegen.common.SurfaceMiddleware>, op: crucible.ir.Operation) -> Snippets {
+    let call = crucible.codegen.common.snippet_call(target.service, op)
+    let start: str = match crucible.codegen.common.added_headers_sentence(target.service, middleware) {
+        .Some(sentence) => "$INDENT// ${crucible.codegen.common.comment_line(sentence)}\n"
+        .None => ""
+    }
+    start.push("${construct_statement(target, INDENT)}\n")
+    let paginated: Option<str> = match call.pages {
+        .Some(pages) => .Some(paginated_snippet(target, call, pages, start))
+        .None => .None
+    }
+    Snippets { call: call_snippet(target, call, start), paginated }
+}
+
+/// The call, in a `try` where the operation has a modelled error to show.
+priv fn call_snippet(target: KotlinTarget, call: crucible.codegen.common.SnippetCall, start: str) -> str {
+    let op = call.operation
+    let imports = ValueImports {}
+    let body = start.clone()
+    let argument = push_input(mut body, target, mut imports, call)
+    let invoke = "client.${escape(method_name(op))}($argument)"
+    let inner = if call.error.is_some() { "$INDENT$INDENT" } else { INDENT.clone() }
+    let statements = ""
+    if op.response_mode == .ServerStream {
+        statements.push("$inner$invoke.use { events ->\n$inner${INDENT}events.items.collect { println(it) }\n$inner}\n")
+    } else {
+        push_unary_call(mut statements, call, inner, invoke)
+    }
+    match call.error {
+        .Some(error) => {
+            let message: str = match error.read {
+                .Some(m) => ": $${error.${escape(kotlin_field(m.name))}}"
+                .None => ""
+            }
+            body.push("${INDENT}try {\n$statements$INDENT} catch (error: ${model_name(target, error.id)}) {\n")
+            body.push("$INDENT$INDENT${default_import(target, "System", "java.lang.System")}.err.println(\"${target.service.name_of(error.id)} (HTTP $${error.status})$message\")\n$INDENT}\n")
+        }
+        .None => body.push(statements)
+    }
+    snippet_file(target, imports, body)
+}
+
+/// The call of an operation with one response, and a line reading each of its members.
+priv fn push_unary_call(mut out: str, call: crucible.codegen.common.SnippetCall, inner: str, invoke: str) {
+    if call.output is .Some(structure) {
+        if !structure.members.is_empty() {
+            out.push("${inner}val output = $invoke\n")
+            for m in structure.members { out.push("${inner}println(output.${escape(kotlin_field(m.name))})\n") }
+            return
+        }
+    }
+    out.push("$inner$invoke\n")
+}
+
+/// Collecting the operation's pages.
+priv fn paginated_snippet(target: KotlinTarget, call: crucible.codegen.common.SnippetCall, pages: crucible.codegen.common.SnippetPages, start: str) -> str {
+    let imports = ValueImports {}
+    let body = start.clone()
+    let argument = push_input(mut body, target, mut imports, call)
+    let read: str = match pages.items {
+        .Some(items) => "page.${escape(kotlin_field(items.name))}"
+        .None => "page"
+    }
+    body.push("$INDENT// Each page is one response; the flow sends `${pages.paginated.input_token}` for the next.\n")
+    body.push("${INDENT}client.${escape(pages_name(call.operation))}($argument).collect { page ->\n$INDENT${INDENT}println($read)\n$INDENT}\n")
+    snippet_file(target, imports, body)
+}

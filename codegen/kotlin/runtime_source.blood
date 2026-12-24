@@ -1,0 +1,2175 @@
+/// The Kotlin client runtime every package carries: the text of Rust Crucible 0.10.1's
+/// `crucible-codegen-kotlin/runtime`, unchanged. `runtime.blood` specializes it per service.
+namespace crucible.codegen.kotlin
+
+/// `AdaptiveRateLimiter.kt`.
+priv const ADAPTIVE_RATE_LIMITER_SOURCE: str = r#"import kotlin.math.floor
+
+/**
+ * The [RetryMode.ADAPTIVE] client-side rate limiter: it measures the rate responses arrive and,
+ * after the first throttling response, limits the send rate with CUBIC. Times are seconds on the
+ * client's [RuntimeClock], starting at [start]. Not thread-safe: a client serializes its use.
+ */
+class AdaptiveRateLimiter(start: Double) {
+    /** The smoothed rate responses were received, in requests per second. */
+    var measuredRate: Double = 0.0
+        private set
+    private var count = 0
+    private var lastBucket = floor(start)
+
+    val cubic: CubicCalculator = CubicCalculator(0.0, start)
+
+    /** Send tokens per second. */
+    var fillRate: Double = MIN_FILL_RATE
+        private set
+    var maxCapacity: Double = MIN_CAPACITY
+        private set
+    var capacity: Double = 0.0
+        private set
+    private var lastRefill: Double? = null
+
+    /** Whether sends are rate limited; false until the first throttling response. */
+    var enabled: Boolean = false
+        private set
+
+    private fun refill(now: Double) {
+        lastRefill?.let { capacity = minOf(maxCapacity, capacity + (now - it) * fillRate) }
+        lastRefill = now
+    }
+
+    /** Takes one send token, possibly on credit; returns how many seconds to wait before sending. */
+    fun beforeSend(now: Double): Double {
+        if (!enabled) return 0.0
+        refill(now)
+        capacity -= 1
+        // Taking the token before sleeping gives concurrent callers first-come order.
+        return if (capacity >= 0) 0.0 else -capacity / fillRate
+    }
+
+    /** Returns a token taken by [beforeSend] whose send was cancelled. */
+    fun giveBack() {
+        if (enabled) capacity = minOf(maxCapacity, capacity + 1)
+    }
+
+    /** Records an attempt that reached the transport; only a modeled throttling error is [throttled]. */
+    fun afterAttempt(throttled: Boolean, now: Double) {
+        val bucket = floor(now / TIME_BUCKET_RANGE) * TIME_BUCKET_RANGE
+        count += 1
+        if (bucket > lastBucket) {
+            measuredRate = count / (bucket - lastBucket) * SMOOTHING + measuredRate * (1 - SMOOTHING)
+            count = 0
+            lastBucket = bucket
+        }
+        val newRate = if (throttled) {
+            val rate = if (enabled) minOf(measuredRate, fillRate) else measuredRate
+            enabled = true
+            cubic.throttle(rate, now)
+        } else cubic.success(now)
+        val limited = minOf(newRate, MAX_RATE_ADJUST_SCALE * measuredRate)
+        // Tokens earned at the old rate are credited before the rate changes.
+        refill(now)
+        fillRate = maxOf(limited, MIN_FILL_RATE)
+        maxCapacity = maxOf(limited, MIN_CAPACITY)
+        capacity = minOf(capacity, maxCapacity)
+    }
+
+    companion object {
+        const val MIN_FILL_RATE: Double = 0.5
+        const val MIN_CAPACITY: Double = 1.0
+        const val SMOOTHING: Double = 0.8
+        const val TIME_BUCKET_RANGE: Double = 0.5
+        const val BETA: Double = 0.7
+        const val SCALE_CONSTANT: Double = 0.4
+        const val MAX_RATE_ADJUST_SCALE: Double = 2.0
+    }
+}
+"#
+
+/// `Auth.kt`.
+priv const AUTH_SOURCE: str = r#"import kotlinx.serialization.json.JsonObject
+
+/** Adds the bearer token to an operation that requires one; true when it was applied. */
+internal suspend fun applyAuth(config: ClientConfig, op: JsonObject, request: Request): Boolean {
+    if (!op.flag("bearer")) return false
+    val token = config.token?.invoke() ?: return false
+    request.headers.keys.filter { it.equals("authorization", ignoreCase = true) }.forEach { request.headers.remove(it) }
+    request.headers["authorization"] = "Bearer $token"
+    return true
+}
+"#
+
+/// `CallTrace.kt`.
+priv const CALL_TRACE_SOURCE: str = r#"import io.ktor.http.decodeURLQueryComponent
+import io.ktor.util.logging.KtorSimpleLogger
+import io.ktor.util.logging.Logger
+import kotlin.time.Duration
+import kotlin.uuid.Uuid
+
+private val telemetryLog: Logger by lazy { KtorSimpleLogger("crucible.telemetry") }
+
+/** One call's telemetry. Without a hook it only counts attempts. */
+internal class CallTrace(private val hook: TelemetryHook?, private val clock: RuntimeClock, private val service: String, private val operation: String) {
+    var attempts: Int = 0
+        private set
+    private var status: Int? = null
+    private val id = if (hook != null) Uuid.random().toHexString() else ""
+    private val start = if (hook != null) clock.now() else Duration.ZERO
+    private var attemptStart = Duration.ZERO
+
+    init { emit("operationStarted") { it.operationStarted(OperationStarted(id, service, operation, start)) } }
+
+    private inline fun emit(name: String, block: (TelemetryHook) -> Unit) {
+        val hook = hook ?: return
+        try { block(hook) } catch (error: Exception) { telemetryLog.error("telemetry hook $name failed", error) }
+    }
+
+    fun attemptStarted(method: String, endpoint: String, target: String, headers: Map<String, String>, requestBytes: Long?) {
+        attempts++
+        if (hook == null) return
+        attemptStart = clock.now()
+        emit("attemptStarted") { it.attemptStarted(AttemptStarted(id, service, operation, attempts, method, endpoint, target, headers, requestBytes, attemptStart)) }
+    }
+
+    fun attemptFinished(status: Int?, error: Throwable?, requestId: String?, responseBytes: Long?, retryReason: String? = null, retryDelay: Duration? = null) {
+        this.status = status
+        if (hook == null) return
+        val now = clock.now()
+        emit("attemptFinished") {
+            it.attemptFinished(AttemptFinished(id, service, operation, attempts, status, errorName(error), requestId, responseBytes, now - attemptStart, retryReason, retryDelay, now))
+        }
+    }
+
+    fun finished(error: Throwable?) {
+        if (hook == null) return
+        val now = clock.now()
+        emit("operationFinished") { it.operationFinished(OperationFinished(id, service, operation, attempts, status, errorName(error), now - start, now)) }
+    }
+
+    companion object {
+        const val REDACTED: String = "***"
+        /** Always redacted, whatever the model says. */
+        val CREDENTIAL_HEADERS: Set<String> = setOf("authorization", "proxy-authorization", "cookie", "set-cookie")
+
+        /** A modeled or wire error's name, or the exception type name; never a message, which may echo request data. */
+        fun errorName(error: Throwable?): String? = when (error) {
+            null -> null
+            is ServiceError -> error.errorName
+            else -> error::class.simpleName ?: "Throwable"
+        }
+
+        fun redactHeaders(headers: Map<String, String>, sensitive: Set<String>): Map<String, String> =
+            headers.entries.associate { (name, value) ->
+                val lower = name.lowercase()
+                lower to if (lower in CREDENTIAL_HEADERS || lower in sensitive) REDACTED else value
+            }
+
+        /** Names compare case-insensitively: redacting too much is the safe failure. */
+        fun redactQuery(encodedQuery: String, sensitive: Set<String>): String =
+            encodedQuery.split('&').filter { it.isNotEmpty() }.joinToString("&") { pair ->
+                val name = pair.substringBefore('=')
+                val decoded = try { name.decodeURLQueryComponent() } catch (_: Exception) { name }.lowercase()
+                if (decoded in sensitive) "$name=$REDACTED" else pair
+            }
+
+        /** Scheme, host, port and base path of an endpoint; never user information. */
+        fun displayEndpoint(endpoint: String): String {
+            val scheme = endpoint.substringBefore("://", "")
+            val rest = endpoint.substringAfter("://")
+            val authority = rest.substringBefore('/')
+            return (if (scheme.isEmpty()) "" else "$scheme://") + authority.substringAfterLast('@') + rest.drop(authority.length)
+        }
+    }
+}
+"#
+
+/// `ClientConfig.kt`.
+priv const CLIENT_CONFIG_SOURCE: str = r#"import io.ktor.client.HttpClient
+import io.ktor.http.Url
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * Settings for a generated client, copied when the client is constructed: changing a map or list
+ * you passed in later does not affect the client. An injected Ktor `HttpClient` remains
+ * caller-owned and is never closed by the SDK.
+ *
+ * @property endpoint base URL, absolute HTTP(S) with no credentials, query or fragment; defaults to
+ *   the endpoint the SDK was generated with, and is required when it was generated with none
+ * @property httpClient transport used for every call; the client builds and later closes a default
+ *   engine when this is null
+ * @property token supplies the bearer token for HTTP bearer auth, called once per attempt
+ * @property maxAttempts total attempts per call including the first; at least 1
+ * @property timeout deadline for a whole call including retries
+ * @property baseDelay base of the exponential, fully jittered retry backoff
+ * @property maxDelay upper bound of a single retry delay
+ * @property headers headers added to every request before middleware runs
+ * @property middleware hooks run in order on each attempt's [Request] before it is sent
+ * @property retryMode retry limits on top of retry eligibility; see [RetryMode]
+ * @property telemetry receives redacted call and attempt events
+ * @property runtimeClock monotonic time and sleeps for backoff, rate limiting and telemetry; a test seam
+ * @property maxStreamEventBytes limits physical frames and opening-error bytes before and after SDK
+ *   decompression. Null uses 1 MiB. Explicit limits must be at least 256.
+ */
+data class ClientConfig(
+    val endpoint: String? = null,
+    val httpClient: HttpClient? = null,
+    val token: (suspend () -> String?)? = null,
+    val maxAttempts: Int = 3,
+    val timeout: Duration = 30.seconds,
+    val baseDelay: Duration = 100.milliseconds,
+    val maxDelay: Duration = 20.seconds,
+    val headers: Map<String, String> = emptyMap(),
+    val middleware: List<suspend (Request) -> Unit> = emptyList(),
+    val retryMode: RetryMode = RetryMode.LEGACY,
+    val telemetry: TelemetryHook? = null,
+    val runtimeClock: RuntimeClock = RuntimeClock.System,
+    val maxStreamEventBytes: Int? = null,
+) {
+    // The nullable new parameter's JVM type differs from the old default mask.
+    // Keep the original constructor and default-argument bridge for existing callers.
+    @Deprecated("Binary compatibility with earlier SDKs", level = DeprecationLevel.HIDDEN)
+    constructor(
+        endpoint: String? = null,
+        httpClient: HttpClient? = null,
+        token: (suspend () -> String?)? = null,
+        maxAttempts: Int = 3,
+        timeout: Duration = 30.seconds,
+        baseDelay: Duration = 100.milliseconds,
+        maxDelay: Duration = 20.seconds,
+        headers: Map<String, String> = emptyMap(),
+        middleware: List<suspend (Request) -> Unit> = emptyList(),
+        retryMode: RetryMode = RetryMode.LEGACY,
+        telemetry: TelemetryHook? = null,
+        runtimeClock: RuntimeClock = RuntimeClock.System,
+    ) : this(endpoint, httpClient, token, maxAttempts, timeout, baseDelay, maxDelay,
+        headers, middleware, retryMode, telemetry, runtimeClock, null)
+
+    // Preserve earlier copy calls and carry the limit through future copies.
+    @Deprecated("Binary compatibility with earlier SDKs", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        endpoint: String? = this.endpoint,
+        httpClient: HttpClient? = this.httpClient,
+        token: (suspend () -> String?)? = this.token,
+        maxAttempts: Int = this.maxAttempts,
+        timeout: Duration = this.timeout,
+        baseDelay: Duration = this.baseDelay,
+        maxDelay: Duration = this.maxDelay,
+        headers: Map<String, String> = this.headers,
+        middleware: List<suspend (Request) -> Unit> = this.middleware,
+        retryMode: RetryMode = this.retryMode,
+        telemetry: TelemetryHook? = this.telemetry,
+        runtimeClock: RuntimeClock = this.runtimeClock,
+    ): ClientConfig = copy(endpoint, httpClient, token, maxAttempts, timeout, baseDelay, maxDelay,
+        headers, middleware, retryMode, telemetry, runtimeClock, maxStreamEventBytes)
+}
+
+/**
+ * An outgoing HTTP request, handed to each [ClientConfig.middleware] hook. A hook may replace the
+ * body or the URL.
+ *
+ * @property uri target URL; a hook may replace it
+ * @property method HTTP method
+ * @property headers mutable request headers
+ * @property body body bytes, or null for no body
+ */
+class Request(var uri: Url, val method: String, val headers: MutableMap<String, String>, var body: ByteArray?)
+"#
+
+/// `ClientRuntime.kt`.
+priv const CLIENT_RUNTIME_SOURCE: str = r#"import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.expectSuccess
+import io.ktor.client.call.body
+import io.ktor.client.request.ResponseAdapter
+import io.ktor.client.request.ResponseAdapterAttributeKey
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpHeaders
+import io.ktor.http.Headers
+import io.ktor.http.Url
+import io.ktor.http.content.OutgoingContent
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
+import kotlin.coroutines.CoroutineContext
+import kotlin.io.encoding.Base64
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.network.sockets.SocketTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+internal class ClientRuntime(input: ClientConfig, endpoint: String,
+    private val schema: JsonObject = loadSchema()) : AutoCloseable {
+    private val config = input.copy(endpoint = (input.endpoint ?: endpoint).trimEnd('/'),
+        headers = input.headers.toMap(), middleware = input.middleware.toList())
+    private val streamLimit = (config.maxStreamEventBytes ?: 1024 * 1024).also {
+        require(it >= 256) { "maxStreamEventBytes must be at least 256" }
+    }
+    private val apiVersionHeader = schema.text("apiVersionHeader")?.lowercase() ?: "crucible-version"
+    private val ownsHttp = input.httpClient == null
+    private val http = input.httpClient ?: HttpClient {
+        expectSuccess = false; followRedirects = false
+        install(HttpTimeout) { requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS; connectTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS; socketTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS }
+    }
+    private val codec = JsonCodec(schema)
+    private val clock = config.runtimeClock
+    // One quota and rate limiter for every call this client makes.
+    private val retry = RetryStrategy(config.retryMode, clock, config.baseDelay, config.maxDelay)
+    val retryQuota: RetryQuota? get() = retry.quota
+    private val service = schema.text("service") ?: ""
+    init {
+        require(config.endpoint!!.isNotEmpty() && Endpoints.valid(config.endpoint!!)) { "Absolute HTTP(S) endpoint without credentials, query, or fragment required" }
+        require(config.maxAttempts >= 1 && config.timeout.isPositive() && config.timeout.isFinite() &&
+            config.timeout.inWholeMilliseconds > 0 && !config.baseDelay.isNegative() && !config.maxDelay.isNegative() &&
+            config.baseDelay.isFinite() && config.maxDelay.isFinite()) { "Invalid attempts, timeout, or retry delays" }
+    }
+    override fun close() { if (ownsHttp) http.close() }
+    private class Prepared(val operation: JsonObject, val uri: Url, val headers: Map<String, String>, val body: ByteArray?,
+        val endpoint: String, val displayPath: String, val sensitiveHeaders: Set<String>, val sensitiveQuery: Set<String>,
+        val boundAccept: Boolean, val boundAcceptEncoding: Boolean)
+    private class RawStream(val body: ByteReadChannel, val context: CoroutineContext) {
+        fun cancel() {
+            body.cancel(null)
+            context.cancel()
+        }
+    }
+    private class StreamOpening(private val timeout: Duration, private val started: TimeMark,
+        val publish: (ResponseStream<Any>) -> Unit) {
+        fun remaining(): Duration = timeout - started.elapsedNow()
+
+        suspend fun checkDeadline() {
+            // Synchronous hooks and decoding can delay delivery of the scheduled timeout.
+            currentCoroutineContext().ensureActive()
+            if (!remaining().isPositive()) withTimeout(Duration.ZERO) { }
+        }
+    }
+    private class AttemptState {
+        var status: Int? = null
+        var headers: Map<String, List<String>> = emptyMap()
+        var bytes: Long? = null
+        var opened = false
+        var rawStream: RawStream? = null
+
+        fun received(status: Int, headers: Headers) {
+            this.status = status
+            this.headers = headers.entries().associate { it.key.lowercase() to it.value.toList() }
+        }
+    }
+    private class RetryDecision(val reason: String, val delay: Duration, val cost: Int?)
+    private class WireResponse(val status: Int, val headers: Map<String, List<String>>, val body: ByteArray, val discarded: Boolean = false) {
+        fun header(name: String): String? = headers[name.lowercase()]?.joinToString(", ")
+    }
+    private fun operation(name: String): JsonObject = schema.obj("operations").obj(name)
+    private fun prepare(name: String, originalValues: MutableMap<String, JsonElement>): Prepared {
+        val values=originalValues.toMutableMap()
+        val op = operation(name); val binding = op.obj("request")
+        val endpoint=config.endpoint!!
+        // Telemetry shows where sensitive members went without their values.
+        val inputMembers=op.text("input")?.let { codec.shape(it)["members"] as? JsonObject }
+        fun sensitive(member: String)=(inputMembers?.get(member) as? JsonObject)?.flag("sensitive")==true
+        val sensitiveHeaders=mutableSetOf<String>(); val sensitiveQuery=mutableSetOf<String>()
+        val formats=(binding["timestampFormats"] as? JsonObject) ?: JsonObject(emptyMap())
+        for((member,format) in formats) values[member]?.let { values[member]=codec.boundaryTime(codec.shape(op.text("input")!!).obj("members").obj(member),it,format.jsonPrimitive.content,true) }
+
+        op.text("token")?.let { if (values[it] == null || values[it] == JsonNull) values[it] = JsonPrimitive(Uuid.random().toString()) }
+        var uri = op.text("uri")!!
+        var display = uri
+        binding.array("labels").forEach {
+            val key = it.jsonPrimitive.content; val value = values[key]
+            require(value != null && value != JsonNull && codec.bound(value).isNotEmpty()) { "$key is required" }
+            val label = codec.bound(value)
+            val greedy = (op["greedyLabels"] as? JsonArray)?.any { it.jsonPrimitive.content == key } == true
+            val segments = if (greedy) label.split('/') else listOf(label)
+            require(segments.none { it == "." || it == ".." }) { "$key cannot contain a dot segment" }
+            val placeholder = "{" + key + (if (greedy) "+" else "") + "}"
+            val encoded = segments.joinToString("/") { escape(it) }
+            uri = uri.replace(placeholder, encoded)
+            display = display.replace(placeholder, if (sensitive(key)) CallTrace.REDACTED else encoded)
+        }
+        val query = mutableListOf<String>()
+        binding.array("query").forEach {
+            val pair = it.jsonArray; val value = values[pair[0].jsonPrimitive.content]
+            if (sensitive(pair[0].jsonPrimitive.content)) sensitiveQuery.add(pair[1].jsonPrimitive.content.lowercase())
+            if (value != null && value != JsonNull) {
+                val items = if (value is JsonArray) value.toList() else listOf(value)
+                items.forEach { item -> query.add(escape(pair[1].jsonPrimitive.content) + "=" + escape(item.jsonPrimitive.content)) }
+            }
+        }
+        if (query.isNotEmpty()) uri += (if ('?' in uri) "&" else "?") + query.joinToString("&")
+        val headers = config.headers.mapKeys { it.key.lowercase() }.toMutableMap()
+        // A Content-Type bound to an input member outranks the payload's media
+        // type, which outranks client header defaults.
+        var modelledContentType = false
+        var boundAccept = false
+        var boundAcceptEncoding = false
+        binding.array("headers").forEach {
+            val pair = it.jsonArray; val member = pair[0].jsonPrimitive.content
+            val name = pair[1].jsonPrimitive.content.lowercase()
+            val value = values[member]
+            if (sensitive(member)) sensitiveHeaders.add(name)
+            if (value != null && value != JsonNull) {
+                when (name) {
+                    "content-type" -> modelledContentType = true
+                    "accept" -> boundAccept = true
+                    "accept-encoding" -> boundAcceptEncoding = true
+                }
+                headers[name] = codec.headerText(codec.shape(op.text("input")!!).obj("members").obj(member),
+                    headerEncoding(binding, member, value, true), formats.text(member))
+            }
+        }
+        var bytes: ByteArray? = null
+        if (binding.array("body").isNotEmpty()) {
+            val body = binding.array("body").mapNotNull { field ->
+                val key = field.jsonPrimitive.content; values[key]?.let { key to it }
+            }.toMap()
+            bytes = codec.stringify(JsonObject(body)).encodeToByteArray(); headers["content-type"] = "application/json"
+        }
+        (binding["payload"] as? JsonArray)?.let { payload ->
+            values[payload[0].jsonPrimitive.content]?.takeUnless { it == JsonNull && binding.text("payloadKind") != "document" }?.let { value ->
+                val raw = when (binding.text("payloadKind")) {
+                    "string" -> value.jsonPrimitive.content.encodeToByteArray()
+                    "document" -> codec.stringify(value).encodeToByteArray()
+                    else -> Base64.decode(value.jsonPrimitive.content)
+                }
+                if (raw.isNotEmpty() || binding.text("payloadKind") == "string") { bytes = raw; if (!modelledContentType) headers["content-type"] = payload[1].jsonPrimitive.content }
+            }
+        }
+        // The release this client was generated for (docs/api-versions-clients.md).
+        schema.text("apiVersion")?.let { headers[apiVersionHeader] = it }
+        return Prepared(op, Url(endpoint + uri), headers, bytes, endpoint, display.substringBefore('?'),
+            sensitiveHeaders, sensitiveQuery, boundAccept, boundAcceptEncoding)
+    }
+    /** The retry reason for a failed attempt, or null when it is not retryable. */
+    private fun classify(op: JsonObject, error: Exception): String? {
+        if (error !is ServiceError) {
+            if (!op.flag("safe")) return null
+            return if (error is HttpRequestTimeoutException || error is ConnectTimeoutException || error is SocketTimeoutException) "timeout" else "network"
+        }
+        if (error.throttling) return "throttling"
+        if (op.flag("safe") && (error.retryable || error.status in setOf(500, 502, 503, 504))) return "transient"
+        return null
+    }
+    /** Records a failed attempt with the retry policy and decides whether, and when, to retry. */
+    private suspend fun afterFailure(prepared: Prepared, error: Exception, response: WireResponse?, attempt: Int): RetryDecision? {
+        retry.afterAttempt(error is ServiceError && error.throttling)
+        val reason = classify(prepared.operation, error) ?: return null
+        if (attempt >= config.maxAttempts) return null
+        val (granted, cost) = retry.acquireRetry(reason == "timeout")
+        if (!granted) return null
+        return RetryDecision(reason, delayFor(attempt, response?.header("retry-after")), cost)
+    }
+    /** One call: its telemetry spans preparation, every attempt and the retry sleeps. */
+    private suspend fun execute(name: String, prepare: () -> Prepared): Any {
+        val trace = CallTrace(config.telemetry, clock, service, name)
+        val result = try { send(prepare(), config.timeout, trace) } catch (error: Throwable) { trace.finished(error); throw error }
+        trace.finished(null)
+        return result
+    }
+    suspend fun call(name: String, input: Any?): Any {
+        currentCoroutineContext().ensureActive()
+        val target = operation(name).text("input")
+        return execute(name) { prepare(name, codec.inputValues(target, input)) }
+    }
+    @Suppress("UNCHECKED_CAST")
+    suspend fun <T : Any> openStream(name: String, input: Any?): ResponseStream<T> {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        val started = TimeSource.Monotonic.markNow()
+        val opened = CompletableDeferred<ResponseStream<T>>()
+        val worker = CoroutineScope(caller).launch {
+            var trace: CallTrace? = null
+            var stream: ResponseStream<Any>? = null
+            var failure: Throwable? = null
+            val opening = StreamOpening(config.timeout, started) {
+                stream = it
+                opened.complete(it as ResponseStream<T>)
+            }
+            try {
+                withTimeout(opening.remaining()) {
+                    val activeTrace = CallTrace(config.telemetry, clock, service, name).also { trace = it }
+                    val target = operation(name).text("input")
+                    val prepared = prepare(name, codec.inputValues(target, input))
+                    attempts(prepared, activeTrace, opening)
+                }
+            } catch (error: Throwable) {
+                failure = if (stream != null && error is Exception && error !is ServiceError &&
+                    error !is StreamProtocolError && error !is CancellationException) NetworkError(error) else error
+                opened.completeExceptionally(error)
+            } finally {
+                stream?.finish(failure)
+                trace?.finished(failure)
+            }
+        }
+        return try { opened.await() }
+        catch (error: CancellationException) { worker.cancel(); throw error }
+    }
+    private suspend fun send(prepared: Prepared, timeout: Duration, trace: CallTrace): Any =
+        withTimeout(timeout) {
+            try { attempts(prepared, trace) }
+            catch (error: CancellationException) {
+                // Ktor can replace the scope's timeout with a generic call-job cancellation.
+                currentCoroutineContext().ensureActive()
+                throw error
+            }
+        }
+    private suspend fun attempts(prepared: Prepared, trace: CallTrace, opening: StreamOpening? = null): Any {
+        val op = prepared.operation
+        var lastCost: Int? = null
+        for (attempt in 1..config.maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            val wait = retry.sendDelay()
+            if (wait.isPositive()) try { clock.sleep(wait) } catch (error: CancellationException) { retry.cancelSend(); throw error }
+            val headers = prepared.headers.toMutableMap()
+            if (opening != null) {
+                if (!prepared.boundAccept || "accept" !in headers) headers["accept"] = "text/event-stream"
+                if (!prepared.boundAcceptEncoding || "accept-encoding" !in headers) headers["accept-encoding"] = "identity"
+            }
+            val request = Request(prepared.uri, op.text("method")!!, headers, prepared.body?.copyOf())
+            config.middleware.forEach { it(request) }
+            require(valid(request.uri)) { "Invalid middleware URI" }
+            val body = request.body?.copyOf()
+            val authenticated = applyAuth(config, op, request)
+            val finalHeaders = request.headers.mapKeys { it.key.lowercase() }.toMutableMap()
+            require(!(authenticated || finalHeaders.containsKey("authorization")) || secure(request.uri)) { "Credentials require HTTPS or loopback HTTP" }
+            currentCoroutineContext().ensureActive()
+            val query = request.uri.encodedQuery
+            val requestBytes = (body ?: if (request.method in setOf("POST", "PUT", "PATCH")) byteArrayOf() else null)?.size?.toLong()
+            trace.attemptStarted(request.method, CallTrace.displayEndpoint(prepared.endpoint),
+                prepared.displayPath + if (query.isEmpty()) "" else "?" + CallTrace.redactQuery(query, prepared.sensitiveQuery),
+                CallTrace.redactHeaders(finalHeaders, prepared.sensitiveHeaders), requestBytes)
+            val state = AttemptState()
+            var response: WireResponse? = null
+            var failure: Exception? = null
+            try {
+                try {
+                    val bindings = op.obj("response")
+                    val consume: (suspend (HttpResponse, WireResponse, ByteReadChannel) -> Unit)? = opening?.let {
+                        { raw, wire, channel ->
+                            ResponseStream.requireProfile(wire.headers)
+                            val stream = ResponseStream<Any>(ResponseStream.Metadata(wire.status, wire.headers), opening::checkDeadline) {
+                                channel.cancel(null)
+                                raw.coroutineContext.cancel()
+                            }
+                            state.opened = true
+                            retry.afterAttempt(false)
+                            retry.succeeded(lastCost)
+                            trace.attemptFinished(wire.status, null, requestId(wire.headers), null)
+                            opening.checkDeadline()
+                            opening.publish(stream)
+                            stream.consume(channel, streamLimit, codec::parse,
+                                { requireNotNull(codec.decode(op.text("output"), it)) },
+                                { name, status, fields -> decodeError(op, wire, name, status, fields) })
+                        }
+                    }
+                    opening?.checkDeadline()
+                    response = exchange(request, finalHeaders, body, bindings.array("body").isNotEmpty() || payloadMember(bindings) != null, state, consume)
+                } catch (error: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    throw error
+                } catch (error: IllegalArgumentException) { throw error
+                } catch (error: Exception) {
+                    if (state.opened || error is StreamProtocolError || opening != null && state.status?.let { it in 200..299 } == true) throw error
+                    failure = error
+                } finally {
+                    // A receive plugin can fail before the scoped response handler runs.
+                    state.rawStream?.cancel()
+                }
+                if (state.opened) return Unit
+                val wire = response
+                if (wire != null) {
+                    if (wire.status in 200..299) {
+                        val output = decodeSuccess(op, wire)
+                        retry.afterAttempt(false)
+                        retry.succeeded(lastCost)
+                        trace.attemptFinished(wire.status, null, requestId(wire.headers), state.bytes)
+                        return output
+                    }
+                    failure = decodeError(op, wire, bounded = opening != null)
+                }
+            } catch (error: Throwable) {
+                // An attempt ended by an error that is never retried still measured any response it received.
+                if (!state.opened) {
+                    if (state.status != null) retry.afterAttempt(false)
+                    trace.attemptFinished(state.status, error, requestId(state.headers), state.bytes)
+                }
+                if (error !is CancellationException) opening?.checkDeadline()
+                throw error
+            }
+            val error = failure!!
+            // Opening-body I/O can fail after an HTTP status and Retry-After arrived.
+            val retryResponse = response ?: state.status?.takeIf { opening != null }?.let {
+                WireResponse(it, state.headers, byteArrayOf())
+            }
+            val decision = afterFailure(prepared, error, retryResponse, attempt)
+            trace.attemptFinished(retryResponse?.status, error, (error as? ServiceError)?.requestId ?: retryResponse?.let { requestId(it.headers) },
+                state.bytes, decision?.reason, decision?.delay)
+            opening?.checkDeadline()
+            if (decision == null) throw if (error is ServiceError) error else NetworkError(error)
+            lastCost = decision.cost
+            clock.sleep(decision.delay)
+        }
+        error("unreachable")
+    }
+    @OptIn(InternalAPI::class)
+    private suspend fun exchange(request: Request, headers: Map<String, String>, bytes: ByteArray?, hasBody: Boolean,
+        state: AttemptState, stream: (suspend (HttpResponse, WireResponse, ByteReadChannel) -> Unit)?): WireResponse =
+        http.prepareRequest(request.uri) {
+            method = HttpMethod.parse(request.method)
+            if (stream != null) {
+                expectSuccess = false
+                // Record successful headers before a receive plugin can replace the body or throw.
+                attributes.put(ResponseAdapterAttributeKey, ResponseAdapter { _, status, headers, raw, _, context ->
+                    state.received(status.value, headers)
+                    state.rawStream = RawStream(raw, context)
+                    raw
+                })
+            }
+            // Ktor's engine header merge compares these names case-sensitively;
+            // lowercase names would be emitted again as content headers.
+            headers.forEach { (name, value) -> this.headers.append(when (name) {
+                "content-type" -> HttpHeaders.ContentType
+                "content-length" -> HttpHeaders.ContentLength
+                else -> name
+            }, value) }
+            val payload = bytes ?: if (request.method in setOf("POST", "PUT", "PATCH")) byteArrayOf() else null
+            if (payload != null) setBody(object : OutgoingContent.ByteArrayContent() {
+                override fun bytes(): ByteArray = payload
+                override val contentLength: Long = payload.size.toLong()
+            })
+        }.execute { response ->
+            if (state.rawStream == null) state.received(response.status.value, response.headers)
+            val responseHeaders = state.headers
+            if (stream != null) {
+                val channel = state.rawStream?.body ?: response.rawContent
+                if (response.status.value in 200..299) {
+                    val wire = WireResponse(response.status.value, responseHeaders, byteArrayOf())
+                    try { stream(response, wire, channel) }
+                    finally {
+                        channel.cancel(null)
+                        response.coroutineContext.cancel()
+                    }
+                    return@execute wire
+                }
+                // Ktor's Fetch engine strips compression headers after Fetch expands the body,
+                // except for OPTIONS. Preserve the metadata, but do not decode those bytes twice.
+                val expanded = request.method == "OPTIONS" && http.engine.config::class.simpleName == "JsClientEngineConfig"
+                val body = try {
+                    ResponseStream.openingBody(channel, if (expanded) null else responseHeaders["content-encoding"], streamLimit)
+                }
+                    finally {
+                        channel.cancel(null)
+                        response.coroutineContext.cancel()
+                    }
+                currentCoroutineContext().ensureActive()
+                state.bytes = body?.size?.toLong()
+                return@execute WireResponse(response.status.value, responseHeaders, body ?: byteArrayOf(), body == null)
+            }
+            val body = if (response.status.value in 200..299 && !hasBody) {
+                response.bodyAsChannel().cancel(null)
+                // CIO can discard a cancelled channel while retaining the response job until EOF.
+                response.coroutineContext.cancel()
+                byteArrayOf()
+            } else response.body<ByteArray>()
+            state.bytes=body.size.toLong()
+            WireResponse(response.status.value, responseHeaders, body)
+        }
+    private fun decodeSuccess(op: JsonObject, response: WireResponse): Any {
+        val payload = payloadMember(op.obj("response"))
+        val body = if (payload != null) mutableMapOf<String, JsonElement>(payload to payloadValue(op.obj("response"), response.body))
+            else if (response.body.isEmpty()) mutableMapOf() else codec.parse(response.body.decodeToString()).jsonObject.toMutableMap()
+        val target = op.text("output") ?: return kotlin.Unit
+        applyHeaders(target, body, op.obj("response"), response)
+        return codec.decode(target, JsonObject(body))!!
+    }
+    private fun applyHeaders(target: String, body: MutableMap<String, JsonElement>, bindings: JsonObject, response: WireResponse) {
+        bindings.array("headers").forEach {
+            val pair = it.jsonArray; val name = pair[0].jsonPrimitive.content
+            val value = response.header(pair[1].jsonPrimitive.content)
+            if (value != null) {
+                val member=codec.shape(target).obj("members").obj(name); val format=(bindings["timestampFormats"] as? JsonObject)?.text(name)
+                body[name] = codec.boundaryTime(member,headerEncoding(bindings, name, codec.header(member, value, format), false),format,false)
+            } else {
+                body.remove(name)
+            }
+        }
+    }
+    private fun decodeError(op: JsonObject, response: WireResponse, lateName: String? = null,
+        status: Int = response.status, lateFields: JsonObject? = null, bounded: Boolean = false): ServiceError {
+        // BEGIN ERROR DOCUMENTATION
+        val documentationBodyAbsent = response.body.all { it == 0x20.toByte() || it == 0x09.toByte() || it == 0x0d.toByte() || it == 0x0a.toByte() }
+        var documentationBodyValid = documentationBodyAbsent
+        // END ERROR DOCUMENTATION
+        val body = lateFields?.toMutableMap() ?: try {
+            val parsed = parseBody(response.body, bounded) as? JsonObject
+            // BEGIN ERROR DOCUMENTATION
+            documentationBodyValid = documentationBodyAbsent || parsed != null
+            // END ERROR DOCUMENTATION
+            parsed?.toMutableMap() ?: mutableMapOf()
+        } catch (_: Exception) { mutableMapOf() }
+        fun text(name: String): String? = (body[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        var bodyRequestId: String? = null
+        var bodyMessage: String? = null
+        var name = lateName ?: response.header("x-crucible-error") ?: text("__type")
+        val declared = op.array("errors").map { it.jsonPrimitive.content }
+        val target = if (name != null) declared.firstOrNull { (codec.shape(it).obj("error").text("wireCode") ?: codec.shape(it).text("name")) == name } else
+            declared.filter { codec.shape(it).obj("error").text("status")?.toInt() == status }.singleOrNull()
+        if (name == null && target != null) name = codec.shape(target).text("name")
+        val metadata = target?.let { codec.shape(it).obj("error") }
+        // BEGIN ERROR DOCUMENTATION
+        val documentation = metadata?.get("documentation") as? JsonObject
+        var documentationUrl = documentation?.text("url")
+        // END ERROR DOCUMENTATION
+        val error = if (target == null || response.discarded) ServiceException() else try {
+            // BEGIN ERROR DOCUMENTATION
+            if (lateFields == null && payloadMember(metadata!!) == null && !documentationBodyValid) error("modeled error body requires object")
+            // END ERROR DOCUMENTATION
+            if (lateFields == null) payloadMember(metadata!!)?.let {
+                // BEGIN ERROR DOCUMENTATION
+                if (metadata.text("payloadKind") != "document" || !documentationBodyAbsent) {
+                // END ERROR DOCUMENTATION
+                body[it] = payloadValue(metadata, response.body, bounded)
+                // BEGIN ERROR DOCUMENTATION
+                }
+                // END ERROR DOCUMENTATION
+            }
+            if (lateFields == null) {
+                bodyRequestId = text("requestId")
+                bodyMessage = text("message")
+                applyHeaders(target, body, metadata!!, response)
+            }
+            val decoded = codec.decode(target, JsonObject(body)) as ServiceError
+            // BEGIN ERROR DOCUMENTATION
+            val member = documentation?.text("reasonMember")
+            val value = member?.let { if (body.containsKey(it)) body[it] else documentation?.get("reasonDefault") }
+            val reason = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (reason != null) {
+                val pages = documentation?.get("reasonUrls") as? JsonObject
+                if (pages?.containsKey(reason) == true) documentationUrl = pages.text(reason)
+            }
+            // END ERROR DOCUMENTATION
+            decoded
+        } catch (_: Exception) {
+            if (lateFields != null) throw StreamProtocolError("invalid modeled terminal error")
+            ServiceException()
+        }
+        error.initialize(name ?: "UnknownError", text("message") ?: bodyMessage ?: "HTTP $status", status,
+            response.header("x-request-id") ?: text("requestId") ?: bodyRequestId, response.headers, metadata?.flag("retryable") == true, metadata?.flag("throttling") == true)
+        // BEGIN ERROR DOCUMENTATION
+        error.initializeDocumentation(documentationUrl)
+        // END ERROR DOCUMENTATION
+        return error
+    }
+    private fun parseBody(bytes: ByteArray, bounded: Boolean): JsonElement {
+        val json = bytes.decodeToString()
+        if (bounded) checkStreamJson(json)
+        return codec.parse(json)
+    }
+    private fun payloadValue(binding: JsonObject, bytes: ByteArray, bounded: Boolean = false): JsonElement = when (binding.text("payloadKind")) {
+        "string" -> JsonPrimitive(bytes.decodeToString())
+        "document" -> parseBody(bytes, bounded)
+        else -> JsonPrimitive(Base64.encode(bytes))
+    }
+    private fun headerEncoding(binding: JsonObject, member: String, value: JsonElement, encode: Boolean): JsonElement {
+        if ((binding["headerEncodings"] as? JsonObject)?.text(member) != "base64") return value
+        fun convert(item: JsonElement): JsonElement = when (item) {
+            is JsonArray -> JsonArray(item.map { convert(it) })
+            is JsonObject -> JsonObject(item.mapValues { convert(it.value) })
+            else -> JsonPrimitive(if (encode) Base64.encode(item.jsonPrimitive.content.encodeToByteArray()) else Base64.decode(item.jsonPrimitive.content).decodeToString())
+        }
+        return convert(value)
+    }
+    private fun requestId(headers: Map<String, List<String>>): String? =
+        headers["x-request-id"]?.joinToString(", ")
+    private fun delayFor(attempt: Int, retryAfter: String?): Duration {
+        if (retryAfter != null) {
+            retryAfter.toDoubleOrNull()?.takeIf { it >= 0 && it.isFinite() }?.let { return it.seconds }
+            try {
+                val remaining = parseHttpDate(retryAfter) - Clock.System.now()
+                if (!remaining.isNegative()) return remaining
+            } catch (_: Exception) { }
+        }
+        return retry.backoff(attempt)
+    }
+    fun pages(name: String, input: Any?): Flow<Any> = flow {
+        val op = operation(name); val pagination = op.obj("pagination")
+        val values = codec.inputValues(op.text("input"), input)
+        val key = pagination.text("input")!!; val seen = mutableSetOf<String>()
+        values[key]?.takeUnless { it == JsonNull }?.let { seen.add(it.jsonPrimitive.content) }
+        while (true) {
+            val page = execute(name) { prepare(name, values) }; emit(page)
+            var token: JsonElement? = codec.encode(op.text("output"), page)
+            var target = op.text("output")!!
+            pagination.array("output").forEach { part ->
+                val name = part.jsonPrimitive.content
+                token = (token as? JsonObject)?.get(name)
+                target = codec.shape(target).obj("members").obj(name).text("target")!!
+            }
+            val next = token?.takeUnless { it == JsonNull }?.jsonPrimitive?.content
+            if (next.isNullOrEmpty()) break
+            check(seen.add(next)) { "Pagination token cycle" }
+            values[key] = JsonPrimitive(next)
+        }
+    }
+    companion object {
+        private fun payloadMember(bindings: JsonObject): String? = (bindings["payload"] as? JsonArray)?.get(0)?.jsonPrimitive?.content
+        private fun valid(uri: Url): Boolean = uri.protocol.name in setOf("http", "https") && uri.host.isNotEmpty() && uri.user == null && uri.password == null
+        private fun escape(value: String): String = buildString {
+            value.encodeToByteArray().forEach { byte ->
+                val n = byte.toInt() and 255
+                if (n in 65..90 || n in 97..122 || n in 48..57 || n in listOf(45,46,95,126)) append(n.toChar())
+                else { append('%'); append("0123456789ABCDEF"[n ushr 4]); append("0123456789ABCDEF"[n and 15]) }
+            }
+        }
+        private fun secure(uri: Url): Boolean = uri.protocol.name == "https" || uri.protocol.name == "http" && uri.host.lowercase() in setOf("localhost", "127.0.0.1", "[::1]", "::1")
+    }
+}
+"#
+
+/// `CubicCalculator.kt`.
+priv const CUBIC_CALCULATOR_SOURCE: str = r#"import kotlin.math.cbrt
+import kotlin.math.pow
+
+/** CUBIC congestion control applied to a client's send rate. Times are seconds on the client's [RuntimeClock]. */
+class CubicCalculator(lastMaxRate: Double, lastThrottleTime: Double) {
+    var lastMaxRate: Double = lastMaxRate
+        private set
+    var lastThrottleTime: Double = lastThrottleTime
+        private set
+    private var k = zeroPoint()
+
+    private fun zeroPoint(): Double = cbrt(lastMaxRate * (1 - AdaptiveRateLimiter.BETA) / AdaptiveRateLimiter.SCALE_CONSTANT)
+
+    /** The rate CUBIC allows at [now] since the last throttle. */
+    fun success(now: Double): Double = AdaptiveRateLimiter.SCALE_CONSTANT * (now - lastThrottleTime - k).pow(3) + lastMaxRate
+
+    /** Records a throttle at [now] while sending at [rate]; returns the reduced rate. */
+    fun throttle(rate: Double, now: Double): Double {
+        lastMaxRate = rate
+        k = zeroPoint()
+        lastThrottleTime = now
+        return rate * AdaptiveRateLimiter.BETA
+    }
+}
+"#
+
+/// `Endpoints.kt`.
+priv const ENDPOINTS_SOURCE: str = r#"import io.ktor.http.Url
+
+/** Validates the configured endpoint: an absolute HTTP(S) base URL with a well-formed host. */
+internal object Endpoints {
+    private val label=Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+    private fun hostLabel(value:String,subdomains:Boolean)=value.isNotEmpty() && (if(subdomains) value.split('.') else listOf(value)).all { label.matches(it) }
+    private fun ipv6(value:String):Boolean {
+        if(value.count { it==':' }<2 || value.count { it=='%' }>0 || value.contains(":::")) return false
+        val halves=value.split("::"); if(halves.size>2) return false
+        val parts=halves.flatMap { it.split(':').filter(String::isNotEmpty) }
+        var count=0
+        for((index,part) in parts.withIndex()) {
+            if('.' in part) { if(index!=parts.lastIndex || part.split('.').size!=4 || part.split('.').any { it.isEmpty() || it.any { c-> !c.isDigit() } || (it.toIntOrNull() ?: -1) !in 0..255 }) return false; count+=2 }
+            else { if(part.length !in 1..4 || part.any { it !in "0123456789abcdefABCDEF" }) return false; count++ }
+        }
+        return if(halves.size==2) count<8 else count==8
+    }
+    fun valid(value:String):Boolean {
+        if(value.any { it.code<=32 || it.code==127 } || '?' in value || '#' in value || '\\' in value || Regex("%(?![A-Fa-f0-9]{2})").containsMatchIn(value)) return false
+        return try {
+            if(!value.startsWith("https://") && !value.startsWith("http://")) return false
+            val url=Url(value); val host=url.host.removeSurrounding("[","]")
+            if(host.isEmpty() || url.user!=null || url.password!=null || url.port !in 1..65535) return false
+            val address=if(':' in host) ipv6(host) else host.split('.').let { it.size==4 && it.all { s->s.isNotEmpty() && s.all(Char::isDigit) && (s.toIntOrNull() ?: -1) in 0..255 } }
+            if(!address && !hostLabel(host.trimEnd('.'),true)) return false
+            true
+        } catch (_:Exception) { false }
+    }
+}
+"#
+
+/// `JsonCodec.kt`.
+priv const JSON_CODEC_SOURCE: str = r#"import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlin.io.encoding.Base64
+import kotlin.time.Instant
+
+internal fun wireObject(block: (MutableMap<String, JsonElement>) -> Unit): JsonObject =
+    linkedMapOf<String, JsonElement>().let { block(it); JsonObject(it) }
+internal val JsonElement.asJsonObject: JsonObject get() = jsonObject
+internal fun JsonObject.text(name: String): String? = get(name)?.takeUnless { it == JsonNull }?.jsonPrimitive?.content
+internal fun JsonObject.flag(name: String): Boolean = get(name)?.jsonPrimitive?.booleanOrNull == true
+internal fun JsonObject.obj(name: String): JsonObject = getValue(name).jsonObject
+internal fun JsonObject.array(name: String): JsonArray = getValue(name).jsonArray
+private val jsonNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+internal fun decimalText(value: com.ionspin.kotlin.bignum.decimal.BigDecimal): String {
+    val text = value.toString()
+    val point = text.indexOf('.')
+    // bignum 0.3.10 leaves a dangling point for negative powers of ten.
+    return if (point >= 0 && (point == text.lastIndex || text[point + 1] == 'E' || text[point + 1] == 'e'))
+        text.removeRange(point, point + 1) else text
+}
+
+/** Compare numbers exactly and objects independent of member order. */
+private fun collectionKey(value: JsonElement): String = when (value) {
+    is JsonArray -> value.joinToString(",", "[", "]") { collectionKey(it) }
+    is JsonObject -> value.keys.sorted().joinToString(",", "{", "}") { JsonPrimitive(it).toString() + ":" + collectionKey(value.getValue(it)) }
+    else -> if (value == JsonNull || value.jsonPrimitive.isString || value.jsonPrimitive.booleanOrNull != null) value.toString() else {
+        val raw=value.jsonPrimitive.content.lowercase(); val mantissa=raw.substringBefore('e'); val fraction=mantissa.substringAfter('.', "")
+        val digits=mantissa.removePrefix("-").replace(".", "").trimStart('0')
+        if (digits.isEmpty()) "0" else {
+            val coefficient=digits.trimEnd('0')
+            val exponent=com.ionspin.kotlin.bignum.integer.BigInteger.parseString(raw.substringAfter('e',"0").removePrefix("+")) +
+                com.ionspin.kotlin.bignum.integer.BigInteger.parseString((digits.length-coefficient.length-fraction.length).toString())
+            (if (raw.startsWith('-')) "-" else "") + coefficient + "e" + exponent.toString()
+        }
+    }
+}
+
+internal class JsonCodec(val schema: JsonObject) {
+    fun parse(text: String): JsonElement = checkedJson(Json.parseToJsonElement(text))
+    private fun checkedJson(value: JsonElement): JsonElement {
+        when (value) {
+            is JsonObject -> value.values.forEach { checkedJson(it) }
+            is JsonArray -> value.forEach { checkedJson(it) }
+            is JsonPrimitive -> if (!value.isString && value != JsonNull && value.booleanOrNull == null &&
+                !jsonNumber.matches(value.content))
+                throw kotlinx.serialization.SerializationException("Invalid JSON numeric token")
+        }
+        return value
+    }
+    fun stringify(value: JsonElement): String = value.toString()
+    fun shape(target: String): JsonObject = schema.obj("shapes").obj(target)
+    fun inputValues(target: String?, input: Any?): MutableMap<String, JsonElement> {
+        if (target == null || input == null) return mutableMapOf()
+        val wire = encode(target, input).jsonObject
+        return shape(target).obj("members").keys.mapNotNull { name -> wire[name]?.let { name to it } }.toMap().toMutableMap()
+    }
+    fun queryValue(target: String?, value: JsonElement, format: String? = null): JsonElement {
+        if (target==null || value==JsonNull) return value
+        val shape=shape(target)
+        return when (shape.text("kind")) {
+            "timestamp" -> JsonUnquotedLiteral(epochText(decode(target,value,format) as Instant))
+            "structure", "union" -> JsonObject(value.jsonObject.map { (wire,item) ->
+                val member=shape.obj("members").keys.firstOrNull { it==wire }
+                if (member==null) wire to item else member to shape.obj("members").obj(member).let { queryValue(it.text("target"),item,it.text("format")) }
+            }.toMap())
+            "list" -> JsonArray(value.jsonArray.map { shape.obj("member").let { member -> queryValue(member.text("target"),it,member.text("format")) } })
+            "map" -> JsonObject(value.jsonObject.mapValues { (_,item) -> shape.obj("value").let { queryValue(it.text("target"),item,it.text("format")) } })
+            else -> value
+        }
+    }
+    fun string(value: JsonElement): String {
+        require(value is JsonPrimitive && value.isString) { "Expected string" }
+        return value.content
+    }
+    private fun number(value: JsonElement): String {
+        require(value is JsonPrimitive && !value.isString && value != JsonNull && value.booleanOrNull == null) { "Expected number" }
+        return value.content
+    }
+    private fun integer(value: JsonElement, min: Long, max: Long): Long = WireDecimal(number(value)).longExact().also {
+        require(it in min..max) { "Integer outside modeled range" }
+    }
+    fun intValue(value: JsonElement): Int = integer(value, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    fun encode(target: String?, value: Any?, format: String? = null): JsonElement {
+        if (target == null) return JsonObject(emptyMap())
+        val shape = shape(target)
+        if (shape.text("kind") == "unit") return JsonObject(emptyMap())
+        if (value == null) return JsonNull
+        return when (shape.text("kind")) {
+            "timestamp" -> writeTime(value as Instant, format ?: shape.text("format"))
+            "document" -> checkedJson(value as JsonElement)
+            "blob" -> JsonPrimitive(Base64.encode(value as ByteArray))
+            "bigInteger" -> JsonUnquotedLiteral(value.toString())
+            "bigDecimal" -> JsonUnquotedLiteral(decimalText(value as com.ionspin.kotlin.bignum.decimal.BigDecimal))
+            "list" -> {
+                val member = shape.obj("member")
+                val items = (value as Iterable<*>).map {
+                    require(shape.flag("sparse") || it != null && it != JsonNull) { "Null element in non-sparse list" }
+                    encode(member.text("target"), it, member.text("format"))
+                }
+                require(!shape.flag("set") || items.map { collectionKey(it) }.toSet().size == items.size) { "Duplicate member in unique list" }
+                JsonArray(items)
+            }
+            "map" -> {
+                val member = shape.obj("value")
+                JsonObject((value as Map<*, *>).entries.associate { (key, item) ->
+                    require(shape.flag("sparse") || item != null && item != JsonNull) { "Null value in non-sparse map" }
+                    key.toString() to encode(member.text("target"), item, member.text("format"))
+                })
+            }
+            "structure", "union", "enum", "intEnum" -> ModelCodecs.encode(target, value, this)
+            "boolean" -> JsonPrimitive(value as Boolean)
+            "string" -> JsonPrimitive(value as String)
+            "float" -> (value as Float).let { if (it.isFinite()) JsonPrimitive(it) else throw IllegalArgumentException("Float overflow") }
+            "double" -> (value as Double).let { if (it.isFinite()) JsonPrimitive(it) else throw IllegalArgumentException("Double overflow") }
+            else -> JsonPrimitive(value as Number)
+        }
+    }
+    fun decode(target: String?, value: JsonElement, format: String? = null): Any? {
+        if (target == null) return kotlin.Unit
+        val shape = shape(target)
+        if (value == JsonNull) return if (shape.text("kind") == "document") JsonNull else null
+        return when (shape.text("kind")) {
+            "unit" -> { require(value is JsonObject && value.isEmpty()) { "Unit requires empty object" }; kotlin.Unit }
+            "string" -> string(value)
+            "boolean" -> value.jsonPrimitive.let { require(!it.isString); requireNotNull(it.booleanOrNull) { "Expected boolean" } }
+            "byte" -> integer(value, Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong()).toByte()
+            "short" -> integer(value, Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong()).toShort()
+            "integer" -> integer(value, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+            "long" -> integer(value, Long.MIN_VALUE, Long.MAX_VALUE)
+            "bigInteger" -> com.ionspin.kotlin.bignum.integer.BigInteger.parseString(WireDecimal(number(value)).integerText())
+            "bigDecimal" -> com.ionspin.kotlin.bignum.decimal.BigDecimal.parseString(number(value))
+            "float" -> number(value).toFloat().also { require(it.isFinite()) { "Float overflow" } }
+            "double" -> number(value).toDouble().also { require(it.isFinite()) { "Double overflow" } }
+            "timestamp" -> readTime(value, format ?: shape.text("format"))
+            "document" -> checkedJson(value)
+            "blob" -> Base64.decode(string(value))
+            else -> ModelCodecs.decode(target, value, this)
+        }
+    }
+    fun readList(target: String, value: JsonElement): List<Any?> {
+        val shape = shape(target); val member = shape.obj("member")
+        val values = value.jsonArray.map { item ->
+            require(shape.flag("sparse") || item != JsonNull) { "Null element in non-sparse list" }
+            decode(member.text("target"), item, member.text("format")).also { require(shape.flag("sparse") || it != null) { "Null element in non-sparse list" } }
+        }
+        require(!shape.flag("set") || values.toSet().size == values.size && value.jsonArray.map { collectionKey(it) }.toSet().size == value.jsonArray.size) { "Duplicate member in unique list" }
+        return values
+    }
+    fun readMap(target: String, value: JsonElement): Map<Any?, Any?> {
+        val shape = shape(target); val key = shape.obj("key"); val member = shape.obj("value")
+        return value.jsonObject.entries.associate { (name, item) ->
+            require(shape.flag("sparse") || item != JsonNull) { "Null value in non-sparse map" }
+            decode(key.text("target"), JsonPrimitive(name)) to decode(member.text("target"), item, member.text("format")).also { require(shape.flag("sparse") || it != null) { "Null value in non-sparse map" } }
+        }
+    }
+    fun put(result: MutableMap<String, JsonElement>, target: String, name: String, input: Any?) {
+        val value = if (input is OptionalValue<*>) { if (!input.present) return; input.value } else input
+        val member = shape(target).obj("members").obj(name)
+        result[name] = encode(member.text("target"), value, member.text("format"))
+    }
+    fun readMember(target: String, body: JsonObject, name: String, optional: Boolean): Any? {
+        val member = shape(target).obj("members").obj(name)
+        val actual = body[name]
+        val value = actual ?: member["default"]?.takeUnless { it == JsonNull }
+        if (value == null) return if (optional) OptionalValue.unset<Any>() else null
+        val decoded = decode(member.text("target"), value, member.text("format"))
+        return if (optional) OptionalValue.of(decoded) else decoded
+    }
+    fun union(target: String, value: JsonElement): Pair<String, JsonElement> {
+        require(value is JsonObject) { "Union requires object" }
+        require(value.size == 1) { "Union requires exactly one nonnull member" }
+        return value.entries.first().let { it.key to it.value }
+    }
+    fun readUnionMember(target: String, name: String, value: JsonElement): Any? {
+        val member = shape(target).obj("members").obj(name)
+        return decode(member.text("target"), value, member.text("format"))
+    }
+    fun unknownUnion(target: String, name: String, value: JsonElement): JsonObject {
+        require(shape(target).obj("members").keys.none { it == name }) { "Unknown union name is declared" }
+        return JsonObject(mapOf(name to value))
+    }
+    private fun writeTime(value: Instant, format: String?): JsonElement = when (format) {
+        "epoch-seconds" -> JsonUnquotedLiteral(epochText(value))
+        "http-date" -> JsonPrimitive(httpDate(value))
+        else -> JsonPrimitive(value.toString())
+    }
+    private fun readTime(value: JsonElement, format: String?): Instant = when (format) {
+        "epoch-seconds" -> WireDecimal(number(value)).instant()
+        "http-date" -> parseHttpDate(string(value))
+        else -> Instant.parse(string(value))
+    }
+    fun boundaryTime(member: JsonObject, value: JsonElement, format: String?, encode: Boolean): JsonElement {
+        if (format==null || value==JsonNull) return value
+        val target=shape(member.text("target")!!)
+        return when(target.text("kind")) {
+            "timestamp" -> if(encode) writeTime(readTime(value,member.text("format") ?: target.text("format")),format) else writeTime(readTime(value,format),member.text("format") ?: target.text("format"))
+            "list" -> JsonArray(value.jsonArray.map { boundaryTime(target.obj("member"),it,format,encode) })
+            "map" -> JsonObject(value.jsonObject.mapValues { boundaryTime(target.obj("value"),it.value,format,encode) })
+            else -> value
+        }
+    }
+    fun headerText(member: JsonObject, value: JsonElement, format: String?): String {
+        val target=shape(member.text("target")!!)
+        return if (format=="http-date" && target.text("kind")=="list" && shape(target.obj("member").text("target")!!).text("kind")=="timestamp") value.jsonArray.joinToString(", ") { it.jsonPrimitive.content } else bound(value)
+    }
+    fun bound(value: JsonElement): String = if (value is JsonArray) value.joinToString(", ") {
+        val text = it.jsonPrimitive.content
+        if (text.isEmpty() || text.any { c -> c == ',' || c == '"' || c == '\\' } || text.trim() != text) JsonPrimitive(text).toString() else text
+    } else value.jsonPrimitive.content
+    fun header(member: JsonObject, value: String, format: String? = null): JsonElement {
+        val shape = shape(member.text("target")!!)
+        return when (shape.text("kind")) {
+            "list" -> {
+                if (value.isBlank()) return JsonArray(emptyList())
+                val parts = mutableListOf<String>(); var start = 0; var quoted = false; var escaped = false
+                value.forEachIndexed { index, c ->
+                    when {
+                        escaped -> escaped = false
+                        c == '\\' && quoted -> escaped = true
+                        c == '"' -> quoted = !quoted
+                        c == ',' && !quoted -> { parts.add(value.substring(start, index).trim()); start = index + 1 }
+                    }
+                }
+                require(!quoted) { "Unterminated quoted header" }
+                parts.add(value.substring(start).trim())
+                val child=shape.obj("member")
+                if ((format ?: child.text("format"))=="http-date" && this.shape(child.text("target")!!).text("kind")=="timestamp") {
+                    var index=0; val timestamps=mutableListOf<JsonElement>()
+                    while(index<parts.size) { var part=parts[index++]; if(Regex("[A-Za-z]{3}").matches(part)) { require(index<parts.size) { "Incomplete HTTP date" }; part+=", "+parts[index++] }; timestamps.add(header(child,if(part.startsWith('"')) string(parse(part)) else part,format)) }
+                    JsonArray(timestamps)
+                } else JsonArray(parts.map { header(child, if (it.startsWith('"')) string(parse(it)) else it,format) })
+            }
+            "float", "double" -> parse(value)
+            "byte", "short", "integer", "long", "intEnum", "bigInteger", "bigDecimal", "boolean" -> parse(value)
+            "timestamp" -> if ((format ?: member.text("format")) == "epoch-seconds") parse(value) else JsonPrimitive(value)
+            else -> JsonPrimitive(value)
+        }
+    }
+}
+"#
+
+/// `ModelFormat.kt`.
+priv const MODEL_FORMAT_SOURCE: str = r#"/**
+ * Renders generated model types as `TypeName(member=value, ...)`, the way the AWS SDKs do.
+ *
+ * Unset optional members are omitted, an explicit `null` prints as `null`, and collections render
+ * their elements recursively. Members that are `@sensitive` are never printed: generated code
+ * routes them through [redact].
+ */
+internal object ModelFormat {
+    /** Printed in place of the value of a `@sensitive` member. */
+    const val REDACTED: String = "*** Sensitive Data Redacted ***"
+
+    /**
+     * Formats a model from its members, in declaration order.
+     *
+     * @param type the model's type name
+     * @param members member name to value pairs; an unset [OptionalValue] is skipped
+     * @return `type(name=value, ...)`
+     */
+    fun format(type: String, vararg members: Pair<String, Any?>): String {
+        val out = StringBuilder(type).append('(')
+        var first = true
+        for ((name, raw) in members) {
+            var value = raw
+            if (value is OptionalValue<*>) {
+                if (!value.present) continue
+                value = value.value
+            }
+            if (!first) out.append(", ")
+            first = false
+            out.append(name).append('=').append(render(value))
+        }
+        return out.append(')').toString()
+    }
+
+    /**
+     * Hides a sensitive member's value while preserving whether it is set.
+     *
+     * @param value the member's stored value
+     * @return an unset [OptionalValue] as is, otherwise the redaction marker
+     */
+    fun redact(value: Any?): Any? = if (value is OptionalValue<*> && !value.present) value else REDACTED
+
+    private fun render(value: Any?): String = when (value) {
+        is ByteArray -> "ByteArray(${value.size})"
+        is Map<*, *> -> value.entries.joinToString(", ", "{", "}") { render(it.key) + "=" + render(it.value) }
+        is Iterable<*> -> value.joinToString(", ", "[", "]") { render(it) }
+        else -> value.toString()
+    }
+}
+"#
+
+/// `OptionalValue.kt`.
+priv const OPTIONAL_VALUE_SOURCE: str = r#"/** Presence is independent of null: unset omits, of(null) writes explicit null. */
+internal data class OptionalValue<T>(val present: Boolean, val value: T?) {
+    companion object {
+        fun <T> unset(): OptionalValue<T> = OptionalValue(false, null)
+        fun <T> of(value: T?): OptionalValue<T> = OptionalValue(true, value)
+    }
+}
+"#
+
+/// `ResponseStream.kt`.
+priv const RESPONSE_STREAM_SOURCE: str = r#"import io.ktor.http.ContentType
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+/** An opened response with one consumer. Close it even when it has never been collected. */
+class ResponseStream<T : Any> internal constructor(
+    val metadata: Metadata,
+    private val checkDeadline: suspend () -> Unit,
+    private val stopTransport: () -> Unit,
+) : AutoCloseable {
+    /** The opening HTTP status and headers. */
+    data class Metadata(val status: Int, val headers: Map<String, List<String>>)
+
+    private val claimed = Mutex()
+    private class End(val cancellation: CancellationException?)
+    private val end = MutableStateFlow<End?>(null)
+    private val demand = Channel<Unit>(Channel.CONFLATED)
+    private val response = Channel<T>()
+
+    /**
+     * Reads one typed item at a time. A terminal service error is thrown with its modeled type.
+     * Collection releases the response on completion, early exit, failure or cancellation.
+     */
+    val items: Flow<T> = flow {
+        check(claimed.tryLock()) { "A response stream has one consumer" }
+        try {
+            while (true) {
+                // An exiting worker may leave no receiver. Its outcome arrives on response.
+                demand.trySend(Unit)
+                val result = response.receiveCatching()
+                result.exceptionOrNull()?.let { throw it }
+                val value = result.getOrNull() ?: break
+                checkDeadline()
+                end.value?.cancellation?.let { throw it }
+                emit(value)
+            }
+        } finally { close() }
+    }
+
+    /** Releases the HTTP response and interrupts a pending collection. */
+    override fun close() {
+        val error = CancellationException("response stream closed")
+        if (!end.compareAndSet(null, End(error))) return
+        // Channel cancellation may resume an unconfined collector inline.
+        stopTransport()
+        demand.cancel(error)
+        response.cancel(error)
+    }
+
+    internal fun finish(error: Throwable?) {
+        if (!end.compareAndSet(null, End(error as? CancellationException))) return
+        demand.close(error)
+        response.close(error)
+    }
+
+    internal suspend fun consume(input: ByteReadChannel, limit: Int, parse: (String) -> JsonElement,
+        decode: (JsonObject) -> T, decodeError: (String, Int, JsonObject) -> ServiceError) {
+        val reader = Reader(input, limit, checkDeadline, parse, decode, decodeError)
+        for (ignored in demand) {
+            val item = try { reader.next() } finally { checkDeadline() }
+            if (item == null) return
+            response.send(item)
+        }
+    }
+
+    private class Reader<T : Any>(
+        private val input: ByteReadChannel,
+        private val limit: Int,
+        private val checkDeadline: suspend () -> Unit,
+        private val parse: (String) -> JsonElement,
+        private val decode: (JsonObject) -> T,
+        private val decodeError: (String, Int, JsonObject) -> ServiceError,
+    ) {
+        private val buffer = ByteArray(4096)
+        private var offset = 0
+        private var available = 0
+        private var line = ByteArray(minOf(256, limit))
+        private var length = 0
+        private var bytes = 0
+        private var crBytes = 0
+        private var skipLf = false
+        private var first = true
+        private var terminal = false
+        private var terminalError: ServiceError? = null
+        private var event = ""
+        private val data = StringBuilder()
+
+        private suspend fun read(): Int {
+            if (available < 0) return -1
+            while (offset == available) {
+                checkDeadline()
+                available = input.readAvailable(buffer, 0, buffer.size)
+                input.closedCause?.let { throw it }
+                if (available < 0) return -1
+                offset = 0
+            }
+            return buffer[offset++].toInt() and 255
+        }
+
+        suspend fun next(): T? {
+            while (true) {
+                val byte = read()
+                if (byte < 0) {
+                    if (!terminal) throw StreamProtocolError("EOF without terminal")
+                    terminalError?.let { throw it }
+                    return null
+                }
+                if (skipLf) {
+                    skipLf = false
+                    if (byte == 10) {
+                        if (crBytes == limit) throw StreamProtocolError("frame exceeds byte limit")
+                        if (bytes != 0) bytes++
+                        continue
+                    }
+                }
+                if (terminal) throw StreamProtocolError("bytes after terminal")
+                if (bytes == limit) throw StreamProtocolError("frame exceeds byte limit")
+                bytes++
+                if (byte != 10 && byte != 13) {
+                    if (length == line.size) line = line.copyOf(minOf(2L * length, limit.toLong()).toInt())
+                    line[length++] = byte.toByte()
+                    continue
+                }
+                skipLf = byte == 13
+                crBytes = bytes
+                val text = lineText()
+                if (text.isNotEmpty()) {
+                    val field = text.substringBefore(':')
+                    val value = text.substringAfter(':', "").removePrefix(" ")
+                    when (field) {
+                        "event" -> event = value
+                        "data" -> data.append(value).append('\n')
+                    }
+                    continue
+                }
+                if (skipLf && crBytes == limit && data.isNotEmpty()) {
+                    // At the exact limit, account for CRLF before exposing the event.
+                    val following = read()
+                    if (following == 10) throw StreamProtocolError("frame exceeds byte limit")
+                    if (following >= 0) offset--
+                    skipLf = false
+                }
+                val type = event
+                event = ""
+                bytes = 0
+                if (data.isEmpty()) {
+                    if (type.isNotEmpty() && type != "message") throw StreamProtocolError("control without data")
+                    continue
+                }
+                val json = data.substring(0, data.length - 1)
+                val value = try {
+                    checkStreamJson(json)
+                    parse(json) as JsonObject
+                }
+                    catch (_: Exception) { throw StreamProtocolError("expected JSON object") }
+                data.setLength(0)
+                when (type) {
+                    "", "message" -> return try { decode(value) }
+                        catch (_: Exception) { throw StreamProtocolError("invalid item") }
+                    "crucible.complete" -> {
+                        if (value.isNotEmpty()) throw StreamProtocolError("invalid completion")
+                        terminal = true
+                    }
+                    "crucible.error" -> {
+                        terminalError = error(value)
+                        terminal = true
+                    }
+                    else -> throw StreamProtocolError("unknown event")
+                }
+            }
+        }
+
+        private fun lineText(): String {
+            val text = try { line.decodeToString(endIndex = length, throwOnInvalidSequence = true) }
+                catch (_: Exception) { throw StreamProtocolError("invalid UTF-8") }
+            length = 0
+            if (!first) return text
+            first = false
+            return text.removePrefix("\ufeff")
+        }
+
+        private fun error(value: JsonObject): ServiceError {
+            try {
+                val type = value["type"] as JsonPrimitive
+                val status = value["status"] as JsonPrimitive
+                val code = status.content.toInt()
+                if (!type.isString || type.content.isEmpty() || status.isString ||
+                    status.content != code.toString() || code !in 400..599)
+                    throw StreamProtocolError("invalid error envelope")
+                return decodeError(type.content, code, value["error"] as JsonObject)
+            } catch (_: Exception) { throw StreamProtocolError("invalid error envelope") }
+        }
+    }
+
+    internal companion object {
+        fun requireProfile(headers: Map<String, List<String>>) {
+            val header = headers["content-type"]?.singleOrNull()
+                ?: throw StreamProtocolError("expected Crucible SSE profile")
+            val media = try { ContentType.parse(header) }
+                catch (_: Exception) { throw StreamProtocolError("invalid stream media type") }
+            val profiles = media.parameters.filter { it.name.equals("crucible-stream", true) }
+            val charsets = media.parameters.filter { it.name.equals("charset", true) }
+            if (!media.contentType.equals("text", true) || !media.contentSubtype.equals("event-stream", true) ||
+                profiles.singleOrNull()?.value != "1" || charsets.size > 1 ||
+                charsets.any { !it.value.equals("utf-8", true) })
+                throw StreamProtocolError("expected Crucible SSE profile 1 and UTF-8")
+            headers["content-encoding"]?.let { encodings ->
+                if (encodings.singleOrNull()?.trim()?.equals("identity", true) != true)
+                    throw StreamProtocolError("encoded response streams are unsupported")
+            }
+        }
+
+        suspend fun openingBody(input: ByteReadChannel, encodings: List<String>?, limit: Int): ByteArray? {
+            var buffer = ByteArray(minOf(4096, limit))
+            var size = 0
+            val extra = ByteArray(1)
+            while (true) {
+                val count = if (size == limit) input.readAvailable(extra, 0, 1)
+                    else input.readAvailable(buffer, size, buffer.size - size)
+                input.closedCause?.let { throw it }
+                if (count < 0) break
+                if (size == limit && count != 0) return null
+                size += count
+                if (size < limit && size == buffer.size)
+                    buffer = buffer.copyOf(minOf(buffer.size * 2L, limit.toLong()).toInt())
+            }
+            currentCoroutineContext().ensureActive()
+            val encoding = encodings?.let { it.singleOrNull() ?: return null } ?: "identity"
+            return StreamCompression.decode(buffer.copyOf(size), encoding.trim().lowercase(), limit)
+        }
+    }
+}
+
+internal fun checkStreamJson(json: String) {
+    // The normal codec parses syntax. Check depth before parsing and
+    // detect repeated keys before kotlinx.serialization coalesces them.
+    val containers = mutableListOf<MutableSet<String>?>()
+    var start = -1
+    var escaped = false
+    for (index in json.indices) {
+        val char = json[index]
+        if (start >= 0) {
+            if (escaped) escaped = false
+            else if (char == '\\') escaped = true
+            else if (char == '"') {
+                containers.lastOrNull()?.let { keys ->
+                    var next = index + 1
+                    while (next < json.length && json[next] in " \t\r\n") next++
+                    if (json.getOrNull(next) == ':')
+                        require(keys.add(Json.decodeFromString<String>(json.substring(start, index + 1))))
+                }
+                start = -1
+            }
+            continue
+        }
+        when (char) {
+            '"' -> start = index
+            '{', '[' -> {
+                require(containers.size < 255)
+                containers.add(if (char == '{') HashSet() else null)
+            }
+            '}', ']' -> containers.removeAt(containers.lastIndex)
+        }
+    }
+}
+"#
+
+/// `RetryMode.kt`.
+priv const RETRY_MODE_SOURCE: str = r#"/**
+ * How a client limits retries on top of the shared retry eligibility rules.
+ *
+ * [LEGACY] (the default) retries every eligible failure up to `maxAttempts`. [STANDARD] adds a
+ * client-wide [RetryQuota], so a client stops retrying during an outage. [ADAPTIVE] is standard
+ * plus a client-side send-rate limiter that slows down after throttling responses.
+ */
+enum class RetryMode {
+    /** Retry every eligible failure up to `maxAttempts`. */
+    LEGACY,
+
+    /** Add a client-wide [RetryQuota]. */
+    STANDARD,
+
+    /** Standard plus a client-side send-rate limiter. */
+    ADAPTIVE,
+}
+"#
+
+/// `RetryQuota.kt`.
+priv const RETRY_QUOTA_SOURCE: str = r#"import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * A token bucket bounding how much of one client's traffic may be retries ([RetryMode.STANDARD]
+ * and [RetryMode.ADAPTIVE]). One quota is shared by every call of a client.
+ */
+class RetryQuota(available: Int = INITIAL_RETRY_TOKENS, val capacity: Int = INITIAL_RETRY_TOKENS) {
+    private val lock = Mutex()
+
+    /** The tokens currently available. */
+    @kotlin.concurrent.Volatile
+    var available: Int = available
+        private set
+
+    /** The cost of one retry, or null (spending nothing) when the quota cannot pay for it. */
+    suspend fun acquire(timeout: Boolean): Int? = lock.withLock {
+        val cost = if (timeout) RETRY_TIMEOUT_COST else RETRY_COST
+        if (cost > available) null else { available -= cost; cost }
+    }
+
+    /** A successful call refunds its last retry's cost, or adds a small increment if it never retried. */
+    suspend fun release(lastRetryCost: Int?) {
+        // A refund is bookkeeping for a call that already succeeded; cancellation must not lose it.
+        withContext(NonCancellable) {
+            lock.withLock { available = minOf(capacity, available + (lastRetryCost ?: NO_RETRY_INCREMENT)) }
+        }
+    }
+
+    companion object {
+        const val INITIAL_RETRY_TOKENS: Int = 500
+        const val RETRY_COST: Int = 5
+        const val RETRY_TIMEOUT_COST: Int = 10
+        const val NO_RETRY_INCREMENT: Int = 1
+    }
+}
+"#
+
+/// `RetryStrategy.kt`.
+priv const RETRY_STRATEGY_SOURCE: str = r#"import kotlin.math.pow
+import kotlin.random.Random
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.DurationUnit
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/** One client's retry state: its mode, quota and rate limiter, shared by every call. */
+internal class RetryStrategy(mode: RetryMode, private val clock: RuntimeClock, private val baseDelay: Duration, private val maxDelay: Duration) {
+    val quota: RetryQuota? = if (mode == RetryMode.LEGACY) null else RetryQuota()
+    private val limiter = if (mode == RetryMode.ADAPTIVE) AdaptiveRateLimiter(seconds()) else null
+    private val lock = Mutex()
+
+    private fun seconds(): Double = clock.now().toDouble(DurationUnit.SECONDS)
+
+    /** How long to wait for a send token before an attempt (adaptive mode only). */
+    suspend fun sendDelay(): Duration {
+        val limiter = limiter ?: return Duration.ZERO
+        return lock.withLock { limiter.beforeSend(seconds()) }.seconds
+    }
+
+    suspend fun cancelSend() {
+        val limiter = limiter ?: return
+        withContext(NonCancellable) { lock.withLock { limiter.giveBack() } }
+    }
+
+    suspend fun afterAttempt(throttled: Boolean) {
+        val limiter = limiter ?: return
+        withContext(NonCancellable) { lock.withLock { limiter.afterAttempt(throttled, seconds()) } }
+    }
+
+    /** Whether a retry may proceed, and the quota cost it consumed. */
+    suspend fun acquireRetry(timeout: Boolean): Pair<Boolean, Int?> {
+        val quota = quota ?: return true to null
+        val cost = quota.acquire(timeout)
+        return (cost != null) to cost
+    }
+
+    suspend fun succeeded(lastRetryCost: Int?) { quota?.release(lastRetryCost) }
+
+    /** Full-jitter exponential backoff after the given (1-based) failed attempt. */
+    fun backoff(attempt: Int): Duration =
+        (Random.nextDouble() * minOf(maxDelay.toDouble(DurationUnit.SECONDS),
+            baseDelay.toDouble(DurationUnit.SECONDS) * 2.0.pow(minOf(attempt - 1, 30)))).seconds
+}
+"#
+
+/// `RuntimeClock.kt`.
+priv const RUNTIME_CLOCK_SOURCE: str = r#"import kotlin.time.Duration
+import kotlin.time.TimeSource
+import kotlinx.coroutines.delay
+
+/**
+ * Monotonic time and sleeps for retry backoff, adaptive rate limiting, and telemetry timestamps and latencies. Tests inject a fake clock.
+ *
+ * A call's own `timeout` always uses the platform clock, so a fake clock never shortens or
+ * extends a real deadline.
+ */
+interface RuntimeClock {
+    /** Time elapsed since an arbitrary fixed origin; never decreases. */
+    fun now(): Duration
+
+    /** Suspends for [duration]; must cooperate with coroutine cancellation. */
+    suspend fun sleep(duration: Duration)
+
+    companion object {
+        /** The platform monotonic clock and coroutine `delay`. */
+        val System: RuntimeClock = object : RuntimeClock {
+            private val origin = TimeSource.Monotonic.markNow()
+            override fun now(): Duration = origin.elapsedNow()
+            override suspend fun sleep(duration: Duration) = delay(duration)
+        }
+    }
+}
+"#
+
+/// `ServiceError.kt`.
+priv const SERVICE_ERROR_SOURCE: str = r#"/**
+ * An error response from the service. Modeled errors are generated subclasses of the service
+ * exception, which extends this class; the details of the response are available here.
+ */
+open class ServiceError : RuntimeException() {
+    private var detail = "Service request failed"
+
+    /** The error message from the response. */
+    override val message: String get() = detail
+
+    /** The error code as it appeared on the wire. */
+    var errorName: String = "UnknownError"
+        private set
+
+    /** The HTTP status code of the response. */
+    var status: Int = 0
+        private set
+
+    /** The request id the service reported, if any. */
+    var requestId: String? = null
+        private set
+
+    /** The response headers. */
+    var headers: Map<String, List<String>> = emptyMap()
+        private set
+
+    /** Whether the client treats the error as retryable. */
+    var retryable: Boolean = false
+        private set
+
+    /** Whether the client treats the error as throttling. */
+    var throttling: Boolean = false
+        private set
+    // BEGIN ERROR DOCUMENTATION
+    /** Static documentation for the modeled error code and its known reason. */
+    var docUrl: String? = null
+        private set
+    internal fun initializeDocumentation(url: String?) { docUrl = url }
+    // END ERROR DOCUMENTATION
+    internal fun initialize(name: String, message: String, status: Int, requestId: String?, headers: Map<String, List<String>>, retryable: Boolean, throttling: Boolean) {
+        errorName = name; detail = message; this.status = status; this.requestId = requestId
+        this.headers = headers.mapValues { it.value.toList() }.toMap()
+        this.retryable = retryable; this.throttling = throttling
+    }
+}
+
+/** The HTTP transport failed before a response arrived (connection, TLS or timeout); see the cause. */
+class NetworkError(cause: Throwable) : RuntimeException(cause.message, cause)
+"#
+
+/// `ServiceException.kt`.
+priv const SERVICE_EXCEPTION_SOURCE: str = r#"/**
+ * Base type of every error response a service call raises. Modeled errors extend it, and an error
+ * the model does not describe is thrown as this class itself, so catching it handles all of a
+ * service's failures; [NetworkError] signals that no response arrived.
+ */
+open class ServiceException : ServiceError()
+"#
+
+/// `StreamCompression.kt`.
+priv const STREAM_COMPRESSION_SOURCE: str = r#"// The common Ktor compression encoders are passthroughs on some targets. Decode
+// buffered error responses here so the same wire and expanded limits apply on every target.
+internal object StreamCompression {
+    fun decode(bytes: ByteArray, encoding: String, limit: Int): ByteArray? = try {
+        when (encoding) {
+            "identity" -> bytes
+            "gzip" -> inflate(bytes, limit, true)
+            "deflate" -> inflate(bytes, limit, false)
+            else -> null
+        }
+    } catch (_: InvalidCompression) { null }
+
+    private class InvalidCompression : RuntimeException()
+    private fun valid(condition: Boolean) { if (!condition) throw InvalidCompression() }
+
+    private class Input(val bytes: ByteArray) {
+        var offset = 0
+        private var bits = 0
+        private var available = 0
+        fun byte(): Int {
+            valid(offset < bytes.size)
+            return bytes[offset++].toInt() and 255
+        }
+        fun little(count: Int): Int {
+            var value = 0
+            repeat(count) { value = value or (byte() shl (8 * it)) }
+            return value
+        }
+        fun bits(count: Int): Int {
+            while (available < count) {
+                bits = bits or (byte() shl available)
+                available += 8
+            }
+            val value = bits and ((1 shl count) - 1)
+            bits = bits ushr count
+            available -= count
+            return value
+        }
+        fun align() { bits = 0; available = 0 }
+    }
+
+    private class Output(private val limit: Int) {
+        var bytes = ByteArray(minOf(limit, 4096))
+            private set
+        var size = 0
+            private set
+        fun write(value: Int) {
+            valid(size < limit)
+            if (size == bytes.size) bytes = bytes.copyOf(minOf(limit.toLong(), 2L * size).toInt())
+            bytes[size++] = value.toByte()
+        }
+        fun copy(distance: Int, length: Int, start: Int) {
+            valid(distance in 1..(size - start) && length <= limit - size)
+            repeat(length) { write(bytes[size - distance].toInt()) }
+        }
+    }
+
+    private class Huffman(lengths: IntArray, single: Boolean = false, empty: Boolean = false) {
+        private val counts = IntArray(16)
+        private val symbols = IntArray(lengths.size)
+
+        init {
+            for (length in lengths) {
+                valid(length in 0..15)
+                if (length != 0) counts[length]++
+            }
+            val offsets = IntArray(counts.size)
+            var space = 1
+            for (length in 1..15) {
+                space = 2 * space - counts[length]
+                valid(space >= 0)
+                offsets[length] = offsets[length - 1] + counts[length - 1]
+            }
+            valid(space == 0 || single && counts.sum() == 1 && counts[1] == 1 ||
+                empty && counts.sum() == 0)
+            // RFC 1951 orders symbols by code length, then by symbol value.
+            for ((symbol, length) in lengths.withIndex()) {
+                if (length != 0) symbols[offsets[length]++] = symbol
+            }
+        }
+
+        fun read(input: Input): Int {
+            var code = 0
+            var first = 0
+            var offset = 0
+            for (length in 1..15) {
+                code = (code shl 1) or input.bits(1)
+                val count = counts[length]
+                if (code - first in 0 until count) return symbols[offset + code - first]
+                offset += count
+                first = (first + count) shl 1
+            }
+            throw InvalidCompression()
+        }
+    }
+
+    private val fixedLiterals = Huffman(IntArray(288) { symbol ->
+        when (symbol) { in 0..143 -> 8; in 144..255 -> 9; in 256..279 -> 7; else -> 8 }
+    })
+    private val fixedDistances = Huffman(IntArray(32) { 5 })
+    private val alphabet = intArrayOf(16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
+    private val lengths = intArrayOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258)
+
+    private fun dynamic(input: Input): Pair<Huffman, Huffman> {
+        val literals = input.bits(5) + 257
+        val distances = input.bits(5) + 1
+        val codeLengths = input.bits(4) + 4
+        valid(literals <= 286)
+        val codes = IntArray(19)
+        for (index in 0 until codeLengths) codes[alphabet[index]] = input.bits(3)
+        val table = Huffman(codes)
+        val all = IntArray(literals + distances)
+        var index = 0
+        while (index < all.size) {
+            when (val symbol = table.read(input)) {
+                in 0..15 -> all[index++] = symbol
+                16, 17, 18 -> {
+                    val count = when (symbol) {
+                        16 -> input.bits(2) + 3
+                        17 -> input.bits(3) + 3
+                        else -> input.bits(7) + 11
+                    }
+                    valid(count <= all.size - index && (symbol != 16 || index > 0))
+                    val previous = if (symbol == 16) all[index - 1] else 0
+                    repeat(count) { all[index++] = previous }
+                }
+                else -> throw InvalidCompression()
+            }
+        }
+        valid(all[256] != 0)
+        return Huffman(all.copyOf(literals), single = true) to
+            Huffman(all.copyOfRange(literals, all.size), single = true, empty = true)
+    }
+
+    private fun blocks(input: Input, output: Output, start: Int) {
+        do {
+            val last = input.bits(1) == 1
+            when (input.bits(2)) {
+                0 -> {
+                    input.align()
+                    val length = input.little(2)
+                    valid(input.little(2) == (length xor 65535))
+                    repeat(length) { output.write(input.byte()) }
+                }
+                1 -> block(input, output, start, fixedLiterals, fixedDistances)
+                2 -> {
+                    val (literals, distances) = dynamic(input)
+                    block(input, output, start, literals, distances)
+                }
+                else -> throw InvalidCompression()
+            }
+        } while (!last)
+        input.align()
+    }
+
+    private fun block(input: Input, output: Output, start: Int, literals: Huffman, distances: Huffman) {
+        while (true) {
+            when (val symbol = literals.read(input)) {
+                in 0..255 -> output.write(symbol)
+                256 -> return
+                in 257..285 -> {
+                    val code = symbol - 257
+                    val length = lengths[code] + input.bits(if (code in 8..27) code / 4 - 1 else 0)
+                    val distanceCode = distances.read(input)
+                    valid(distanceCode < 30)
+                    val extra = maxOf(0, distanceCode / 2 - 1)
+                    val base = if (distanceCode < 4) distanceCode else ((2 + distanceCode % 2) shl extra)
+                    output.copy(base + 1 + input.bits(extra), length, start)
+                }
+                else -> throw InvalidCompression()
+            }
+        }
+    }
+
+    private val crcTable = IntArray(256) { value ->
+        var crc = value
+        repeat(8) { crc = (crc ushr 1) xor (if (crc and 1 != 0) 0xedb88320.toInt() else 0) }
+        crc
+    }
+    private fun crc(bytes: ByteArray, start: Int, end: Int): Int {
+        var crc = -1
+        for (index in start until end) crc = (crc ushr 8) xor crcTable[(crc xor bytes[index].toInt()) and 255]
+        return crc.inv()
+    }
+
+    private fun gzipHeader(input: Input) {
+        val start = input.offset
+        valid(input.little(2) == 0x8b1f && input.byte() == 8)
+        val flags = input.byte()
+        valid(flags and 0xe0 == 0)
+        repeat(6) { input.byte() }
+        if (flags and 4 != 0) repeat(input.little(2)) { input.byte() }
+        if (flags and 8 != 0) while (input.byte() != 0) {}
+        if (flags and 16 != 0) while (input.byte() != 0) {}
+        if (flags and 2 != 0) {
+            val checksum = crc(input.bytes, start, input.offset) and 65535
+            valid(input.little(2) == checksum)
+        }
+    }
+
+    private fun inflate(bytes: ByteArray, limit: Int, gzip: Boolean): ByteArray {
+        val input = Input(bytes)
+        val output = Output(limit)
+        if (gzip) {
+            do {
+                gzipHeader(input)
+                val start = output.size
+                blocks(input, output, start)
+                valid(input.little(4) == crc(output.bytes, start, output.size))
+                valid(input.little(4) == output.size - start)
+            } while (input.offset < bytes.size && bytes[input.offset] != 0.toByte())
+            while (input.offset < bytes.size) valid(input.byte() == 0)
+        } else {
+            val method = input.byte()
+            val flags = input.byte()
+            valid(method and 15 == 8 && method shr 4 <= 7 && flags and 32 == 0 && (method * 256 + flags) % 31 == 0)
+            blocks(input, output, 0)
+            var a = 1
+            var b = 0
+            for (index in 0 until output.size) {
+                a = (a + (output.bytes[index].toInt() and 255)) % 65521
+                b = (b + a) % 65521
+            }
+            val checksum = input.little(4).reverseBytes()
+            valid(checksum == ((b shl 16) or a) && input.offset == bytes.size)
+        }
+        return output.bytes.copyOf(output.size)
+    }
+
+    private fun Int.reverseBytes(): Int = (this ushr 24) or ((this ushr 8) and 0xff00) or
+        ((this shl 8) and 0xff0000) or (this shl 24)
+}
+"#
+
+/// `StreamProtocolError.kt`.
+priv const STREAM_PROTOCOL_ERROR_SOURCE: str = r#"/** The response did not follow the Crucible JSON-over-SSE profile. */
+class StreamProtocolError internal constructor(message: String) : RuntimeException(message)
+"#
+
+/// `TelemetryHook.kt`.
+priv const TELEMETRY_HOOK_SOURCE: str = r#"import kotlin.time.Duration
+
+/**
+ * Receives one call's events in order: [operationStarted], an [attemptStarted]/[attemptFinished]
+ * pair per attempt that reached the transport, then [operationFinished]. Override any of them.
+ *
+ * Events never contain bodies, inputs, outputs or error messages; credential and `@sensitive`
+ * header, query and label values are replaced with `***`. A hook that throws is logged and
+ * otherwise ignored: telemetry never changes a call's result, retries or timing. Hooks run on
+ * the calling coroutine and should return quickly.
+ */
+interface TelemetryHook {
+    fun operationStarted(event: OperationStarted) {}
+    fun attemptStarted(event: AttemptStarted) {}
+    fun attemptFinished(event: AttemptFinished) {}
+    fun operationFinished(event: OperationFinished) {}
+}
+
+/** A call began. [time] is on the client's [RuntimeClock]. */
+data class OperationStarted(
+    val invocationId: String,
+    val service: String,
+    val operation: String,
+    val time: Duration,
+)
+
+/** An attempt is being sent. */
+data class AttemptStarted(
+    val invocationId: String,
+    val service: String,
+    val operation: String,
+    /** 1-based. */
+    val attempt: Int,
+    val method: String,
+    /** Scheme, host, port and base path; never user information. */
+    val endpoint: String,
+    /** Path and query as sent, with redactions. */
+    val target: String,
+    /** Request headers as sent (after middleware and authentication), lowercased, with redactions. */
+    val headers: Map<String, String>,
+    /** The `Content-Length` sent, or null for no body. */
+    val requestBytes: Long?,
+    val time: Duration,
+)
+
+/** An attempt ended. */
+data class AttemptFinished(
+    val invocationId: String,
+    val service: String,
+    val operation: String,
+    val attempt: Int,
+    /** The HTTP status, or null when no response arrived. */
+    val status: Int?,
+    /** A modeled or wire error's name, or the exception type name; never a message. */
+    val error: String?,
+    val requestId: String?,
+    /** Bytes read. */
+    val responseBytes: Long?,
+    /** From the attempt being sent to its end, on the client's [RuntimeClock]. */
+    val latency: Duration,
+    /** Set only when another attempt follows: `throttling`, `transient`, `timeout`, `network` or `endpoint`. */
+    val retryReason: String?,
+    /** The sleep before the next attempt, when one follows. */
+    val retryDelay: Duration?,
+    val time: Duration,
+)
+
+/** A call ended. [status] is the last attempt's status. */
+data class OperationFinished(
+    val invocationId: String,
+    val service: String,
+    val operation: String,
+    val attempts: Int,
+    val status: Int?,
+    val error: String?,
+    val latency: Duration,
+    val time: Duration,
+)
+"#
+
+/// `WireNumbers.kt`.
+priv const WIRE_NUMBERS_SOURCE: str = r#"import kotlin.time.Instant
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.format.DateTimeComponents
+import kotlinx.datetime.format.format
+import kotlinx.datetime.format.char
+import kotlinx.datetime.format.DayOfWeekNames
+import kotlinx.datetime.format.MonthNames
+
+/** Decimal lexemes stay decimal until the requested integer width or nanosecond scale is checked. */
+internal class WireDecimal(text: String) {
+    private val negative: Boolean
+    private val digits: String
+    private val scale: Int
+    init {
+        val match = Regex("(-?)([0-9]+)(?:\\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?").matchEntire(text)
+            ?: throw IllegalArgumentException("Expected decimal number")
+        negative = match.groupValues[1].isNotEmpty()
+        val fraction = match.groupValues[3]
+        val exponent = match.groupValues[4].ifEmpty { "0" }.toIntOrNull()
+            ?: throw IllegalArgumentException("Decimal exponent outside range")
+        require(exponent in -100000..100000) { "Decimal exponent outside range" }
+        digits = (match.groupValues[2] + fraction).trimStart('0').ifEmpty { "0" }
+        scale = fraction.length - exponent
+    }
+    private fun parts(): Pair<String, String> {
+        if (digits == "0") return "0" to ""
+        if (scale <= 0) {
+            return digits + "0".repeat(-scale) to ""
+        }
+        val whole = if (scale < digits.length) digits.dropLast(scale) else "0"
+        val fraction = if (scale < digits.length) digits.takeLast(scale) else "0".repeat(scale - digits.length) + digits
+        return whole to fraction.trimEnd('0')
+    }
+    fun integerText(): String {
+        val (whole, fraction) = parts()
+        require(fraction.isEmpty()) { "Expected integral number" }
+        return (if (negative && whole != "0") "-" else "") + whole
+    }
+    fun longExact(): Long {
+        val (whole, fraction) = parts()
+        require(fraction.isEmpty()) { "Expected integral number" }
+        return ((if (negative) "-" else "") + whole).toLongOrNull()
+            ?: throw IllegalArgumentException("Integer outside signed 64-bit range")
+    }
+    fun instant(): Instant {
+        val (whole, fraction) = parts()
+        require(fraction.length <= 9) { "Timestamp exceeds nanosecond precision" }
+        val sign = if (negative) -1 else 1
+        val seconds = ((if (negative) "-" else "") + whole).toLongOrNull()
+            ?: throw IllegalArgumentException("Timestamp outside range")
+        val nanos = fraction.padEnd(9, '0').toInt() * sign
+        require(nanos >= 0 || seconds > Long.MIN_VALUE) { "Timestamp outside range" }
+        val result = Instant.fromEpochSeconds(seconds, nanos.toLong())
+        require(result.epochSeconds == seconds - (if (nanos < 0) 1 else 0) &&
+            result.nanosecondsOfSecond == (if (nanos < 0) 1_000_000_000 + nanos else nanos)) { "Timestamp outside range" }
+        return result
+    }
+}
+
+internal fun epochText(value: Instant): String {
+    val seconds = value.epochSeconds
+    val nanos = value.nanosecondsOfSecond
+    if (nanos == 0) return seconds.toString()
+    val whole = if (seconds < 0) "-" + (-(seconds + 1)).toString() else seconds.toString()
+    val fraction = if (seconds < 0) 1_000_000_000 - nanos else nanos
+    return whole + "." + fraction.toString().padStart(9, '0').trimEnd('0')
+}
+internal fun parseHttpDate(value: String): Instant = DateTimeComponents.Formats.RFC_1123.parse(value).toInstantUsingOffset()
+private val httpDateFormat = DateTimeComponents.Format {
+    dayOfWeek(DayOfWeekNames.ENGLISH_ABBREVIATED); chars(", "); day(); char(' ')
+    monthName(MonthNames.ENGLISH_ABBREVIATED); char(' '); year(); char(' ')
+    hour(); char(':'); minute(); char(':'); second(); chars(" GMT")
+}
+internal fun httpDate(value: Instant): String = httpDateFormat.format { setDateTimeOffset(value, UtcOffset.ZERO) }
+"#
+
+/// `pom.xml`.
+priv const POM_TEMPLATE: str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>@GROUP@</groupId><artifactId>@ARTIFACT@</artifactId><version>@VERSION@</version>
+  <properties><kotlin.version>2.2.20</kotlin.version><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><kotlin.compiler.daemon>false</kotlin.compiler.daemon></properties>
+  <dependencies>
+    <dependency><groupId>com.ionspin.kotlin</groupId><artifactId>bignum-jvm</artifactId><version>0.3.10</version></dependency>
+    <dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>${kotlin.version}</version></dependency>
+    <dependency><groupId>org.jetbrains.kotlinx</groupId><artifactId>kotlinx-coroutines-core-jvm</artifactId><version>1.10.2</version></dependency>
+    <dependency><groupId>io.ktor</groupId><artifactId>ktor-client-core-jvm</artifactId><version>3.3.3</version></dependency>
+    <dependency><groupId>io.ktor</groupId><artifactId>ktor-client-cio-jvm</artifactId><version>3.3.3</version></dependency>
+    <dependency><groupId>org.jetbrains.kotlinx</groupId><artifactId>kotlinx-datetime-jvm</artifactId><version>0.7.1</version></dependency>
+    <dependency><groupId>org.jetbrains.kotlinx</groupId><artifactId>kotlinx-serialization-json-jvm</artifactId><version>1.9.0</version></dependency>
+  </dependencies>
+  <build><sourceDirectory>src/commonMain/kotlin</sourceDirectory><testSourceDirectory>src/test/kotlin</testSourceDirectory><resources><resource><directory>src/commonMain/resources</directory></resource></resources><plugins>
+    <plugin><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-maven-plugin</artifactId><version>${kotlin.version}</version>
+      <configuration><jvmTarget>1.8</jvmTarget><args><arg>-Xjdk-release=8</arg><arg>-opt-in=kotlin.time.ExperimentalTime</arg><arg>-opt-in=kotlin.io.encoding.ExperimentalEncodingApi</arg><arg>-opt-in=kotlin.uuid.ExperimentalUuidApi</arg><arg>-opt-in=kotlinx.serialization.ExperimentalSerializationApi</arg><arg>-opt-in=kotlin.ExperimentalUnsignedTypes</arg></args></configuration>
+      <executions><execution><id>compile</id><goals><goal>compile</goal></goals></execution><execution><id>test-compile</id><goals><goal>test-compile</goal></goals></execution></executions>
+    </plugin>
+  </plugins></build>
+</project>
+"#
+
+/// `build.gradle.kts`.
+priv const BUILD_GRADLE_TEMPLATE: str = r#"plugins {
+    kotlin("multiplatform") version "2.2.20"
+    id("com.android.library") version "8.11.1"
+    `maven-publish`
+}
+group = "@GROUP@"
+version = "@VERSION@"
+repositories { google(); mavenCentral() }
+val nativeEnabled = providers.gradleProperty("crucible.native").orNull != "false"
+kotlin {
+    jvm()
+    androidTarget { publishLibraryVariants("release") }
+    js(IR) { nodejs(); browser() }
+    if (nativeEnabled) { iosArm64(); iosSimulatorArm64(); macosArm64(); mingwX64() }
+    applyDefaultHierarchyTemplate()
+    compilerOptions {
+        optIn.addAll("kotlin.time.ExperimentalTime", "kotlin.io.encoding.ExperimentalEncodingApi", "kotlin.uuid.ExperimentalUuidApi", "kotlinx.serialization.ExperimentalSerializationApi", "kotlin.ExperimentalUnsignedTypes")
+    }
+    sourceSets {
+        commonMain.dependencies {
+            api("com.ionspin.kotlin:bignum:0.3.10")
+            api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+            api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+            api("io.ktor:ktor-client-core:3.3.3")
+            implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.7.1")
+        }
+        commonTest.dependencies { implementation(kotlin("test")); implementation("io.ktor:ktor-client-mock:3.3.3"); implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2") }
+        jvmMain.dependencies { implementation("io.ktor:ktor-client-cio:3.3.3") }
+        androidMain.dependencies { implementation("io.ktor:ktor-client-cio:3.3.3") }
+        jsMain.dependencies { implementation("io.ktor:ktor-client-js:3.3.3") }
+        if (nativeEnabled) {
+            getByName("appleMain").dependencies { implementation("io.ktor:ktor-client-darwin:3.3.3") }
+            getByName("mingwMain").dependencies { implementation("io.ktor:ktor-client-winhttp:3.3.3") }
+        }
+    }
+}
+android { namespace = "@PACKAGE@"; compileSdk = 35; defaultConfig { minSdk = 26 }; compileOptions { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 } }
+publishing { repositories { maven { name = "qualification"; url = uri(providers.gradleProperty("qualificationRepository").orElse(layout.buildDirectory.dir("repository").map { it.asFile.absolutePath })) } } }
+"#
+
+/// `settings.gradle.kts`.
+priv const SETTINGS_GRADLE_TEMPLATE: str = r#"pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+rootProject.name = "@ARTIFACT@"
+"#
