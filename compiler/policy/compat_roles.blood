@@ -1,0 +1,194 @@
+/// Role compatibility (docs/roles.md §6; Rust `crucible_policy::roles`). A binding stores a
+/// role's value and a scope's value, with the instance the scope names, so removing a role or
+/// scope, or changing its value, orphans the bindings stored under it. Holders rely on what a
+/// role grants: one that grants less, binds at fewer scopes or admits fewer kinds of principal
+/// refuses them what they had. One that grants more, by an edit or because its `*` covers a new
+/// permission, is a security review, reported and never refused.
+///
+/// Roles and scopes are matched by value, what bindings store, not by symbol, and grants are
+/// compared by the stored pair (authorization name, permission value), as requirements are: a
+/// grant whose value is now a deprecated alias of a primary the role grants is kept. A
+/// permission that is gone altogether is `compatibility.permissions`' finding, and a scope that
+/// is gone `compatibility.scope`'s, so neither is reported again for every role that granted or
+/// bound at it.
+namespace crucible.policy
+
+/// One role or scope change, at the old declaration.
+priv struct RoleChange {
+    pub site: crucible.ir.ShapeId
+    pub rule: str
+    /// An error at the configured severity; otherwise a warning, reported for review.
+    pub breaking: bool
+    pub message: str
+}
+
+/// Where a role or scope finding is reported, and what a `[[exceptions]]` entry names:
+/// `namespace#symbol` in the service's namespace. A role or scope is a declaration of its own,
+/// and declaration names are unique in a namespace, so the id names one of them.
+pub fn role_id(service: crucible.ir.Service, symbol: str) -> crucible.ir.ShapeId {
+    crucible.ir.ShapeId.new(service.id.ns, symbol)
+}
+
+priv fn role_by_value(service: crucible.ir.Service, value: str) -> Option<view crucible.ir.Role> {
+    for i in 0..service.roles.len() {
+        if service.roles[i].value == value { return service.roles.get_view(i) }
+    }
+    .None
+}
+
+priv fn scope_by_value(service: crucible.ir.Service, value: str) -> Option<view crucible.ir.Scope> {
+    for i in 0..service.role_scopes.len() {
+        if service.role_scopes[i].value == value { return service.role_scopes.get_view(i) }
+    }
+    .None
+}
+
+/// Whether the role `symbol` of `old` still names a role of `new` by its value, and that role
+/// grants less, binds at fewer scopes, admits fewer kinds of principal, or leaves a grant to the
+/// service: what a migration's `narrow role` declares.
+pub fn role_narrowed(old: crucible.ir.Service, new: crucible.ir.Service, symbol: str) -> bool {
+    let .Some(role) = old.role(symbol) else { return false }
+    if role_by_value(new, role.value).is_none() { return false }
+    let site = role_id(old, symbol)
+    for change in role_changes(old, new) {
+        if change.rule == "compatibility.role" && change.site == site { return true }
+    }
+    false
+}
+
+/// Each value of one kind some release had and the baseline does not, with those releases.
+priv fn retire(mut retired: crucible.ir.StrMap<crucible.ir.StrSet>, value: str, release: str) {
+    let versions = match retired.get(value) {
+        .Some(v) => v.to_owned()
+        .None => crucible.ir.StrSet.new()
+    }
+    let _ = versions.insert(release.clone())
+    let _ = retired.insert(value.clone(), versions)
+}
+
+/// Role and scope values the package retired, reused by `current`: each value some release in
+/// `frozen` had and `baseline` does not, which a role (scope) of `current` has again. A binding
+/// stores the value as a string, a migration converts no stored binding, and the authorizer
+/// resolves a binding against the current catalogue, so bindings stored under it while it was
+/// released, inert since it was retired, would take effect again with whatever the role grants
+/// or the scope covers now. Once retired, a value stays reserved: each reuse is an error at the
+/// current declaration, declared only by an exception. The comparison with the baseline cannot
+/// see it: there the role is new.
+pub fn reused_values(frozen: Vec<crucible.ir.Service>, baseline: crucible.ir.Service, current: crucible.ir.Service, config: Config) -> Report {
+    let report = Report {}
+    if !config.compatibility.wire.value { return report }
+    let severity = config.compatibility.wire.severity_in(config.compatibility.severity)
+    // Each retired value, by the releases that had it.
+    let roles = crucible.ir.StrMap<crucible.ir.StrSet>.new()
+    let scopes = crucible.ir.StrMap<crucible.ir.StrSet>.new()
+    for release in frozen {
+        for role in release.roles {
+            if role_by_value(baseline, role.value).is_none() { retire(mut roles, role.value, release.version) }
+        }
+        for scope in release.role_scopes {
+            if scope_by_value(baseline, scope.value).is_none() { retire(mut scopes, scope.value, release.version) }
+        }
+    }
+    for scope in current.role_scopes {
+        if scopes.get(scope.value) is .Some(versions) {
+            let had = std.text.join(["\"$v\"" for v in versions.items], ", ")
+            add_finding(mut report, "compatibility.scope", role_id(current, scope.symbol).text(), severity, "the scope `${scope.symbol}` reuses ${debug_text(scope.value)}, which release $had had and a later release retired: bindings stored at it then, inert since, would take effect again; give it a new value")
+        }
+    }
+    for role in current.roles {
+        if roles.get(role.value) is .Some(versions) {
+            let had = std.text.join(["\"$v\"" for v in versions.items], ", ")
+            add_finding(mut report, "compatibility.role", role_id(current, role.symbol).text(), severity, "the role `${role.symbol}` reuses ${debug_text(role.value)}, which release $had had and a later release retired: bindings stored under it then, inert since, would take effect again with what it grants now; give it a new value")
+        }
+    }
+    finish_report(move report, config.exceptions)
+}
+
+/// Stored bindings and what their holders may do.
+priv fn compare_roles(m: Models, mut d: Diff) {
+    for change in role_changes(m.old, m.new) {
+        let severity: Severity = if change.breaking || d.severity == .Off { d.severity } else { .Warning }
+        add_finding(mut d.report, change.rule, change.site.text(), severity, change.message.clone())
+    }
+}
+
+/// One generated constant of a role or scope, by symbol. A client's constant sends its value:
+/// kept under a new value, it asks for another role, though stored bindings may still match (two
+/// swapped, bodies and all).
+priv fn compare_constant(site: crucible.ir.ShapeId, what: str, symbol: str, value: str, now: Option<(str, bool)>, mut d: Diff) {
+    let .Some((sent, internal)) = now else {
+        note(mut d, "compatibility.sdk", site, "the $what constant `$symbol` was removed from client SDKs")
+        return
+    }
+    if internal {
+        note(mut d, "compatibility.sdk", site, "`$symbol` became internal, so client SDKs lose its constant")
+    } else if sent != value {
+        note(mut d, "compatibility.sdk", site, "the $what constant `$symbol` now sends ${debug_text(sent)}, where it sent ${debug_text(value)}: a client that still names it asks for another $what")
+    }
+}
+
+/// Generated SDK constants, by symbol, as permissions' are.
+priv fn compare_role_symbols(m: Models, mut d: Diff) {
+    for old in m.old.roles {
+        if old.internal { continue }
+        let now: Option<(str, bool)> = match m.new.role(old.symbol) {
+            .Some(r) => .Some((r.value.clone(), r.internal))
+            .None => .None
+        }
+        compare_constant(role_id(m.old, old.symbol), "role", old.symbol, old.value, now, mut d)
+    }
+    for old in m.old.role_scopes {
+        if old.internal { continue }
+        let now: Option<(str, bool)> = match m.new.scope(old.symbol) {
+            .Some(s) => .Some((s.value.clone(), s.internal))
+            .None => .None
+        }
+        compare_constant(role_id(m.old, old.symbol), "scope", old.symbol, old.value, now, mut d)
+    }
+}
+
+/// Every role and scope change from `old` to `new`, scopes first, each catalogue in its
+/// declaration order. A baseline without roles or scopes has none: a catalogue added since is
+/// new, not changed.
+priv fn role_changes(old: crucible.ir.Service, new: crucible.ir.Service) -> Vec<RoleChange> {
+    let out: Vec<RoleChange> = []
+    for scope in old.role_scopes { scope_change(old, new, scope, mut out) }
+    for role in old.roles {
+        let site = role_id(old, role.symbol)
+        match role_by_value(new, role.value) {
+            .Some(now) => compare_role(old, new, RolePair { role: role.clone(), now: now.to_owned(), site }, mut out)
+            .None => {
+                let message = match new.role(role.symbol) {
+                    .Some(renamed) => "`${role.symbol}` changed its value from ${debug_text(role.value)} to ${debug_text(renamed.value)}; bindings stored under the old value no longer match it: keep the value"
+                    .None => "the role ${debug_text(role.value)} (`${role.symbol}`) was removed; bindings stored under it no longer match: keep it, and mark it `@deprecated`"
+                }
+                out.push(RoleChange { site, rule: "compatibility.role", breaking: true, message })
+            }
+        }
+    }
+    settings_changes(old, new, mut out)
+    out
+}
+
+priv fn scope_change(old: crucible.ir.Service, new: crucible.ir.Service, scope: crucible.ir.Scope, mut out: Vec<RoleChange>) {
+    let site = role_id(old, scope.symbol)
+    let rule = "compatibility.scope"
+    let value = debug_text(scope.value)
+    let .Some(now) = scope_by_value(new, scope.value) else {
+        let message = match new.scope(scope.symbol) {
+            .Some(renamed) => "`${scope.symbol}` changed its value from $value to ${debug_text(renamed.value)}; bindings stored at the old value no longer match it: keep the value"
+            .None => "the scope $value (`${scope.symbol}`) was removed; bindings stored at it no longer match: keep it, and mark it `@deprecated`"
+        }
+        out.push(RoleChange { site, rule, breaking: true, message })
+        return
+    }
+    if !same_target(old, scope.on, new, now.on) {
+        out.push(RoleChange { site, rule, breaking: true, message: "the scope $value (`${scope.symbol}`) is now on ${target_text(now.on)}, where it was on ${target_text(scope.on)}; bindings stored at it name an instance of what it was on" })
+        return
+    }
+    let was = scope_path(old, scope.on)
+    let is_now = scope_path(new, now.on)
+    if !same_path(was, is_now) {
+        out.push(RoleChange { site, rule, breaking: true, message: "the scope $value (`${scope.symbol}`) now names its instance as ${path_text(is_now)}, where it named it as ${path_text(was)}; bindings stored at it carry the old path" })
+    }
+}
