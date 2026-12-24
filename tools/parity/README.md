@@ -41,7 +41,7 @@ The exit code is 1 when a case fails. `--strict` also fails on commands that exi
 
 ## Accepted differences
 
-`KNOWN` in `judging.py` lists each difference that is accepted, with its reason and the cases it belongs to. Most name a pattern: with what it matches replaced on both sides, the case must match in full. One without a pattern lets the whole case differ, and if it names a message, only when Blood printed that. Such cases are counted under `Skip`, and the run ends with how many showed each reason.
+`KNOWN` in `judging.py` lists each difference that is accepted, with its reason and the cases it belongs to. Most name a pattern: with what it matches replaced on both sides, the case must match in full. One without a pattern lets the whole case differ, and if it names a message, only when one CLI, by default Blood, printed that. Such cases are counted under `Skip`, and the run ends with how many showed each reason.
 
 A listed difference that no case shows any more fails the run, so the list holds nothing that has been fixed. This is checked for each group of cases that ran whole: without `--filter`, with the usual seed, and with the reference commit.
 

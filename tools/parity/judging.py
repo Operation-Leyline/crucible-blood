@@ -140,7 +140,7 @@ class Known:
 
     `pattern` is replaced in what both sides printed and wrote (in one side's only, when `only`
     names it), after which the case must match in full. Without a pattern the whole case may
-    differ, as long as Blood printed something that `when` matches."""
+    differ, as long as Blood (or Rust, when `only` names it) printed something that `when` matches."""
 
     group: str
     case: str
@@ -164,7 +164,6 @@ TOML_ERROR = (
     r"(?:\n(?:expected|duplicate key|dotted key) [^\n{]*)?"
 )
 TOML_REASON = "each CLI words TOML syntax errors as its parser does"
-PATTERN_REASON = "each CLI words the errors of patterns as its regular expression engine does"
 NO_HOST_LINK = r'\{"range": \{[^{}]*\{[^{}]*\}, [^{}]*\{[^{}]*\}\}, "target": "https?://[^"/]*@/[^"]*"\}'
 
 KNOWN = [
@@ -183,7 +182,6 @@ KNOWN = [
         "sessions", "*", f"{TOML_REASON}, and may place them some characters apart",
         rf"(?:^crucible\.toml:\d+:\d+-\d+:\d+: |(?<=/m/crucible\.toml:)\d+:\d+: ){TOML_ERROR}(?= \{{)",
     ),
-    Known("sessions", "*", PATTERN_REASON, r"(?<=this pattern cannot be checked: )(?:regex parse error:\n(?: {4}.*\n)+error: .*|.*)(?= \{)"),
     Known(
         "sessions", "*", "Blood links an address with a user and no host, and Rust does not",
         rf', {NO_HOST_LINK}|(?<=\[)(?:{NO_HOST_LINK}(?:, )?)+', only="blood",
@@ -197,26 +195,16 @@ KNOWN = [
         r"^the server stopped with exit code 101$", "the server answered", only="rust",
     ),
     Known(
-        "freeze", "* from Git", "`freeze --from` names the files of a commit by a directory the user never sees",
-        r"\S*/\.tmp\w{6}(?=/)|(?<![\w/])/package(?=/)",
+        "freeze", "* from Git", "`freeze --from` names the files of a commit by a temporary directory in Rust",
+        r"\S*/\.tmp\w{6}(?=/)", "m", only="rust",
     ),
     Known(
         "freeze", "docs/idl/examples/leyline-graph from Git", "Rust cannot read a dependency table from a commit, and Blood says the dependency is not in it",
-        when=r"/package/crucible\.toml:\d+:\d+: `/package/\.\./standards` is not a package: ",
+        when=r"^m/crucible\.toml:\d+:\d+: `m/\.\./standards` is not a package: ",
     ),
     Known(
-        "damaged releases", "* crucible.lock", "a release without a name is read as a directory, or as no file",
-        r"(?:Is a directory \(os error 21\)|No such file or directory \(os error 2\))$",
-    ),
-    Known("texts of tests", "*", PATTERN_REASON, r"(?:(?<=the pattern does not run: )|(?<=this pattern cannot be checked: ))(?:regex parse error:\n(?: {4}.*\n)+error: .*|.*)"),
-    Known("patterns", "*", PATTERN_REASON, r"(?<=this pattern cannot be checked: )(?:regex parse error:\n(?: {4}.*\n)+error: .*|.*)"),
-    Known(
-        "patterns", "*", "Blood refuses a repetition of a repetition, and groups 32 deep, which Rust accepts",
-        when=r"cannot be checked: (?:a repetition(?: bound)? has nothing before it to repeat|a possessive repeat needs .*|groups nest too deep)$",
-    ),
-    Known(
-        "patterns", "*[+*?}]+*", "Blood takes `a++` for a repeat that gives nothing back, so `a++a` matches no text, where Rust repeats `a+`",
-        when=r"does not match the pattern",
+        "patterns", "*", "Rust refuses a pattern that compiles to more than 10 MiB, and Blood runs it",
+        when=r"cannot be checked: Compiled regex exceeds size limit of 10485760 bytes\.$", only="rust",
     ),
     Known("args", "*", "the program is called crucible, not crucible-cli", r"^crucible-cli (?=\d)", "crucible "),
     Known("args", "*", "the Blood CLI also names its own commit", r"^crucible-blood .*\n"),
@@ -239,14 +227,14 @@ KNOWN = [
 def explained(case: Case, rust: Outcome, blood: Outcome) -> tuple[list[Known], bool]:
     """The listed differences the case shows, and whether they explain all of it."""
     shown: list[Known] = []
-    said = "\n".join([*blood.out, *blood.err])
     for known in KNOWN:
         if not known.explains(case):
             continue
         if shown and not differences(rust, blood):
             break
         if not known.pattern:
-            if re.search(known.when, said, re.MULTILINE):
+            side = rust if known.only == "rust" else blood
+            if re.search(known.when, "\n".join([*side.out, *side.err]), re.MULTILINE):
                 return [*shown, known], True
             continue
         change = re.compile(known.pattern, re.MULTILINE)
