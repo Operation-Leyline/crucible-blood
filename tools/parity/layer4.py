@@ -444,6 +444,9 @@ class Suite:
         for name, text in broken_documents(good):
             yield Case(target, f"bindings {name}", [self.provision(target, model, "b.json")], files({"b.json": text}))
         yield Case(target, "bindings missing", [self.provision(target, model, "none.json")])
+        for other in ["channels", "channel-constraints", "runner-channel", "server-stream"]:
+            line = self.provision(target, self.repo / "tests/models" / other, "b.json")
+            yield Case(target, f"no resource of {other}", [line], files({"b.json": '{"resources": {}}'}))
         for other in ["cdk-model", "terraform-inventory", "resource-lowering", "internal-resource"]:
             for of in ["cdk", "terraform"]:
                 yield Case(target, f"bindings of {of} for {other}", [self.provision(target, self.repo / "tests/models" / other, self.fixture_bindings(of))])
