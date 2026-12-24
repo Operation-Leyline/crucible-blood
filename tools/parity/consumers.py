@@ -186,7 +186,11 @@ class Workspace:
         for path, text in scripts.items():
             path.write_text(text, encoding="utf-8")
             path.chmod(0o755)
-        interpreter = Path(sys.executable).parent
+        # A virtual environment's tools need not be on PATH. A system Python's directory must not
+        # be moved up: it holds other versions of the tools the caller chose.
+        path = [str(self.bin)]
+        if sys.prefix != sys.base_prefix:
+            path.append(str(Path(sys.executable).parent))
         env = {
             "npm_config_cache": str(self.root / "npm"),
             "PIP_CACHE_DIR": str(self.root / "pip"),
@@ -196,7 +200,7 @@ class Workspace:
             "CARGO_PROFILE_DEV_DEBUG": "0",
             "CARGO_PROFILE_TEST_DEBUG": "0",
             **os.environ,
-            "PATH": os.pathsep.join([str(self.bin), str(interpreter), os.environ.get("PATH", "")]),
+            "PATH": os.pathsep.join([*path, os.environ.get("PATH", "")]),
             "CARGO_TARGET_DIR": str(self.target),
             "CRUCIBLE_BIN": str(crucible),
         }

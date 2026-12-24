@@ -86,6 +86,22 @@ class Run(unittest.TestCase):
         self.assertEqual(self.outcome("$CRUCIBLE_BIN check m; sleep 60", timeout=1), SLOW)
 
 
+class Environment(unittest.TestCase):
+    def test_the_callers_tools_come_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = types.SimpleNamespace(root=root, target=root / "target", bin=root / "bin")
+
+            def path() -> list[str]:
+                with mock.patch.dict(os.environ, PATH="/chosen:/usr/bin"):
+                    return consumers.Workspace.environment(workspace, root / "cli", root / "log")["PATH"].split(":")
+
+            with mock.patch.multiple(consumers.sys, executable="/usr/bin/python3", prefix="/usr", base_prefix="/usr"):
+                self.assertEqual(path(), [str(root / "bin"), "/chosen", "/usr/bin"])
+            with mock.patch.multiple(consumers.sys, executable="/venv/bin/python3", prefix="/venv", base_prefix="/usr"):
+                self.assertEqual(path(), [str(root / "bin"), "/venv/bin", "/chosen", "/usr/bin"])
+
+
 class Cargo(unittest.TestCase):
     def test_only_the_cli_is_replaced(self):
         with tempfile.TemporaryDirectory() as directory:
