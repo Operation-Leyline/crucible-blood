@@ -1,0 +1,174 @@
+/// The contract each `codegen/<target>` package implements, and the pipeline every generation
+/// runs through (Rust `generator.rs`, `client.rs` and `server.rs`).
+///
+/// A target package declares one layer:
+///
+/// ```blood
+/// pub layer crucible.codegen.ts.Ts: crucible.codegen.Generator {
+///     fn kind() -> crucible.codegen.TargetKind { .Ts }
+///     fn capabilities(side: crucible.codegen.TargetSide) -> crucible.ir.Capabilities { ts_capabilities() }
+///     fn generate(model: crucible.ir.Service, opts: crucible.codegen.GenerateOptions) -> crucible.codegen.GeneratedTree
+///         fails { crucible.codegen.CodegenError } { emit(model, opts)? }
+/// }
+/// ```
+///
+/// and a caller runs it with `provide { crucible.codegen.ts.Ts } { crucible.codegen.emit(model, opts)? }`.
+namespace crucible.codegen
+
+/// Why a target generated nothing.
+@derive(Eq, Show)
+pub enum CodegenError {
+    /// The model cannot be generated for this target, with a diagnostic at each shape.
+    Refused { diagnostics: crucible.ir.Diagnostics }
+    /// The request does not fit the target: an option is missing, unknown or malformed.
+    Options { target: str, problems: Vec<str> }
+    /// The generated files cannot be published together. Always a generator's own fault.
+    Output { message: str }
+}
+
+/// A refusal with one diagnostic, at `shape`.
+pub fn CodegenError.at(shape: crucible.ir.ShapeId, message: str) -> CodegenError {
+    let diagnostics = crucible.ir.Diagnostics.new()
+    diagnostics.push(shape, message)
+    .Refused { diagnostics }
+}
+
+/// The error as the CLI prints it: one problem a line, without a final newline.
+pub fn CodegenError.text(e: CodegenError) -> str {
+    match e {
+        .Refused { diagnostics } => crucible.codegen.common.trim_end(diagnostics.text())
+        .Options { target, problems } => std.text.join([ "$target: $problem" for problem in problems ], "\n")
+        .Output { message } => message.clone()
+    }
+}
+
+/// One target. `emit` prepares the model, so an implementation only writes files.
+pub service Generator {
+    fn kind() -> TargetKind;
+    /// The constructs this side of the target supports; the pipeline refuses a model that uses
+    /// others, naming each. A target with nothing to refuse returns `all_capabilities()`.
+    fn capabilities(side: TargetSide) -> crucible.ir.Capabilities;
+    /// The files for `model`, which is already what this output may see: projected to
+    /// `opts.audience` and, for a client, without the operations a third party calls. Problems
+    /// are collected as diagnostics and refused together; nothing is skipped silently.
+    /// Provenance records and the manifest are the pipeline's to add.
+    fn generate(model: crucible.ir.Service, opts: GenerateOptions) -> GeneratedTree fails { CodegenError };
+}
+
+/// What a language target also says about its client: the public names `crucible.sdks/1`, the
+/// reference and the package guides show.
+pub service SurfaceGenerator {
+    /// The surface of the client `Generator.generate` writes for the same model and options, its
+    /// guide included.
+    fn surface(model: crucible.ir.Service, opts: GenerateOptions) -> crucible.codegen.common.Surface fails { CodegenError };
+}
+
+/// Support for every construct.
+pub fn all_capabilities() -> crucible.ir.Capabilities {
+    crucible.ir.Capabilities.new(crucible.ir.Feature.all())
+}
+
+/// Generates one target's files from the lowered model, without touching an output directory.
+/// The options are checked against the registry, the model is prepared for the output, its
+/// constructs are checked against the target's capabilities, and a stamped package gets its
+/// provenance records.
+pub fn emit(model: crucible.ir.Service, opts: GenerateOptions) -> GeneratedTree needs { Generator } fails { CodegenError } {
+    let kind = Generator.kind()
+    check_options(kind, opts)?
+    let service = prepared(kind, model, opts)?
+    check_capabilities(service, Generator.capabilities(opts.side))?
+    let tree = Generator.generate(service, opts)?
+    if opts.side == .Client && kind.spec().stamped { stamp_package(kind, mut tree, service, opts)? }
+    tree
+}
+
+/// The client's public surface: the names its package, client, methods, paginators and models
+/// have, from the generator's own allocators. Refused when the generator refuses the client's
+/// code, so it only ever describes a client that generates.
+pub fn describe_surface(model: crucible.ir.Service, opts: GenerateOptions) -> crucible.codegen.common.Surface needs { Generator, SurfaceGenerator } fails { CodegenError } {
+    let kind = Generator.kind()
+    check_options(kind, opts)?
+    let request = opts.clone()
+    request.side = .Client
+    // Which revision a package pins names nothing a caller calls, and a generator without one
+    // could not resolve it.
+    if request.runtime == .Auto && takes_option(kind, "runtime") {
+        request.runtime = .Git { repository: "https://runtime.invalid/crucible", revision: std.text.repeat("0", 40), version_requirement: "*" }
+    }
+    let service = prepared(kind, model, request)?
+    check_capabilities(service, Generator.capabilities(.Client))?
+    let _ = Generator.generate(service, request)?
+    let surface = SurfaceGenerator.surface(service, request)?
+    if kind == .Go { name_go_streams(service, mut surface) }
+    surface
+}
+
+/// Go's surface names the item. The streaming method returns a pointer to the response stream,
+/// which yields item pointers.
+priv fn name_go_streams(service: crucible.ir.Service, mut surface: crucible.codegen.common.Surface) {
+    let qualifier = surface.package.qualifier.clone()
+    for op in service.operations {
+        if op.response_mode.is_unary() { continue }
+        let id = op.id.text()
+        for i in 0..surface.operations.entries.len() {
+            if surface.operations.entries[i].key != id { continue }
+            let .Some(output) = surface.operations.entries[i].value.output.clone() else { continue }
+            output.type_name = "*${qualifier}ResponseStream[*${output.type_name}]"
+            output.style = "next-value"
+            output.members = []
+            surface.operations.entries[i].value.output = .Some(output)
+        }
+    }
+}
+
+priv fn takes_option(kind: TargetKind, name: str) -> bool {
+    kind.spec().options.find_index({ o => o.name == name }).is_some()
+}
+
+/// Refuses options the registry says do not fit the target.
+pub fn check_options(kind: TargetKind, opts: GenerateOptions) fails { CodegenError } {
+    let spec = kind.spec()
+    let problems = spec.option_problems(opts)
+    if !problems.is_empty() { fail CodegenError.Options { target: spec.name.clone(), problems } }
+}
+
+/// The model as an output sees it: server bindings keep the full contract, every other output
+/// the audience's, and a client none of the operations a third party sends.
+priv fn prepared(kind: TargetKind, model: crucible.ir.Service, opts: GenerateOptions) -> crucible.ir.Service fails { CodegenError } {
+    let spec = kind.spec()
+    if spec.server && opts.side == .Server { return model.clone() }
+    let service = crucible.ir.project(model, opts.audience) catch {
+        crucible.ir.AudienceRefused { diagnostics } => fail CodegenError.Refused { diagnostics }
+    }
+    if spec.category == .Language { crucible.ir.client_view(service) } else { service }
+}
+
+/// Refuses each construct of `service` that `capabilities` leaves out.
+pub fn check_capabilities(service: crucible.ir.Service, capabilities: crucible.ir.Capabilities) fails { CodegenError } {
+    let diagnostics = capabilities.check(service.requirements)
+    if !diagnostics.is_empty() { fail CodegenError.Refused { diagnostics } }
+}
+
+priv fn stamp_package(kind: TargetKind, mut tree: GeneratedTree, service: crucible.ir.Service, opts: GenerateOptions) fails { CodegenError } {
+    let package = crucible.codegen.common.PackageIdentity {
+        language: kind.spec().name,
+        name: package_name(service, opts),
+        version: opts.version_for(kind),
+    }
+    let stamp = opts.stamp.clone()
+    if opts.metadata.provenance == .Minimal { stamp.provenance = .Minimal }
+    stamp_tree(mut tree, service, opts.audience, package, stamp)?
+    if kind != .Python { return }
+    // An installed Python package keeps only its module, so the records go inside it too.
+    let module = "src/${opts.module_name ?? ""}"
+    for file in [crucible.codegen.common.PROVENANCE_FILE.clone(), crucible.codegen.common.MODEL_FILE.clone()] {
+        let contents = tree.get(file) ?? ""
+        tree.add("$module/$file", contents) catch { TreeError { message } => fail CodegenError.Output { message } }
+    }
+}
+
+/// The package's name: the one chosen, else the service's in kebab case followed by `-sdk`.
+pub fn package_name(service: crucible.ir.Service, opts: GenerateOptions) -> str {
+    if opts.package_name is .Some(name) { return name.clone() }
+    "${crucible.codegen.common.kebab_case(service.id.name)}-sdk"
+}

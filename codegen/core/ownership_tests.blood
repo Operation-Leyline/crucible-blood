@@ -1,0 +1,299 @@
+/// Publication over a simulated directory: ownership, drift and refusals (Rust
+/// `tests/output.rs`).
+namespace crucible.codegen
+
+/// A directory as a host sees it. `folds` spells a path as a case-insensitive filesystem does.
+priv struct Disk {
+    priv files: Vec<(str, str)> = []
+    priv folds: bool = false
+}
+
+priv fn Disk.find(d: Disk, path: str) -> Option<u64> {
+    d.files.find_index({ file =>
+        let (name, _) = file
+        name == path || (d.folds && crucible.ir.ascii_lower(name) == crucible.ir.ascii_lower(path))
+    })
+}
+
+priv fn Disk.read(d: Disk, path: str) -> Option<str> {
+    let .Some(at) = d.find(path) else { return .None }
+    let (_, contents) = d.files[at]
+    .Some(contents.clone())
+}
+
+priv fn Disk.put(mut d: Disk, path: str, contents: str) {
+    match d.find(path) {
+        .Some(at) => {
+            let (name, _) = d.files[at]
+            d.files[at] = (name.clone(), contents.clone())
+        }
+        .None => d.files.push((path.clone(), contents.clone()))
+    }
+}
+
+/// What a host reports for the paths it is asked about.
+priv fn Disk.snapshot(d: Disk, tree: GeneratedTree) -> OutputSnapshot fails { OwnershipError } {
+    let manifest = d.read(MANIFEST_FILE)
+    let entries: Vec<OutputEntry> = []
+    for path in probe_paths(tree, manifest)? {
+        if d.find(path) is .Some(at) {
+            let (name, contents) = d.files[at]
+            entries.push(OutputEntry { path: path.clone(), on_disk: name.clone(), kind: .File, contents: .Some(contents.clone()) })
+            continue
+        }
+        let inside = "$path/"
+        if d.files.find_index({ file =>
+            let (name, _) = file
+            name.starts_with(inside)
+        }).is_some() { entries.push(OutputEntry { path: path.clone(), on_disk: path.clone(), kind: .Directory }) }
+    }
+    OutputSnapshot { root: "sdk", manifest, entries }
+}
+
+/// Plans and carries out a publication; how many steps it took.
+priv fn Disk.publish(mut d: Disk, tree: GeneratedTree) -> u64 fails { OwnershipError } {
+    let plan = plan_output(tree, d.snapshot(tree)?)?
+    for step in plan.steps {
+        match step {
+            .Write { path, contents } => d.put(path, contents)
+            .Delete { path } => {
+                let wanted = d.find(path)
+                let kept: Vec<(str, str)> = []
+                for i in 0..d.files.len() {
+                    if wanted != .Some(i) { kept.push(d.files[i].clone()) }
+                }
+                d.files = kept
+            }
+        }
+    }
+    plan.steps.len()
+}
+
+priv fn Disk.names(d: Disk) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in d.files {
+        let (name, _) = file
+        out.push(name.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn Disk.refusal(d: Disk, tree: GeneratedTree) -> str {
+    try {
+        let _ = plan_output(tree, d.snapshot(tree)?)?
+        ""
+    } catch {
+        OwnershipError { message } => message
+    }
+}
+
+priv fn plan_refusal(tree: GeneratedTree, snapshot: OutputSnapshot) -> str {
+    try {
+        let _ = plan_output(tree, snapshot)?
+        ""
+    } catch {
+        OwnershipError { message } => message
+    }
+}
+
+priv fn manifest_refusal(text: str) -> str {
+    try {
+        let _ = OwnershipManifest.parse(text)?
+        ""
+    } catch {
+        OwnershipError { message } => message
+    }
+}
+
+test "the manifest's exact bytes" {
+    assert OwnershipManifest.of([]).render() == "[]"
+    let manifest = OwnershipManifest.of(["src/b.ts", "a", "src/b.ts", "é\""])
+    assert manifest.render() == "[\n  \"a\",\n  \"src/b.ts\",\n  \"é\\\"\"\n]"
+    assert OwnershipManifest.parse(manifest.render())? == manifest
+    assert manifest.owns("a")
+    assert !manifest.owns("A")
+    let legacy = OwnershipManifest.parse(LEGACY_MANIFEST)?
+    assert legacy.legacy && legacy.paths.is_empty()
+}
+
+test "a corrupt manifest is refused before any write" {
+    assert manifest_refusal("not json") == ".crucible does not list generated files: it is not JSON"
+    for text in ["{}", "[1]", "\"a\"", "null", "[[\"a\"]]"] {
+        assert manifest_refusal(text) == ".crucible does not list generated files: it is not an array of paths"
+    }
+    for text in ["[\"../escape\"]", "[\"/etc/passwd\"]", "[\".git/config\"]", "[\"a\", \"\"]"] {
+        assert manifest_refusal(text).starts_with("unsafe generated path: ")
+    }
+    let tree = GeneratedTree.single("generated", "source")?
+    for text in ["not json", "[\"../escape\"]", ""] {
+        assert plan_refusal(tree, OutputSnapshot { root: "sdk", manifest: .Some(text.clone()) }) != ""
+        assert Disk { files: [(".crucible", text.clone())] }.refusal(tree) != ""
+    }
+}
+
+test "regeneration writes only changes and removes only owned files" {
+    let disk = Disk {}
+    let first = tree_of([("src/Current.java", "current"), ("src/Removed.java", "old")])?
+    assert disk.publish(first)? == 3
+    disk.put("src/Handwritten.java", "mine")
+    for directory in ["target", "node_modules", "dist", ".build"] { disk.put("$directory/keep", "build") }
+    assert disk.publish(first)? == 0
+    let _ = disk.publish(tree_of([("src/Current.java", "current"), ("src/Added.java", "new")])?)?
+    assert disk.names() == [
+        ".build/keep", ".crucible", "dist/keep", "node_modules/keep", "src/Added.java", "src/Current.java", "src/Handwritten.java",
+        "target/keep",
+    ]
+    assert disk.read("src/Handwritten.java") == .Some("mine")
+    assert disk.read(".crucible") == .Some("[\n  \"src/Added.java\",\n  \"src/Current.java\"\n]")
+}
+
+test "steps claim old and new paths first, delete, write and settle the manifest" {
+    let disk = Disk {}
+    let _ = disk.publish(tree_of([("b", "1"), ("old", "2")])?)?
+    let next = tree_of([("a", "new"), ("b", "changed")])?
+    let plan = plan_output(next, disk.snapshot(next)?)?
+    assert plan.steps == [
+        .Write { path: ".crucible", contents: "[\n  \"a\",\n  \"b\",\n  \"old\"\n]" }, .Delete { path: "old" },
+        .Write { path: "a", contents: "new" }, .Write { path: "b", contents: "changed" },
+        .Write { path: ".crucible", contents: "[\n  \"a\",\n  \"b\"\n]" },
+    ]
+}
+
+test "an interrupted run is finished by the next" {
+    let disk = Disk {}
+    let _ = disk.publish(tree_of([("z.txt", "old")])?)?
+    let next = tree_of([("new.txt", "new"), ("z.txt", "changed")])?
+    let steps = plan_output(next, disk.snapshot(next)?)?.steps
+    for stop in 1..steps.len() {
+        let partial = Disk { files: disk.files.clone() }
+        for i in 0..stop {
+            if steps[i] is .Write { path, contents } { partial.put(path, contents) }
+        }
+        let _ = partial.publish(next)?
+        assert partial.names() == [".crucible", "new.txt", "z.txt"]
+        assert partial.read("new.txt") == .Some("new")
+        assert partial.read("z.txt") == .Some("changed")
+    }
+}
+
+test "a consumer's file is never replaced" {
+    let disk = Disk {}
+    let _ = disk.publish(GeneratedTree.single("current", "original")?)?
+    disk.put("consumer", "mine")
+    let refused = disk.refusal(tree_of([("consumer", "bad"), ("current", "changed")])?)
+    assert refused == "sdk/consumer holds a file crucible did not write; refusing to replace it"
+    // Not even one with the text generation would write.
+    assert disk.refusal(tree_of([("consumer", "mine"), ("current", "original")])?) == refused
+    // A handwritten file where a generated directory goes, and the reverse.
+    assert disk.refusal(tree_of([("consumer/child", "bad"), ("current", "original")])?) == "generated path is not a file: sdk/consumer"
+    disk.put("directory/mine", "mine")
+    assert disk.refusal(tree_of([("current", "original"), ("directory", "bad")])?) == "generated path is not a file: sdk/directory"
+}
+
+test "a first run and the legacy marker keep unrelated files" {
+    let disk = Disk { files: [("consumer", "mine")] }
+    let _ = disk.publish(GeneratedTree.single("generated", "source")?)?
+    assert disk.names() == [".crucible", "consumer", "generated"]
+    disk.put(".crucible", LEGACY_MANIFEST)
+    let _ = disk.publish(GeneratedTree.single("generated", "updated")?)?
+    assert disk.read("generated") == .Some("updated")
+    assert disk.read("consumer") == .Some("mine")
+    assert disk.read(".crucible") == .Some("[\n  \"generated\"\n]")
+}
+
+test "an owned file makes way for a directory, and a directory for a file" {
+    let disk = Disk {}
+    let _ = disk.publish(GeneratedTree.single("api", "file")?)?
+    let _ = disk.publish(GeneratedTree.single("api/index", "child")?)?
+    assert disk.names() == [".crucible", "api/index"]
+}
+
+test "symlinks and special files are refused" {
+    let tree = GeneratedTree.single("src/file", "source")?
+    let manifest: Option<str> = .Some("[\n  \"src/file\"\n]")
+    let root = OutputSnapshot { root: "linked", symlink: .Some("linked") }
+    assert plan_refusal(tree, root) == "refusing generated output through symlink: linked"
+    let parent = OutputEntry { path: "src", on_disk: "src", kind: .Symlink }
+    let through = OutputSnapshot { root: "sdk", manifest: manifest.clone(), entries: [parent] }
+    assert plan_refusal(tree, through) == "refusing generated output through symlink: sdk/src"
+    // Also when the run would only delete behind the link.
+    assert plan_refusal(GeneratedTree.new(), through) == "refusing generated output through symlink: sdk/src"
+    let file = OutputEntry { path: "src/file", on_disk: "src/file", kind: .Symlink }
+    let linked = OutputSnapshot { root: "sdk", manifest: manifest.clone(), entries: [file.clone()] }
+    assert plan_refusal(tree, linked) == "refusing generated output through symlink: sdk/src/file"
+    file.kind = .Other
+    let special = OutputSnapshot { root: "sdk", manifest: manifest.clone(), entries: [file.clone()] }
+    assert plan_refusal(tree, special) == "generated path is not a file: sdk/src/file"
+}
+
+test "a rename that only changes case" {
+    for folds in [false, true] {
+        let disk = Disk { files: [], folds }
+        let _ = disk.publish(tree_of([("Dir/a.txt", "a"), ("src/Foo.txt", "old")])?)?
+        let _ = disk.publish(tree_of([("dir/a.txt", "a"), ("src/foo.txt", "new")])?)?
+        assert disk.names() == [".crucible", "dir/a.txt", "src/foo.txt"]
+        assert disk.read("src/foo.txt") == .Some("new")
+        assert disk.read("dir/a.txt") == .Some("a")
+    }
+}
+
+test "a case variant of a consumer's file is not adopted" {
+    for folds in [false, true] {
+        let disk = Disk { files: [], folds }
+        let _ = disk.publish(GeneratedTree.single("generated", "source")?)?
+        disk.put("Bar.txt", "mine")
+        let next = tree_of([("bar.txt", "gen"), ("generated", "source")])?
+        assert (disk.refusal(next) != "") == folds
+        if !folds { let _ = disk.publish(next)? }
+        assert disk.read("Bar.txt") == .Some("mine")
+    }
+}
+
+test "probed paths are the files and their directories" {
+    let tree = tree_of([("a/b/c", ""), ("d", "")])?
+    assert probe_paths(tree, .None)? == ["a", "a/b", "a/b/c", "d"]
+    assert probe_paths(tree, .Some("[\"a/x\", \"old/y\"]"))? == ["a", "a/b", "a/b/c", "a/x", "d", "old", "old/y"]
+}
+
+test "drift against an up-to-date directory is empty" {
+    let disk = Disk {}
+    let tree = tree_of([("a", "1\n"), ("b/c", "2\n")])?
+    let fresh = plan_output(tree, disk.snapshot(tree)?)?.drift
+    assert !fresh.is_clean()
+    assert fresh.summary() == "M .crucible\nA a (+1)\nA b/c (+1)\n3 files differ (+2 -0)\n"
+    let _ = disk.publish(tree)?
+    let drift = plan_output(tree, disk.snapshot(tree)?)?.drift
+    assert drift.is_clean()
+    assert drift.summary() == ""
+}
+
+test "the drift summary names each file and counts lines" {
+    let disk = Disk {}
+    let _ = disk.publish(tree_of([("client.ts", "one\ntwo\nthree\n"), ("gone.ts", "x\ny\n"), ("same.ts", "s\n")])?)?
+    let next = tree_of([("client.ts", "one\n2\nthree\nfour\n"), ("new.ts", "n\n"), ("same.ts", "s\n")])?
+    let drift = plan_output(next, disk.snapshot(next)?)?.drift
+    assert drift.summary() == "M .crucible\nM client.ts (+2 -1)\nD gone.ts (-2)\nA new.ts (+1)\n4 files differ (+3 -3)\n"
+    // An edit to a generated file is drift, and only that.
+    let _ = disk.publish(next)?
+    disk.put("client.ts", "edited\n2\nthree\nfour\n")
+    assert plan_output(next, disk.snapshot(next)?)?.drift.summary() == "M client.ts (+1 -1)\n1 file differs (+1 -1)\n"
+}
+
+test "line changes are the fewest edits" {
+    assert line_changes("", "") == (0, 0)
+    assert line_changes("a\nb\nc\na\nb\nb\na\n", "c\nb\na\nb\na\nc\n") == (2, 3)
+    assert line_changes("a\n", "") == (0, 1)
+    assert line_changes("same\n", "same\n") == (0, 0)
+    assert line_changes("a\nx\nb\ny\nc\n", "a\nb\nc\n") == (0, 2)
+}
+
+test "a rewrite past the edit limit counts as replaced" {
+    let old = std.text.Builder.new()
+    let new = std.text.Builder.new()
+    for i in 0..1500u64 {
+        old.push_str("old $i\n")
+        new.push_str("new $i\n")
+    }
+    assert line_changes(old.finish(), new.finish()) == (1500, 1500)
+}

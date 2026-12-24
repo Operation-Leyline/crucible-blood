@@ -1,0 +1,591 @@
+/// One CommonMark event stream for every documentation renderer (Rust's use of
+/// `pulldown-cmark`).
+///
+/// `md` parses; this module flattens its block batches and inline callbacks into owned
+/// `MdEvent`s, in the order `pulldown-cmark` reports them, with the service's `[Name]` doc links
+/// resolved (decision 80), and writes events back out as `pulldown-cmark`'s HTML.
+namespace crucible.codegen.common
+
+/// A table column's alignment.
+@derive(Copy, Eq, Show)
+pub enum MdAlign {
+    None
+    Left
+    Center
+    Right
+}
+
+/// What a `[Name]` doc link stands for. `id` is empty for a link rendered as plain text.
+@derive(Eq, Show)
+pub struct MdDocRef {
+    /// The target's shape id.
+    pub id: str
+    /// The operation an `[Operation.member]` names, empty otherwise.
+    pub operation: str = ""
+}
+
+/// What a `Start` event opens.
+@derive(Eq, Show)
+pub enum MdTag {
+    Paragraph
+    Heading(u64)
+    /// The fence's info string; empty for indented code.
+    CodeBlock(str)
+    HtmlBlock
+    BlockQuote
+    /// The first number, for an ordered list.
+    List(Option<u64>)
+    Item
+    Table(Vec<MdAlign>)
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    /// `email` marks an `<a@b>` autolink, whose destination has no `mailto:`. `doc` is set only
+    /// for a doc link the service was asked about: a destination the model wrote can never pose
+    /// as one.
+    Link { dest: str, title: str, email: bool, doc: Option<MdDocRef> }
+    Image { dest: str, title: str }
+}
+
+/// What an `End` event closes.
+@derive(Copy, Eq, Show)
+pub enum MdTagEnd {
+    Paragraph
+    Heading(u64)
+    CodeBlock
+    HtmlBlock
+    BlockQuote
+    List { ordered: bool }
+    Item
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Link
+    Image
+}
+
+/// One step of a document.
+@derive(Eq, Show)
+pub enum MdEvent {
+    Start(MdTag)
+    End(MdTagEnd)
+    Text(str)
+    Code(str)
+    /// One line of a raw HTML block, its line break kept.
+    Html(str)
+    InlineHtml(str)
+    SoftBreak
+    HardBreak
+    Rule
+}
+
+/// The events of model Markdown: CommonMark, without extensions. `[Name]` stays literal.
+pub fn markdown_events(markdown: str) -> Vec<MdEvent> {
+    parse_markdown(markdown, false, "", [])
+}
+
+/// The events of Markdown the generators write themselves, which may hold pipe tables. A blank
+/// line comes before each table.
+pub fn markdown_events_with_tables(markdown: str) -> Vec<MdEvent> {
+    parse_markdown(markdown, true, "", [])
+}
+
+/// `markdown_events` with every `[Name]` doc link a link: its `doc` is the service's target, or
+/// has an empty id when the service has none.
+pub fn markdown_events_linked(service: crucible.ir.Service, markdown: str) -> Vec<MdEvent> {
+    let found = crucible.ir.doc_links_in(markdown)
+    if found.is_empty() { return markdown_events(markdown) }
+    // Each doc link becomes an inline link to a destination derived from the whole text's
+    // digest, which no text can contain, so model Markdown can never spell one.
+    let mark = "crucible-doc-link-${crucible.compat_pure.sha256_hex(markdown)}-"
+    let refs: Vec<PlacedRef> = []
+    let text = ""
+    let at: u64 = 0
+    for link in found {
+        // A nested or overlapping span cannot be rewritten twice.
+        if link.span.start < at { continue }
+        let label_end = if link.full { link.label_span.start.saturating_sub(2) } else { link.label_span.end }
+        text.push(slice_text(markdown, at, label_end))
+        text.push("](<$mark${refs.len()}>)")
+        refs.push(PlacedRef {
+            suffix: slice_text(markdown, label_end, link.span.end),
+            target: doc_ref(service, link.label),
+        })
+        at = link.span.end
+    }
+    text.push(slice_text(markdown, at, markdown.len()))
+    parse_markdown(text, false, mark, refs)
+}
+
+/// A doc link rewritten as an inline link: the text its brackets ended with, and its target.
+priv struct PlacedRef {
+    priv suffix: str
+    priv target: MdDocRef
+}
+
+priv fn doc_ref(service: crucible.ir.Service, label: str) -> MdDocRef {
+    let .Some(target) = service.doc_link(label) else { return MdDocRef { id: "" } }
+    let operation = match service.doc_link_operation(label) {
+        .Some(op) => op.id.text()
+        .None => ""
+    }
+    MdDocRef { id: target.id(service).text(), operation }
+}
+
+/// Raw text with the doc links rewritten inside it spelled as the model wrote them.
+priv fn restore_refs(text: str, mark: str, refs: Vec<PlacedRef>) -> str {
+    if refs.is_empty() || !text.contains(mark) { return text.clone() }
+    let out = text.clone()
+    for i in 0..refs.len() { out = out.replace("](<$mark$i>)", refs[i].suffix) }
+    out
+}
+
+priv fn utf8(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Appends text, joined to the text before it: a parser splits text at delimiters that stay
+/// literal.
+priv fn push_md_text(mut out: Vec<MdEvent>, text: str) {
+    if text.is_empty() { return }
+    let last = out.len().saturating_sub(1)
+    if out.get_view(last) is .Some(event) {
+        if event is .Text(before) {
+            let joined = "$before$text"
+            out[last] = .Text(joined)
+            return
+        }
+    }
+    out.push(.Text(text.clone()))
+}
+
+priv fn push_inline(mut out: Vec<MdEvent>, event: md.Inline, mark: str, refs: Vec<PlacedRef>) {
+    match event {
+        .Text { text } => push_md_text(mut out, utf8(text))
+        .Code { text } => out.push(.Code(restore_refs(utf8(text), mark, refs)))
+        .Html { text } => out.push(.InlineHtml(restore_refs(utf8(text), mark, refs)))
+        .Autolink { kind, text, .. } => {
+            let dest = utf8(text)
+            out.push(.Start(.Link { dest: dest.clone(), title: "", email: kind == .Email, doc: .None }))
+            out.push(.Text(dest))
+            out.push(.End(.Link))
+        }
+        .Open { tag } => match tag {
+            .Em => out.push(.Start(.Emphasis))
+            .Strong => out.push(.Start(.Strong))
+            .Del => push_md_text(mut out, "~~")
+        }
+        .Close { tag } => match tag {
+            .Em => out.push(.End(.Emphasis))
+            .Strong => out.push(.End(.Strong))
+            .Del => push_md_text(mut out, "~~")
+        }
+        .Link { dest, title, .. } => {
+            let dest = utf8(dest)
+            let doc: Option<MdDocRef> = .None
+            if !refs.is_empty() {
+                if strip_prefix(dest, mark) is .Some(index) {
+                    let at = std.num.parse_u64(index) ?? refs.len()
+                    if refs.get_view(at) is .Some(placed) { doc = .Some(placed.target.clone()) }
+                }
+            }
+            if doc.is_some() { dest = "" }
+            out.push(.Start(.Link { dest, title: title_text(title), email: false, doc }))
+        }
+        .EndLink => out.push(.End(.Link))
+        .Image { dest, title, .. } => out.push(.Start(.Image { dest: utf8(dest), title: title_text(title) }))
+        .EndImage => out.push(.End(.Image))
+        .Break { kind } => out.push(if kind is .Hard { .HardBreak } else { .SoftBreak })
+    }
+}
+
+priv fn title_text(title: Option<[u8]>) -> str {
+    match title {
+        .Some(t) => utf8(t)
+        .None => ""
+    }
+}
+
+priv fn list_start(kind: md.ListKind) -> Option<u64> {
+    match kind {
+        .Bullet => .None
+        .Ordered { start } => .Some(start)
+    }
+}
+
+priv fn md_align(align: md.Align) -> MdAlign {
+    match align {
+        .None => .None
+        .Left => .Left
+        .Center => .Center
+        .Right => .Right
+    }
+}
+
+priv fn parse_markdown(markdown: str, tables: bool, mark: str, refs: Vec<PlacedRef>) -> Vec<MdEvent> {
+    let out: Vec<MdEvent> = []
+    let flavor: md.Flavor = if tables { .Document } else { .CommonMark }
+    // `md` drops a leading byte order mark, which is text here.
+    let bom = strip_prefix(markdown, "\u{FEFF}")
+    let source = match bom {
+        .Some(rest) => "\u{FDD4}$rest"
+        .None => markdown.clone()
+    }
+    md.parse_events(source, flavor) { batch, mut inlines =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => for _ in 0..count { out.push(.Start(.BlockQuote)) }
+                .EndQuote { count } => for _ in 0..count { out.push(.End(.BlockQuote)) }
+                .EndList { kind, count } => for _ in 0..count {
+                    out.push(.End(.Item))
+                    out.push(.End(.List { ordered: kind is .Ordered { .. } }))
+                }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { out.push(.Start(.List(list_start(kind)))) }
+                    out.push(.Start(.Item))
+                    match task {
+                        .None => {}
+                        .Unchecked => push_md_text(mut out, "[ ] ")
+                        .Checked => push_md_text(mut out, "[x] ")
+                    }
+                }
+                .EndItem => out.push(.End(.Item))
+                .Heading { level, text } => {
+                    out.push(.Start(.Heading(level)))
+                    inlines.parse(text.slice(batch.text)) { ev => push_inline(mut out, ev, mark, refs) }
+                    out.push(.End(.Heading(level)))
+                }
+                .Para { text, .. } => {
+                    let tight = md.is_tight_para(batch.events, i)
+                    if !tight { out.push(.Start(.Paragraph)) }
+                    inlines.parse(text.slice(batch.text)) { ev => push_inline(mut out, ev, mark, refs) }
+                    if !tight { out.push(.End(.Paragraph)) }
+                }
+                .Rule => out.push(.Rule)
+                .Code { info, text } => {
+                    out.push(.Start(.CodeBlock(md_info(utf8(info.slice(batch.text))))))
+                    if !text.is_empty() { out.push(.Text(utf8(text.slice(batch.text)))) }
+                    out.push(.End(.CodeBlock))
+                }
+                .Raw { text } => {
+                    out.push(.Start(.HtmlBlock))
+                    let body = restore_refs(utf8(text.slice(batch.text)), mark, refs)
+                    let lines = body.split("\n")
+                    for k in 0..lines.len() {
+                        if k + 1 < lines.len() {
+                            out.push(.Html("${lines[k]}\n"))
+                        } else if !lines[k].is_empty() {
+                            out.push(.Html(lines[k].clone()))
+                        }
+                    }
+                    out.push(.End(.HtmlBlock))
+                }
+                .Table { text, layout } => {
+                    let table = text.slice(batch.text)
+                    let aligns: Vec<MdAlign> = [md_align(batch.columns[c].align) for c in layout.start..layout.end]
+                    out.push(.Start(.Table(aligns)))
+                    out.push(.Start(.TableHead))
+                    let width = layout.end - layout.start
+                    let head = table_cells(table[0..std.bytes.find_byte(table, 0, table.len, '\n')])
+                    for c in 0..width {
+                        out.push(.Start(.TableCell))
+                        if head.get_view(c) is .Some(cell) {
+                            inlines.parse_cell(cell) { ev => push_inline(mut out, ev, mark, refs) }
+                        }
+                        out.push(.End(.TableCell))
+                    }
+                    out.push(.End(.TableHead))
+                    let row_at = layout.body
+                    while row_at < table.len {
+                        let nl = std.bytes.find_byte(table, row_at, table.len, '\n')
+                        let row = table[row_at..nl]
+                        row_at = nl + 1
+                        let cells = table_cells(row)
+                        out.push(.Start(.TableRow))
+                        for c in 0..width {
+                            out.push(.Start(.TableCell))
+                            if cells.get_view(c) is .Some(cell) {
+                                inlines.parse_cell(cell) { ev => push_inline(mut out, ev, mark, refs) }
+                            }
+                            out.push(.End(.TableCell))
+                        }
+                        out.push(.End(.TableRow))
+                    }
+                    out.push(.End(.Table))
+                }
+            }
+        }
+    }
+    trim_open_end(mut out, markdown)
+    if bom.is_some() {
+        for event in mut out {
+            if event is .Text(text) { event = .Text(text.replace("\u{FDD4}", "\u{FEFF}")) }
+        }
+    }
+    out
+}
+
+/// A pipe table row's cells: a pipe always divides, even inside a code span, unless a backslash
+/// escapes it.
+priv fn table_cells(row: [u8]) -> Vec<str> {
+    let line = trim(utf8(row))
+    let body = strip_prefix(line, "|") ?? line
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) == '|' && (i == 0 || body.byte(i - 1) != '\\') {
+            out.push(trim(slice_text(body, from, i)))
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < body.len() { out.push(trim(slice_text(body, from, body.len()))) }
+    out
+}
+
+/// A raw or indented block the text ends inside keeps its last line as written: without a line
+/// break when the text has none.
+priv fn trim_open_end(mut out: Vec<MdEvent>, markdown: str) {
+    let last = match rfind_text(markdown, "\n") {
+        .Some(at) => trim(slice_text(markdown, at + 1, markdown.len()))
+        .None => trim(markdown)
+    }
+    // A closing fence ends its block, whose last line then has its break.
+    while strip_prefix(last, ">") is .Some(rest) { last = trim(rest) }
+    let open = markdown.len() > 0 && markdown.byte(markdown.len() - 1) != '\n'
+    if !open || last.len() >= 3 && (only_byte(last, '`') || only_byte(last, '~')) { return }
+    let at = out.len()
+    while at > 0 {
+        at -= 1
+        if !(out[at] is .End(_)) { break }
+    }
+    let block = match out.get_view(at + 1) {
+        .Some(next) => next is .End(.CodeBlock) || next is .End(.HtmlBlock)
+        .None => false
+    }
+    if !block { return }
+    match out[at] {
+        .Text(text) => {
+            if last.is_empty() {
+                // A last line of nothing but spaces is no part of the block.
+                let line = rfind_text(strip_suffix(text, "\n") ?? "", "\n")
+                if line is .Some(end) {
+                    if trim(slice_text(text, end, text.len())).is_empty() { out[at] = .Text(slice_text(text, 0, end + 1)) }
+                }
+            } else if strip_suffix(text, "\n") is .Some(kept) {
+                out[at] = .Text(kept)
+            }
+        }
+        .Html(text) => if !last.is_empty() && strip_suffix(text, "\n") is .Some(kept) { out[at] = .Html(kept) }
+        _ => {}
+    }
+}
+
+/// Whether `text` is nothing but the byte `c`.
+priv fn only_byte(text: str, c: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != c { return false }
+    }
+    true
+}
+
+/// A fence's info string, trimmed and with its backslash escapes read.
+priv fn md_info(raw: str) -> str {
+    let info = raw.trim()
+    if !info.contains("\\") { return info }
+    let cs = scalars(info)
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < cs.len() {
+        let next = cs.get_cloned(i + 1) ?? 0
+        let escaped = cs[i] == '\\' && ((next >= '!' && next <= '/') || (next >= ':' && next <= '@') || (next >= '[' && next <= '`') || (next >= '{' && next <= '~'))
+        if escaped { i += 1 }
+        let _ = out.push_scalar(cs[i])
+        i += 1
+    }
+    out.finish()
+}
+
+/// `text` for an HTML element's content.
+pub fn html_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// `text` for a double-quoted HTML attribute.
+pub fn html_attribute(text: str) -> str {
+    html_text(text).replace("\"", "&quot;")
+}
+
+/// `url` for a double-quoted `href` or `src`: unsafe bytes percent-encoded.
+pub fn html_href(url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '\'' {
+            out.push_str("&#x27;")
+        } else if href_safe(c) {
+            out.push_byte(c)
+        } else {
+            out.push_str("%")
+            out.push_str(std.text.fmt_hex_u64_upper(c.to_u64(), 2))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn href_safe(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || (c >= '(' && c <= '/')
+        || c == ':' || c == ';' || c == '=' || c == '?' || c == '@' || c == '_' || c == '~'
+}
+
+/// The writer `markdown_html` fills: the text so far, and whether it ends a line.
+priv struct HtmlOut {
+    priv text: std.text.Builder
+    priv end_newline: bool
+}
+
+priv fn html_put(mut o: HtmlOut, s: str) {
+    if s.is_empty() { return }
+    o.text.push_str(s)
+    o.end_newline = s.ends_with("\n")
+}
+
+/// A block tag, on a line of its own.
+priv fn html_block(mut o: HtmlOut, s: str) {
+    if !o.end_newline { html_put(mut o, "\n") }
+    html_put(mut o, s)
+}
+
+/// Events as HTML, byte for byte as `pulldown_cmark::html::push_html` writes them.
+pub fn markdown_html(events: Vec<MdEvent>) -> str {
+    let o = HtmlOut { text: std.text.Builder.new(), end_newline: true }
+    let aligns: Vec<MdAlign> = []
+    let head = false
+    let cell: u64 = 0
+    let i: u64 = 0
+    while i < events.len() {
+        match events[i] {
+            .Text(t) => {
+                o.text.push_str(html_text(t))
+                o.end_newline = t.ends_with("\n")
+            }
+            .Code(t) => html_put(mut o, "<code>${html_text(t)}</code>")
+            .Html(t) => html_put(mut o, t)
+            .InlineHtml(t) => html_put(mut o, t)
+            .SoftBreak => html_put(mut o, "\n")
+            .HardBreak => html_put(mut o, "<br />\n")
+            .Rule => html_block(mut o, "<hr />\n")
+            .Start(tag) => match tag {
+                .Paragraph => html_block(mut o, "<p>")
+                .Heading(level) => html_block(mut o, "<h$level>")
+                .CodeBlock(info) => {
+                    let lang = match split_once(info, " ") {
+                        .Some(parts) => parts.0.clone()
+                        .None => info.clone()
+                    }
+                    html_block(mut o, if lang.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-${html_attribute(lang)}\">" })
+                }
+                .HtmlBlock => {}
+                .BlockQuote => html_block(mut o, "<blockquote>\n")
+                .List(start) => match start {
+                    .None => html_block(mut o, "<ul>\n")
+                    .Some(n) => html_block(mut o, if n == 1 { "<ol>\n" } else { "<ol start=\"$n\">\n" })
+                }
+                .Item => html_block(mut o, "<li>")
+                .Table(columns) => {
+                    aligns = columns.clone()
+                    html_put(mut o, "<table>")
+                }
+                .TableHead => {
+                    head = true
+                    cell = 0
+                    html_put(mut o, "<thead><tr>")
+                }
+                .TableRow => {
+                    cell = 0
+                    html_put(mut o, "<tr>")
+                }
+                .TableCell => {
+                    let name = if head { "th" } else { "td" }
+                    let style = match aligns.get_cloned(cell) ?? .None {
+                        .None => ""
+                        .Left => " style=\"text-align: left\""
+                        .Center => " style=\"text-align: center\""
+                        .Right => " style=\"text-align: right\""
+                    }
+                    html_put(mut o, "<$name$style>")
+                }
+                .Emphasis => html_put(mut o, "<em>")
+                .Strong => html_put(mut o, "<strong>")
+                .Link { dest, title, email, .. } => {
+                    let scheme = if email { "mailto:" } else { "" }
+                    let label = if title.is_empty() { "" } else { "\" title=\"${html_attribute(title)}" }
+                    html_put(mut o, "<a href=\"$scheme${html_href(dest)}$label\">")
+                }
+                .Image { dest, title } => {
+                    let label = if title.is_empty() { "" } else { "\" title=\"${html_attribute(title)}" }
+                    let (alt, after) = image_alt(events, i + 1)
+                    html_put(mut o, "<img src=\"${html_href(dest)}\" alt=\"$alt$label\" />")
+                    i = after
+                }
+            }
+            .End(tag) => match tag {
+                .Paragraph => html_put(mut o, "</p>\n")
+                .Heading(level) => html_put(mut o, "</h$level>\n")
+                .CodeBlock => html_put(mut o, "</code></pre>\n")
+                .HtmlBlock => {}
+                .BlockQuote => html_put(mut o, "</blockquote>\n")
+                .List { ordered } => html_put(mut o, if ordered { "</ol>\n" } else { "</ul>\n" })
+                .Item => html_put(mut o, "</li>\n")
+                .Table => html_put(mut o, "</tbody></table>\n")
+                .TableHead => {
+                    head = false
+                    html_put(mut o, "</tr></thead><tbody>\n")
+                }
+                .TableRow => html_put(mut o, "</tr>\n")
+                .TableCell => {
+                    html_put(mut o, if head { "</th>" } else { "</td>" })
+                    cell += 1
+                }
+                .Emphasis => html_put(mut o, "</em>")
+                .Strong => html_put(mut o, "</strong>")
+                .Link => html_put(mut o, "</a>")
+                .Image => {}
+            }
+        }
+        i += 1
+    }
+    o.text.to_str()
+}
+
+/// An image's description as attribute text, from the event after its start, and the position
+/// of the event that ends it.
+priv fn image_alt(events: Vec<MdEvent>, from: u64) -> (str, u64) {
+    let alt = ""
+    let depth: u64 = 0
+    let i = from
+    while i < events.len() {
+        match events[i] {
+            .Start(_) => depth += 1
+            .End(_) => {
+                if depth == 0 { return (alt, i) }
+                depth -= 1
+            }
+            .Html(_) => {}
+            .Text(t) => alt.push(html_attribute(t))
+            .Code(t) => alt.push(html_attribute(t))
+            .InlineHtml(t) => alt.push(html_attribute(t))
+            .SoftBreak | .HardBreak | .Rule => alt.push(" ")
+        }
+        i += 1
+    }
+    (alt, i)
+}

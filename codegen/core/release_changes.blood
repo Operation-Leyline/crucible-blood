@@ -1,0 +1,184 @@
+/// How far a generator's own changes move an SDK, and the records a package carries about where
+/// it came from (Rust `provenance.rs`).
+namespace crucible.codegen
+
+/// How much a change moves an SDK, weakest first.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    Patch
+    Additive
+    Breaking
+}
+
+/// `patch`, `additive` or `breaking`.
+pub fn ChangeKind.wire_name(k: ChangeKind) -> str {
+    match k {
+        .Patch => "patch"
+        .Additive => "additive"
+        .Breaking => "breaking"
+    }
+}
+
+priv fn ChangeKind.rank(k: ChangeKind) -> u64 {
+    match k {
+        .Patch => 0
+        .Additive => 1
+        .Breaking => 2
+    }
+}
+
+/// The stronger of two kinds.
+pub fn ChangeKind.max(a: ChangeKind, b: ChangeKind) -> ChangeKind {
+    if b.rank() > a.rank() { b } else { a }
+}
+
+/// One entry of `sdk-changes.toml`.
+@derive(Eq, Show)
+pub struct Change {
+    pub id: u64
+    /// Client languages, or `*` for all.
+    pub languages: Vec<str>
+    pub kind: ChangeKind
+    pub summary: str
+}
+
+/// A change log that cannot be read, or a release it cannot be compared with.
+@derive(Eq, Show)
+pub struct ChangeError {
+    pub message: str
+}
+
+/// The change log embedded in this generator, ordered by `id`.
+pub fn changes() -> Vec<Change> fails { ChangeError } {
+    parse_changes(crucible.codegen.common.CHANGE_LOG)?
+}
+
+/// The highest change `id` this generator embeds, which `crucible.json` records as
+/// `generatorChanges`.
+pub fn generator_changes() -> u64 {
+    crucible.codegen.common.change_counter()
+}
+
+/// The strongest recorded change for an SDK since its last release, whose `crucible.json`
+/// records the counter `previous`.
+pub fn generator_change_kind(language: crucible.codegen.common.Language, previous: Option<u64>) -> ChangeKind fails { ChangeError } {
+    change_kind_since(changes()?, language, previous)?
+}
+
+/// `generator_change_kind` over a given log.
+pub fn change_kind_since(log: Vec<Change>, language: crucible.codegen.common.Language, previous: Option<u64>) -> ChangeKind fails { ChangeError } {
+    let .Some(last) = previous else { fail ChangeError { message: "the last release has no generatorChanges counter" } }
+    let current: u64 = if log.is_empty() { 0 } else { log[log.len() - 1].id }
+    if last > current {
+        fail ChangeError { message: "the last release records generatorChanges $last, newer than this generator's $current" }
+    }
+    let kind: ChangeKind = .Patch
+    for change in log {
+        if change.id <= last { continue }
+        if change.languages.contains("*") || change.languages.contains(language.wire_name()) { kind = kind.max(change.kind) }
+    }
+    kind
+}
+
+priv fn change_error(index: u64, message: str) -> ChangeError {
+    ChangeError { message: "change $index: $message" }
+}
+
+/// Reads a change log with consecutive ids starting at 0. Each entry names the affected client
+/// languages (or `*` for all) and describes the change.
+pub fn parse_changes(text: str) -> Vec<Change> fails { ChangeError } {
+    let table: toml.Value = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail ChangeError { message: "$line:$col: $msg" }
+    }
+    for key in toml_keys(table) {
+        if key != "change" { fail ChangeError { message: "unknown key `$key`" } }
+    }
+    let .Some(entries) = table.get_array("change") else { fail ChangeError { message: "no [[change]] entries" } }
+    let out: Vec<Change> = []
+    for index in 0..entries.len() { out.push(read_change(index, entries[index])?) }
+    out
+}
+
+priv fn read_change(index: u64, entry: toml.Value) -> Change fails { ChangeError } {
+    if !(entry is .Table { .. }) { fail change_error(index, "not a table") }
+    for key in toml_keys(entry) {
+        if key != "id" && key != "languages" && key != "kind" && key != "summary" {
+            fail change_error(index, "unknown key `$key`")
+        }
+    }
+    let id = entry.get_int("id") ?? -1
+    if id < 0 { fail change_error(index, "`id` must be a non-negative integer") }
+    if id.to_u64() != index { fail change_error(index, "`id` is $id; ids start at 0 and increase by one") }
+    let .Some(named) = entry.get_array("languages") else { fail change_error(index, "`languages` must be an array") }
+    let languages: Vec<str> = []
+    for item in named {
+        let known: Option<str> = match item {
+            .Str { v } => if v == "*" || crucible.codegen.common.Language.from_wire_name(v).is_some() { .Some(v.clone()) } else { .None }
+            _ => .None
+        }
+        let .Some(language) = known else { fail change_error(index, "${toml_text(item)} is not a client language") }
+        languages.push(language)
+    }
+    if languages.is_empty() { fail change_error(index, "`languages` is empty") }
+    let kind: ChangeKind = match entry.get_str("kind") ?? "" {
+        "breaking" => .Breaking
+        "additive" => .Additive
+        "patch" => .Patch
+        _ => fail change_error(index, "`kind` must be \"breaking\", \"additive\" or \"patch\"")
+    }
+    let summary = entry.get_str("summary") ?? ""
+    if crucible.codegen.common.trim(summary).is_empty() { fail change_error(index, "`summary` must say what changed") }
+    Change { id: index, languages, kind, summary }
+}
+
+/// Records the change log counter at the package root, where release channels read it. A package
+/// with schema-2 provenance already carries it.
+pub fn record_release_changes(mut tree: GeneratedTree) fails { CodegenError } {
+    let file = crucible.codegen.common.PROVENANCE_FILE
+    let .Some(text) = tree.get(file) else {
+        return tree.add(file, "{\n  \"generatorChanges\": ${generator_changes()}\n}\n") catch {
+            TreeError { message } => fail CodegenError.Output { message }
+        }
+    }
+    let record: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail CodegenError.Output { message: "invalid $file: it is not JSON" }
+    }
+    if !(record is .Object { .. }) { fail CodegenError.Output { message: "invalid $file: it is not an object" } }
+    let object = crucible.codegen.common.JsonObject.from_value(record)
+    if object.has("generatorChanges") { return }
+    object.uint("generatorChanges", generator_changes())
+    let _ = tree.replace(file, "${crucible.ir.json_pretty(object.build())}\n")
+}
+
+/// Adds `crucible.json` and `crucible-model.json` to a generated package, after digesting what
+/// the generator emitted.
+pub fn stamp_tree(
+    mut tree: GeneratedTree,
+    service: crucible.ir.Service,
+    audience: crucible.ir.Audience,
+    package: crucible.codegen.common.PackageIdentity,
+    stamp: crucible.codegen.common.Stamp,
+) fails { CodegenError } {
+    for owned in [crucible.codegen.common.PROVENANCE_FILE.clone(), crucible.codegen.common.MODEL_FILE.clone()] {
+        if tree.contains(owned) { fail CodegenError.Output { message: "the generator emitted $owned, which provenance owns" } }
+    }
+    let records = crucible.codegen.common.package_records(service, audience, package, stamp, crucible.revision.recorded_revision(), tree.package_files()) catch {
+        crucible.codegen.common.ProvenanceError { message } => fail CodegenError.Output { message }
+    }
+    try {
+        tree.add(crucible.codegen.common.PROVENANCE_FILE, records.provenance)?
+        tree.add(crucible.codegen.common.MODEL_FILE, records.model)?
+    } catch {
+        TreeError { message } => fail CodegenError.Output { message }
+    }
+}
+
+/// The content digest of generated files, which are never executable.
+pub fn tree_digest(tree: GeneratedTree) -> str fails { crucible.codegen.common.ProvenanceError } {
+    crucible.codegen.common.content_digest(tree.package_files())?
+}
+
+/// The generated files' digest in the SDK language's provenance format.
+pub fn sdk_tree_digest(language: crucible.codegen.common.Language, tree: GeneratedTree) -> str fails { crucible.codegen.common.ProvenanceError } {
+    crucible.codegen.common.package_content_digest(language.wire_name(), tree.package_files())?
+}

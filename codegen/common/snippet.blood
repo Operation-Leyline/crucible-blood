@@ -1,0 +1,579 @@
+/// What a call snippet says, before any language spells it: the input value it sends, as a typed
+/// tree, the modelled error it handles, the pagination it follows, and the request headers the
+/// client adds (Rust `crucible_codegen_common::snippet`).
+///
+/// The value is the operation's first `example` with an input, and otherwise its generated sample
+/// (every member, so the snippet shows the whole input), less the idempotency and pagination input
+/// tokens. Each client generator renders a `SnippetCall` with its own naming functions, into the
+/// `snippet` and `paginatedSnippet` of `crucible.sdks/1` and the package README: the tree settles
+/// once what a model value means, so no generator re-reads model JSON.
+namespace crucible.codegen.common
+
+/// How deep a snippet's value may nest.
+priv const MAX_SNIPPET_DEPTH: u64 = 128
+
+/// A value of a shape, typed: what a native literal renders.
+@derive(Eq)
+pub struct ValueNode {
+    /// The shape the value is of: a member's target, or the root structure.
+    pub target: crucible.ir.ShapeId
+    pub kind: ValueKind
+}
+
+/// What a `ValueNode` holds.
+@derive(Eq)
+pub enum ValueKind {
+    /// An explicit null: a sparse collection's element, or a value the model leaves nullable.
+    Null
+    /// A union arm that carries nothing.
+    Unit
+    Boolean(bool)
+    String(str)
+    /// `byte`, `short`, `integer`, `long`, `float`, `double`, `bigInteger` and `bigDecimal`: the
+    /// number's exact decimal text.
+    Number { kind: crucible.ir.SimpleKind, text: str }
+    Timestamp(TimestampValue)
+    Blob(Vec<u8>)
+    Document(std.json.Value)
+    Enum(crucible.ir.EnumValue)
+    IntEnum(crucible.ir.IntEnumValue)
+    List(Vec<ValueNode>)
+    /// Entries in the value's order; keys are strings or enum values.
+    Map(Vec<ValueEntry>)
+    /// The members the value sets, in model order.
+    Structure(Vec<ValueField>)
+    /// The arm the value sets.
+    Union(Box<ValueField>)
+}
+
+/// One entry of a map value.
+@derive(Eq)
+pub struct ValueEntry {
+    pub key: ValueNode
+    pub value: ValueNode
+}
+
+/// One member a structure or union value sets.
+@derive(Eq)
+pub struct ValueField {
+    pub member: crucible.ir.Member
+    pub value: ValueNode
+}
+
+/// An instant, in each form a language constructs one from.
+@derive(Eq, Show)
+pub struct TimestampValue {
+    /// RFC 3339 in UTC, `2026-01-15T09:30:00Z`, with as many fraction digits as the value has.
+    pub rfc3339: str
+    /// Whole seconds since the Unix epoch, rounded down.
+    pub seconds: i64
+    /// Nanoseconds past `seconds`.
+    pub nanos: u32
+}
+
+/// Milliseconds since the epoch, rounded down: what JavaScript's `Date` holds.
+pub fn TimestampValue.millis(t: TimestampValue) -> i64 {
+    t.seconds.saturating_mul(1000).saturating_add((t.nanos / 1000000).to_i64())
+}
+
+/// Whether the instant is a calendar date with a four-digit year from 0001 to 9999: what RFC 3339
+/// parsers read. Another is built from its seconds and nanoseconds instead.
+pub fn TimestampValue.calendar(t: TimestampValue) -> bool {
+    // 0001-01-01T00:00:00Z and 10000-01-01T00:00:00Z.
+    t.seconds >= -62135596800 && t.seconds < 253402300800
+}
+
+/// Seconds since the epoch as decimal text: `1768469400`, or `1768469400.25` with a fraction.
+pub fn TimestampValue.epoch_text(t: TimestampValue) -> str {
+    if t.nanos == 0 { return "${t.seconds}" }
+    let digits = "${t.nanos}"
+    let fraction = "${std.text.repeat("0", 9 - digits.len())}$digits"
+    "${t.seconds}.${trim_end_byte(fraction, '0')}"
+}
+
+/// Whether the value is a structure, list, map or union: a renderer spreads one over several
+/// lines.
+pub fn ValueNode.is_aggregate(n: ValueNode) -> bool {
+    match n.kind {
+        .List(_) => true
+        .Map(_) => true
+        .Structure(_) => true
+        .Union(_) => true
+        _ => false
+    }
+}
+
+/// The value of `member` written as `value` in model form (member names, RFC 3339 or epoch
+/// timestamps, base64 blobs), typed by the member's target.
+pub fn member_value(service: crucible.ir.Service, member: crucible.ir.Member, value: std.json.Value) -> ValueNode {
+    member_node(service, member, value, 0)
+}
+
+priv fn member_node(service: crucible.ir.Service, member: crucible.ir.Member, value: std.json.Value, depth: u64) -> ValueNode {
+    let target = member.target.clone()
+    if value is .Null { return ValueNode { target, kind: .Null } }
+    let .Some(shape) = service.shape(member.target) else { return ValueNode { target, kind: .Document(value.clone()) } }
+    if depth > MAX_SNIPPET_DEPTH { return ValueNode { target, kind: .Document(value.clone()) } }
+    let kind: ValueKind = match shape {
+        .Unit { .. } => .Unit
+        .Simple(simple) => simple_value(service, member, simple.kind, value)
+        .Enum(e) => {
+            let text = crucible.ir.json_str(value) ?? ""
+            match e.values.find_index({ v => v.value == text }) {
+                .Some(i) => .Enum(e.values[i].clone())
+                .None => .String(text)
+            }
+        }
+        .IntEnum(e) => {
+            let text = crucible.ir.json_compact(value)
+            match e.values.find_index({ v => "${v.value}" == text }) {
+                .Some(i) => .IntEnum(e.values[i].clone())
+                .None => .Number { kind: .Integer, text }
+            }
+        }
+        .List(list) => {
+            let items: Vec<ValueNode> = []
+            if value is .List { items: elements } {
+                for i in 0..elements.len() { items.push(member_node(service, list.member, elements[i], depth + 1)) }
+            }
+            .List(items)
+        }
+        .Map(map) => {
+            let entries: Vec<ValueEntry> = []
+            if value is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    entries.push(ValueEntry {
+                        key: member_node(service, map.key, json_text(keys[i]), depth + 1),
+                        value: member_node(service, map.value, values[i], depth + 1),
+                    })
+                }
+            }
+            .Map(entries)
+        }
+        .Structure(s) => .Structure(structure_fields(service, s, value, depth))
+        .Union(s) => union_value(service, s, value, depth)
+    }
+    ValueNode { target, kind }
+}
+
+priv fn union_value(service: crucible.ir.Service, shape: crucible.ir.StructureShape, value: std.json.Value, depth: u64) -> ValueKind {
+    for m in shape.members {
+        if value.get_view(m.name) is .Some(set) {
+            return .Union(Box.new(ValueField { member: m.clone(), value: member_node(service, m, set, depth + 1) }))
+        }
+    }
+    .Document(value.clone())
+}
+
+/// The members `value` sets, in model order.
+priv fn structure_fields(service: crucible.ir.Service, shape: crucible.ir.StructureShape, value: std.json.Value, depth: u64) -> Vec<ValueField> {
+    let fields: Vec<ValueField> = []
+    if !(value is .Object { .. }) { return fields }
+    // A member the value leaves out takes its modelled default, written out: some languages'
+    // constructors (Ruby's, Swift's, PHP's, R's) require every member with a default, so a snippet
+    // that omitted one would fail before it sent anything.
+    for m in shape.members {
+        match value.get_view(m.name) {
+            .Some(set) => fields.push(ValueField { member: m.clone(), value: member_node(service, m, set, depth + 1) })
+            .None => if m.default is .Some(default) {
+                fields.push(ValueField { member: m.clone(), value: member_node(service, m, default, depth + 1) })
+            }
+        }
+    }
+    fields
+}
+
+/// A structure value of shape `id`: the members `value` sets, in model order.
+pub fn structure_value(service: crucible.ir.Service, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape, value: std.json.Value) -> ValueNode {
+    ValueNode { target: id.clone(), kind: .Structure(structure_fields(service, shape, value, 0)) }
+}
+
+priv fn simple_value(service: crucible.ir.Service, member: crucible.ir.Member, kind: crucible.ir.SimpleKind, value: std.json.Value) -> ValueKind {
+    match kind {
+        .Boolean => .Boolean(value == json_bool(true))
+        .String => .String(crucible.ir.json_str(value) ?? "")
+        .Timestamp => match timestamp_value(service, member, value) {
+            .Some(instant) => .Timestamp(instant.clone())
+            .None => .Document(value.clone())
+        }
+        .Blob => .Blob(base64_bytes(crucible.ir.json_str(value) ?? "") ?? [])
+        .Document => .Document(value.clone())
+        _ => {
+            let text = match value {
+                .Str { value: spelled } => spelled.clone()
+                _ => crucible.ir.json_compact(value)
+            }
+            // A `bigInteger` may be written `1e2` or `100e-2`; its digits, in full, are what every
+            // language's big integer parses.
+            if kind == .BigInteger && value is .Number { value: n } {
+                if crucible.ir.Decimal.parse(n) is .Some(d) {
+                    if d.integer_text() is .Some(whole) { text = whole.clone() }
+                }
+            }
+            .Number { kind, text }
+        }
+    }
+}
+
+priv fn timestamp_value(service: crucible.ir.Service, member: crucible.ir.Member, value: std.json.Value) -> Option<TimestampValue> {
+    let epoch = service.wire_example(member, value, .Some(.EpochSeconds))
+    let .Some(rfc3339) = crucible.ir.json_str(service.wire_example(member, value, .Some(.DateTime))) else { return .None }
+    let .Number { value: number } = epoch else { return .None }
+    let .Some(instant) = epoch_instant(number.text) else { return .None }
+    .Some(TimestampValue { rfc3339, seconds: instant.seconds, nanos: instant.nanos })
+}
+
+/// Epoch seconds as whole seconds, rounded down, and the nanoseconds past them.
+@derive(Copy, Eq, Show)
+pub struct EpochInstant {
+    pub seconds: i64
+    pub nanos: u32
+}
+
+/// Epoch seconds written as a JSON number (`1768469400`, `-0.25`, `1e-10`, `1.7e9`), exactly: no
+/// floating point, and a fraction finer than a nanosecond truncated toward zero, as the IR's own
+/// reading of a timestamp (which gives the RFC 3339 form) does.
+pub fn epoch_instant(text: str) -> Option<EpochInstant> {
+    let mantissa = text.clone()
+    let exponent: i64 = 0
+    let marker = find_text(text, "e", 0)
+    if marker.is_none() { marker = find_text(text, "E", 0) }
+    if marker is .Some(at) {
+        mantissa = slice_text(text, 0, at)
+        let spelled = slice_text(text, at + 1, text.len())
+        exponent = std.num.parse_i64(strip_prefix(spelled, "+") ?? spelled) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if exponent > 2147483647 || exponent < -2147483648 { return .None }
+    }
+    let negative = mantissa.starts_with("-")
+    if strip_prefix(mantissa, "-") is .Some(rest) {
+        mantissa = rest.clone()
+    } else if strip_prefix(mantissa, "+") is .Some(rest) {
+        mantissa = rest.clone()
+    }
+    let whole = mantissa.clone()
+    let fraction = ""
+    if split_once(mantissa, ".") is .Some(parts) {
+        let (before, after) = parts
+        whole = before.clone()
+        fraction = after.clone()
+    }
+    let spelled = "$whole$fraction"
+    if spelled.is_empty() || !all_digits(spelled) { return .None }
+    let digits = trim_start_byte(spelled, '0')
+    // The value is `digits * 10^scale` nanoseconds.
+    let scale = exponent - fraction.len().to_i64() + 9
+    if !digits.is_empty() && scale > 0 {
+        // Past an `i128` of nanoseconds, no instant a caller can hold.
+        if scale > 40 { return .None }
+        digits.push(std.text.repeat("0", scale.to_u64()))
+    } else if scale < 0 {
+        // Keep only the digits at or above a nanosecond.
+        digits = slice_text(digits, 0, digits.len().saturating_sub((0 - scale).to_u64()))
+    }
+    let split = digits.len().saturating_sub(9)
+    let high = slice_text(digits, 0, split)
+    let low = slice_text(digits, split, digits.len())
+    let seconds: i64 = if high.is_empty() { 0 } else { std.num.parse_i64(high) catch { std.Malformed { .. } | std.Overflow { .. } => return .None } }
+    let nanos: u32 = 0
+    for i in 0..low.len() { nanos = nanos * 10 + (low.byte(i) - '0').to_u32() }
+    if !negative { return .Some(EpochInstant { seconds, nanos }) }
+    if nanos == 0 { return .Some(EpochInstant { seconds: 0 - seconds, nanos: 0 }) }
+    .Some(EpochInstant { seconds: 0 - seconds - 1, nanos: 1000000000 - nanos })
+}
+
+/// The modelled error a snippet handles, and the member it reads.
+@derive(Eq)
+pub struct ErrorCase {
+    pub id: crucible.ir.ShapeId
+    pub shape: crucible.ir.StructureShape
+    /// The member a handler prints: `message` where the error has one, else its first member;
+    /// `.None` for an error without members.
+    pub read: Option<crucible.ir.Member> = .None
+}
+
+/// What a paginated snippet follows.
+@derive(Eq)
+pub struct SnippetPages {
+    pub paginated: crucible.ir.Paginated
+    /// The page's top-level output member holding its items, where the model names one directly on
+    /// the output.
+    pub items: Option<crucible.ir.Member> = .None
+}
+
+/// One operation's snippet, before a language spells it.
+@derive(Eq)
+pub struct SnippetCall {
+    pub operation: crucible.ir.Operation
+    /// The input structure's value: `.None` for an operation without input.
+    pub input: Option<ValueNode> = .None
+    /// The title of the example the input comes from; `.None` when it is the generated sample.
+    pub example: Option<str> = .None
+    pub output: Option<crucible.ir.StructureShape> = .None
+    pub error: Option<ErrorCase> = .None
+    pub pages: Option<SnippetPages> = .None
+    /// The call sends a bearer token: the operation is not anonymous and names a bearer scheme.
+    pub bearer: bool = false
+}
+
+/// The structure `id` names, if it does.
+pub fn structure_of(service: crucible.ir.Service, id: Option<crucible.ir.ShapeId>) -> Option<crucible.ir.StructureShape> {
+    let .Some(target) = id else { return .None }
+    let .Some(shape) = service.shape(target) else { return .None }
+    match shape {
+        .Structure(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Whether calls to `op` send a bearer token.
+pub fn sends_bearer(service: crucible.ir.Service, op: crucible.ir.Operation) -> bool {
+    !op.anonymous && has_bearer(service, op.auth)
+}
+
+/// The snippet for `operation` of `service` (the projected service the client is generated from).
+pub fn snippet_call(service: crucible.ir.Service, operation: crucible.ir.Operation) -> SnippetCall {
+    let call = SnippetCall { operation: operation.clone(), bearer: sends_bearer(service, operation) }
+    if operation.input is .Some(id) {
+        if structure_of(service, .Some(id.clone())) is .Some(shape) {
+            let example = operation.examples.find_index { e => e.input.is_some() }
+            let node = match example {
+                .Some(i) => {
+                    call.example = .Some(operation.examples[i].title.clone())
+                    structure_value(service, id, shape, operation.examples[i].input ?? .Null)
+                }
+                .None => structure_value(service, id, shape, shown_sample(service, operation, id, shape))
+            }
+            call.input = .Some(without_tokens(service, operation, node))
+        }
+    }
+    call.output = structure_of(service, operation.output)
+    call.error = error_case(service, operation)
+    if operation.paginated is .Some(paginated) {
+        let items: Option<crucible.ir.Member> = .None
+        if paginated.items is .Some(path) && call.output is .Some(output) {
+            if !path.contains(".") && output.member(path) is .Some(m) { items = .Some(m.to_owned()) }
+        }
+        call.pages = .Some(SnippetPages { paginated: paginated.clone(), items })
+    }
+    call
+}
+
+/// The operation's generated input, without a long optional value (a hundred-entry list, a long
+/// string its minimum length asks for), which would bury the call.
+priv fn shown_sample(service: crucible.ir.Service, operation: crucible.ir.Operation, id: crucible.ir.ShapeId, shape: crucible.ir.StructureShape) -> std.json.Value {
+    let sample = sample_structure(service, .Some(id.clone()), .Full, "input", text_members(operation.request))
+    let .Object { keys, values } = sample.value else { return sample.value }
+    let out = JsonObject.new()
+    for i in 0..keys.len() {
+        let needed = match shape.member(keys[i]) {
+            .Some(m) => m.required_without_default()
+            .None => true
+        }
+        if needed || crucible.ir.json_compact(values[i]).len() <= SAMPLE_BUDGET { out.push(keys[i], values[i].clone()) }
+    }
+    out.build()
+}
+
+/// The error a snippet handles: an example's, where the operation declares it, else the first.
+priv fn error_case(service: crucible.ir.Service, operation: crucible.ir.Operation) -> Option<ErrorCase> {
+    let id: Option<crucible.ir.ShapeId> = .None
+    for example in operation.examples {
+        if id.is_none() && example.error is .Some(e) { id = .Some(e.shape.clone()) }
+    }
+    if id is .Some(named) {
+        if !operation.errors.contains(named) { id = .None }
+    }
+    if id.is_none() { id = operation.errors.get_cloned(0) }
+    let .Some(found) = id else { return .None }
+    let .Some(shape) = structure_of(service, .Some(found.clone())) else { return .None }
+    let read: Option<crucible.ir.Member> = match shape.member("message") {
+        .Some(m) => .Some(m.to_owned())
+        .None => shape.members.get_cloned(0)
+    }
+    .Some(ErrorCase { id: found.clone(), shape: shape.clone(), read })
+}
+
+/// `node` without its idempotency token or pagination input token, whether an example or a sample
+/// set it. A fixed idempotency token in copied code would replay one logical request forever, so
+/// the client fills a fresh one; a page token is one the service issued, so a sample's is refused
+/// as invalid, and the first page sends none. A page token with a modelled default keeps the
+/// member, at its default: that is the first page's value, and some languages' constructors
+/// require a defaulted member.
+priv fn without_tokens(service: crucible.ir.Service, operation: crucible.ir.Operation, move node: ValueNode) -> ValueNode {
+    let page_token: Option<str> = match operation.paginated {
+        .Some(p) => .Some(p.input_token.clone())
+        .None => .None
+    }
+    let .Structure(fields) = node.kind else { return node }
+    let kept: Vec<ValueField> = []
+    for f in fields {
+        if f.member.idempotency_token { continue }
+        if page_token == .Some(f.member.name.clone()) {
+            if f.member.default is .Some(default) {
+                kept.push(ValueField { member: f.member.clone(), value: member_value(service, f.member, default) })
+            }
+        } else {
+            kept.push(f.clone())
+        }
+    }
+    ValueNode { target: node.target.clone(), kind: .Structure(kept) }
+}
+
+/// The longest optional member value, as JSON text, a sampled snippet shows; a longer one is left
+/// out.
+priv const SAMPLE_BUDGET: u64 = 160
+
+/// The members a binding sends as text (labels, query parameters, headers), whose samples must
+/// survive HTTP's handling of text.
+pub fn text_members(b: crucible.ir.Bindings) -> Vec<str> {
+    let out = b.labels.clone()
+    for q in b.query { out.push(q.member.clone()) }
+    for h in b.headers { out.push(h.member.clone()) }
+    out
+}
+
+priv fn has_example_input(op: crucible.ir.Operation) -> bool {
+    op.examples.find_index { e => e.input.is_some() }.is_some()
+}
+
+/// The operation a package README shows: the first, by shape ID, with an example input and a
+/// read-only one first; else the first with input; else the first.
+pub fn showcase(service: crucible.ir.Service) -> Option<view crucible.ir.Operation> {
+    let ops = service.operations
+    let at = ops.find_index { op => op.readonly && has_example_input(op) }
+    if at.is_none() { at = ops.find_index { op => has_example_input(op) } }
+    if at.is_none() { at = ops.find_index { op => op.input.is_some() } }
+    service.operations.get_view(at ?? 0)
+}
+
+/// A README's pagination example: the first paginated operation, by shape ID, with an example
+/// input, so the guide pages through a request the model's author wrote; else the first paginated
+/// operation.
+pub fn paginated_operation(service: crucible.ir.Service) -> Option<view crucible.ir.Operation> {
+    let ops = service.operations
+    let at = ops.find_index { op => op.paginated.is_some() && has_example_input(op) }
+    if at.is_none() { at = ops.find_index { op => op.paginated.is_some() } }
+    let .Some(i) = at else { return .None }
+    service.operations.get_view(i)
+}
+
+/// `{SERVICE}_{suffix}`: the environment variable a snippet reads its endpoint (`ENDPOINT`) or
+/// bearer token (`TOKEN`) from, so no snippet holds a credential. `LeylineDbaas` gives
+/// `LEYLINE_DBAAS_TOKEN`.
+pub fn env_var(service: crucible.ir.Service, suffix: str) -> str {
+    let out = ""
+    let cs = scalars(service.id.name)
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if !is_ascii_alnum_scalar(c) {
+            if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+            continue
+        }
+        if i > 0 && is_ascii_upper_scalar(c) {
+            let previous = cs[i - 1]
+            let next = cs.get_cloned(i + 1) ?? 0
+            let boundary = is_ascii_lower_scalar(previous) || is_ascii_digit_scalar(previous) || is_ascii_lower_scalar(next)
+            if boundary && !out.ends_with("_") { out.push("_") }
+        }
+        out.push(std.text.from_scalar(if is_ascii_lower_scalar(c) { c - 32 } else { c }))
+    }
+    if !out.ends_with("_") { out.push("_") }
+    "$out$suffix"
+}
+
+/// A header the client adds beside the operation's own: what it sends, a note the sentence puts in
+/// parentheses after it, and the requests it goes on, where that is not every request.
+priv struct AddedHeader {
+    priv header: str
+    priv note: Option<str>
+    priv sent_on: Option<str>
+}
+
+priv fn added_header_list(service: crucible.ir.Service, middleware: Vec<SurfaceMiddleware>) -> Vec<AddedHeader> {
+    let headers: Vec<AddedHeader> = []
+    // Only operations that name a bearer scheme send the token: an anonymous one never asks for it.
+    let bearers: u64 = 0
+    for op in service.operations {
+        if sends_bearer(service, op) { bearers += 1 }
+    }
+    if bearers > 0 {
+        headers.push(AddedHeader {
+            header: "Authorization: Bearer <token>",
+            note: if bearers < service.operations.len() { .Some("except on anonymous operations") } else { .None },
+            sent_on: .None,
+        })
+    }
+    if service.api_version is .Some(version) {
+        headers.push(AddedHeader { header: "${service.version_header_name()}: $version", note: .None, sent_on: .None })
+    }
+    for m in middleware {
+        for header in m.headers {
+            headers.push(AddedHeader { header: header.clone(), note: .Some(m.name.clone()), sent_on: m.sent_on.clone() })
+        }
+    }
+    headers
+}
+
+/// A header as a code comment names it, or as a Markdown code span, its note in parentheses.
+priv fn added_header_text(added: AddedHeader, markdown: bool) -> str {
+    let header = if markdown { guide_code_span(added.header) } else { added.header.clone() }
+    match added.note {
+        .Some(note) => "$header (${if markdown { markdown_text(note) } else { note.clone() }})"
+        .None => header
+    }
+}
+
+/// What the client adds beside the operation's own headers, for a snippet's comment:
+/// `Authorization: Bearer` where the service has bearer auth, `Crucible-Version`, and each default
+/// middleware's headers.
+pub fn added_headers(service: crucible.ir.Service, middleware: Vec<SurfaceMiddleware>) -> Vec<str> {
+    let list = added_header_list(service, middleware)
+    [added_header_text(h, false) for h in list]
+}
+
+/// `added_headers` as one sentence, or `.None` when there are none: `The client sends
+/// Authorization: Bearer <token> and Crucible-Version: 2026-10-01 on every request, and
+/// x-amz-content-sha256 (content-sha256) on every POST, PUT and PATCH ...`. For a code comment;
+/// `added_headers_markdown` is the Markdown form.
+pub fn added_headers_sentence(service: crucible.ir.Service, middleware: Vec<SurfaceMiddleware>) -> Option<str> {
+    added_sentence(added_header_list(service, middleware), false)
+}
+
+/// `added_headers_sentence` with each header as a Markdown code span, which no model text in a
+/// header can close.
+pub fn added_headers_markdown(service: crucible.ir.Service, middleware: Vec<SurfaceMiddleware>) -> Option<str> {
+    added_sentence(added_header_list(service, middleware), true)
+}
+
+/// The headers that go on the same requests.
+priv struct HeaderGroup {
+    priv sent_on: Option<str>
+    priv headers: Vec<str>
+}
+
+/// The headers as one sentence: those sent on every request first, then each group a middleware
+/// sends on some requests only, with which.
+priv fn added_sentence(headers: Vec<AddedHeader>, markdown: bool) -> Option<str> {
+    let groups: Vec<HeaderGroup> = [HeaderGroup { sent_on: .None, headers: [] }]
+    for added in headers {
+        let text = added_header_text(added, markdown)
+        match groups.find_index({ g => g.sent_on == added.sent_on }) {
+            .Some(i) => groups[i].headers.push(text)
+            .None => groups.push(HeaderGroup { sent_on: added.sent_on.clone(), headers: [text] })
+        }
+    }
+    let clauses: Vec<str> = []
+    for g in groups {
+        if !g.headers.is_empty() { clauses.push("${and_list(g.headers)} on ${g.sent_on ?? "every request"}") }
+    }
+    if clauses.is_empty() { return .None }
+    .Some("The client sends ${std.text.join(clauses, ", and ")}.")
+}
+
+/// `a`, `a and b`, `a, b and c`.
+pub fn and_list(items: Vec<str>) -> str {
+    let n = items.len()
+    if n == 0 { return "" }
+    if n == 1 { return items[0].clone() }
+    "${std.text.join(items.slice(0, n - 1), ", ")} and ${items[n - 1]}"
+}
