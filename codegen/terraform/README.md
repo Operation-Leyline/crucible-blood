@@ -36,3 +36,5 @@ which leaves the client's own files out.
 
 - A lifecycle operation the service does not have is a diagnostic. Rust leaves the stage out.
 - An input nested more than 128 deep along a mapped path is a diagnostic.
+- A required input member the bindings leave out is a diagnostic also where a structure is met again
+  inside itself. Rust checks only its first level, so the provider would send an invalid request.
