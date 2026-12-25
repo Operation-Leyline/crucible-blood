@@ -178,10 +178,6 @@ KNOWN = [
         rf"(?:^crucible\.toml:\d+:\d+-\d+:\d+: |(?<=/m/crucible\.toml:)\d+:\d+: ){TOML_ERROR}(?= \{{)",
     ),
     Known(
-        "sessions", "*", "the Rust server stops (a panic) when asked about a place after 🦀 in a manifest",
-        r"^the server stopped with exit code 101$", "the server answered", only="rust",
-    ),
-    Known(
         "freeze", "* from Git", "`freeze --from` names the files of a commit by a temporary directory in Rust",
         r"\S*/\.tmp\w{6}(?=/)", "m", only="rust",
     ),
