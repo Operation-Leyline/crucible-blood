@@ -7,15 +7,22 @@ namespace crucible.wire
 pub const MAX_DEPTH: u64 = 128
 
 /// Parses exactly one JSON value from `bytes` (trailing data refused), nesting at most
-/// `MAX_DEPTH` levels; never traps on malformed, deep or non-UTF-8 input. Half a surrogate pair
-/// is refused, as serde_json does: `std.json` alone would store U+FFFD in its place.
+/// `MAX_DEPTH - 1` (127) containers (matching serde_json's recursion limit); never traps on
+/// malformed, deep or non-UTF-8 input. Half a surrogate pair is refused, as serde_json does:
+/// `std.json` alone would store U+FFFD in its place.
 pub fn parse_json(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
     // Container nesting is capped at `MAX_DEPTH - 1` (127), matching serde_json and guaranteeing
     // recursive walkers (`depth >= MAX_DEPTH`) never turn a leaf value into `null`.
-    let limit: u64 = MAX_DEPTH - 1u64
-    let value: std.json.Value = std.json.decode_value_bytes(bytes, limit)?
+    parse_json_with_depth(bytes, MAX_DEPTH - 1u64)?
+}
+
+/// Parses exactly one JSON value from `bytes` (trailing data refused), nesting at most
+/// `max_depth` containers. Use `parse_json` for untrusted caller input; larger bounds are
+/// intended only for server-written wrapper envelopes around already-validated values.
+pub fn parse_json_with_depth(bytes: [u8], max_depth: u64) -> std.json.Value fails { std.json.Bad } {
+    let value: std.json.Value = std.json.decode_value_bytes(bytes, max_depth)?
     if escapes_surrogate(bytes) {
-        let _ = std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: limit, surrogates: .Reject })?
+        let _ = std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth, surrogates: .Reject })?
     }
     value
 }
@@ -33,6 +40,11 @@ priv fn escapes_surrogate(bytes: [u8]) -> bool {
 /// Parses `bytes`, or `.None` when they are not exactly one JSON value.
 pub fn parse_json_opt(bytes: [u8]) -> Option<std.json.Value> {
     try { .Some(parse_json(bytes)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parses `bytes` with an explicit container depth limit, or `.None` when invalid.
+pub fn parse_json_opt_with_depth(bytes: [u8], max_depth: u64) -> Option<std.json.Value> {
+    try { .Some(parse_json_with_depth(bytes, max_depth)?) } catch { std.json.Bad { .. } => .None }
 }
 
 /// A JSON object from parallel key and value lists.
@@ -229,45 +241,103 @@ pub fn json_kind_name(v: std.json.Value) -> str {
     }
 }
 
+priv enum JsonWriteOp {
+    Value { value: std.json.Value }
+    Key { name: str }
+    Byte { ch: u8 }
+}
+
+/// Iterative RFC 8259 serializer over an in-memory `std.json.Value` (no recursion depth
+/// truncation, so server-constructed wrappers around deep caller documents never drop leaves).
+priv fn write_json_iter(root: std.json.Value, sorted: bool, normalize_numbers: bool, mut out: std.bytes.Bytes) {
+    let stack: Vec<JsonWriteOp> = [JsonWriteOp.Value { value: root.clone() }]
+    loop {
+        let op: Option<JsonWriteOp> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(item) = op else { break }
+        match item {
+            .Byte { ch } => out.push_byte(ch),
+            .Key { name } => {
+                std.json.push_str(mut out, name)
+                out.push_byte(':')
+            }
+            .Value { value } => match value {
+                std.json.Value.Object { keys, values } => {
+                    let n: u64 = std.num.min(keys.len(), values.len())
+                    out.push_byte('{')
+                    stack.push(JsonWriteOp.Byte { ch: '}' })
+                    if sorted {
+                        let order: Vec<u64> = sorted_key_order(keys, n)
+                        let kept: Vec<u64> = []
+                        for j in 0u64..order.len() {
+                            let .Some(i) = order.get_cloned(j) else { break }
+                            let last_of_run: bool = match order.get_cloned(j + 1u64) {
+                                .Some(next) => keys.get(next) != keys.get(i),
+                                .None => true,
+                            }
+                            if last_of_run {
+                                kept.push(i)
+                            }
+                        }
+                        let k: u64 = kept.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            let .Some(idx) = kept.get_cloned(k) else { break }
+                            stack.push(JsonWriteOp.Value { value: values.get(idx).clone() })
+                            stack.push(JsonWriteOp.Key { name: keys.get(idx).clone() })
+                            if k > 0u64 {
+                                stack.push(JsonWriteOp.Byte { ch: ',' })
+                            }
+                        }
+                    } else {
+                        let k: u64 = n
+                        while k > 0u64 {
+                            k -= 1u64
+                            stack.push(JsonWriteOp.Value { value: values.get(k).clone() })
+                            stack.push(JsonWriteOp.Key { name: keys.get(k).clone() })
+                            if k > 0u64 {
+                                stack.push(JsonWriteOp.Byte { ch: ',' })
+                            }
+                        }
+                    }
+                }
+                std.json.Value.List { items } => {
+                    out.push_byte('[')
+                    stack.push(JsonWriteOp.Byte { ch: ']' })
+                    let k: u64 = items.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        stack.push(JsonWriteOp.Value { value: items.get(k).clone() })
+                        if k > 0u64 {
+                            stack.push(JsonWriteOp.Byte { ch: ',' })
+                        }
+                    }
+                }
+                std.json.Value.Number { value: num } => {
+                    if normalize_numbers {
+                        out.push_str(serde_number_text(num.text))
+                    } else {
+                        out.push_str(num.text)
+                    }
+                }
+                _ => out.push_str(value.encode()),
+            },
+        }
+    }
+}
+
 /// Compact RFC 8259 text of `v`, normalizing numeric tokens as `serde_json` does.
 pub fn json_text(v: std.json.Value) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    write_json(v, mut out, 0u64)
+    write_json_iter(v, false, true, mut out)
     try { out.to_str()? } catch { std.Malformed { .. } => "null" }
 }
 
-priv fn write_json(v: std.json.Value, mut out: std.bytes.Bytes, depth: u64) {
-    if depth >= MAX_DEPTH {
-        out.push_str("null")
-        return
-    }
-    match v {
-        std.json.Value.Object { keys, values } => {
-            let n: u64 = std.num.min(keys.len(), values.len())
-            out.push_byte('{')
-            for i in 0u64..n {
-                if i > 0u64 {
-                    out.push_byte(',')
-                }
-                std.json.push_str(mut out, keys.get(i))
-                out.push_byte(':')
-                write_json(values.get(i), mut out, depth + 1u64)
-            }
-            out.push_byte('}')
-        }
-        std.json.Value.List { items } => {
-            out.push_byte('[')
-            for i in 0u64..items.len() {
-                if i > 0u64 {
-                    out.push_byte(',')
-                }
-                write_json(items.get(i), mut out, depth + 1u64)
-            }
-            out.push_byte(']')
-        }
-        std.json.Value.Number { value } => out.push_str(serde_number_text(value.text)),
-        _ => out.push_str(v.encode()),
-    }
+/// Sorted-key RFC 8259 wire JSON with `serde_json`-normalized numbers (used for MCP responses
+/// without altering `canonical_json` hashes stored in idempotency records or page tokens).
+pub fn canonical_wire_json(v: std.json.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json_iter(v, true, true, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "null" }
 }
 
 /// Appends `s` as a JSON string literal.
@@ -323,7 +393,6 @@ priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes, depth: u64)
             }
             out.push_byte(']')
         }
-        std.json.Value.Number { value } => out.push_str(serde_number_text(value.text)),
         _ => out.push_str(v.encode()),
     }
 }

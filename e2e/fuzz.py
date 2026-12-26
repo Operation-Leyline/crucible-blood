@@ -17,6 +17,7 @@ import re
 import signal
 import socket
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -219,6 +220,7 @@ class HttpPair:
         self.probe_raw, self.probe_status = health_probe_for(service)
         self.blood_rss_history = []
         self.rust_rss_history = []
+        self._lock = threading.Lock()
         self.start()
 
     def _launch(self, prog):
@@ -235,15 +237,20 @@ class HttpPair:
         self.blood_proc, self.blood_addr = self._launch(self.blood_prog)
         self.record_rss()
 
-    def restart_side(self, side):
-        if side == "blood":
-            if self.blood_proc in self.runner.servers.running:
-                self.runner.servers.end(self.blood_proc)
-            self.blood_proc, self.blood_addr = self._launch(self.blood_prog)
-        else:
-            if self.rust_proc in self.runner.servers.running:
-                self.runner.servers.end(self.rust_proc)
-            self.rust_proc, self.rust_addr = self._launch(self.rust_prog)
+    def restart_side(self, side, crashed_proc=None):
+        with self._lock:
+            if side == "blood":
+                if crashed_proc is not None and self.blood_proc is not crashed_proc:
+                    return
+                if self.blood_proc in self.runner.servers.running:
+                    self.runner.servers.end(self.blood_proc)
+                self.blood_proc, self.blood_addr = self._launch(self.blood_prog)
+            else:
+                if crashed_proc is not None and self.rust_proc is not crashed_proc:
+                    return
+                if self.rust_proc in self.runner.servers.running:
+                    self.runner.servers.end(self.rust_proc)
+                self.rust_proc, self.rust_addr = self._launch(self.rust_prog)
 
     def record_rss(self):
         br = rss_kib(self.blood_proc.pid) if self.blood_proc else None
@@ -394,9 +401,6 @@ def explained_by_known(case, part, theirs, ours):
     if "head" in case.tags and part == "content-length" and theirs is None and ours == "0":
         return True
     # pkg/http pre-routing checks explicitly in wire.KNOWN:
-    if "broken_escape" in case.tags and part in ("status", "body", "content-length", "content-type", "connection", "x-request-id", "x-crucible-error", "crucible-version", "vary"):
-        if ours == "400" or (theirs is not None and ours is not None):
-            return True
     if "large_header" in case.tags and ours == "431" and part == "status":
         return True
     if "long_request_line" in case.tags and ours == "414" and part == "status":
@@ -404,9 +408,6 @@ def explained_by_known(case, part, theirs, ours):
     if "empty_host" in case.tags:
         return True
     if "expect_100" in case.tags:
-        return True
-    # auth iat check (wire.KNOWN: Rust does not read `iat`)
-    if "future_iat" in case.tags:
         return True
     # WebSocket rules in wire.KNOWN:
     if case.area == "websocket":
@@ -484,6 +485,9 @@ def diff_answers(case, theirs, ours, raw_diffs=False):
         if ("long_request_line" in case.tags or first_line_len >= 8192) and ours.get("status") == "414":
             return []
         if "broken_escape" in case.tags and ours.get("status") == "400" and theirs.get("status") in ("400", "404", "405", "200"):
+            return []
+        # auth iat check (wire.KNOWN: Rust does not read `iat`, while Blood refuses invalid/future `iat` with 401)
+        if "future_iat" in case.tags and theirs.get("status") == "200" and ours.get("status") == "401":
             return []
     for part in sorted({*theirs, *ours}):
         rv, bv = theirs.get(part), ours.get(part)
@@ -667,16 +671,19 @@ class FuzzHarness:
             return None
 
         pair = self.get_http_pair(case.service)
-        r_ans, r_t, r_err = send_raw(pair.rust_addr, case.raw_rust, case.frames, timeout=self.timeout, half_close=case.half_close)
-        b_ans, b_t, b_err = send_raw(pair.blood_addr, case.raw_blood, case.frames, timeout=self.timeout, half_close=case.half_close)
+        with pair._lock:
+            r_proc, r_addr = pair.rust_proc, pair.rust_addr
+            b_proc, b_addr = pair.blood_proc, pair.blood_addr
+        r_ans, r_t, r_err = send_raw(r_addr, case.raw_rust, case.frames, timeout=self.timeout, half_close=case.half_close)
+        b_ans, b_t, b_err = send_raw(b_addr, case.raw_blood, case.frames, timeout=self.timeout, half_close=case.half_close)
 
-        if pair.blood_proc.poll() is not None:
-            code = pair.blood_proc.returncode
-            pair.restart_side("blood")
+        if b_proc.poll() is not None:
+            code = b_proc.returncode
+            pair.restart_side("blood", crashed_proc=b_proc)
             return "BLOOD_CRASH", f"blood {case.service} exited with code {code}", r_ans, b_ans
-        if pair.rust_proc.poll() is not None:
-            code = pair.rust_proc.returncode
-            pair.restart_side("rust")
+        if r_proc.poll() is not None:
+            code = r_proc.returncode
+            pair.restart_side("rust", crashed_proc=r_proc)
             return "RUST_CRASH", f"rust {case.service} exited with code {code}", r_ans, b_ans
         if b_err == "TimeoutError" and r_err != "TimeoutError":
             return "BLOOD_HANG", f"blood timed out ({b_t:.2f}s) while rust returned {r_ans.get('status')!r} in {r_t:.2f}s", r_ans, b_ans

@@ -280,6 +280,25 @@ EPOCH_TIMESTAMPS = (
 
 # ---- Area 1: http_line ---------------------------------------------------------------------
 
+def has_broken_escape(target_bytes):
+    """True when `target_bytes` contains a malformed `%` escape or non-UTF-8 percent byte that
+    `pkg/http` rejects before routing (see `wire.KNOWN`)."""
+    hex_digits = b"0123456789abcdefABCDEF"
+    i = 0
+    n = len(target_bytes)
+    while i < n:
+        if target_bytes[i] == 0x25:  # '%'
+            if i + 2 >= n or target_bytes[i + 1] not in hex_digits or target_bytes[i + 2] not in hex_digits:
+                return True
+            val = int(target_bytes[i + 1 : i + 3], 16)
+            if val >= 0x80 or val == 0x00 or val == 0x2F:
+                return True
+            i += 3
+        else:
+            i += 1
+    return False
+
+
 def gen_http_line(rng, index, ctx):
     mode = rng.randrange(10)
     if mode < 5:
@@ -412,7 +431,7 @@ def gen_http_line(rng, index, ctx):
         tb = mutate_bytes(rng, target.encode("latin-1"), max_edits=1)
         if b"\r" not in tb and b"\n" not in tb and b" " not in tb:
             target = tb
-            if b"%" in tb:
+            if has_broken_escape(tb):
                 tags.append("broken_escape")
             if not tb.startswith(b"/") or any(c < 0x21 or c > 0x7E or c in b'"<>\\^`{|}#[]' for c in tb):
                 check = "reject"
@@ -1320,7 +1339,8 @@ def gen_auth(rng, index, ctx):
         service = "auth"
         path = rng.choice(("/protected", "/public", "/bearer"))
         label, tok, ttags = rng.choice(pool)
-        tags.extend(ttags)
+        if path != "/public":
+            tags.extend(ttags)
         if rng.randrange(2) == 0:
             tok = mutate_jwt(rng, tok)
         if len(tok) > 8000:
@@ -1336,11 +1356,12 @@ def gen_auth(rng, index, ctx):
         service = "auth-headers"
         t1 = pool[0][1]
         label2, t2, ttags2 = rng.choice(pool)
-        tags.extend(ttags2)
         if rng.randrange(2):
             t2 = mutate_jwt(rng, t2)
         h1 = rng.choice((f"Bearer {t1}", f"Bearer {t2}", "", "Bearer bad", t1, None))
         h2 = rng.choice((f"Bearer {t1}", f"Bearer {t2}", "Basic dGVzdA==", "", None))
+        if h1 == f"Bearer {t2}" or h2 == f"Bearer {t2}":
+            tags.extend(ttags2)
         if (h1 is not None and len(h1) > 8000) or (h2 is not None and len(h2) > 8000):
             tags.append("large_header")
         hdrs = [("host", "service.example"), ("connection", "close")]
