@@ -380,6 +380,26 @@ SERDE_SYNTAX_RE = re.compile(
 )
 
 
+_BS_HEX_RE = re.compile(r"\\x[0-9a-f]{2}")
+
+
+def _same_ws_close_without_reason(theirs, ours):
+    """True when `ours` is a 4-byte close frame carrying the exact same 2-byte status code as
+    `theirs` with only the close reason omitted (matching `wire.KNOWN`)."""
+    if not (ours.startswith("\\x88\x02") and theirs.startswith("\\x88") and len(theirs) > 5):
+        return False
+    code_text = ours[5:]
+    if len(_BS_HEX_RE.sub("?", code_text).encode("utf-8")) != 2:
+        return False
+    if not theirs[5:].startswith(code_text):
+        return False
+    payload_len = ord(theirs[4])
+    if payload_len <= 2 or payload_len >= 126:
+        return False
+    reason = theirs[5 + len(code_text) :]
+    return len(reason.encode("utf-8")) == payload_len - 2
+
+
 def _is_pkg_http_error(ours, status, text, is_head=False):
     """True when Blood's `pkg/http` answered with its plain-text error `status` and `text`."""
     if ours.get("status") != status:
@@ -414,7 +434,7 @@ def explained_part_by_known(case, part, theirs, ours):
             if theirs.startswith("\\x88") and ours == "\\x88\x10\x03\\xeaprotocol error":
                 return "known:ws_proto_1002"
         if "ws_close_reason" in case.tags and part == "body" and theirs is not None and ours is not None:
-            if theirs.startswith("\\x88") and ours.startswith("\\x88"):
+            if _same_ws_close_without_reason(theirs, ours):
                 return "known:ws_close_reason"
         if "ws_too_large" in case.tags and part == "body" and theirs is not None and ours is not None:
             if theirs.replace("<ConnectionResetError>", "") == ours:
@@ -613,7 +633,7 @@ ACCEPTED_EXACT_DIFFS = (
         lambda c, r, b: "over_32_headers" in c.tags
         and r.get("status") in ("200", "400", "403")
         and _is_pkg_http_error(b, "431", "Request Header Fields Too Large\n"),
-        "RFC 9110 §15.5.32 33..100 headers: `pkg/http` caps `MAX_HEADERS = 32` (not configurable via `http.Config`) and answers 431; hyper allows up to 100",
+        "RFC 9110 §15.5.32 33..100 headers: `pkg/http`'s reactor opens connections with `Conn.open` defaults (`MAX_HEADERS = 32`; `Conn.with_limits` is not exposed via `http.Config` or `http.ServerConfig`) and answers 431; hyper allows up to 100",
     ),
     (
         "missing_host",
