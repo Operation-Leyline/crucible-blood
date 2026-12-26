@@ -69,6 +69,8 @@ api.example.com {
 
 The host does not know who is at the other end of a connection, and takes no address from a header. Limit rates and block addresses at the proxy.
 
+**Keep forwarded request heads within 8 KiB and 32 headers.** `pkg/http` `0.0.20` caps each accepted HTTP/1.1 connection at 8,192 bytes for the entire request head (request line, all headers and the trailing blank line) and 32 header lines, and neither limit is configurable yet. Larger heads or more headers are refused before reaching the service with `431 Request Header Fields Too Large` (or `414 URI Too Long` when the request target itself runs past 8,192 bytes). Strip unneeded proxy headers and avoid forwarding oversized cookies or bearer tokens to the service.
+
 ## A container
 
 `Dockerfile`:
@@ -98,5 +100,7 @@ The certificates are for outbound HTTPS, such as an issuer's keys. A service tha
 | `HostConfig.write_ms` | 30 seconds |
 | `AppConfig.body_limit` | 10 MiB |
 | `AppConfig.request_timeout_ms` | None |
+
+`pkg/http` `0.0.20` also fixes two HTTP/1.1 request-head limits on every accepted connection that `HostConfig` cannot raise: **8,192 bytes (8 KiB)** for the entire request head (request line, all headers and the trailing blank line) and **32 header lines**. Past either limit the host closes the connection with `431 Request Header Fields Too Large` (`414 URI Too Long` when the request target itself runs past 8,192 bytes).
 
 `log.Stderr` writes a line per record to standard error. `Middleware.ServiceLog`, `Middleware.Health` and `Middleware.Metrics` are in [Writing a service](services.md#the-layers-of-main).

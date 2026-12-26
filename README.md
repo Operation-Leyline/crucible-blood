@@ -248,6 +248,7 @@ Two rules decide what your list looks like:
 | One thread runs the HTTP host and every handler | A slow handler holds up all requests. Run [several processes on one port](docs/deployment.md#several-processes). |
 | A trap ends the process | An index out of range or an integer overflow in a handler loses every request in flight. Rust answers a panic with a 500. Run the service [under a supervisor](docs/deployment.md#a-supervisor). |
 | The server has no TLS | It serves HTTP/1.1 in the clear. Put [a proxy](docs/deployment.md#a-proxy-for-tls) in front. |
+| Request head is capped at 8 KiB and 32 headers | Fixed in `pkg/http` `0.0.20` (`431`, or `414` for a long target); Rust accepts larger heads and up to 100 headers. Keep forwarded proxy headers, cookies and bearer tokens within this limit (see [Deployment](docs/deployment.md#a-proxy-for-tls)). |
 | Outbound HTTPS is TLS 1.3 over IPv4 only | A key set or an API that offers only TLS 1.2 or only IPv6 cannot be reached. |
 | No wasm32 server | Rust's runtime also builds for wasm32. Blood's runs on Linux, over HTTP or on AWS Lambda. |
 | Declared authentication must be checked | A service whose model declares `auth` does not start when nothing checks it. Rust starts and serves everyone. See [Authentication](docs/auth.md). |
