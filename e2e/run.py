@@ -313,15 +313,45 @@ class Tally:
 
     def __init__(self):
         self.rows = []
+        self.group = None
 
     def add(self, pairing, passed, failed, said=""):
-        self.rows.append((pairing, passed, failed))
+        self.rows.append((self.group, pairing, passed, failed))
         say(f"{'ok' if passed and not failed else 'FAILED'}  {pairing}: {passed} passed, {failed} failed")
         if failed or not passed:
             say(said[-8000:])
 
+    def by_group(self):
+        order = []
+        totals = {}
+        for group, label, passed, failed in self.rows:
+            key = group if group is not None else label
+            if key not in totals:
+                order.append(key)
+                totals[key] = [0, 0]
+            totals[key][0] += passed
+            totals[key][1] += failed
+        return [(key, totals[key][0], totals[key][1]) for key in order]
+
+    def totals(self):
+        return (
+            sum(passed for _, _, passed, _ in self.rows),
+            sum(failed for _, _, _, failed in self.rows),
+        )
+
+    def format_summary(self):
+        lines = [""]
+        for _, pairing, passed, failed in self.rows:
+            lines.append(f"{passed:5} passed {failed:3} failed  {pairing}")
+        lines.append("")
+        for group, passed, failed in self.by_group():
+            lines.append(f"{passed:5} passed {failed:3} failed  pairing {group}")
+        total_passed, total_failed = self.totals()
+        lines.append(f"{total_passed:5} passed {total_failed:3} failed  overall")
+        return lines
+
     def failed(self):
-        return not self.rows or any(failed or not passed for _, passed, failed in self.rows)
+        return not self.rows or any(failed or not passed for _, _, passed, failed in self.rows)
 
 
 class Run:
@@ -546,16 +576,19 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     run = Run(os.path.abspath(args.rust_repo))
     for name in args.pairings or PAIRINGS:
+        run.tally.group = name
         try:
             PAIRINGS[name](run)
         finally:
+            run.tally.group = None
             run.servers.stop()
     if {"wire", "lambda"} <= set(args.pairings or PAIRINGS):
         unused = [f"{key}: {why}" for key, (_, why) in wire.KNOWN.items() if key not in run.reasons]
+        run.tally.group = "known-differences"
         run.tally.add("accepted differences from Rust that still show", len(run.reasons), len(unused), "\n".join(unused))
-    say("")
-    for pairing, passed, failed in run.tally.rows:
-        say(f"{passed:4} passed {failed:3} failed  {pairing}")
+        run.tally.group = None
+    for line in run.tally.format_summary():
+        say(line)
     sys.exit(1 if run.tally.failed() else 0)
 
 

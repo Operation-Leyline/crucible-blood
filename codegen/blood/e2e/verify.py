@@ -312,6 +312,7 @@ def main():
                     write(f"{work}/gen/{name}/package.blood", manifest(name, SERVER_CAPS, SERVER_DEPS))
                 deps.append(dep(name, SERVER_CAPS if side == "server" else CLIENT_CAPS))
         golden(work, args.update_golden)
+        deps.append(dep("depot", SERVER_CAPS))
         write(f"{work}/gen/e2e/package.blood", manifest("e2e", SERVER_CAPS, deps))
         for file in ("weather.blood.txt", "features.blood.txt"):
             shutil.copy(f"{HERE}/{file}", f"{work}/gen/e2e/{file[:-4]}")

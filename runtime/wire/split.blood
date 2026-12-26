@@ -52,19 +52,60 @@ priv fn has_taken_member(members: Vec<MemberInfo>, bound: bool) -> bool {
     false
 }
 
+priv fn is_empty_taken(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => true,
+        std.json.Value.List { items } => items.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn push_payload_member(location: Location, v: std.json.Value, mut out: std.bytes.Bytes) -> bool fails { TextError } {
+    match location {
+        .Payload { media_type: _ } => {
+            match v {
+                std.json.Value.Str { value: text } => {
+                    let tb: [u8] = text
+                    let .Some(bytes) = decode_base64_standard(tb) else { fail TextError { message: PAYLOAD_IS_BASE64 } }
+                    out.push_bytes(bytes.view_of())
+                }
+                std.json.Value.Null => {}
+                _ => fail TextError { message: PAYLOAD_IS_BLOB },
+            }
+            true
+        }
+        .TextPayload { media_type: _ } => {
+            match v {
+                std.json.Value.Str { value: text } => {
+                    let tb: [u8] = text
+                    out.push_bytes(tb)
+                }
+                std.json.Value.Null => {}
+                _ => fail TextError { message: TEXT_PAYLOAD_IS_STRING },
+            }
+            true
+        }
+        .DocumentPayload { media_type: _ } => {
+            push_json_text(v, mut out)?
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The body of `value` (a structure's JSON object) without the members it binds, and those
 /// members with their values; null and empty-list bound members are left out entirely.
 /// `bound` takes labels and query parameters too, as a client request does.
 pub fn split_members(value: std.json.Value, members: Vec<MemberInfo>, type_name: Option<str>, bound: bool) -> Split fails { TextError } {
     let .Some(n) = json_object_len(value) else { fail TextError { message: NOT_A_STRUCTURE } }
-    let payload: bool = payload_member(members).is_some()
+    let payload: bool = has_payload_member(members)
     let taken: Vec<TakenMember> = Vec.new<TakenMember>()
     if !payload && type_name.is_none() && !has_taken_member(members, bound) {
         let buf_out: std.bytes.Bytes = std.bytes.Bytes.new()
         push_json_text(value, mut buf_out)?
         return Split { body: buf_out.into_vec(), taken }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: std.bytes.Bytes = if payload { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(json_capacity_hint(value)) }
     if !payload {
         out.push_byte('{')
     }
@@ -74,56 +115,27 @@ pub fn split_members(value: std.json.Value, members: Vec<MemberInfo>, type_name:
             for i in 0u64..n {
                 let key: str = keys.get(i)
                 let v: std.json.Value = values.get(i)
-                let member: Option<MemberInfo> = find_member(members, key)
+                let idx: Option<u64> = find_member_index(members, key)
                 if payload {
-                    match member {
-                        .Some(m) => {
-                            match m.location {
-                                .Payload { media_type: _ } => {
-                                    match v {
-                                        std.json.Value.Str { value: text } => {
-                                            let tb: [u8] = text
-                                            let .Some(bytes) = decode_base64_standard(tb) else { fail TextError { message: PAYLOAD_IS_BASE64 } }
-                                            out.push_bytes(bytes.view_of())
-                                        }
-                                        std.json.Value.Null => {}
-                                        _ => fail TextError { message: PAYLOAD_IS_BLOB },
-                                    }
-                                    continue
-                                }
-                                .TextPayload { media_type: _ } => {
-                                    match v {
-                                        std.json.Value.Str { value: text } => {
-                                            let tb: [u8] = text
-                                            out.push_bytes(tb)
-                                        }
-                                        std.json.Value.Null => {}
-                                        _ => fail TextError { message: TEXT_PAYLOAD_IS_STRING },
-                                    }
-                                    continue
-                                }
-                                .DocumentPayload { media_type: _ } => {
-                                    push_json_text(v, mut out)?
-                                    continue
-                                }
-                                _ => {}
+                    if idx is .Some(mi) {
+                        if members.get_view(mi) is .Some(m) {
+                            if push_payload_member(m.location, v, mut out)? {
+                                continue
                             }
                         }
-                        .None => {}
                     }
                 }
-                let take: bool = match member {
-                    .Some(m) => is_taken(m.location, bound),
+                let take: bool = match idx {
+                    .Some(mi) => match members.get_view(mi) {
+                        .Some(m) => is_taken(m.location, bound),
+                        .None => false,
+                    },
                     .None => false,
                 }
                 if take {
-                    let empty: bool = match v {
-                        std.json.Value.Null => true,
-                        std.json.Value.List { items } => items.len() == 0u64,
-                        _ => false,
-                    }
-                    if !empty {
-                        let .Some(m) = member else { continue }
+                    if !is_empty_taken(v) {
+                        let .Some(mi) = idx else { continue }
+                        let .Some(m) = members.get_cloned(mi) else { continue }
                         taken.push(TakenMember { member: m, value: v.clone() })
                     }
                     continue
@@ -137,7 +149,7 @@ pub fn split_members(value: std.json.Value, members: Vec<MemberInfo>, type_name:
                 first = false
                 std.json.push_str(mut out, key)
                 out.push_byte(':')
-                push_json_text(v, mut out)?
+                write_json_value(v, false, true, mut out, 0u64)
             }
         }
         _ => fail TextError { message: NOT_A_STRUCTURE },
@@ -160,16 +172,71 @@ pub fn split_members(value: std.json.Value, members: Vec<MemberInfo>, type_name:
 
 /// A structure written with its header members taken out (Rust `split::write_typed`), and
 /// `"__type": type_name` appended when one is given: how an error body names its error.
+///
+/// Header members are formatted directly from borrowed values without allocating `TakenMember`
+/// copies or cloning `MemberInfo`.
 pub fn split_write(value: std.json.Value, members: Vec<MemberInfo>, type_name: Option<str>) -> SplitOutput fails { TextError } {
-    let s: Split = split_members(value, members, type_name, false)?
+    let .Some(n) = json_object_len(value) else { fail TextError { message: NOT_A_STRUCTURE } }
+    let payload: bool = has_payload_member(members)
     let headers: Vec<HeaderField> = Vec.new<HeaderField>()
-    for i in 0u64..s.taken.len() {
-        let .Some(t) = s.taken.get_cloned(i) else { break }
-        let .Some(name) = t.member.location.header_name() else { continue }
-        let text: str = header_text(t.value, t.member.scalar)?
-        headers.push(HeaderField { name, value: text })
+    if !payload && type_name.is_none() && !has_taken_member(members, false) {
+        let buf_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_json_text(value, mut buf_out)?
+        return SplitOutput { body: buf_out.into_vec(), headers }
     }
-    SplitOutput { body: s.body, headers }
+    let out: std.bytes.Bytes = if payload { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(json_capacity_hint(value)) }
+    if !payload {
+        out.push_byte('{')
+    }
+    let first: bool = true
+    match value {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..n {
+                let key: str = keys.get(i)
+                let v: std.json.Value = values.get(i)
+                let idx: Option<u64> = find_member_index(members, key)
+                if idx is .Some(mi) {
+                    if members.get_view(mi) is .Some(m) {
+                        if payload && push_payload_member(m.location, v, mut out)? {
+                            continue
+                        }
+                        if m.location is .Header { name } {
+                            if !is_empty_taken(v) {
+                                let text: str = header_text(v, m.scalar)?
+                                headers.push(HeaderField { name: name.clone(), value: text })
+                            }
+                            continue
+                        }
+                    }
+                }
+                if payload {
+                    fail TextError { message: BESIDE_PAYLOAD }
+                }
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                write_json_value(v, false, true, mut out, 0u64)
+            }
+        }
+        _ => fail TextError { message: NOT_A_STRUCTURE },
+    }
+    if !payload {
+        match type_name {
+            .Some(name) => {
+                if !first {
+                    out.push_byte(',')
+                }
+                out.push_str("\"__type\":")
+                std.json.push_str(mut out, name)
+            }
+            .None => {}
+        }
+        out.push_byte('}')
+    }
+    SplitOutput { body: out.into_vec(), headers }
 }
 
 /// A modelled error's HTTP/JSON response: its body (members, header members removed, then
