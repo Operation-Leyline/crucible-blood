@@ -97,7 +97,16 @@ def detect_cpu_layout() -> dict:
     }
 
 
-def machine_info() -> dict:
+def rust_checkout_commit(rust_repo: Path) -> str:
+    """Actual git commit (plus `-dirty` on tracked changes) of the Rust checkout being built."""
+    head = reference.git(rust_repo, "rev-parse", "--short=12", "HEAD")
+    if not head:
+        return reference.COMMIT[:12]
+    changed = reference.git(rust_repo, "status", "--porcelain=v1", "--untracked-files=no")
+    return f"{head}-dirty" if changed else head
+
+
+def machine_info(rust_repo: Path) -> dict:
     layout = detect_cpu_layout()
     mem_total_kib = 0
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -134,7 +143,8 @@ def machine_info() -> dict:
     return {
         "date_utc": time.strftime("%Y-%m-%d", time.gmtime()),
         "crucible_blood_commit": git_head,
-        "rust_reference_commit": reference.COMMIT[:12],
+        "rust_reference_commit": rust_checkout_commit(rust_repo),
+        "rust_pinned_commit": reference.COMMIT[:12],
         "cpu_model": cpu_model,
         "physical_cores": layout["physical_cores"],
         "logical_cpus": layout["logical_cpus"],
@@ -433,21 +443,35 @@ def build_loadgen() -> Path:
     return out
 
 
-def ensure_generator() -> Path:
-    """Builds the Blood codegen driver once (cached by source digest)."""
-    gen_dir = WORK / "gen"
+def generator_source_stamp() -> str:
+    """SHA-256 digest of every source file that `verify.prepare` copies into the codegen driver."""
     h = hashlib.sha256()
-    for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release"):
+    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release"):
         root = REPO / folder
         for fdir, names, files in os.walk(root):
-            names.sort()
+            names[:] = sorted(n for n in names if n != "e2e")
             for fname in sorted(files):
                 if fname.endswith("_tests.blood"):
                     continue
                 p = Path(fdir) / fname
                 h.update(str(p.relative_to(REPO)).encode())
+                h.update(b"\0")
                 h.update(p.read_bytes())
-    stamp = h.hexdigest()
+                h.update(b"\0")
+    for rel in ("workspace.blood", "package.lock", "codegen/blood/e2e/driver.blood.txt"):
+        p = REPO / rel
+        if p.is_file():
+            h.update(rel.encode())
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def ensure_generator() -> Path:
+    """Builds the Blood codegen driver once (cached by source digest)."""
+    gen_dir = WORK / "gen"
+    stamp = generator_source_stamp()
     stamp_file = gen_dir / "stamp"
     driver = gen_dir / "driver"
     if driver.is_file() and stamp_file.is_file() and stamp_file.read_text() == stamp:
@@ -651,9 +675,10 @@ def start_server(
 
     procs: list[subprocess.Popen] = []
     log_files = []
+    cpus = layout["server_1"] if cores == 1 else layout["server_4"]
+    actual_workers = len(cpus)
     try:
-        if side == "blood" and cores == 4:
-            cpus = layout["server_4"]
+        if side == "blood" and actual_workers > 1:
             for idx, cpu in enumerate(cpus):
                 lf = open(WORK / f"srv-{side}-{mode}-{idx}.log", "w")
                 log_files.append(lf)
@@ -664,9 +689,9 @@ def start_server(
                 )
                 procs.append(p)
         else:
-            cpu_list = ",".join(str(c) for c in (layout["server_1"] if cores == 1 else layout["server_4"]))
+            cpu_list = ",".join(str(c) for c in cpus)
             if side == "rust":
-                env["BENCH_WORKERS"] = str(cores)
+                env["BENCH_WORKERS"] = str(actual_workers)
             lf = open(WORK / f"srv-{side}-{mode}.log", "w")
             log_files.append(lf)
             cmd = ["taskset", "-c", cpu_list, str(binary), mode, addr]
@@ -679,7 +704,7 @@ def start_server(
         for idx, p in enumerate(procs):
             line = p.stdout.readline() if p.stdout else ""
             if not line.startswith("listening on "):
-                log_path = WORK / (f"srv-{side}-{mode}-{idx}.log" if (side == "blood" and cores == 4) else f"srv-{side}-{mode}.log")
+                log_path = WORK / (f"srv-{side}-{mode}-{idx}.log" if (side == "blood" and actual_workers > 1) else f"srv-{side}-{mode}.log")
                 err = log_path.read_text()[-2000:] if log_path.is_file() else ""
                 raise RuntimeError(f"{side} {mode} failed to start: {line!r}\n{err}")
         return RunningServer(procs, port, log_files)
@@ -1089,9 +1114,16 @@ def run_calibration(loadgen: Path, layout: dict) -> dict:
         "expect_json_object": True,
     }
     for cores in (1, 4):
+        cpus = layout["server_1"] if cores == 1 else layout["server_4"]
+        actual_cores = len(cpus)
+        ckey = f"{actual_cores}c"
+        if ckey in results:
+            say(f"  [skipping duplicate {ckey} calibration on {layout['physical_cores']}-core host]")
+            continue
+        if actual_cores != cores:
+            say(f"  [WARNING: requested {cores}c calibration but host layout provides {actual_cores} server core(s) {cpus}]")
         port = pick_free_port()
         procs: list[subprocess.Popen] = []
-        cpus = layout["server_1"] if cores == 1 else layout["server_4"]
         try:
             for cpu in cpus:
                 p = subprocess.Popen(
@@ -1114,8 +1146,8 @@ def run_calibration(loadgen: Path, layout: dict) -> dict:
                     "p99_us": lg["latency_us"]["p99"],
                     "loadgen_cpu_pct": lg["cpu_pct"],
                 }
-                say(f"  dummy {cores}c c={c:<3d}: {lg['rps']:>9.0f} req/s  p50={lg['latency_us']['p50']:.1f}us  gen_cpu={lg['cpu_pct']:.1f}%")
-            results[f"{cores}c"] = per_conn
+                say(f"  dummy {ckey} c={c:<3d}: {lg['rps']:>9.0f} req/s  p50={lg['latency_us']['p50']:.1f}us  gen_cpu={lg['cpu_pct']:.1f}%")
+            results[ckey] = per_conn
         finally:
             RunningServer(procs, port, []).stop()
     return results
@@ -1218,8 +1250,15 @@ def run_start_and_rest(blood_bin: Path, rust_bin: Path, layout: dict, rounds: in
 
     rest: dict = {}
     for cores in (1, 4):
-        key = f"{cores}c"
-        rest[key] = {}
+        cpus = layout["server_1"] if cores == 1 else layout["server_4"]
+        actual_cores = len(cpus)
+        key = f"{actual_cores}c"
+        if key in rest:
+            say(f"  [skipping duplicate {key} resting memory on {layout['physical_cores']}-core host]")
+            continue
+        if actual_cores != cores:
+            say(f"  [WARNING: requested {cores}c resting memory but host layout provides {actual_cores} server core(s) {cpus}; using {actual_cores} worker(s) on both sides]")
+        rest[key] = {"actual_cores": actual_cores}
         for side, binary in (("blood", blood_bin), ("rust", rust_bin)):
             rss_vals, pss_vals = [], []
             for _ in range(rounds):
@@ -1278,7 +1317,14 @@ def run_server_benchmarks(
     total_disturbed_kept = 0
 
     for cores in cores_list:
-        ckey = f"{cores}c"
+        cpus = layout["server_1"] if cores == 1 else layout["server_4"]
+        actual_cores = len(cpus)
+        ckey = f"{actual_cores}c"
+        if ckey in results["workloads"]:
+            say(f"\n[skipping duplicate {ckey} server benchmark on {layout['physical_cores']}-core host]")
+            continue
+        if actual_cores != cores:
+            say(f"\n[WARNING: requested {cores}c but host layout provides {actual_cores} server core(s) {cpus}; running both Blood and Rust with {actual_cores} worker(s)]")
         results["workloads"][ckey] = {}
         for wname in selected:
             spec = specs[wname]
@@ -1732,6 +1778,9 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
     r_handler = r_inc_dir / "e2e/weather-service/src/operations/city/get_city.rs"
     b_orig = b_handler.read_text()
     r_orig = r_handler.read_text()
+    svc_needle = '"req-from-server"'
+    if svc_needle not in b_orig or svc_needle not in r_orig:
+        raise RuntimeError(f"expected handler needle {svc_needle} not found in weather service sources")
 
     svc_inc = {"blood": [], "rust": []}
     edit_seq = 0
@@ -1865,7 +1914,7 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     data: dict = json.loads(out_path.read_text()) if out_path.is_file() else {}
 
-    meta = machine_info()
+    meta = machine_info(rust_repo)
     layout = meta["layout"]
     data["meta"] = meta
     say(f"machine: {meta['physical_cores']} physical cores ({meta['logical_cpus']} logical, cgroup={meta['cgroup_cpus']}), "
