@@ -220,7 +220,7 @@ priv fn emit_enum(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: cr
     w.blank()
     w.line("/// The enum's JSON string.")
     w.open("pub fn $name.to_json(value: $name) -> std.json.Value {")
-    w.line("crucible.wire.json_str(value.text())")
+    w.line("crucible.wire.json_str_owned(value.text())")
     w.close("}")
     w.blank()
     if c.map_keys.contains(id) {
@@ -278,7 +278,7 @@ priv fn emit_int_enum(c: Contract, mut w: crucible.codegen.common.CodeWriter, id
     w.blank()
     w.line("/// The enum's JSON number.")
     w.open("pub fn $name.to_json(value: $name) -> std.json.Value {")
-    w.line("crucible.wire.json_number(\"$${value.number()}\")")
+    w.line("crucible.wire.json_i64(value.number().to_i64())")
     w.close("}")
     w.blank()
 }
@@ -352,10 +352,9 @@ priv fn emit_list(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: cr
     w.line("/// The list's JSON.")
     let parameter = if unique { ", unique: bool" } else { "" }
     w.open("pub fn write_$helper(value: $ty$parameter) -> std.json.Value ${row(fails)}{")
-    w.line("let items: std.Vec<std.json.Value> = []")
+    w.line("let items = crucible.wire.JsonList.with_capacity(value.len())")
     w.open("for item in value {")
     let write = c.write_value(list.member, if list.sparse { "present" } else { "item" })
-    if simple_kind(c.service, list.member.target) == .Some(.Document) { write.after = ".clone()" }
     if list.sparse {
         w.open("match item {")
         w.line(".Some(present) => items.push(${write.passed()})")
@@ -366,13 +365,38 @@ priv fn emit_list(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: cr
     }
     w.close("}")
     if unique {
-        w.open("if unique && !crucible.wire.values_unique(items) {")
+        w.open("if unique && !crucible.wire.values_unique_slice(items.as_slice()) {")
         w.line("fail crucible.wire.DecodeError.data(\"items must be unique\")")
         w.close("}")
     }
-    w.line("crucible.wire.list_from(move items)")
+    w.line("items.finish()")
     w.close("}")
     w.blank()
+    if c.movable.contains(id) {
+        w.line("/// The list's JSON, consuming `value` without cloning its items.")
+        w.open("pub fn into_json_$helper(move value: $ty$parameter) -> std.json.Value ${row(fails)}{")
+        w.line("let items = crucible.wire.JsonList.with_capacity(value.len())")
+        w.open("for item in move value {")
+        if list.sparse {
+            let moved = c.move_write_value(list.member, "present", false)
+            w.open("match move item {")
+            w.line(".Some(present) => items.push(${moved.passed()})")
+            w.line(".None => items.push(std.json.Value.Null)")
+            w.close("}")
+        } else {
+            let moved = c.move_write_value(list.member, "item", false)
+            w.line("items.push(${moved.passed()})")
+        }
+        w.close("}")
+        if unique {
+            w.open("if unique && !crucible.wire.values_unique_slice(items.as_slice()) {")
+            w.line("fail crucible.wire.DecodeError.data(\"items must be unique\")")
+            w.close("}")
+        }
+        w.line("items.finish()")
+        w.close("}")
+        w.blank()
+    }
 }
 
 priv fn row(fails: bool) -> str {
@@ -417,35 +441,105 @@ priv fn emit_map(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: cru
     w.line("out")
     w.close("}")
     w.blank()
+    let fails = c.fallible.contains(id)
     w.line("/// The map's JSON, its keys in order.")
-    w.open("pub fn write_$helper(value: $ty) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    w.open("pub fn write_$helper(value: $ty) -> std.json.Value ${row(fails)}{")
     if secure {
         w.line("let names: ${key_vec(c, map)} = value.keys()")
         w.line("names.sort()")
-    }
-    w.line("let out = std.json.object()")
-    // `json_str` keeps no view of the map. A sparse map's value is copied out before it is matched.
-    let text_value = secure && !map.sparse && c.service.shape(map.value.target) is .Some(.Simple(s)) && s.kind == .String
-    let item = if text_value { "item.to_owned()" } else { "item" }
-    if secure {
-        w.open("for name in names {")
+        w.line("let out = crucible.wire.JsonObject.with_capacity(names.len())")
+        let key_iter = if keyed_by_enum { "for name in names {" } else { "for name in move names {" }
+        let key_arg = if keyed_by_enum { "name.text()" } else { "move name" }
+        w.open(key_iter)
         w.line("let std.Option.Some(item) = value.${c.map_getter(map)}(name) else { continue }")
-    } else {
-        w.open("for (name, item) in value.entries_cloned() {")
-    }
-    let text = if keyed_by_enum { "name.text()" } else { "name" }
-    if map.sparse {
-        w.open("match item {")
-        w.line(".Some(present) => out.push($text, ${c.write_value(map.value, "present").passed()})")
-        w.line(".None => out.push($text, std.json.Value.Null)")
+        if map.sparse {
+            let owned_entry = simple_kind(c.service, map.value.target).is_some()
+            let expr = if owned_entry && c.movable.contains(map.value.target) {
+                c.move_write_value(map.value, "present", false)
+            } else {
+                c.write_value(map.value, "present")
+            }
+            w.open(if owned_entry && c.movable.contains(map.value.target) { "match move item {" } else { "match item {" })
+            w.line(".Some(present) => out.push_owned($key_arg, ${expr.passed()})")
+            w.line(".None => out.push_owned($key_arg, std.json.Value.Null)")
+            w.close("}")
+        } else {
+            let val_kind = simple_kind(c.service, map.value.target)
+            let expr = if val_kind == .Some(.String) {
+                Expression { text: "crucible.wire.json_str_owned(item.to_owned())", fails: false }
+            } else if val_kind == .Some(.Document) {
+                Expression { text: "item.to_owned()", fails: false }
+            } else {
+                c.write_value(map.value, "item")
+            }
+            if keyed_by_enum {
+                w.line("out.push_owned($key_arg, ${expr.passed()})")
+            } else {
+                w.line("let entry: std.json.Value = ${expr.passed()}")
+                w.line("out.push_owned($key_arg, move entry)")
+            }
+        }
         w.close("}")
     } else {
-        w.line("out.push($text, ${c.write_value(map.value, item).passed()})")
+        w.line("let out = crucible.wire.JsonObject.with_capacity(value.len())")
+        w.open("value.for_each { name, item =>")
+        let push_fn = if keyed_by_enum { "push_owned" } else { "push" }
+        let key_arg = if keyed_by_enum { "name.text()" } else { "name" }
+        if map.sparse {
+            w.open("match item {")
+            w.line(".Some(present) => out.$push_fn($key_arg, ${c.write_value(map.value, "present").passed()})")
+            w.line(".None => out.$push_fn($key_arg, std.json.Value.Null)")
+            w.close("}")
+        } else {
+            w.line("out.$push_fn($key_arg, ${c.write_value(map.value, "item").passed()})")
+        }
+        w.close("}")
     }
-    w.close("}")
     w.line("out.finish()")
     w.close("}")
     w.blank()
+    if c.movable.contains(id) {
+        w.line("/// The map's JSON, its keys in order, consuming `value` without cloning its entries.")
+        w.open("pub fn into_json_$helper(move value: $ty) -> std.json.Value ${row(fails)}{")
+        if secure {
+            w.line("let names: ${key_vec(c, map)} = value.keys()")
+            w.line("names.sort()")
+            w.line("let out = crucible.wire.JsonObject.with_capacity(names.len())")
+            let key_iter = if keyed_by_enum { "for name in names {" } else { "for name in move names {" }
+            let key_arg = if keyed_by_enum { "name.text()" } else { "move name" }
+            w.open(key_iter)
+            w.line("let std.Option.Some(item) = value.remove(name) else { continue }")
+            if map.sparse {
+                let expr = c.move_write_value(map.value, "present", false)
+                w.open(if c.movable.contains(map.value.target) { "match move item {" } else { "match item {" })
+                w.line(".Some(present) => out.push_owned($key_arg, ${expr.passed()})")
+                w.line(".None => out.push_owned($key_arg, std.json.Value.Null)")
+                w.close("}")
+            } else {
+                let expr = c.move_write_value(map.value, "item", false)
+                w.line("out.push_owned($key_arg, ${expr.passed()})")
+            }
+            w.close("}")
+        } else {
+            w.line("let out = crucible.wire.JsonObject.with_capacity(value.len())")
+            let key_arg = if keyed_by_enum { "name.text()" } else { "move name" }
+            w.open("while value.pop_first() is .Some((name, item)) {")
+            if map.sparse {
+                let expr = c.move_write_value(map.value, "present", false)
+                w.open(if c.movable.contains(map.value.target) { "match move item {" } else { "match item {" })
+                w.line(".Some(present) => out.push_owned($key_arg, ${expr.passed()})")
+                w.line(".None => out.push_owned($key_arg, std.json.Value.Null)")
+                w.close("}")
+            } else {
+                let expr = c.move_write_value(map.value, "item", false)
+                w.line("out.push_owned($key_arg, ${expr.passed()})")
+            }
+            w.close("}")
+        }
+        w.line("out.finish()")
+        w.close("}")
+        w.blank()
+    }
 }
 
 /// Whether a value is a number, a boolean or an instant, which is copied out of a map.
@@ -524,16 +618,40 @@ pub fn Contract.write_value(c: Contract, member: crucible.ir.Member, value: str)
         .Simple(s) => match s.kind {
             .Boolean => Expression { text: "crucible.wire.json_bool($value)", fails: false }
             .String => Expression { text: "crucible.wire.json_str($value)", fails: false }
-            .Byte | .Short | .Integer | .Long => Expression { text: "crucible.wire.json_number(\"$${$value}\")", fails: false }
+            .Byte | .Short | .Integer => Expression { text: "crucible.wire.json_i64($value.to_i64())", fails: false }
+            .Long => Expression { text: "crucible.wire.json_i64($value)", fails: false }
             .Float => Expression { text: "finite_f32_json($value)", fails: true }
             .Double => Expression { text: "finite_f64_json($value)", fails: true }
-            .BigInteger => Expression { text: "crucible.wire.json_number($value.text())", fails: false }
-            .BigDecimal => Expression { text: "crucible.wire.json_number(crucible.wire.decimal_text($value))", fails: false }
+            .BigInteger => Expression { text: "crucible.wire.json_number_owned($value.text())", fails: false }
+            .BigDecimal => Expression { text: "crucible.wire.json_number_owned(crucible.wire.decimal_text($value))", fails: false }
             .Timestamp => Expression { text: "crucible.wire.write_timestamp($value, ${timestamp_format(c.service.document_timestamp_format(member))})", fails: true }
             .Blob => Expression { text: "crucible.wire.blob_to_json($value)", fails: false }
-            .Document => Expression { text: value.clone(), fails: false }
+            .Document => Expression { text: "$value.clone()", fails: false }
         }
         _ => Expression { text: "$value.to_json()", fails }
+    }
+}
+
+/// The JSON of owned `value`, moving movable targets instead of cloning.
+pub fn Contract.move_write_value(c: Contract, member: crucible.ir.Member, value: str, is_boxed: bool) -> Expression {
+    let id = member.target
+    if !c.movable.contains(id) {
+        let open = if is_boxed { ".view()" } else { "" }
+        return c.write_value(member, "$value$open")
+    }
+    let owned = if is_boxed { "$value.take()" } else { "move $value" }
+    let fails = c.fallible.contains(id)
+    let unique = if c.unique.contains(id) { ", ${member.constraints.unique_items}" } else { "" }
+    let .Some(shape) = c.service.shape(id) else { return Expression { text: owned, fails: false } }
+    match shape {
+        .List(_) | .Map(_) => Expression { text: "into_json_${c.helpers.get(id) ?? ""}($owned$unique)", fails }
+        .Simple(s) => match s.kind {
+            .String => Expression { text: "crucible.wire.json_str_owned($owned)", fails: false }
+            .Document => Expression { text: owned, fails: false }
+            _ => c.write_value(member, value)
+        }
+        .Structure(_) | .Union(_) => Expression { text: "${type_name(id.name)}.into_json($owned)", fails }
+        _ => c.write_value(member, value)
     }
 }
 
@@ -783,7 +901,13 @@ priv fn write_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, 
     w.line("/// The structure's JSON object.")
     let parameter = if shape.members.is_empty() { "_value" } else { "value" }
     w.open("pub fn $name.to_json($parameter: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
-    w.line("let out = std.json.object()")
+    if shape.members.is_empty() {
+        w.line("std.json.object().finish()")
+        w.close("}")
+        w.blank()
+        return
+    }
+    w.line("let out = crucible.wire.JsonObject.with_capacity(${shape.members.len()})")
     for m in shape.members {
         let field = "value.${field_name(m.name)}"
         let key = literal(m.name)
@@ -801,6 +925,36 @@ priv fn write_structure(c: Contract, mut w: crucible.codegen.common.CodeWriter, 
                 w.line(".Absent => {}")
                 w.line(".Null => out.push($key, std.json.Value.Null)")
                 w.line(".Value { value: item } => out.push($key, ${c.write_value(m, "item$open").at(at)})")
+                w.close("}")
+            }
+        }
+    }
+    w.line("out.finish()")
+    w.close("}")
+    w.blank()
+    if !c.movable.contains(id) { return }
+    w.line("/// The structure's JSON object, consuming `value` without cloning its fields.")
+    w.open("pub fn $name.into_json(move value: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    w.line("let out = crucible.wire.JsonObject.with_capacity(${shape.members.len()})")
+    for m in shape.members {
+        let field = "value.${field_name(m.name)}"
+        let key = literal(m.name)
+        let at = "within_member($key)"
+        let is_boxed = c.is_boxed(id, m)
+        let moves = c.movable.contains(m.target)
+        let subject = if moves { "move $field" } else { field.clone() }
+        match presence(m) {
+            .Required => w.line("out.push($key, ${c.move_write_value(m, field, is_boxed).at(at)})")
+            .Optional => {
+                w.open("if $subject is .Some(item) {")
+                w.line("out.push($key, ${c.move_write_value(m, "item", is_boxed).at(at)})")
+                w.close("}")
+            }
+            .Clearable => {
+                w.open("match $subject {")
+                w.line(".Absent => {}")
+                w.line(".Null => out.push($key, std.json.Value.Null)")
+                w.line(".Value { value: item } => out.push($key, ${c.move_write_value(m, "item", is_boxed).at(at)})")
                 w.close("}")
             }
         }
@@ -908,7 +1062,7 @@ priv fn write_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: 
     let name = type_name(id.name)
     w.line("/// The union's JSON object: its one arm.")
     w.open("pub fn $name.to_json(value: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
-    w.line("let out = std.json.object()")
+    w.line("let out = crucible.wire.JsonObject.with_capacity(1)")
     w.open("match value {")
     for m in shape.members {
         let arm = literal(m.name)
@@ -916,7 +1070,22 @@ priv fn write_union(c: Contract, mut w: crucible.codegen.common.CodeWriter, id: 
         let binding = if is_unit(c.service, m.target) { "" } else { "(item)" }
         w.line(".${variant(m.name)}$binding => out.push($arm, ${c.write_value(m, "item$open").at("within_member($arm)")})")
     }
-    if c.client { w.line(".$unknown { name, value: item } => out.push(name, item)") }
+    if c.client { w.line(".$unknown { name, value: item } => out.push(name, item.clone())") }
+    w.close("}")
+    w.line("out.finish()")
+    w.close("}")
+    w.blank()
+    if !c.movable.contains(id) { return }
+    w.line("/// The union's JSON object: its one arm, consuming `value` without cloning.")
+    w.open("pub fn $name.into_json(move value: $name) -> std.json.Value ${row(c.fallible.contains(id))}{")
+    w.line("let out = crucible.wire.JsonObject.with_capacity(1)")
+    w.open("match move value {")
+    for m in shape.members {
+        let arm = literal(m.name)
+        let is_boxed = c.is_boxed(id, m)
+        let binding = if is_unit(c.service, m.target) { "" } else { "(item)" }
+        w.line(".${variant(m.name)}$binding => out.push($arm, ${c.move_write_value(m, "item", is_boxed).at("within_member($arm)")})")
+    }
     w.close("}")
     w.line("out.finish()")
     w.close("}")
