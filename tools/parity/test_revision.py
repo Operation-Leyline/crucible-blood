@@ -101,7 +101,10 @@ class Stamp(unittest.TestCase):
 
     def test_stamped_build_discards_its_temporary_store(self) -> None:
         self.commit(self.root)
-        self.built()
+        with (self.home / "bin/blood").open("a") as fake:
+            fake.write('mkdir -p "$BLOOD_DB" && touch "$BLOOD_DB/compiled"\n')
+        with mock.patch.dict(os.environ, BLOOD_DB="", TMPDIR=str(self.home)):
+            self.built()
         store = (self.home / "options.db").read_text().strip()
         self.assertTrue(store)
         self.assertFalse(Path(store).exists())

@@ -1607,7 +1607,7 @@ def run_timed_build(
 
 
 def prepare_blood_service_build_dir(rust_repo: Path, dst: Path) -> Path:
-    """Clean workspace matching e2e/weather_service with pre-fetched pkgs (no network)."""
+    """Prepare a clean e2e/weather_service workspace and fetch any missing packages."""
     driver = ensure_generator()
     gen_dir = driver.parent
     shutil.rmtree(dst, ignore_errors=True)
