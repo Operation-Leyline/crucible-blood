@@ -405,14 +405,8 @@ def explained_by_known(case, part, theirs, ours):
         return True
     if "long_request_line" in case.tags and ours == "414" and part == "status":
         return True
-    if "empty_host" in case.tags:
-        return True
-    if "expect_100" in case.tags:
-        return True
     # WebSocket rules in wire.KNOWN:
     if case.area == "websocket":
-        if "ws_broken_key" in case.tags:
-            return True
         if "ws_proto" in case.tags and part == "body" and theirs is not None and ours is not None:
             if theirs.startswith("\\x88") and ours == "\\x88\x10\x03\\xeaprotocol error":
                 return True
@@ -427,8 +421,6 @@ def explained_by_known(case, part, theirs, ours):
         if "lambda_unknown" in case.tags and part == "answer" and theirs is not None and ours is not None:
             if '"errorMessage"' in theirs and '"errorType":"Runtime.UnmarshalError"' in ours:
                 return True
-        if "lambda_streaming_invoke" in case.tags:
-            return True
         if "head_bad_json" in case.tags and part == "headers.content-length":
             return True
         if case.service == "lambda runner" and part == "headers.x-request-id" and theirs is None and ours == '"event-request"':
@@ -485,6 +477,18 @@ def diff_answers(case, theirs, ours, raw_diffs=False):
         if ("long_request_line" in case.tags or first_line_len >= 8192) and ours.get("status") == "414":
             return []
         if "broken_escape" in case.tags and ours.get("status") == "400" and theirs.get("status") in ("400", "404", "405", "200"):
+            return []
+        # pkg/http refuses an empty Host header with 400 before routing (wire.KNOWN)
+        if "empty_host" in case.tags and ours.get("status") == "400":
+            return []
+        # pkg/http reads an already-arrived body without emitting 100 Continue (wire.KNOWN)
+        if "expect_100" in case.tags and theirs.get("status") == "100" and ours.get("status") in ("200", "201", "204", "400", "401", "403", "404", "405"):
+            return []
+        # WebSocket Sec-WebSocket-Key validation (wire.KNOWN: Blood checks 16-byte base64 key and returns 400)
+        if "ws_broken_key" in case.tags and ours.get("status") == "400" and theirs.get("status") in ("101", "400"):
+            return []
+        # Streaming Lambda rejects direct invoke events without panicking (wire.KNOWN)
+        if "lambda_streaming_invoke" in case.tags and ours.get("posted") in ("/invocation/ID/response", "/invocation/ID/error") and ours.get("statusCode", "") != "500":
             return []
         # auth iat check (wire.KNOWN: Rust does not read `iat`, while Blood refuses invalid/future `iat` with 401)
         if "future_iat" in case.tags and theirs.get("status") == "200" and ours.get("status") == "401":
@@ -712,7 +716,7 @@ class FuzzHarness:
             if isinstance(obj, dict):
                 for key in list(obj.keys()):
                     smaller = {k: v for k, v in obj.items() if k != key}
-                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, lambda_event=json.dumps(smaller).encode(), tags=cur.tags, note=cur.note)
+                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, lambda_event=json.dumps(smaller).encode(), tags=cur.tags, check=cur.check, note=cur.note)
                     if still_fails(cand):
                         obj, cur = smaller, cand
             return cur
@@ -723,7 +727,7 @@ class FuzzHarness:
             i = 0
             while i < len(frames) and len(frames) > 1:
                 trial = frames[:i] + frames[i + 1 :]
-                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, cur.raw_rust, cur.raw_blood, frames=trial, half_close=cur.half_close, tags=cur.tags, note=cur.note)
+                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, cur.raw_rust, cur.raw_blood, frames=trial, half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
                 if still_fails(cand):
                     frames, cur = trial, cand
                 else:
@@ -748,7 +752,7 @@ class FuzzHarness:
                 continue
             trial_hdrs = hdr_lines[:i] + hdr_lines[i + 1 :]
             raw = b"\r\n".join([req_line, *trial_hdrs]) + b"\r\n\r\n" + body_b
-            cand = fuzz_cases.Case(cur.area, cur.service, cur.index, raw, half_close=cur.half_close, tags=cur.tags, note=cur.note)
+            cand = fuzz_cases.Case(cur.area, cur.service, cur.index, raw, half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
             if still_fails(cand):
                 hdr_lines, cur = trial_hdrs, cand
             else:
@@ -773,13 +777,13 @@ class FuzzHarness:
                 for key in list(parsed.keys()):
                     smaller = {k: v for k, v in parsed.items() if k != key}
                     nb = json.dumps(smaller).encode()
-                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(nb), half_close=cur.half_close, tags=cur.tags, note=cur.note)
+                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(nb), half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
                     if still_fails(cand):
                         parsed, body_b, cur = smaller, nb, cand
             # Try shortening raw body via binary halving if still large
             while len(body_b) > 32:
                 half = body_b[: len(body_b) // 2]
-                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(half), half_close=cur.half_close, tags=cur.tags, note=cur.note)
+                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(half), half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
                 if still_fails(cand):
                     body_b, cur = half, cand
                 else:
