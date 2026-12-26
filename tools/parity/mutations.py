@@ -139,8 +139,12 @@ def unseen_characters(rust_repo: Path) -> Case:
 def padded_doc_links() -> Case:
     """A space at the edge of a reference label still leaves a link to resolve."""
     model = '/// [ Ping.value ] and [the input][Ping.value ].\n' + sources.SERVICE
-    model += 'operation Ping { http POST "/ping" input { value: string } }\n'
-    lines = [["check", "m"], ["compile", "m", "--json"]]
+    model += '/// See [the call][ Ping], [ Ping ] and [ Ping ][].\noperation Ping { http POST "/ping" input { value: string } }\n'
+    lines = [
+        ["check", "m"], ["compile", "m", "--json"],
+        ["generate", "docs", "m", "--out", "docs"],
+        ["generate", "ts", "m", "--out", "ts", *PACKAGES["ts"]],
+    ]
     return Case("mutated models", "padded doc links", lines, files({"m/crucible.toml": MANIFEST, "m/shop.cru": model}))
 
 
