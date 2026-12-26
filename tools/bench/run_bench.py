@@ -999,6 +999,7 @@ def measure_one_stream_cell(
 
         load_before = read_loadavg()[0]
         stat0 = read_proc_stat()
+        throt0 = read_cgroup_throttled_us()
         srv_ticks0 = srv.total_cpu_ticks()
         t0 = time.monotonic()
 
@@ -1008,16 +1009,18 @@ def measure_one_stream_cell(
             "--host", "127.0.0.1", "--port", str(srv.port),
             "--sse", "--conn-close", "--streams", str(streams_count),
             "--expect-events", str(events_per_stream),
+            "--max-duration", "60",
             "--method", "POST", "--path", "/watch",
             "--header", "Content-Type: application/json",
             "--header", "Crucible-Version: v3",
             "--body", f'{{"choice":"{events_per_stream}"}}',
             "--expect-status", "200",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=90)
 
         t1 = time.monotonic()
         srv_ticks1 = srv.total_cpu_ticks()
+        throt1 = read_cgroup_throttled_us()
         stat1 = read_proc_stat()
         load_after = read_loadavg()[0]
         sampler.stop()
@@ -1038,7 +1041,8 @@ def measure_one_stream_cell(
             (stat1[f"cpu{c}"][0] - stat0[f"cpu{c}"][0]) for c in srv_sibs if f"cpu{c}" in stat1
         ) / hz
         ext_srv_cores = max(0.0, (srv_phys_busy_sec - srv_cpu_sec) / wall)
-        disturbed = (ext_srv_cores > 0.30) or (ext_total_cores > 6.5)
+        throttled_ms = (throt1 - throt0) / 1000.0
+        disturbed = (ext_srv_cores > 0.30) or (ext_total_cores > 6.5) or (throttled_ms > 50.0)
 
         rec = {
             "ttfe_p50_us": lg["ttfe_us"]["p50"],
@@ -1264,8 +1268,9 @@ def run_server_benchmarks(
 ) -> dict:
     specs = workload_specs(jwt_token)
     selected = list(specs.keys()) if workloads_filter is None else workloads_filter
-    results: dict = {"workloads": {}, "stream": {}, "repeated_rounds": 0}
+    results: dict = {"workloads": {}, "stream": {}, "repeated_rounds": 0, "disturbed_kept": 0}
     total_repeated = 0
+    total_disturbed_kept = 0
 
     for cores in cores_list:
         ckey = f"{cores}c"
@@ -1277,6 +1282,7 @@ def run_server_benchmarks(
                 say(f"\n--- {ckey} | {wname} | c={conns} ({rounds} alternating rounds) ---")
                 raw: dict[str, list[dict]] = {"blood": [], "rust": []}
                 cell_repeated = 0
+                cell_disturbed_kept = 0
                 for r in range(rounds):
                     for side, binary in (("blood", blood_bin), ("rust", rust_bin)):
                         chosen = None
@@ -1290,6 +1296,10 @@ def run_server_benchmarks(
                                 say(f"  [disturbed r={r+1} {side} ext_srv={rec['ext_srv_cores']} ext_tot={rec['ext_total_cores']}, retrying]")
                                 time.sleep(1.0)
                                 continue
+                            if disturbed:
+                                cell_disturbed_kept += 1
+                                total_disturbed_kept += 1
+                                say(f"  [WARNING: keeping disturbed r={r+1} {side} after 5 retries (ext_srv={rec['ext_srv_cores']} ext_tot={rec['ext_total_cores']})]")
                             chosen = rec
                             break
                         assert chosen is not None
@@ -1301,7 +1311,7 @@ def run_server_benchmarks(
                             f"cpu srv={chosen['server_cpu_pct']:>5.1f}% gen={chosen['loadgen_cpu_pct']:>5.1f}%"
                         )
 
-                cell_summary = {"repeated_rounds": cell_repeated}
+                cell_summary = {"repeated_rounds": cell_repeated, "disturbed_kept": cell_disturbed_kept}
                 for side in ("blood", "rust"):
                     rows = raw[side]
                     cell_summary[side] = {
@@ -1321,6 +1331,7 @@ def run_server_benchmarks(
         say(f"\n--- {ckey} | stream (POST /watch, 2000 events x 10 streams, {rounds} alternating rounds) ---")
         sraw: dict[str, list[dict]] = {"blood": [], "rust": []}
         s_repeated = 0
+        s_disturbed_kept = 0
         for r in range(rounds):
             for side, binary in (("blood", blood_bin), ("rust", rust_bin)):
                 chosen = None
@@ -1332,6 +1343,10 @@ def run_server_benchmarks(
                         say(f"  [disturbed stream r={r+1} {side}, retrying]")
                         time.sleep(1.0)
                         continue
+                    if disturbed:
+                        s_disturbed_kept += 1
+                        total_disturbed_kept += 1
+                        say(f"  [WARNING: keeping disturbed stream r={r+1} {side} after 5 retries]")
                     chosen = rec
                     break
                 assert chosen is not None
@@ -1340,7 +1355,12 @@ def run_server_benchmarks(
                     f"  r={r+1} {side:<5s}: ttfe_p50={chosen['ttfe_p50_us']:>6.1f}us p95={chosen['ttfe_p95_us']:>6.1f}us p99={chosen['ttfe_p99_us']:>6.1f}us | "
                     f"{chosen['events_per_sec']:>9.0f} ev/s | rss={chosen['peak_rss_kib']/1024:>5.1f}MiB"
                 )
-        s_summary = {"repeated_rounds": s_repeated, "events_per_stream": 2000, "streams_per_round": 10}
+        s_summary = {
+            "repeated_rounds": s_repeated,
+            "disturbed_kept": s_disturbed_kept,
+            "events_per_stream": 2000,
+            "streams_per_round": 10,
+        }
         for side in ("blood", "rust"):
             rows = sraw[side]
             s_summary[side] = {
@@ -1355,6 +1375,7 @@ def run_server_benchmarks(
         results["stream"][ckey] = s_summary
 
     results["repeated_rounds"] = total_repeated
+    results["disturbed_kept"] = total_disturbed_kept
     return results
 
 
@@ -1462,10 +1483,19 @@ def run_timed_build(
 
         # Wait until the real compiler/cargo binary actually starts (ignoring blood-slot/cargo-queue
         # bash/env wrappers) so queue wait time never pollutes wall_sec or load measurements.
+        # Use os.wait4(WNOHANG) rather than p.poll() so an early exit is reaped exactly once.
         t_start = t_submit
+        reaped = False
+        status = 0
+        rusage = None
         if wait_for_exes:
             started = False
-            while p.poll() is None:
+            while True:
+                wpid, st, ru = os.wait4(p.pid, os.WNOHANG)
+                if wpid == p.pid:
+                    status, rusage = st, ru
+                    reaped = True
+                    break
                 for pid in pids_in_pgid(pgid):
                     try:
                         exe_name = os.path.basename(os.path.realpath(f"/proc/{pid}/exe"))
@@ -1483,9 +1513,11 @@ def run_timed_build(
         stat0 = read_proc_stat()
         peak_rss_kib = 0
         peak_pss_kib = 0
-        while True:
-            wpid, status, rusage = os.wait4(p.pid, os.WNOHANG)
+        while not reaped:
+            wpid, st, ru = os.wait4(p.pid, os.WNOHANG)
             if wpid == p.pid:
+                status, rusage = st, ru
+                reaped = True
                 break
             pids = pids_in_pgid(pgid)
             if pids:
@@ -1495,6 +1527,7 @@ def run_timed_build(
                 if ps > peak_pss_kib:
                     peak_pss_kib = ps
             time.sleep(0.02)
+        assert rusage is not None
 
         t_end = time.monotonic()
         stat1 = read_proc_stat()
@@ -1641,7 +1674,7 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
     shutil.rmtree(build_root, ignore_errors=True)
     build_root.mkdir(parents=True, exist_ok=True)
 
-    results: dict = {"jobs": BUILD_JOBS, "rounds": rounds, "repeated_rounds": 0}
+    results: dict = {"jobs": BUILD_JOBS, "rounds": rounds}
     blood_env_clean = {**os.environ, "BLOOD_JOBS": str(BUILD_JOBS), "BLOOD_OBJ_CACHE": "0"}
     blood_env_inc = {**os.environ, "BLOOD_JOBS": str(BUILD_JOBS)}
     rust_env = {**os.environ, "CARGO_BUILD_JOBS": str(BUILD_JOBS), "RUSTC_WRAPPER": ""}
@@ -1865,7 +1898,7 @@ def main() -> None:
             loadgen, blood_bin, rust_bin, layout, jwks_path, jwt_token,
             cores_list, args.rounds, args.warmup, args.duration, wfilt,
         )
-        prev = data.setdefault("server", {"workloads": {}, "stream": {}, "repeated_rounds": 0})
+        prev = data.setdefault("server", {"workloads": {}, "stream": {}, "repeated_rounds": 0, "disturbed_kept": 0})
         for ckey, wmap in srv_res["workloads"].items():
             prev.setdefault("workloads", {}).setdefault(ckey, {}).update(wmap)
         for ckey, sdata in srv_res["stream"].items():
@@ -1876,6 +1909,12 @@ def main() -> None:
             for cmap in wmap.values()
             for cell in cmap.values()
         ) + sum(s.get("repeated_rounds", 0) for s in prev["stream"].values())
+        prev["disturbed_kept"] = sum(
+            cell.get("disturbed_kept", 0)
+            for wmap in prev["workloads"].values()
+            for cmap in wmap.values()
+            for cell in cmap.values()
+        ) + sum(s.get("disturbed_kept", 0) for s in prev["stream"].values())
         save()
     if args.mode in ("all", "steady"):
         data["steady"] = run_steady_memory(loadgen, blood_bin, rust_bin, layout, args.steady_minutes, jwt_token)

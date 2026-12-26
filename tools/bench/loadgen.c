@@ -647,7 +647,14 @@ static void *worker_main(void *arg) {
             tnow = now_ns();
             if ((tnow >= w->measure_end_ns && w->completed >= min_per_worker) || tnow >= w->hard_end_ns) {
                 /* Check if any connections are still mid-flight after 2s grace. */
-                if (tnow >= w->hard_end_ns + 2000000000ULL) break;
+                if (tnow >= w->hard_end_ns + 2000000000ULL) {
+                    for (int i = 0; i < w->num_conns; i++) {
+                        if (conns[i].fd >= 0) {
+                            record_error(w, "timed out waiting for response");
+                        }
+                    }
+                    break;
+                }
             }
             continue;
         }
@@ -880,16 +887,28 @@ static int run_sse_bench(const config_t *cfg) {
     struct rusage ru0, ru1;
     getrusage(RUSAGE_SELF, &ru0);
     uint64_t wall0 = now_ns();
+    double max_s = (cfg->max_duration_sec > 0.0) ? cfg->max_duration_sec : 60.0;
+    uint64_t deadline_ns = wall0 + (uint64_t)(max_s * 1e9);
 
     int fd = -1;
     char *rx = NULL;
     size_t rx_cap = 0;
 
     for (int run = 0; run < total_runs; run++) {
+        if (g_stop || now_ns() >= deadline_ns) {
+            snprintf(error_sample, sizeof(error_sample), "sse aborted/timed out before completing streams (%d/%d)", run, total_runs);
+            errors++;
+            break;
+        }
         if (fd < 0) {
             fd = socket(AF_INET, SOCK_STREAM, 0);
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 500000;
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             struct sockaddr_in addr;
             memset(&addr, 0, sizeof(addr));
             addr.sin_family = AF_INET;
@@ -907,7 +926,15 @@ static int run_sse_bench(const config_t *cfg) {
         uint64_t t0 = now_ns();
         size_t sent = 0;
         while (sent < cfg->req_len) {
+            if (g_stop || now_ns() >= deadline_ns) {
+                snprintf(error_sample, sizeof(error_sample), "sse send timed out");
+                errors++;
+                break;
+            }
             ssize_t w = send(fd, cfg->req_buf + sent, cfg->req_len - sent, MSG_NOSIGNAL);
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
             if (w <= 0) {
                 snprintf(error_sample, sizeof(error_sample), "sse send failed");
                 errors++;
@@ -931,8 +958,16 @@ static int run_sse_bench(const config_t *cfg) {
         memset(&sse, 0, sizeof(sse));
 
         while (chunk_state != 4) {
+            if (g_stop || now_ns() >= deadline_ns) {
+                snprintf(error_sample, sizeof(error_sample), "sse recv timed out (events=%d)", sse.events_seen);
+                errors++;
+                break;
+            }
             ensure_buf(&rx, &rx_cap, rx_len + 16384);
             ssize_t r = recv(fd, rx + rx_len, rx_cap - rx_len, 0);
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
             int qack = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
             if (r <= 0) {

@@ -48,7 +48,7 @@ Set `BLOOD_SLOT` to wrap `blood` invocations when sharing a memory-constrained m
 | OS | Linux 7.0.0 (`x86_64`) |
 | Toolchains | `blood 0.0.20`, `rustc 1.100.0` (release builds on both sides; note Blood keeps overflow checks enabled in release builds while Cargo disables them by default) |
 | Pinning | Server pinned to physical core `0` (1c) or physical cores `0,1,2,3` (4c; Blood runs 4 processes with `HostConfig.reuseport`, Rust runs 4 Tokio worker threads); load generator pinned to separate physical cores `4,5,6,7` |
-| Methodology | Alternating `A B A B` rounds, 5 valid rounds per server case (11 for startup, 3 for builds); rounds disturbed by external CPU activity on server cores or cgroup throttling are discarded and repeated; every response is validated for status, headers, and payload correctness |
+| Methodology | Alternating `A B A B` rounds: 5 rounds per server/stream case (11 for startup, 3 for builds). Server and stream rounds disturbed by external CPU activity on server cores or cgroup throttling are discarded and retried up to 5 times per round; any round that still remains disturbed on the final attempt is flagged (`disturbed_kept`) in the summary rather than silently treated as clean (on this shared host, a few short SSE rounds hit the 5-retry cap, reflected in the wider 4c SSE TTFE spread). Build rounds are not retried for background load; 1-minute load averages during each round and CPU time are reported alongside wall time. Every HTTP/SSE response is validated for status, headers, and payload correctness |
 
 ### 1. Load Generator Calibration (Dummy C Server)
 
@@ -166,7 +166,7 @@ Neither server leaks memory under sustained load.
 
 ### 6. Build Times and Peak Memory
 
-Release builds, `-j 6` (`BLOOD_JOBS=6`, `CARGO_BUILD_JOBS=6`), 3 alternating rounds per build type (0 disturbed repeats). Wall time is measured strictly from compiler process start to exit — queue wait times in the shared `cargo` queue or `blood-slot` are excluded and cross-checked against Cargo's own `Finished` timer (within 0.1–0.8 s on every round). Exact process-tree CPU time (`os.wait4`) and 1-minute load averages (`before -> after`) are reported beside wall time.
+Release builds, `-j 6` (`BLOOD_JOBS=6`, `CARGO_BUILD_JOBS=6`), 3 alternating rounds per build type (build rounds are not discarded or retried for background load because other workers run continuously on this shared host). Wall time is measured strictly from compiler process start to exit — queue wait times in the shared `cargo` queue or `blood-slot` are excluded and cross-checked against Cargo's own `Finished` timer (within 0.1–0.8 s on every round). Exact process-tree CPU time (`os.wait4`) and 1-minute load averages (`before -> after`) are reported beside wall time.
 
 | Build | Side | Wall time `[min..max]` | CPU time `[min..max]` | Peak RSS `[min..max]` | Peak PSS | Load during rounds |
 |---|---|---:|---:|---:|---:|---|
