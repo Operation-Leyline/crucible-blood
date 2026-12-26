@@ -13,8 +13,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import reference
+import run_parity
 
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = Path("compiler/revision/revision.blood")
@@ -24,6 +26,7 @@ FAKE_BLOOD = f"""#!/bin/sh
 cp {REVISION} "$4"
 shift 4
 echo "$*" > "$OPTIONS"
+echo "$BLOOD_DB" > "$OPTIONS.db"
 """
 
 
@@ -31,6 +34,16 @@ class Reference(unittest.TestCase):
     def test_the_cli_and_the_harness_name_one_commit(self) -> None:
         named = re.findall(r'const REFERENCE_REVISION: str = "(.*)"', (ROOT / REVISION).read_text())
         self.assertEqual(named, [reference.COMMIT])
+
+    def test_blood_pins_match_the_workspace(self) -> None:
+        [version] = re.findall(r'toolchain: "([0-9.]+)"', (ROOT / "workspace.blood").read_text())
+        self.assertIn(f'const BLOOD_TOOLCHAIN: str = "{version}"', (ROOT / REVISION).read_text())
+        for workflow in ("ci", "consumers"):
+            text = (ROOT / f".github/workflows/{workflow}.yml").read_text()
+            self.assertIn(f'BLOOD_VERSION: "{version}"', text)
+        self.assertIn(f"(Blood {version})", (ROOT / ".github/workflows/ci.yml").read_text())
+        refs = re.findall(r'ref: "refs/tags/v([^"]+)"', (ROOT / "package.lock").read_text())
+        self.assertEqual(set(refs), {version})
 
 
 class Stamp(unittest.TestCase):
@@ -68,6 +81,16 @@ class Stamp(unittest.TestCase):
         [value] = re.findall(r"const BUILD_REVISION: Option<str> = (.*)", out.read_text())
         return value
 
+    def test_parity_build_prefers_the_selected_toolchain(self) -> None:
+        default = self.home / ".blood/bin"
+        default.mkdir(parents=True)
+        (default / "blood").write_text("#!/bin/sh\nexit 1\n")
+        (default / "blood").chmod(0o755)
+        env = {"HOME": str(self.home), "PATH": f"{self.home}/bin:{os.environ['PATH']}", "OPTIONS": str(self.home / "options")}
+        with mock.patch.dict(os.environ, env), mock.patch.object(run_parity, "CACHE_DIR", self.home / "cache"):
+            built = run_parity.resolve_blood_bin("--blood-bin", None, "cli", ["blood", "build", "crucible.cli.main", "-o"])
+        self.assertEqual(built.read_text(), (ROOT / REVISION).read_text())
+
     def test_committed_source_names_its_commit(self) -> None:
         commit = self.commit(self.root)
         self.assertEqual(self.built("--dev"), f'.Some("{commit}")')
@@ -75,6 +98,13 @@ class Stamp(unittest.TestCase):
         (self.root / "docs/a.blood").write_text("b\n")
         self.assertEqual(self.built(), f'.Some("{commit}")')
         self.assertEqual(self.git(self.root, "status", "--porcelain"), "M docs/a.blood")
+
+    def test_stamped_build_discards_its_temporary_store(self) -> None:
+        self.commit(self.root)
+        self.built()
+        store = (self.home / "options.db").read_text().strip()
+        self.assertTrue(store)
+        self.assertFalse(Path(store).exists())
 
     def test_uncommitted_source_names_none(self) -> None:
         self.commit(self.root)

@@ -91,8 +91,6 @@ def prepare(work):
         shutil.copytree(f"{REPO}/{folder}", f"{work}/{folder}", ignore=shutil.ignore_patterns("*_tests.blood", "e2e"))
     for file in ("package.lock", "workspace.blood"):
         shutil.copy(f"{REPO}/{file}", work)
-    if os.path.isdir(f"{REPO}/.blood/pkgs"):
-        shutil.copytree(f"{REPO}/.blood/pkgs", f"{work}/.blood/pkgs")
     write(f"{work}/workspace.blood", read(f"{work}/workspace.blood").replace('"apps/*"', '"apps/*"\n        "gen/*"'))
     cli = read(f"{work}/apps/cli/cli.blood")
     write(f"{work}/apps/cli/cli.blood", cli[: cli.index("/// Process entry point")])
@@ -230,7 +228,7 @@ def committed(folder):
     return git("rev-parse", "HEAD")
 
 
-def package_as_generated(work):
+def package_as_generated(work, scratch):
     """A client package as a workspace member and fetched from Git, and its README's program against a local service."""
     origin, place = f"{work}/origin", f"{work}/member"
     # The runtime this checkout has, as the repository a released generator pins.
@@ -252,10 +250,12 @@ def package_as_generated(work):
     declared, grants = declared[: declared.index("grants: [")], declared[declared.index("grants: [") :]
     write(f"{place}/app/package.blood", f'Package {{\n    name: "app"\n    version: "0.1.0"\n{declared}}}\n')
     write(f"{place}/app/app.blood", f"/// The program the README shows.\n{program}")
-    write(f"{place}/workspace.blood", f'Workspace {{\n    toolchain: "0.0.20"\n    members: ["sdk", "app"]\n{grants}}}\n')
+    toolchain = re.search(r'toolchain: "([0-9.]+)"', read(f"{REPO}/workspace.blood")).group(1)
+    write(f"{place}/workspace.blood", f'Workspace {{\n    toolchain: "{toolchain}"\n    members: ["sdk", "app"]\n{grants}}}\n')
     print("a client package as generated, in a workspace:", flush=True)
     # Blood takes a runtime from this machine only in tests.
     os.environ["BLOOD_PKG_ALLOW_LOCAL"] = "1"
+    os.environ["BLOOD_DB"] = f"{scratch}/member-store"
     expect(place, "pkg", "lock")
     expect(place, "check")
     expect(place, "build", "--dev", "app.main", "-o", f"{place}/program")
@@ -275,6 +275,7 @@ def package_as_generated(work):
         sys.exit(f"the README does not depend on hello_service_sdk:\n{whole}")
     shutil.copytree(f"{place}/app", f"{work}/alone")
     write(f"{work}/alone/package.blood", f'Package {{\n    name: "app"\n    version: "0.1.0"\n{fetched}}}\n')
+    os.environ["BLOOD_DB"] = f"{scratch}/alone-store"
     expect(f"{work}/alone", "pkg", "lock")
     expect(f"{work}/alone", "check")
 
@@ -287,12 +288,16 @@ def main():
     parser.add_argument("--keep", metavar="DIR", help="work in this new directory, and leave it")
     args = parser.parse_args()
     models = os.path.join(os.path.abspath(args.rust_repo), "tests/models")
-    work = args.keep or tempfile.mkdtemp(prefix="crucible-blood-e2e-")
-    os.makedirs(work, exist_ok=True)
-    if os.listdir(work):
-        sys.exit(f"{work} is not empty")
-    try:
+    # Default stores outlive temporary workspaces. Give each workspace a disposable
+    # store outside the source tree, while sharing the package and object caches.
+    with tempfile.TemporaryDirectory(prefix="crucible-blood-e2e-") as scratch:
+        work = args.keep or f"{scratch}/source"
+        os.makedirs(work, exist_ok=True)
+        if os.listdir(work):
+            sys.exit(f"{work} is not empty")
+        os.environ["BLOOD_DB"] = f"{scratch}/generator-store"
         prepare(work)
+        expect(work, "pkg", "fetch")
         expect(work, "build", "--dev", "crucible.cli.main", "-o", f"{work}/driver")
         deps = [*PROGRAM_DEPS, *(dep(f"crucible.{name}", SERVER_CAPS) for name in ("server", "test")), dep("crucible.auth", CLIENT_CAPS)]
         for model, server, client in RUN:
@@ -318,14 +323,12 @@ def main():
         expect(work, "check", "gen/")
         expect(work, "lint", "gen/")
         expect(work, "test", "gen/e2e")
-        package_as_generated(work)
+        package_as_generated(work, scratch)
         if args.all:
+            os.environ["BLOOD_DB"] = f"{scratch}/generator-store"
             for side, choices in (("server", SERVER_OPTIONS), ("client", CLIENT_OPTIONS)):
                 for options in choices:
                     corpus(work, models, side, options)
-    finally:
-        if not args.keep:
-            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

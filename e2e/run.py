@@ -148,13 +148,9 @@ def workspace(rust_repo):
     put(f"{work}/e2e/test_services/additive.blood", additive_shop())
     root = open(f"{REPO}/workspace.blood").read()
     put(f"{work}/workspace.blood", re.sub(r'(?s)members: \[.*?\]', 'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]', root, count=1))
-    if not os.path.isfile(f"{work}/package.lock"):
-        shutil.copy(f"{REPO}/package.lock", work)
-        # Fetched packages are read-only and named by their content: one that is there is right.
-        for package in os.listdir(f"{WORK}/gen/.blood/pkgs"):
-            if not os.path.isdir(f"{work}/.blood/pkgs/{package}"):
-                shutil.copytree(f"{WORK}/gen/.blood/pkgs/{package}", f"{work}/.blood/pkgs/{package}")
-        blood(work, "pkg", "fetch")
+    # Refresh an older workspace too. Blood shares fetched packages between workspaces.
+    put(f"{work}/package.lock", verify.read(f"{REPO}/package.lock"))
+    blood(work, "pkg", "fetch")
     blood(work, "pkg", "lock")
     return work
 

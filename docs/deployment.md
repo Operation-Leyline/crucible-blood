@@ -69,7 +69,7 @@ api.example.com {
 
 The host does not know who is at the other end of a connection, and takes no address from a header. Limit rates and block addresses at the proxy.
 
-**Keep forwarded request heads within 8 KiB and 32 headers.** `pkg/http` `0.0.20` caps each accepted HTTP/1.1 connection at 8,192 bytes for the entire request head (request line, all headers and the trailing blank line) and 32 header lines, and neither limit is configurable yet. Larger heads or more headers are refused before reaching the service with `431 Request Header Fields Too Large` (or `414 URI Too Long` when the request target itself runs past 8,192 bytes). Strip unneeded proxy headers and avoid forwarding oversized cookies or bearer tokens to the service.
+**Keep forwarded request heads within 8 KiB and 32 headers.** `pkg/http` `0.0.23` caps each accepted HTTP/1.1 connection at 8,192 bytes for the entire request head (request line, all headers and the trailing blank line) and 32 header lines, and neither limit is configurable yet. Larger heads or more headers are refused before reaching the service with `431 Request Header Fields Too Large` (or `414 URI Too Long` when the request target itself runs past 8,192 bytes). Strip unneeded proxy headers and avoid forwarding oversized cookies or bearer tokens to the service.
 
 ## A container
 
@@ -96,11 +96,13 @@ The certificates are for outbound HTTPS, such as an issuer's keys. A service tha
 | Setting | Default |
 |---|---|
 | `HostConfig.max_connections` | 10000 |
-| `HostConfig.request_read_ms`, `read_progress_ms` | 60 seconds for a request, 30 without a byte |
+| `HostConfig.request_read_ms`, `read_progress_ms` | 60 seconds including keep-alive idle time, 30 between reads |
 | `HostConfig.write_ms` | 30 seconds |
 | `AppConfig.body_limit` | 10 MiB |
 | `AppConfig.request_timeout_ms` | None |
 
-`pkg/http` `0.0.20` also fixes two HTTP/1.1 request-head limits on every accepted connection that `HostConfig` cannot raise: **8,192 bytes (8 KiB)** for the entire request head (request line, all headers and the trailing blank line) and **32 header lines**. Past either limit the host closes the connection with `431 Request Header Fields Too Large` (`414 URI Too Long` when the request target itself runs past 8,192 bytes).
+On a reused connection, `HostConfig.request_read_ms` starts when the previous response goes out. The first byte of the next request does not restart it. With the default 60 seconds, a request that starts after 59.5 seconds of silence and takes a second to arrive can get [`408 Request Timeout`](https://github.com/anomalyco/blood/issues/3806). Set the proxy's upstream idle timeout low enough to leave time for a whole request, or raise `request_read_ms`. Raising it also lets idle connections occupy a slot longer. `read_progress_ms` limits gaps after the first byte and cannot extend the deadline.
+
+`pkg/http` `0.0.23` also fixes two HTTP/1.1 request-head limits on every accepted connection that `HostConfig` cannot raise: **8,192 bytes (8 KiB)** for the entire request head (request line, all headers and the trailing blank line) and **32 header lines**. Past either limit the host closes the connection with `431 Request Header Fields Too Large` (`414 URI Too Long` when the request target itself runs past 8,192 bytes).
 
 `log.Stderr` writes a line per record to standard error. `Middleware.ServiceLog`, `Middleware.Health` and `Middleware.Metrics` are in [Writing a service](services.md#the-layers-of-main).

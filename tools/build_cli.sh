@@ -41,8 +41,12 @@ if [ -n "$changed" ]; then
 fi
 
 commit=$(git -C "$root" rev-parse --verify HEAD)
-copy=$(mktemp -d)
-trap 'rm -rf "$copy"' EXIT
+# The default store outlives its checkout. Keep this one beside the temporary source
+# so it is removed with the copy, while sharing fetched packages and object files.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+copy="$tmp/source"
+mkdir "$copy"
 git -C "$root" archive "$commit" -- "${sources[@]}" | tar -x -C "$copy"
 file=compiler/revision/revision.blood
 stamped="const BUILD_REVISION: Option<str> = .Some(\"$commit\")"
@@ -51,4 +55,4 @@ if ! grep -qF "$stamped" "$copy/$file"; then
   echo "build_cli: $file has no BUILD_REVISION to stamp" >&2
   exit 1
 fi
-build_in "$copy" "$@"
+BLOOD_DB="$tmp/store" build_in "$copy" "$@"

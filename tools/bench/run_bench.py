@@ -7,7 +7,7 @@ Usage:
                                      [--steady-minutes 10] [--rust-repo PATH]
                                      [--out tools/bench/.work/results.json]
 
-All generated code, binaries and scratch files stay under tools/bench/.work/
+Generated code and binaries stay under tools/bench/.work/
 (never modifying the read-only Rust checkout).
 """
 from __future__ import annotations
@@ -546,15 +546,8 @@ def prepare_blood_workspace(rust_repo: Path) -> Path:
         count=1,
     )
     put_if_changed(work / "workspace.blood", ws_text)
-    if not (work / "package.lock").is_file():
-        shutil.copy(REPO / "package.lock", work / "package.lock")
-        pkgs_src = gen_dir / ".blood/pkgs"
-        if pkgs_src.is_dir():
-            for pkg in os.listdir(pkgs_src):
-                dst_pkg = work / ".blood/pkgs" / pkg
-                if not dst_pkg.is_dir():
-                    shutil.copytree(pkgs_src / pkg, dst_pkg)
-        run_blood(work, "pkg", "fetch")
+    put_if_changed(work / "package.lock", (REPO / "package.lock").read_bytes())
+    run_blood(work, "pkg", "fetch")
     run_blood(work, "pkg", "lock")
     return work
 
@@ -1654,29 +1647,20 @@ def prepare_blood_service_build_dir(rust_repo: Path, dst: Path) -> Path:
     )
     put_if_changed(dst / "workspace.blood", ws_text)
     shutil.copy(REPO / "package.lock", dst / "package.lock")
-    pkgs_src = gen_dir / ".blood/pkgs"
-    if pkgs_src.is_dir():
-        shutil.copytree(pkgs_src, dst / ".blood/pkgs")
-    # Update package.lock without creating .blood/store.
+    run_blood(dst, "pkg", "fetch")
     run_blood(dst, "pkg", "lock")
-    shutil.rmtree(dst / ".blood/store", ignore_errors=True)
-    shutil.rmtree(dst / ".blood/store-main", ignore_errors=True)
     return dst
 
 
 def prepare_blood_cli_build_dir(dst: Path) -> Path:
     """Clean workspace copy of crucible-blood CLI with pre-fetched pkgs."""
-    driver = ensure_generator()
-    gen_dir = driver.parent
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True, exist_ok=True)
     for folder in ("compiler", "codegen", "runtime", "apps", "tools/sdk_release"):
         shutil.copytree(REPO / folder, dst / folder)
     shutil.copy(REPO / "workspace.blood", dst / "workspace.blood")
     shutil.copy(REPO / "package.lock", dst / "package.lock")
-    pkgs_src = gen_dir / ".blood/pkgs"
-    if pkgs_src.is_dir():
-        shutil.copytree(pkgs_src, dst / ".blood/pkgs")
+    run_blood(dst, "pkg", "fetch")
     return dst
 
 
@@ -1718,7 +1702,23 @@ def prepare_rust_service_build_dir(rust_repo: Path, dst: Path) -> Path:
     return dst
 
 
+def blood_build_env(store: Path, *, clean: bool) -> dict[str, str]:
+    """Only the incremental rounds reuse the last clean build's store."""
+    env = {**os.environ, "BLOOD_JOBS": str(BUILD_JOBS), "BLOOD_DB": str(store)}
+    if clean:
+        if store.exists():
+            shutil.rmtree(store)
+        env["BLOOD_OBJ_CACHE"] = "0"
+    return env
+
+
 def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict:
+    # Blood 0.0.23 keeps the default store even after we delete the workspace.
+    with tempfile.TemporaryDirectory(prefix="crucible-bench-") as scratch:
+        return measure_builds(rust_repo, rounds, Path(scratch) / "store", on_progress)
+
+
+def measure_builds(rust_repo: Path, rounds: int, store: Path, on_progress) -> dict:
     say(f"\n=== Build time & peak memory (release, jobs={BUILD_JOBS}, {rounds} alternating rounds) ===")
     slot = get_blood_slot()
     build_root = WORK / "builds"
@@ -1726,8 +1726,6 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
     build_root.mkdir(parents=True, exist_ok=True)
 
     results: dict = {"jobs": BUILD_JOBS, "rounds": rounds}
-    blood_env_clean = {**os.environ, "BLOOD_JOBS": str(BUILD_JOBS), "BLOOD_OBJ_CACHE": "0"}
-    blood_env_inc = {**os.environ, "BLOOD_JOBS": str(BUILD_JOBS)}
     rust_env = {**os.environ, "CARGO_BUILD_JOBS": str(BUILD_JOBS), "RUSTC_WRAPPER": ""}
     rust_env.pop("CARGO_TARGET_DIR", None)
 
@@ -1750,7 +1748,7 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
         bdir = prepare_blood_service_build_dir(rust_repo, b_inc_dir)
         rec_b = run_timed_build(
             [*slot, "blood", "build", "--release", "weather_service.main", "-o", str(b_inc_out)],
-            bdir, blood_env_clean, wait_for_exes=("blood",),
+            bdir, blood_build_env(store, clean=True), wait_for_exes=("blood",),
         )
         svc_clean["blood"].append(rec_b)
         say(f"  clean svc r={r+1} blood: {rec_b['wall_sec']:.2f}s cpu={rec_b['cpu_sec']:.1f}s (wait={rec_b['queue_wait_sec']:.1f}s)  peak_rss={rec_b['peak_rss_mib']:.0f} MiB  load={rec_b['load_before']:.1f}->{rec_b['load_after']:.1f}")
@@ -1789,7 +1787,7 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
         b_handler.write_text(b_orig.replace('"req-from-server"', f'"req-from-server-e{edit_seq}"', 1))
         rec_b = run_timed_build(
             [*slot, "blood", "build", "--release", "weather_service.main", "-o", str(b_inc_out)],
-            b_inc_dir, blood_env_inc, wait_for_exes=("blood",),
+            b_inc_dir, blood_build_env(store, clean=False), wait_for_exes=("blood",),
         )
         svc_inc["blood"].append(rec_b)
         say(f"  1-line svc r={r+1} blood: {rec_b['wall_sec']:.2f}s cpu={rec_b['cpu_sec']:.1f}s (wait={rec_b['queue_wait_sec']:.1f}s)  peak_rss={rec_b['peak_rss_mib']:.0f} MiB  load={rec_b['load_before']:.1f}->{rec_b['load_after']:.1f}")
@@ -1820,7 +1818,7 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
         bdir = prepare_blood_cli_build_dir(b_cli_dir)
         rec_b = run_timed_build(
             [*slot, "blood", "build", "--release", "crucible.cli.main", "-o", str(b_cli_out)],
-            bdir, blood_env_clean, wait_for_exes=("blood",),
+            bdir, blood_build_env(store, clean=True), wait_for_exes=("blood",),
         )
         if "cli_binary_size_blood" not in results:
             results["cli_binary_size_blood"] = binary_sizes(b_cli_out)
@@ -1867,7 +1865,7 @@ def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict
         ))
         rec_b = run_timed_build(
             [*slot, "blood", "build", "--release", "crucible.cli.main", "-o", str(b_cli_out)],
-            b_cli_dir, blood_env_inc, wait_for_exes=("blood",),
+            b_cli_dir, blood_build_env(store, clean=False), wait_for_exes=("blood",),
         )
         cli_inc["blood"].append(rec_b)
         say(f"  1-line cli r={r+1} blood: {rec_b['wall_sec']:.2f}s cpu={rec_b['cpu_sec']:.1f}s (wait={rec_b['queue_wait_sec']:.1f}s)  peak_rss={rec_b['peak_rss_mib']:.0f} MiB  load={rec_b['load_before']:.1f}->{rec_b['load_after']:.1f}")
