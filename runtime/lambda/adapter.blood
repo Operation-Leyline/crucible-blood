@@ -16,44 +16,274 @@ priv struct Envelope {
 }
 
 /// Reads the envelope, checking that the whole event is one JSON object that names no member
-/// of the envelope twice.
+/// of the envelope twice. Scans iteratively so deeply nested raw payloads (`input`, skipped
+/// fields) never trip a recursion limit before reaching the operation's own decoder.
 priv fn read_envelope(event: [u8]) -> Envelope fails { EventError } {
-    try { scan_envelope(event)? } catch {
-        std.json.Bad { .. } => fail EventError { message: "the event is not a JSON object" },
-        EventError { message } => fail EventError { message },
+    scan_envelope(event)?
+}
+
+priv fn bad_event() -> EventError {
+    EventError { message: "the event is not a JSON object" }
+}
+
+priv fn skip_json_ws(b: [u8], mut pos: u64) {
+    while pos < b.len && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r' || b[pos] == '\n') {
+        pos += 1u64
     }
 }
 
-priv fn scan_envelope(event: [u8]) -> Envelope fails { std.json.Bad, EventError } {
-    let p: std.json.Pull = std.json.Pull.new(event)
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10u32) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10u32) }
+    .None
+}
+
+priv fn read_hex4(b: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > b.len { return .None }
+    let h0 = hex_value(b[pos])?
+    let h1 = hex_value(b[pos + 1u64])?
+    let h2 = hex_value(b[pos + 2u64])?
+    let h3 = hex_value(b[pos + 3u64])?
+    .Some((h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3)
+}
+
+priv fn skip_json_string(b: [u8], mut pos: u64) fails { EventError } {
+    if pos >= b.len || b[pos] != '"' { fail bad_event() }
+    pos += 1u64
+    while pos < b.len {
+        let c: u8 = b[pos]
+        if c == '"' {
+            pos += 1u64
+            return
+        }
+        if c < 0x20u8 { fail bad_event() }
+        if c == '\\' {
+            pos += 1u64
+            if pos >= b.len { fail bad_event() }
+            let esc: u8 = b[pos]
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                pos += 1u64
+            } else if esc == 'u' {
+                let .Some(code) = read_hex4(b, pos + 1u64) else { fail bad_event() }
+                pos += 5u64
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if pos + 6u64 > b.len || b[pos] != '\\' || b[pos + 1u64] != 'u' { fail bad_event() }
+                    let .Some(low) = read_hex4(b, pos + 2u64) else { fail bad_event() }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 { fail bad_event() }
+                    pos += 6u64
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    fail bad_event()
+                }
+            } else {
+                fail bad_event()
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    fail bad_event()
+}
+
+priv fn decode_json_string(b: [u8], mut pos: u64) -> str fails { EventError } {
+    let start: u64 = pos
+    skip_json_string(b, mut pos)?
+    let .Some(parsed) = crucible.wire.parse_json_opt(b[start..pos]) else { fail bad_event() }
+    let .Some(text) = crucible.wire.json_as_str(parsed) else { fail bad_event() }
+    text
+}
+
+priv fn expect_literal(b: [u8], mut pos: u64, lit: [u8]) fails { EventError } {
+    if pos + lit.len > b.len { fail bad_event() }
+    for i in 0u64..lit.len {
+        if b[pos + i] != lit[i] { fail bad_event() }
+    }
+    pos += lit.len
+}
+
+priv fn skip_json_number(b: [u8], mut pos: u64) fails { EventError } {
+    if pos < b.len && b[pos] == '-' { pos += 1u64 }
+    if pos >= b.len { fail bad_event() }
+    if b[pos] == '0' {
+        pos += 1u64
+    } else if b[pos] >= '1' && b[pos] <= '9' {
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    } else {
+        fail bad_event()
+    }
+    if pos < b.len && b[pos] == '.' {
+        pos += 1u64
+        if pos >= b.len || b[pos] < '0' || b[pos] > '9' { fail bad_event() }
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    }
+    if pos < b.len && (b[pos] == 'e' || b[pos] == 'E') {
+        pos += 1u64
+        if pos < b.len && (b[pos] == '+' || b[pos] == '-') { pos += 1u64 }
+        if pos >= b.len || b[pos] < '0' || b[pos] > '9' { fail bad_event() }
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' { pos += 1u64 }
+    }
+}
+
+priv fn skip_json_value_iter(b: [u8], mut pos: u64) fails { EventError } {
+    // 0u8 = array, 1u8 = object
+    let stack: Vec<u8> = []
+    loop {
+        skip_json_ws(b, mut pos)
+        if pos >= b.len { fail bad_event() }
+        let c: u8 = b[pos]
+        if c == '{' {
+            pos += 1u64
+            skip_json_ws(b, mut pos)
+            if pos >= b.len { fail bad_event() }
+            if b[pos] == '}' {
+                pos += 1u64
+            } else {
+                stack.push(1u8)
+                skip_json_string(b, mut pos)?
+                skip_json_ws(b, mut pos)
+                if pos >= b.len || b[pos] != ':' { fail bad_event() }
+                pos += 1u64
+                continue
+            }
+        } else if c == '[' {
+            pos += 1u64
+            skip_json_ws(b, mut pos)
+            if pos >= b.len { fail bad_event() }
+            if b[pos] == ']' {
+                pos += 1u64
+            } else {
+                stack.push(0u8)
+                continue
+            }
+        } else if c == '"' {
+            skip_json_string(b, mut pos)?
+        } else if c == 't' {
+            expect_literal(b, mut pos, b"true")?
+        } else if c == 'f' {
+            expect_literal(b, mut pos, b"false")?
+        } else if c == 'n' {
+            expect_literal(b, mut pos, b"null")?
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            skip_json_number(b, mut pos)?
+        } else {
+            fail bad_event()
+        }
+        loop {
+            if stack.is_empty() { return }
+            skip_json_ws(b, mut pos)
+            if pos >= b.len { fail bad_event() }
+            let kind: u8 = stack.get_cloned(stack.len() - 1u64) ?? 0u8
+            if kind == 0u8 {
+                if b[pos] == ',' {
+                    pos += 1u64
+                    break
+                }
+                if b[pos] == ']' {
+                    pos += 1u64
+                    let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u8 }
+                    continue
+                }
+                fail bad_event()
+            } else {
+                if b[pos] == ',' {
+                    pos += 1u64
+                    skip_json_ws(b, mut pos)
+                    skip_json_string(b, mut pos)?
+                    skip_json_ws(b, mut pos)
+                    if pos >= b.len || b[pos] != ':' { fail bad_event() }
+                    pos += 1u64
+                    break
+                }
+                if b[pos] == '}' {
+                    pos += 1u64
+                    let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u8 }
+                    continue
+                }
+                fail bad_event()
+            }
+        }
+    }
+}
+
+/// Whether `text` is one valid RFC 8259 JSON value (UTF-8, strict string escapes and surrogates,
+/// no trailing data). Scans iteratively without allocating a DOM or enforcing a recursion cap on
+/// server-constructed response envelopes.
+priv fn is_valid_json(text: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(text) { return false }
+    let pos: u64 = 0u64
+    let ok: bool = try {
+        skip_json_value_iter(text, mut pos)?
+        true
+    } catch {
+        EventError { .. } => false,
+    }
+    if !ok { return false }
+    skip_json_ws(text, mut pos)
+    pos == text.len
+}
+
+priv fn scan_envelope(event: [u8]) -> Envelope fails { EventError } {
+    if !std.bytes.is_valid_utf8(event) { fail bad_event() }
+    let pos: u64 = 0u64
+    skip_json_ws(event, mut pos)
+    if pos >= event.len || event[pos] != '{' { fail bad_event() }
+    pos += 1u64
     let out = Envelope {}
     let seen: Vec<str> = []
-    p.enter_object()?
-    while p.next_field_key()? is .Some(raw) {
-        let key: str = std.json.key_str(raw)?
-        let kind: std.json.Kind = p.peek_kind()?
+    skip_json_ws(event, mut pos)
+    if pos < event.len && event[pos] == '}' {
+        pos += 1u64
+        skip_json_ws(event, mut pos)
+        if pos != event.len {
+            fail EventError { message: "the event is followed by something else" }
+        }
+        return out
+    }
+    loop {
+        skip_json_ws(event, mut pos)
+        let key: str = decode_json_string(event, mut pos)?
+        skip_json_ws(event, mut pos)
+        if pos >= event.len || event[pos] != ':' { fail bad_event() }
+        pos += 1u64
+        skip_json_ws(event, mut pos)
+        if pos >= event.len { fail bad_event() }
         if key is "operation" | "input" | "requestContext" | "httpMethod" | "version" {
             if seen.contains(key) {
                 fail EventError { message: "the event names `$key` twice" }
             }
             seen.push(key.clone())
         }
-        let absent: bool = kind is .Null
-        match key {
-            "operation" => if kind is .Str { out.operation = .Some(p.read_str()?) } else { p.skip_value()? },
-            "input" => if absent { p.skip_value()? } else { out.input = p.read_raw()?.to_vec() },
-            "requestContext" => {
-                out.has_context = !absent
-                out.request_context = p.read_raw()?.to_vec()
+        let val_start: u64 = pos
+        if key == "operation" && event[pos] == '"' {
+            out.operation = .Some(decode_json_string(event, mut pos)?)
+        } else {
+            skip_json_value_iter(event, mut pos)?
+            let raw: [u8] = event[val_start..pos]
+            let absent: bool = raw.len == 4u64 && raw[0u64] == 'n' && raw[1u64] == 'u' && raw[2u64] == 'l' && raw[3u64] == 'l'
+            match key {
+                "input" => if !absent { out.input = raw.to_vec() },
+                "requestContext" => {
+                    out.has_context = !absent
+                    out.request_context = raw.to_vec()
+                }
+                "httpMethod" => out.has_method = !absent,
+                _ => {}
             }
-            "httpMethod" => {
-                out.has_method = !absent
-                p.skip_value()?
-            }
-            _ => p.skip_value()?,
         }
+        skip_json_ws(event, mut pos)
+        if pos >= event.len { fail bad_event() }
+        if event[pos] == ',' {
+            pos += 1u64
+            continue
+        }
+        if event[pos] == '}' {
+            pos += 1u64
+            break
+        }
+        fail bad_event()
     }
-    if !p.at_end() {
+    skip_json_ws(event, mut pos)
+    if pos != event.len {
         fail EventError { message: "the event is followed by something else" }
     }
     out

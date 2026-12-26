@@ -6,13 +6,28 @@ namespace crucible.wire
 /// The deepest any wire reader, validator or schema walk nests before refusing.
 pub const MAX_DEPTH: u64 = 128
 
+/// Recursion ceiling for borrowing JSON serializers (`json_text`, `canonical_wire_json`,
+/// `canonical_json`): matches `std.json.MAX_VALUE_DEPTH` so server-constructed wrappers around
+/// a `MAX_DEPTH - 1`-deep caller document never drop leaves while remaining stack-safe.
+priv const MAX_WRITE_DEPTH: u64 = 256
+
 /// Parses exactly one JSON value from `bytes` (trailing data refused), nesting at most
-/// `MAX_DEPTH` levels; never traps on malformed, deep or non-UTF-8 input. Half a surrogate pair
-/// is refused, as serde_json does: `std.json` alone would store U+FFFD in its place.
+/// `MAX_DEPTH - 1` (127) containers (matching serde_json's recursion limit); never traps on
+/// malformed, deep or non-UTF-8 input. Half a surrogate pair is refused, as serde_json does:
+/// `std.json` alone would store U+FFFD in its place.
 pub fn parse_json(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
-    let value: std.json.Value = std.json.decode_value_bytes(bytes, MAX_DEPTH)?
+    // Container nesting is capped at `MAX_DEPTH - 1` (127), matching serde_json and guaranteeing
+    // recursive walkers (`depth >= MAX_DEPTH`) never turn a leaf value into `null`.
+    parse_json_with_depth(bytes, MAX_DEPTH - 1u64)?
+}
+
+/// Parses exactly one JSON value from `bytes` (trailing data refused), nesting at most
+/// `max_depth` containers. Use `parse_json` for untrusted caller input; larger bounds are
+/// intended only for server-written wrapper envelopes around already-validated values.
+pub fn parse_json_with_depth(bytes: [u8], max_depth: u64) -> std.json.Value fails { std.json.Bad } {
+    let value: std.json.Value = std.json.decode_value_bytes(bytes, max_depth)?
     if escapes_surrogate(bytes) {
-        let _ = std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject })?
+        let _ = std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth, surrogates: .Reject })?
     }
     value
 }
@@ -32,6 +47,11 @@ pub fn parse_json_opt(bytes: [u8]) -> Option<std.json.Value> {
     try { .Some(parse_json(bytes)?) } catch { std.json.Bad { .. } => .None }
 }
 
+/// Parses `bytes` with an explicit container depth limit, or `.None` when invalid.
+pub fn parse_json_opt_with_depth(bytes: [u8], max_depth: u64) -> Option<std.json.Value> {
+    try { .Some(parse_json_with_depth(bytes, max_depth)?) } catch { std.json.Bad { .. } => .None }
+}
+
 /// A JSON object from parallel key and value lists.
 pub fn object_from(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
     let b = std.json.object()
@@ -49,7 +69,7 @@ pub fn list_from(move items: Vec<std.json.Value>) -> std.json.Value {
     let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0u64..items.len() {
         let .Some(v) = items.get_cloned(i) else { break }
-        b.push(v.clone())
+        b.push(v)
     }
     std.json.Value.List { items: b }
 }
@@ -60,8 +80,9 @@ pub fn json_str(s: str) -> std.json.Value {
 }
 
 /// A JSON number from exact numeric text (the caller guarantees RFC 8259 grammar).
+/// Lowercases uppercase exponent markers (`E` -> `e`) to match `serde_json`'s wire form.
 pub fn json_number(text: str) -> std.json.Value {
-    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+    std.json.Value.Number { value: std.json.Number { text: std.text.replace(text, "E", "e") } }
 }
 
 /// A JSON boolean.
@@ -115,8 +136,43 @@ pub fn json_duplicate_key(v: std.json.Value) -> Option<str> {
     }
 }
 
-/// `v` as a `serde_json::Value` holds it: every object's keys sorted bytewise and a repeated
-/// key's last value kept, at any depth (deeper than `MAX_DEPTH` becomes `null`).
+/// Normalizes a JSON number's spelling as `serde_json` (`arbitrary_precision`) does:
+/// `-0` becomes `0`, uppercase `E` becomes `e`, and unsigned exponents gain `+` (`1e39` -> `1e+39`).
+pub fn serde_number_text(text: str) -> str {
+    if text == "-0" {
+        return "0"
+    }
+    let b: [u8] = text
+    let n: u64 = b.len
+    let exp_at: u64 = n
+    for i in 0u64..n {
+        if b[i] == 'e' || b[i] == 'E' {
+            exp_at = i
+            break
+        }
+    }
+    if exp_at >= n {
+        return text.clone()
+    }
+    let needs_sign: bool = exp_at + 1u64 < n && b[exp_at + 1u64] != '+' && b[exp_at + 1u64] != '-'
+    if b[exp_at] == 'e' && !needs_sign {
+        return text.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 1u64)
+    out.push_bytes(b[0u64..exp_at])
+    out.push_byte('e')
+    if needs_sign {
+        out.push_byte('+')
+    }
+    if exp_at + 1u64 < n {
+        out.push_bytes(b[(exp_at + 1u64)..n])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+/// `v` as a `serde_json::Value` holds it: every object's keys sorted bytewise, a repeated
+/// key's last value kept, and numbers normalized as `serde_json` does, at any depth (deeper than
+/// `MAX_DEPTH` becomes `null`).
 pub fn normalize_json(v: std.json.Value) -> std.json.Value {
     normalize_at(v, 0u64)
 }
@@ -149,6 +205,7 @@ priv fn normalize_at(v: std.json.Value, depth: u64) -> std.json.Value {
             }
             std.json.Value.List { items: out }
         }
+        std.json.Value.Number { value } => std.json.Value.Number { value: std.json.Number { text: serde_number_text(value.text) } },
         _ => v.clone(),
     }
 }
@@ -189,9 +246,156 @@ pub fn json_kind_name(v: std.json.Value) -> str {
     }
 }
 
-/// Compact RFC 8259 text of `v`.
+/// Zero-copy recursive RFC 8259 serializer over a borrowed `std.json.Value`. Bounded at
+/// `MAX_WRITE_DEPTH` (256, matching `std.json.MAX_VALUE_DEPTH`), so valid `MAX_DEPTH - 1`
+/// documents wrapped in server envelopes serialize in strict O(nodes) without cloning subtrees
+/// or dropping leaves.
+priv fn write_json_value(v: std.json.Value, sorted: bool, normalize_numbers: bool, mut out: std.bytes.Bytes, depth: u64) {
+    if depth >= MAX_WRITE_DEPTH {
+        out.push_str("null")
+        return
+    }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min(keys.len(), values.len())
+            out.push_byte('{')
+            if sorted {
+                let order: Vec<u64> = sorted_key_order(keys, n)
+                let wrote: bool = false
+                for j in 0u64..order.len() {
+                    let .Some(i) = order.get_cloned(j) else { break }
+                    let last_of_run: bool = match order.get_cloned(j + 1u64) {
+                        .Some(next) => keys.get(next) != keys.get(i),
+                        .None => true,
+                    }
+                    if last_of_run {
+                        if wrote {
+                            out.push_byte(',')
+                        }
+                        wrote = true
+                        std.json.push_str(mut out, keys.get(i))
+                        out.push_byte(':')
+                        write_json_value(values.get(i), true, normalize_numbers, mut out, depth + 1u64)
+                    }
+                }
+            } else {
+                for i in 0u64..n {
+                    if i > 0u64 {
+                        out.push_byte(',')
+                    }
+                    std.json.push_str(mut out, keys.get(i))
+                    out.push_byte(':')
+                    write_json_value(values.get(i), false, normalize_numbers, mut out, depth + 1u64)
+                }
+            }
+            out.push_byte('}')
+        }
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                write_json_value(items.get(i), sorted, normalize_numbers, mut out, depth + 1u64)
+            }
+            out.push_byte(']')
+        }
+        std.json.Value.Number { value } => {
+            if normalize_numbers {
+                out.push_str(serde_number_text(value.text))
+            } else {
+                out.push_str(value.text)
+            }
+        }
+        _ => out.push_str(v.encode()),
+    }
+}
+
+/// Rewrites JSON number tokens in valid compact RFC 8259 text to match `serde_json`
+/// (`arbitrary_precision`): `-0` -> `0`, `E` -> `e`, and `e<digit>` -> `e+<digit>`. Returns
+/// `encoded` directly with zero extra allocation when no number token needs rewriting.
+priv fn normalize_encoded_json_numbers(encoded: str) -> str {
+    let b: [u8] = encoded
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let copied: u64 = 0u64
+    let changed: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c == '"' {
+            i += 1u64
+            while i < n {
+                let sc: u8 = b[i]
+                if sc == '\\' {
+                    i += 2u64
+                } else if sc == '"' {
+                    i += 1u64
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if c == '-' || (c >= '0' && c <= '9') {
+            let start: u64 = i
+            let exp_at: u64 = n
+            while i < n {
+                let nc: u8 = b[i]
+                let is_num: bool = (nc >= '0' && nc <= '9') || nc == '.' || nc == '+' || nc == '-' || nc == 'e' || nc == 'E'
+                if !is_num { break }
+                if nc == 'e' || nc == 'E' { exp_at = i }
+                i += 1u64
+            }
+            let end: u64 = i
+            let is_neg_zero: bool = end - start == 2u64 && b[start] == '-' && b[start + 1u64] == '0'
+            let has_upper_e: bool = exp_at < end && b[exp_at] == 'E'
+            let needs_plus: bool = exp_at + 1u64 < end && b[exp_at + 1u64] != '+' && b[exp_at + 1u64] != '-'
+            if is_neg_zero || has_upper_e || needs_plus {
+                if !changed {
+                    out = std.bytes.Bytes.with_capacity(n + 8u64)
+                    changed = true
+                }
+                if start > copied {
+                    out.push_bytes(b[copied..start])
+                }
+                if is_neg_zero {
+                    out.push_byte('0')
+                } else {
+                    out.push_bytes(b[start..exp_at])
+                    out.push_byte('e')
+                    if needs_plus { out.push_byte('+') }
+                    if exp_at + 1u64 < end {
+                        out.push_bytes(b[(exp_at + 1u64)..end])
+                    }
+                }
+                copied = end
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if !changed {
+        return encoded.clone()
+    }
+    if copied < n {
+        out.push_bytes(b[copied..n])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => encoded.clone() }
+}
+
+/// Compact RFC 8259 text of `v`, normalizing numeric tokens as `serde_json` does.
 pub fn json_text(v: std.json.Value) -> str {
-    v.encode()
+    normalize_encoded_json_numbers(v.encode())
+}
+
+/// Sorted-key RFC 8259 wire JSON with `serde_json`-normalized numbers (used for MCP responses
+/// without altering `canonical_json` hashes stored in idempotency records or page tokens).
+pub fn canonical_wire_json(v: std.json.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json_value(v, true, true, mut out, 0u64)
+    try { out.to_str()? } catch { std.Malformed { .. } => "null" }
 }
 
 /// Appends `s` as a JSON string literal.
@@ -204,51 +408,8 @@ pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
 /// fingerprints are bound to.
 pub fn canonical_json(v: std.json.Value) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    write_canonical(v, mut out, 0u64)
+    write_json_value(v, true, false, mut out, 0u64)
     try { out.to_str()? } catch { std.Malformed { .. } => "null" }
-}
-
-priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes, depth: u64) {
-    if depth >= MAX_DEPTH {
-        out.push_str("null")
-        return
-    }
-    match v {
-        std.json.Value.Object { keys, values } => {
-            let n: u64 = std.num.min(keys.len(), values.len())
-            let order: Vec<u64> = sorted_key_order(keys, n)
-            out.push_byte('{')
-            let wrote: bool = false
-            for j in 0u64..order.len() {
-                let .Some(i) = order.get_cloned(j) else { break }
-                let last_of_run: bool = match order.get_cloned(j + 1u64) {
-                    .Some(next) => keys.get(next) != keys.get(i),
-                    .None => true,
-                }
-                if last_of_run {
-                    if wrote {
-                        out.push_byte(',')
-                    }
-                    wrote = true
-                    std.json.push_str(mut out, keys.get(i))
-                    out.push_byte(':')
-                    write_canonical(values.get(i), mut out, depth + 1u64)
-                }
-            }
-            out.push_byte('}')
-        }
-        std.json.Value.List { items } => {
-            out.push_byte('[')
-            for i in 0u64..items.len() {
-                if i > 0u64 {
-                    out.push_byte(',')
-                }
-                write_canonical(items.get(i), mut out, depth + 1u64)
-            }
-            out.push_byte(']')
-        }
-        _ => out.push_str(v.encode()),
-    }
 }
 
 /// Indices `0..n` ordered by `keys.get(i)` bytewise, equal keys in index order.
