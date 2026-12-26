@@ -77,15 +77,16 @@ priv fn is_framing_header(name: str) -> bool {
 
 /// `response` as `pkg/http` sends it. A stream has no whole body; hosts that cannot stream say
 /// so in `RequestMeta.buffered_only`, and the pipeline refuses the operation instead.
-priv fn http_response(response: ServerResponse) -> http.Response {
-    let body: http.Body = match response.body {
-        .Bytes { bytes } => http.Body.Bytes(bytes.clone()),
+priv fn http_response(move response: ServerResponse) -> http.Response {
+    let ServerResponse { status, headers, body } = move response
+    let http_body: http.Body = match move body {
+        .Bytes { bytes } => http.Body.Bytes(move bytes),
         .Empty => http.Body.Empty,
         .Stream { session: _ } => http.Body.Empty,
     }
-    let content_type: str = response.headers.get("content-type") ?? ""
-    let out = http.Response { status: response.status, content_type, headers: "", body }
-    for f in response.headers.fields {
+    let content_type: str = headers.get("content-type") ?? ""
+    let out = http.Response { status, content_type, headers: "", body: move http_body }
+    for f in headers.fields {
         if !is_framing_header(crucible.wire.ascii_lowercase(f.name)) {
             out = out.with_added_header(f.name, f.value)
         }
@@ -120,7 +121,8 @@ pub layer HttpApp: http.App needs { App } {
         }
         let request: ServerRequest = request_from_http(req)
         request.meta.buffered_only = true
-        http_response(App.handle(request))
+        let response: ServerResponse = App.handle(request)
+        http_response(move response)
     }
 }
 
@@ -179,7 +181,8 @@ pub layer HttpExchange: http.Exchange, http.Ticker needs { App, ChannelHub, std.
         request.body = []
         request.meta.declared_length = req.head.content_length
         request.meta.buffered_only = true
-        http.ExchangeHeadVerdict.Reply(http_response(App.handle(request)))
+        let response: ServerResponse = App.handle(request)
+        http.ExchangeHeadVerdict.Reply(http_response(move response))
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -242,10 +245,18 @@ priv fn exchange_handle(state: std.sync.Mutex<HostState>, limits: AppLimits, met
         return open_socket(state, meta.request_id, request)
     }
     let response: ServerResponse = App.handle(request)
-    let .Stream { session } = response.body else { return http.Outcome.Reply(http_response(response)) }
-    let opened: StreamSession = session.clone()
-    state.with { mut s => s.pulls.push(OpenPull { request_id: meta.request_id, session: opened.clone() }) }
-    http.Outcome.Pull { head: http_head(response), flight: http.FlightId.new(meta.request_id) }
+    if response.body is .Stream { session } {
+        let opened: StreamSession = session.clone()
+        let head: http.ResponseHead = http_head(response)
+        let slot: Option<StreamSession> = .Some(move opened)
+        state.with { mut s =>
+            if std.mem.take(mut slot) is .Some(item) {
+                s.pulls.push(OpenPull { request_id: meta.request_id, session: move item })
+            }
+        }
+        return http.Outcome.Pull { head, flight: http.FlightId.new(meta.request_id) }
+    }
+    http.Outcome.Reply(http_response(move response))
 }
 
 /// A response's head alone, for one whose body follows in parts.
@@ -264,13 +275,18 @@ priv fn http_head(response: ServerResponse) -> http.ResponseHead {
 priv fn exchange_pull(state: std.sync.Mutex<HostState>, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { App } {
     let found: Option<OpenPull> = state.with { mut s => take_pull(mut s, request_id) }
     let .Some(open) = found else { return http.PullStep.Done }
-    let session: StreamSession = open.session.clone()
+    let OpenPull { request_id: _, session } = move open
     let chunk: StreamChunk = App.pull(mut session)
     if chunk is .End {
         return http.PullStep.Done
     }
-    state.with { mut s => s.pulls.push(OpenPull { request_id, session: session.clone() }) }
-    match chunk {
+    let slot: Option<StreamSession> = .Some(move session)
+    state.with { mut s =>
+        if std.mem.take(mut slot) is .Some(returned) {
+            s.pulls.push(OpenPull { request_id, session: move returned })
+        }
+    }
+    match move chunk {
         .Frame { bytes } => {
             out.push_bytes(bytes.view_of())
             http.PullStep.More
@@ -316,32 +332,34 @@ priv fn lists_token(headers: crucible.wire.Headers, name: str, token: str) -> bo
 
 priv fn open_socket(state: std.sync.Mutex<HostState>, request_id: u64, request: ServerRequest) -> http.Outcome needs { App, ChannelHub, std.sys.Clock, std.sys.Random } {
     if handshake_problem(request.head) is .Some(refusal) {
-        return http.Outcome.Reply(http_response(refusal))
+        let reply: ServerResponse = refusal.clone()
+        return http.Outcome.Reply(http_response(move reply))
     }
     let accept: str = http.websocket_accept_key(request.head.headers.get("sec-websocket-key") ?? "")
     // An id is what pushes go by, so one that is not unique would send them to a stranger.
     let id: str = fresh_id()
     if id == std.Uuid.nil().text() || ChannelHub.len() >= MAX_CHANNELS {
-        return http.Outcome.Reply(http_response(ServerResponse.text(503u16, "text/plain; charset=utf-8", "no more channels can be opened")))
+        let busy: ServerResponse = ServerResponse.text(503u16, "text/plain; charset=utf-8", "no more channels can be opened")
+        return http.Outcome.Reply(http_response(move busy))
     }
     // Registered before the pipeline runs, so a push to the id (a welcome from the connect
     // handler) waits for the socket instead of reading `Gone`.
     ChannelHub.register(id)
-    let opening: ChannelOpening = App.connect(request, id)
-    let .Some(connection) = opening.connection else {
+    let ChannelOpening { response, connection, protocol } = App.connect(request, id)
+    let .Some(conn) = connection else {
         ChannelHub.forget(id)
-        return http.Outcome.Reply(http_response(opening.response))
+        return http.Outcome.Reply(http_response(move response))
     }
-    let pending = PendingChannel { request_id, connection: connection.clone(), since_ns: std.sys.Clock.now() }
+    let pending = PendingChannel { request_id, connection: conn.clone(), since_ns: std.sys.Clock.now() }
     state.with { mut s => s.pending.push(PendingChannel { request_id, connection: pending.connection.clone(), since_ns: pending.since_ns }) }
     let head: http.ResponseHead = http.ResponseHead.new(101u16)
     head.headers.append("upgrade", "websocket") ?? ()
     head.headers.append("connection", "upgrade") ?? ()
     head.headers.append("sec-websocket-accept", accept) ?? ()
-    if opening.protocol is .Some(protocol) {
-        head.headers.append("sec-websocket-protocol", protocol) ?? ()
+    if protocol is .Some(sub) {
+        head.headers.append("sec-websocket-protocol", sub) ?? ()
     }
-    if opening.response.headers.get("x-request-id") is .Some(request_id_text) {
+    if response.headers.get("x-request-id") is .Some(request_id_text) {
         head.headers.append("x-request-id", request_id_text) ?? ()
     }
     http.Outcome.Upgrade { head, flight: http.FlightId.new(request_id) }

@@ -12,7 +12,16 @@ priv fn run_transport(spec: ServiceSpec, mut ctx: RequestContext, req: ServerReq
         .Ok(v) => v,
         .Err(failure) => return answer_failure(spec, ctx, .None, failure),
     }
-    let table: Vec<ServedOperation> = release_table(spec, version.older)
+    match version.older {
+        .None => run_with_table(spec, spec.operations, mut ctx, req),
+        .Some(index) => match spec.older.get_view(index) {
+            .Some(release) => run_with_table(spec, release.operations, mut ctx, req),
+            .None => run_with_table(spec, [], mut ctx, req),
+        },
+    }
+}
+
+priv fn run_with_table(spec: ServiceSpec, table: Vec<ServedOperation>, mut ctx: RequestContext, req: ServerRequest) -> ServerResponse needs { OperationAwareMiddleware, Dispatcher, ExceptionTranslator, ToolAccessPolicy, CustomTools, std.sys.Clock } {
     match identify(spec, ctx, table, req) {
         .Answered { answer } => {
             let out: ServerResponse = answer.response
@@ -114,21 +123,23 @@ priv fn run_operation(spec: ServiceSpec, op: ServedOperation, mut ctx: RequestCo
         if op.route_id != op.serving_id {
             output = match older_output(op.route_id, op.chain, value) {
                 .Ok(older) => WireOutput.Output { value: older },
-                .Err(failure) => translated(spec, op, WireOutput.Failed { failure }),
+                .Err(failure) => {
+                    let failed: WireOutput = WireOutput.Failed { failure }
+                    translated(spec, op, move failed)
+                }
             }
         }
     }
-    match output {
+    match move output {
         .Failed { failure } => answer_failure(spec, ctx, .Some(op.clone()), failure),
         .Answered { response } => {
-            let out: ServerResponse = response
+            let out: ServerResponse = move response
             settle_response(ctx, mut out)
             out
         }
         .Output { value } => {
-            let done: Written = write_output(spec, ctx, op, value)
-            let response: ServerResponse = done.response
-            if done.broken is .Some(why) {
+            let Written { response, broken } = write_output(spec, ctx, op, value)
+            if broken is .Some(why) {
                 record_broken(ctx, why)
             }
             settle_response(ctx, mut response)
@@ -155,10 +166,10 @@ priv fn past_deadline(ctx: RequestContext) -> bool needs { std.sys.Clock } {
 
 /// The outcome with an internal failure put to the service's exception rules.
 priv fn translated(spec: ServiceSpec, op: ServedOperation, move output: WireOutput) -> WireOutput needs { ExceptionTranslator } {
-    match output {
-        .Failed { failure } => WireOutput.Failed { failure: translate_failure(spec.service, .Some(op.declared.clone()), .Some(op.descriptor.info.name.clone()), failure) },
-        other => other,
+    if output is .Failed { failure } {
+        return WireOutput.Failed { failure: translate_failure(spec.service, .Some(op.declared.clone()), .Some(op.descriptor.info.name.clone()), failure) }
     }
+    output
 }
 
 /// Reads, validates and converts the input, then runs the interceptors: the innermost
@@ -168,7 +179,7 @@ priv fn run_decoded(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext,
         return WireOutput.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
     }
     let read: Result<std.json.Value, Failure> = try { .Ok(decode_input(spec, op, ctx, call)?) } catch { OpError { failure } => .Err(failure) }
-    let output: WireOutput = match read {
+    let output: WireOutput = match move read {
         .Err(failure) => WireOutput.Failed { failure },
         .Ok(input) => TypedInterceptor.around(spec, op, ctx, input),
     }
@@ -176,7 +187,6 @@ priv fn run_decoded(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext,
 }
 
 priv fn decode_input(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, call: OperationCall) -> std.json.Value needs { Dispatcher } fails { OpError } {
-    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
     if call.request.body_length() > op.body_limit {
         fail OpError { failure: Failure.rejected(body_too_large(op.body_limit)) }
     }
@@ -187,23 +197,23 @@ priv fn decode_input(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext
         .Some(value) => value.clone(),
         .None => {
             if ctx.protocol == ProtocolKind.Invoke {
-                read_whole_body(spec.service, info, call.request.body.view_of())?
+                read_whole_body(spec.service, op.descriptor.info, call.request.body.view_of())?
             } else {
-                read_json_input(spec.service, info, call)?
+                read_json_input(spec.service, op.descriptor.info, call)?
             }
         }
     }
     if !op.descriptor.has_input {
         try { crucible.wire.read_unit(input)? } catch {
-            error => fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, info.input, spec.service.redactions) } },
+            error => fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, op.descriptor.info.input, spec.service.redactions) } },
         }
     }
     if Dispatcher.check(op.route_id, input) is .Some(rejection) {
         fail OpError { failure: Failure.Rejected { rejection } }
     }
-    if !json_is_object(input) && info.input.len() > 0u64 {
+    if !json_is_object(input) && op.descriptor.info.input.len() > 0u64 {
         let error: crucible.wire.DecodeError = crucible.wire.invalid_type(input, "a JSON object")
-        fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, info.input, spec.service.redactions) } }
+        fail OpError { failure: Failure.Rejected { rejection: crucible.wire.decode_rejection(error, op.descriptor.info.input, spec.service.redactions) } }
     }
     // Logged as the client sent it, which the operation's redactions describe.
     keep_input(ctx, input)
@@ -227,11 +237,10 @@ priv fn body_too_large(limit: u64) -> crucible.wire.Rejection {
 
 /// Calls the handler: the innermost interceptor stage.
 priv fn run_handler(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext, input: std.json.Value) -> WireOutput needs { Dispatcher, ExceptionTranslator, std.sys.Clock } {
-    let info: crucible.wire.OperationInfo = op.descriptor.info.clone()
     if past_deadline(ctx) {
         return WireOutput.Failed { failure: deadline_exceeded(std.sys.Clock.now().saturating_sub(ctx.received_ns)) }
     }
-    if info.server_stream {
+    if op.descriptor.info.server_stream {
         if ctx.buffered_only {
             return WireOutput.Failed { failure: Failure.internal("response streaming requires the Lambda streaming host") }
         }
@@ -239,20 +248,20 @@ priv fn run_handler(spec: ServiceSpec, op: ServedOperation, ctx: RequestContext,
             return WireOutput.Failed { failure: Failure.internal("the selected protocol cannot serve response streams") }
         }
     }
-    let connects: bool = is_connect_operation(spec, info.name)
+    let connects: bool = is_connect_operation(spec, op.descriptor.info.name)
     if connects && !ctx.head.is_handshake() {
         return WireOutput.Failed { failure: Failure.internal("a channel connect did not come from a channel host") }
     }
     let output: WireOutput = Dispatcher.dispatch(op.serving_id, ctx, WireInput { value: input.clone(), version: ctx.api_version.clone() })
     match output {
         .Stream { cursor: _ } => {
-            if !info.server_stream {
-                output = WireOutput.Failed { failure: Failure.internal("${info.name} answered with a stream, which its model does not declare") }
+            if !op.descriptor.info.server_stream {
+                output = WireOutput.Failed { failure: Failure.internal("${op.descriptor.info.name} answered with a stream, which its model does not declare") }
             }
         }
         .Output { value: _ } => {
-            if info.server_stream {
-                output = WireOutput.Failed { failure: Failure.internal("${info.name} answered with one output, but its model declares a stream") }
+            if op.descriptor.info.server_stream {
+                output = WireOutput.Failed { failure: Failure.internal("${op.descriptor.info.name} answered with one output, but its model declares a stream") }
             } else if connects {
                 mark_accepted(ctx)
             }
@@ -322,15 +331,14 @@ priv fn answer_failure(spec: ServiceSpec, ctx: RequestContext, op: Option<Served
     let settled: SettledFailure = settle_failure(spec, chain, declared, raised)
     record_settled(ctx, describe_failure(spec, settled))
     let answer: ErrorAnswer = error_answer(spec.service, settled.declared, settled.failure, ctx.request_id)
-    let done: Written = match ctx.protocol {
+    let Written { response, broken } = match ctx.protocol {
         .Invoke => written(invoke_answer_error(answer)),
         .Mcp => write_mcp_failure(spec, ctx, op, settled, answer),
         .Json => json_answer_error(answer),
     }
-    if done.broken is .Some(why) {
+    if broken is .Some(why) {
         record_broken(ctx, why)
     }
-    let response: ServerResponse = done.response
     settle_response(ctx, mut response)
     challenge(spec, op, settled, mut response)
     if settled.designated {

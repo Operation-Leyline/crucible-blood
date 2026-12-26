@@ -1,0 +1,184 @@
+/// Weather and streaming handlers for benchmarks, equivalent to `e2e/weather_service`
+/// and `tools/bench/rust_server.rs`.
+namespace bench_server
+
+priv const THUMBNAIL: u64 = 8
+priv const NAME_TAKEN: str = "NameTaken"
+
+priv fn no_such_city(id: str) -> weather.NotFoundError {
+    weather.NotFoundError { message: "no such city", resource_id: .Some(id.clone()) }
+}
+
+priv fn name_taken(name: str) -> crucible.server.OpError {
+    let error = crucible.wire.Error.new("a city named $name exists")
+    crucible.server.OpError { failure: .Internal { error: crucible.server.InternalError { error, code: .Some(NAME_TAKEN) } } }
+}
+
+priv fn rfc3339(at: crucible.wire.Timestamp) -> str {
+    let whole = crucible.wire.Timestamp { seconds: at.seconds, nanos: 0 }
+    let text: str = try { crucible.wire.format_date_time(whole)? } catch { crucible.wire.TimeError { .. } => "" }
+    let digits: str = "${at.nanos}"
+    let padded: str = "${"0".repeat(9u64.saturating_sub(digits.len()))}$digits"
+    let fraction: str = if at.nanos == 0 {
+        ""
+    } else if at.nanos % 1000000 == 0 {
+        ".${padded[0..3]}"
+    } else if at.nanos % 1000 == 0 {
+        ".${padded[0..6]}"
+    } else {
+        ".$padded"
+    }
+    "${text.replace("Z", "")}$fraction+00:00"
+}
+
+pub layer Translator: crucible.server.ExceptionTranslator {
+    fn translate(_operation: Option<str>, error: crucible.server.InternalError) -> Option<crucible.server.Failure> {
+        if error.code != .Some(NAME_TAKEN) { return .None }
+        .Some(weather.ConflictError.failure(weather.ConflictError { message: error.error.message.clone() }))
+    }
+}
+
+pub layer FailTimes: crucible.server.OperationAwareMiddleware needs { crucible.server.OperationAwareMiddleware, std.sys.Random } fails { std.os.Errno } {
+    let seen: std.sync.Mutex<std.SecureMap<str, u32>> = no_failures()?
+
+    fn prepare(spec: crucible.server.ServiceSpec, mut p: crucible.server.Prepare) fails { crucible.server.BuildError } {
+        crucible.server.OperationAwareMiddleware.prepare(spec, mut p)?
+    }
+
+    fn handle(spec: crucible.server.ServiceSpec, op: crucible.server.ServedOperation, mut ctx: crucible.server.RequestContext, call: crucible.server.OperationCall) -> crucible.server.WireOutput {
+        if ctx.header("x-fail-times") is .Some(times) && ctx.header("x-fail-key") is .Some(key) {
+            let wanted: Option<u32> = parse_times(times)
+            let .Some(limit) = wanted else {
+                return .Failed { failure: .Rejected { rejection: crucible.wire.Rejection.malformed("x-fail-times", "must be a whole number") } }
+            }
+            if (seen.with { mut s => count_failure(mut s, key, limit) }) {
+                return .Failed { failure: weather.ThrottlingError.failure(weather.ThrottlingError { message: "slow down", retry_after: .Some(0) }) }
+            }
+        }
+        crucible.server.OperationAwareMiddleware.handle(spec, op, mut ctx, call)
+    }
+}
+
+priv fn no_failures() -> std.sync.Mutex<std.SecureMap<str, u32>> needs { std.sys.Random } fails { std.os.Errno } {
+    let map: std.SecureMap<str, u32> = crucible.compat_pure.secure_map_with_key(crucible.compat.random_sip_key()?)
+    std.sync.Mutex.new(map)
+}
+
+priv fn parse_times(text: str) -> Option<u32> {
+    let value: u64 = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if value > std.u32.MAX.to_u64() { .None } else { .Some(value.to_u32()) }
+}
+
+priv fn count_failure(mut seen: std.SecureMap<str, u32>, key: str, limit: u32) -> bool {
+    let count: u32 = seen.get_cloned(key) ?? 0
+    if count >= limit { return false }
+    seen.insert(key.clone(), count + 1)
+    true
+}
+
+pub layer Weather: weather.CreateCityOp, weather.GetCityOp, weather.GetCityPhotoOp, weather.ListCitiesOp, weather.PingOp, weather.PutCityPhotoOp, weather.StatusOp needs { CityStore } {
+    fn create_city(_ctx: crucible.server.RequestContext, input: weather.CreateCityInput) -> weather.CreateCityOutput fails { crucible.server.OpError } {
+        let city = NewCity { name: input.name.clone(), population: input.expected_revision ?? 0 }
+        let made: weather.CitySummary = CityStore.create(city, input.client_token) catch { NameTaken { name } => fail name_taken(name) }
+        weather.CreateCityOutput { city: made }
+    }
+
+    fn get_city(ctx: crucible.server.RequestContext, input: weather.GetCityInput) -> weather.GetCityOutput fails { weather.NotFoundError } {
+        let city: weather.CitySummary = CityStore.get(input.city_id) ?? fail no_such_city(input.city_id)
+        let forecast: Option<std.BTreeMap<weather.Sky, std.json.Value>> = if input.at is .Some(at) {
+            let days: std.BTreeMap<weather.Sky, std.json.Value> = std.BTreeMap.new()
+            let day: std.json.ObjectBuilder = std.json.object()
+            day.push("at", crucible.wire.json_str(rfc3339(at)))
+            days.insert(.Clear, day.finish())
+            .Some(move days)
+        } else {
+            CityStore.forecast(input.city_id)
+        }
+        weather.GetCityOutput { city, forecast: move forecast, request_id: .Some(if ctx.request_id.is_empty() { "no context" } else { "req-from-server" }) }
+    }
+
+    fn get_city_photo(_ctx: crucible.server.RequestContext, input: weather.GetCityPhotoInput) -> weather.GetCityPhotoOutput fails { weather.NotFoundError } {
+        if CityStore.get(input.city_id).is_none() { fail no_such_city(input.city_id) }
+        let .Some(stored) = CityStore.photo(input.city_id) else { return weather.GetCityPhotoOutput {} }
+        weather.GetCityPhotoOutput { caption: stored.caption.clone(), photo: .Some(stored.photo.clone()) }
+    }
+
+    fn list_cities(_ctx: crucible.server.RequestContext, input: weather.ListCitiesInput) -> weather.ListCitiesOutput {
+        let size: u64 = (input.max_results ?? 100).to_u64()
+        let cities: Vec<weather.CitySummary> = CityStore.list(input.next_token, size + 1, input.tags ?? [])
+        let next_token: Option<str> = .None
+        if cities.len() > size {
+            cities.truncate(size)
+            if cities.get_view(size - 1) is .Some(city) { next_token = .Some(city.id.clone()) }
+        }
+        weather.ListCitiesOutput { cities, next_token }
+    }
+
+    fn ping(_ctx: crucible.server.RequestContext) {}
+
+    fn put_city_photo(_ctx: crucible.server.RequestContext, input: weather.PutCityPhotoInput) -> weather.PutCityPhotoOutput fails { weather.NotFoundError } {
+        if CityStore.get(input.city_id).is_none() { fail no_such_city(input.city_id) }
+        let bytes: [u8] = input.photo.bytes
+        let thumbnail = crucible.wire.Blob { bytes: bytes[0..std.num.min(bytes.len, THUMBNAIL)].to_vec() }
+        CityStore.put_photo(input.city_id, StoredPhoto { photo: input.photo.clone(), caption: input.caption.clone() })
+        weather.PutCityPhotoOutput { photo: weather.PhotoSummary { size: bytes.len.to_i32(), thumbnail, caption: input.caption.clone() } }
+    }
+
+    fn status(_ctx: crucible.server.RequestContext, _input: weather.StatusInput) -> weather.StatusOutput {
+        weather.StatusOutput {}
+    }
+}
+
+/// Streams `choice` (parsed as integer count, default 2000) `Event.Update` items.
+pub layer BenchWatcher: streams.WatchOp, streams.ProbeOp, streams.v2.LegacyOp, streams.v2.Migration {
+    fn watch(_ctx: crucible.server.RequestContext, input: streams.WatchInput) -> std.json.Value fails { streams.NewFailure } {
+        let count: u64 = std.num.parse_u64(input.choice) catch {
+            std.Malformed { .. } => 2000u64
+            std.Overflow => 2000u64
+        }
+        crucible.wire.json_number("$count")
+    }
+
+    fn watch_next(_request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> streams.WatchNext fails { streams.NewFailure } {
+        let count: u64 = std.num.parse_u64(crucible.wire.json_number_text(cursor.state) ?? "2000") catch {
+            std.Malformed { .. } => 2000u64
+            std.Overflow => 2000u64
+        }
+        if cursor.position < count {
+            .Item(.Update(streams.Detail { message: cursor.position.to_i32() }))
+        } else {
+            .End
+        }
+    }
+
+    fn probe(_ctx: crucible.server.RequestContext) -> std.json.Value {
+        std.json.Value.Null
+    }
+
+    fn probe_next(_request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> streams.ProbeNext {
+        if cursor.position == 0 { .Item(streams.ProbeItem { value: "available" }) } else { .End }
+    }
+
+    fn legacy(_ctx: crucible.server.RequestContext, _input: streams.v2.LegacyInput) -> std.json.Value fails { streams.v2.LegacyBusy } {
+        std.json.Value.Null
+    }
+
+    fn legacy_next(_request: crucible.server.StreamRequest, mut cursor: crucible.server.StreamCursor) -> streams.v2.LegacyNext fails { streams.v2.LegacyBusy } {
+        if cursor.position == 0 { .Item(streams.v2.LegacyItem { value: "kept" }) } else { .End }
+    }
+
+    fn downgrade_detail_message(value: i32) -> str {
+        "$value"
+    }
+}
+
+pub bundle WeatherService = {
+    Weather, weather.Dispatcher, Translator, crucible.server.VersionResolver.None, crucible.server.EndpointGuard.None, crucible.server.Stages, FailTimes,
+}
+
+pub bundle NoKeys = {
+    crucible.auth.ExternalAuthenticator.None, crucible.server.NoApiKeys, crucible.server.PinnedKeysOnly, crucible.auth.ApiKeyUsageRecorder.Null, std.tasks.PoolTasks, crucible.server.Refusals.Framework,
+}
