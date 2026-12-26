@@ -265,6 +265,28 @@ def weather():
     yield "a bearer token nobody checks", request("GET", "/ping", {"authorization": "Bearer nope"})
     yield "an expectation", request("POST", "/cities", {**JSON, "expect": "100-continue"}, '{"name":"N8"}')
     yield from mcp("get_city", {"cityId": "c-00000001"}, {"cityId": "nope"})
+    mcp_raw = lambda raw_args, tool_name="CreateCity": request(
+        "POST",
+        "/mcp",
+        {**JSON, "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"},
+        f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool_name}","arguments":{raw_args}}}}}',
+    )
+    almost_one = "1." + "0" * 400 + "1"
+    for label, raw_args, tool_name in (
+        ("expectedRevision 1e309", '{"name":"Paris","expectedRevision":1e309}', "CreateCity"),
+        ("expectedRevision -1e309", '{"name":"Paris","expectedRevision":-1e309}', "CreateCity"),
+        ("expectedRevision 1e1000000000", '{"name":"Paris","expectedRevision":1e1000000000}', "CreateCity"),
+        ("expectedRevision 1e-325", '{"name":"Paris","expectedRevision":1e-325}', "CreateCity"),
+        ("expectedRevision 1e-999", '{"name":"Paris","expectedRevision":1e-999}', "CreateCity"),
+        ("expectedRevision almost one", f'{{"name":"Paris","expectedRevision":{almost_one}}}', "CreateCity"),
+        ("maxResults 1e309", '{"maxResults":1e309}', "ListCities"),
+        ("maxResults 1e-325", '{"maxResults":1e-325}', "ListCities"),
+        ("expectedRevision 1.0", '{"name":"Rome","expectedRevision":1.0}', "CreateCity"),
+        ("expectedRevision 1e2", '{"name":"Oslo","expectedRevision":1e2}', "CreateCity"),
+        ("expectedRevision 100e-2", '{"name":"Bern","expectedRevision":100e-2}', "CreateCity"),
+        ("latitude 1e309", '{"name":"Oslo","location":{"coordinates":{"latitude":1e309,"longitude":1}}}', "CreateCity"),
+    ):
+        yield f"mcp number {label}", mcp_raw(raw_args, tool_name)
 
 
 def mcp(name, arguments, missing):
@@ -483,6 +505,14 @@ KNOWN = {
     r"mcp-oauth: (an approval|a denial|a second decision): x-request-id|mcp-clients: .*: (approve|deny) .*: x-request-id|lambda clients: .*, approved: (headers|multiValueHeaders).x-request-id": (
         lambda rust, blood: rust is None,
         "the tests' own console answers outside Rust's pipeline, and inside Blood's",
+    ),
+    r"weather: mcp number expectedRevision (1\.0|1e2|100e-2): body": (
+        both(lambda rust, blood: '"code":-32602' in rust and '"message":"invalid number"' in rust and '"code":-32602' in blood and '"message":"invalid type: floating point, expected i64"' in blood),
+        "over MCP, `serde_json::from_value` under `arbitrary_precision` rejects float-spelled integers as `invalid number`; Blood keeps its HTTP decoder's wording (`invalid type: floating point, expected i64`)",
+    ),
+    r"weather: mcp number latitude 1e309: body": (
+        both(lambda rust, blood: '"isError":true' in rust and '"code":-32602' in blood and 'number out of range' in blood),
+        "over MCP, a modelled `double` without a maximum refuses `1e309` in Blood (`-32602`, matching plain HTTP); Rust passes `f64::INFINITY` through `serde_json::from_value`",
     ),
 }
 

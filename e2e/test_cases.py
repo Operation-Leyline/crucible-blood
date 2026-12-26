@@ -414,6 +414,37 @@ def mcp_custom():  # mcp_custom_tools.rs
     yield "an operation that is not exposed", tool("Ping", {})
 
 
+def mcp_custom_numbers():  # mcp_custom_tools.rs
+    raw_call = lambda raw_args: request(
+        "POST",
+        "/mcp",
+        {**JSON, "host": "api.example", "origin": "https://agent.example", "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"},
+        f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"numbers","arguments":{raw_args}}}}}',
+    )
+    almost_one = "1." + "0" * 400 + "1"
+    yield "the tools", rpc("tools/list")
+    for label, args in (
+        ("int 1e309", '{"int": 1e309}'),
+        ("int -1e309", '{"int": -1e309}'),
+        ("int 1e1000000000", '{"int": 1e1000000000}'),
+        ("int 1e-325", '{"int": 1e-325}'),
+        ("int 1e-999", '{"int": 1e-999}'),
+        ("int almost one", f'{{"int": {almost_one}}}'),
+        ("step 1e-325", '{"step": 1e-325}'),
+        ("exact 1e309", '{"exact": 1e309}'),
+        ("choice 1e309", '{"choice": 1e309}'),
+        ("map 1e-325", '{"map": {"k": 1e-325}}'),
+        ("list duplicate 1e309", '{"list": [1e309, 10e308]}'),
+        ("valid spellings", '{"int": 1.0, "step": 0.3, "exact": 100e-2, "choice": 1e2}'),
+        ("free 1e309", '{"free": 1e309}'),
+        ("free 1e-325", '{"free": 1e-325}'),
+        ("free 1e1000000000", '{"free": 1e1000000000}'),
+        ("emitBadOutput", '{"emitBadOutput": true}'),
+        ("emitTinyOutput", '{"emitTinyOutput": true}'),
+    ):
+        yield label, raw_call(args)
+
+
 def mcp_custom_secured():  # mcp_custom_tools.rs
     at = {"host": "api.example", "origin": "https://agent.example"}
     for token in ("full", "limited", "bad", None):
@@ -802,6 +833,6 @@ CASES = {
     "auth-headers": auth_headers, "auth-keys": auth_keys, "auth-versions": auth_versions, "mail": mail, "mail-story": mail_story,
     "mail-shadow": mail, "mail-refusals": mail, "conditions": conditions, "desk": desk, "desk-shadow": desk,
     "permissions-versions": permissions_versions, "pages": pages, "pages-refusals": pages, "pages-versions": pages_versions, "idempotency": idempotency, "idempotency-tenants": idempotency, "observability": observability, "mcp-empty": mcp_tools, "mcp-chosen": mcp_tools, "mcp-visible": mcp_tools, "mcp-limits": mcp_limits,
-    "mcp-origins": mcp_origins, "mcp-browser": mcp_browser, "mcp-scopes": mcp_scopes, "mcp-custom": mcp_custom, "mcp-custom-limits": mcp_custom, "mcp-custom-plain": mcp_custom,
+    "mcp-origins": mcp_origins, "mcp-browser": mcp_browser, "mcp-scopes": mcp_scopes, "mcp-custom": mcp_custom, "mcp-custom-limits": mcp_custom, "mcp-custom-numbers": mcp_custom_numbers, "mcp-custom-plain": mcp_custom,
     "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "mcp-clients": mcp_clients, "roles": roles,
 }

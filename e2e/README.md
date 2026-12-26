@@ -67,18 +67,18 @@ named in brackets. *Ported* names the Blood tests that check the same behaviour 
 | `framework` | 21 | Compared (`weather`, `lambda weather`); middleware scopes and logs: ported, `stage_tests`, `observer_tests` |
 | `http_keep_alive` | 1 | Ported: `host_tests`. Blood does not tell the host its peer, so that part does not apply |
 | `idempotency` | 38 | Compared (`idempotency`, `idempotency-tenants`); claims, leases and store outages: ported, `token_tests` |
-| `lambda_malformed` | 5 | Compared (`lambda weather`) |
+| `lambda_malformed` | 6 | Compared (`lambda weather`); unit cases: ported, `runtime/lambda/adapter_tests`, `runtime/lambda/events_tests` |
 | `lambda_response_limit` | 4 | Compared (`lambda weather`) |
 | `lambda_response_log` | 1 | Ported: `runtime/lambda/events_tests` |
 | `lambda_stages` | 5 | Compared (`lambda weather`) |
 | `layers` | 4 | Not applicable: they test Tower layers, which Blood has not. A Blood `Middleware` wraps the service instead |
 | `lifecycle` | 10 | Ported: `stage_tests`. The hooks of Rust's `Protocol` trait and the `Send` checks do not apply |
 | `logging` | 8 | Compared (`observability`) for the answers; the log itself: ported, `observer_tests` |
-| `mcp` | 14 | Compared (`weather`, `mcp-chosen`, `mcp-empty`, `mcp-limits`, `mcp-origins`, `mcp-visible`); refusals to build: ported, `mcp_tools_tests` |
+| `mcp` | 15 | Compared (`weather`, `mcp-chosen`, `mcp-empty`, `mcp-limits`, `mcp-origins`, `mcp-visible`); refusals to build: ported, `mcp_tools_tests` |
 | `mcp_auth` | 3 | Compared (`mcp-tokens`) |
 | `mcp_authorization_server_metadata` | 7 | Compared (`mcp-tokens`); refusals to build: ported, `mcp_tests` |
 | `mcp_browser` | 5 | Compared (`mcp-browser`, `mcp-scopes`); refusals to build: ported, `mcp_tests` |
-| `mcp_custom_tools` | 11 | Compared (`mcp-custom`, `-limits`, `-plain`, `-secured`, `-hidden`); refusals to build: ported, `mcp_custom_tests` |
+| `mcp_custom_tools` | 12 | Compared (`mcp-custom`, `-limits`, `-numbers`, `-plain`, `-secured`, `-hidden`); refusals to build and numbers: ported, `mcp_custom_tests` |
 | `mcp_lambda` | 2 | Compared (`lambda mcp`) |
 | `mcp_oauth_server` | 5 | Compared (`mcp-oauth`), a whole sign-in included. `mcp-clients` and `lambda clients` add native callbacks and the metadata of Claude, ChatGPT, VS Code and Cursor, after the tests of `crucible-oauth` |
 | `page_tokens` | 8 | Compared (`pages`, `pages-refusals`); expiry and key rotation: ported, `token_tests` |
@@ -134,8 +134,9 @@ read. In short:
   on every answer that may have a body, a length on every answer it sends whole, and 1002 for
   every breach of the WebSocket protocol.
 - **`std.json` says less** about text that is no JSON, and not where in it a value was.
-- **Blood is stricter** about a token issued in the future, and about a WebSocket key that is not
-  16 bytes.
+- **Blood is stricter** about a token issued in the future, about a WebSocket key that is not
+  16 bytes, and about a modelled `double` without a maximum over MCP (refusing `1e309` with
+  `-32602`, matching plain HTTP, where Rust passes `f64::INFINITY`).
 - **Lambda**: a load balancer's query is passed on as it was sent, a function that streams still
   answers a direct invocation, and the framework names no type for an answer without one.
 
