@@ -11,7 +11,7 @@ Reproducible benchmark suite comparing the `crucible-blood` HTTP server, SSE str
 
 ## How to Run
 
-Requires `blood` (`0.0.20`), `cargo`, `rustc`, `clang`, and `python3`. All scratch artifacts and built binaries are written to `tools/bench/.work/` (git-ignored) and can be deleted at any time.
+Requires `blood` (`0.0.23`), `cargo`, `rustc`, `clang`, and `python3`. Generated code and binaries go under `tools/bench/.work/`. Blood stores fetched packages and build data outside the checkout. The build benchmark uses a temporary store, clears it before each clean round and keeps the last round’s store for incremental builds.
 
 ```sh
 # Run all phases (calibration, startup/rest, 1c+4c server & SSE, 10m soak, builds)

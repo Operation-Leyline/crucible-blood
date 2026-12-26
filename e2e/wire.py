@@ -385,7 +385,7 @@ def both(holds):
     return lambda rust, blood: rust is not None and blood is not None and holds(rust, blood)
 
 
-# What differs from Rust on purpose or by the limits of Blood 0.0.20, by `service: case: part`,
+# What differs from Rust on purpose or by the limits of Blood 0.0.23, by `service: case: part`,
 # and why. A reason that explains nothing any more fails the run.
 KNOWN = {
     r".*: content-type": (

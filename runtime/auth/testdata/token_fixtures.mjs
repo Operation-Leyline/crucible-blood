@@ -1,5 +1,5 @@
 // Writes ../token_fixtures_tests.blood: RS256/384/512 and ES256 tokens for the auth tests, which
-// Blood 0.0.20 can verify but not sign. The private keys live only in this process.
+// the runtime verifies but `pkg/jwt` cannot sign. The private keys live only in this process.
 //
 //   node runtime/auth/testdata/token_fixtures.mjs
 import { generateKeyPairSync, sign } from "node:crypto"

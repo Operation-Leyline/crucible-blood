@@ -38,7 +38,7 @@ A `TokenProvider` layer of your own can fetch and renew tokens. Things to know:
 
 - **There is no overall timeout by default**, as in Rust. Set one with `ClientConfig.new(endpoint).with_timeout_ms(10000)`.
 - **A call is tried up to three times**, as [the retry rules](https://github.com/Operation-Leyline/crucible/blob/main/docs/clients.md#http-retry-contract) allow.
-- **Only TLS 1.3 over IPv4 works.** Other hosts fail with `ClientError`.
+- **HTTPS requires TLS 1.3.** `http.Client.Host` and `http.Client.Reactor` try IPv4 first, then IPv6. HTTP/2 and WebSocket connections still require IPv4.
 - **HTTPS needs the system's root certificates**, such as the `ca-certificates` package. An empty container has none.
 - **Enums and unions are open.** A value from a newer service arrives as `UnknownValue`.
 

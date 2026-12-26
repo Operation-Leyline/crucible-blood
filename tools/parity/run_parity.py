@@ -142,7 +142,7 @@ def resolve_blood_bin(option: str, explicit: str | None, name: str, build: list[
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     out = CACHE_DIR / name
-    env = {**os.environ, "PATH": f"{Path.home() / '.blood' / 'bin'}:{os.environ.get('PATH', '')}"}
+    env = {**os.environ, "PATH": os.pathsep.join((os.environ.get("PATH", os.defpath), str(Path.home() / ".blood" / "bin")))}
     print(f"[parity] Building Blood {name} -> {out} ...", flush=True)
     proc = subprocess.run([*build, str(out)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:

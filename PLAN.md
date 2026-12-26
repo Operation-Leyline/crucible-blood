@@ -32,7 +32,7 @@ Three Rust crates have no package here:
 
 ## 2. Capabilities
 
-A Blood package declares what it may touch: files, network, clock. Two rules of `0.0.20` shaped the packages:
+A Blood package declares what it may touch: files, network, clock. Two rules of `0.0.23` shaped the packages:
 
 - **A package must declare every capability of the packages it depends on.** `compiler/*` and `codegen/*` declare none, so nothing they depend on may have any. That is why there are two compatibility packages: `runtime/compat_pure` without capabilities, and `runtime/compat` with them.
 - **A program must grant what its indirect dependencies need**, in its root `workspace.blood`. A package that is a direct dependency takes its rights from the `Dep` line and must not have a grant too.
@@ -45,7 +45,7 @@ No package uses one that needs FFI, such as `pkg/diff`, `pkg/walk` and `pkg/watc
 
 **Generated code is thin.** It has types, codecs, checks and descriptions. What happens at run time is in `runtime/*`, so a fix there needs no regeneration.
 
-**A Blood `service` replaces a Rust trait, and a `layer` replaces an implementation.** An operation is a service the application implements; the generated `Dispatcher` layer joins them. Where Rust passes a closure or a boxed trait object, such as an API key store, there is a service here. The reason is the language: Blood's closures cannot be stored.
+**A Blood `service` replaces a Rust trait, and a `layer` replaces an implementation.** An operation is a service the application implements; the generated `Dispatcher` layer joins them. Where Rust passes a closure or a boxed trait object, such as an API key store, there is a service here. The reason is the language: Blood can store only functions and closures without captures, `needs` or `fails`.
 
 **`crucible.server.App` is not `pkg/http`'s router.** One service must answer over HTTP, from Lambda events and in a test without a socket. It must serve several releases of its API at once, and wrap requests in three kinds of middleware. `pkg/http` gives the connections, framing, SSE and WebSockets.
 
@@ -66,12 +66,12 @@ None of Blood's cryptography is audited. Only two packages may import it, and ea
 
 The server has no TLS. It would put `pkg/tls` on the internet, so a proxy or a load balancer ends TLS in front of it.
 
-## 5. What Blood `0.0.20` imposes
+## 5. What Blood `0.0.23` imposes
 
 - **A trap ends the process.** An index out of range, an overflow or a division by zero runs no `defer` and answers no request. So nothing a caller sends may reach an unchecked operation: [AGENTS.md](AGENTS.md#3-trap-safety--security-rules-hard-gates) has the rules.
 - **One thread serves everything.** `pkg/http` runs handlers on the thread that reads the sockets. Several processes share a port with `HostConfig.reuseport`.
 - **A task ends with its scope.** Nothing runs in the background after a request, so caches refresh through queues that the host drains.
-- **Outbound connections are IPv4 and TLS 1.3 only.**
+- **Outbound TLS requires TLS 1.3.** The HTTP/1.1 reactor can dial IPv4 and IPv6. HTTP/2, WebSockets and `http.ClientFetch` still require IPv4.
 - **`std.Map` has no seed.** Maps keyed by what a caller sends are `std.SecureMap`.
 - **Recursion has no tail calls.** Parsers and walkers stop at a depth of 128.
 - **`pkg/decimal` holds 96 bits.** `bigDecimal` is `compat_pure`'s `BigDecimal`, of any size.

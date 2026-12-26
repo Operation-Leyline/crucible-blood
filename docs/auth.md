@@ -124,7 +124,7 @@ $ curl -s http://127.0.0.1:8080/me -H 'authorization: Bearer nk_0123456789abcdef
 - **Lookups are cached.** A revoked key works until its cache entry ends, by default five minutes: `ApiKeyPolicy.valid_ttl`.
 - **Cognito** has presets: `IssuerConfig.cognito(region, pool, clients)` for ID tokens and `IssuerConfig.cognito_access(..)` for access tokens.
 - **One chain covers every operation.** Rust's `only` and `except` do not exist here.
-- The issuer's key server must offer TLS 1.3 over IPv4.
+- The issuer's key server must offer TLS 1.3. With `http.Client.Host` the client tries IPv4 first, then IPv6.
 
 Authentication says who the caller is. What they may do is up to the service: the caller is `ctx.principal()`, with its scopes, and [permissions](https://github.com/Operation-Leyline/crucible/blob/main/docs/permissions.md) can be declared in the model.
 
