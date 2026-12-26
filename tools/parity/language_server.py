@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -301,10 +302,36 @@ def question(session: Session, path: Path, text: str, at: int, draw: random.Rand
     session.ask("workspace/symbol", {"query": draw.choice(["", "city", "O", "x"])})
 
 
+def copy_session_model(model: Path, root: Path) -> None:
+    """Keep sibling dependencies such as leyline-graph's ../standards. Without them the
+    servers fall back to just the open files, whose order varies in Rust."""
+    copy_of(model)(root)
+    try:
+        manifest = tomllib.loads((model / "crucible.toml").read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError:
+        return
+    package = manifest.get("model")
+    dependencies = package.get("dependencies") if isinstance(package, dict) else None
+    if not isinstance(dependencies, dict):
+        return
+    for entry in dependencies.values():
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(path, str):
+            continue
+        # Only a direct sibling can be copied beside m in the session directory.
+        parts = Path(path).parts
+        if len(parts) != 2 or parts[0] != ".." or parts[1] == "..":
+            continue
+        sibling = model.with_name(parts[1])
+        target = root / sibling.name
+        if not target.exists() and not sibling.is_symlink() and (sibling / "crucible.toml").is_file():
+            shutil.copytree(sibling, target, symlinks=True)
+
+
 def hold_session(case: Case, model: Path, draw: random.Random, binaries: list[Path], scratch: Path, answered: Counter[str]) -> Verdict:
     started = time.monotonic()
     root = Path(tempfile.mkdtemp(prefix="session-", dir=scratch))
-    copy_of(model)(root)
+    copy_session_model(model, root)
     servers = [Server(binary) for binary in binaries]
     session = Session(servers, root, answered)
     try:

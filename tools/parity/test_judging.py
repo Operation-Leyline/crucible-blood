@@ -123,6 +123,24 @@ class Mutations(unittest.TestCase):
             self.assertEqual(routine, names("patterns", 1, 2)[: len(routine)])
             self.assertEqual(len(names("texts of tests", 1, 1)), 4)
 
+    def test_member_changes_compare_distinct_models_both_ways(self):
+        def pairs(seed):
+            result = {}
+            for case in mutations.member_changes(seed):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    case.setup(root)
+                    before, after = [(root / side / "shop.cru").read_text() for side in ("old", "new")]
+                self.assertNotEqual(before, after)
+                self.assertIn(["diff", "old", "new", "--json"], case.commands)
+                self.assertIn(["diff", "new", "old", "--json"], case.commands)
+                self.assertNotIn(case.name, result)
+                result[case.name] = (before, after)
+            return result
+
+        self.assertEqual(pairs(1), pairs(1))
+        self.assertNotEqual(pairs(1), pairs(2))
+
     def test_edits_count_utf16_units(self):
         place = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}
         self.assertEqual(language_server.applied("a\n🦀b\n", [{"range": place, "newText": "c"}]), "a\n🦀c\n")
@@ -150,6 +168,23 @@ while header := sys.stdin.buffer.readline():
 
 
 class Sessions(unittest.TestCase):
+    def test_session_preserves_a_sibling_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model, types = root / "service", root / "types"
+            model.mkdir()
+            types.mkdir()
+            manifest = '[model]\nnamespace = "shop"\n[model.dependencies]\nshared = { path = "../types" }\n'
+            (model / "crucible.toml").write_text(manifest)
+            (types / "crucible.toml").write_text('[model]\nnamespace = "shared"\n')
+            (types / "name.cru").write_text("string Name\n")
+            scratch = root / "session"
+            scratch.mkdir()
+
+            language_server.copy_session_model(model, scratch)
+            self.assertEqual((scratch / "m/crucible.toml").read_text(), manifest)
+            self.assertEqual((scratch / "types/name.cru").read_text(), "string Name\n")
+
     def held(self, when: str) -> Verdict:
         """A session of a server that behaves with one that also does `when`."""
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(language_server, "PATIENCE", 1.0):
