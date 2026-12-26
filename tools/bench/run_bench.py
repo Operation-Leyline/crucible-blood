@@ -879,7 +879,12 @@ def preflight_verify(
                         if not data.get("ok"):
                             raise SystemExit(f"preflight 401 auth check failed on {side}: {data}")
                         # Also verify a tampered JWT signature is rejected with 401 (proving real crypto verification).
-                        bad_tok = jwt_token[:-1] + ("A" if jwt_token[-1] != "A" else "B")
+                        # Flip a character in the middle of the base64url signature segment rather than the
+                        # trailing character, whose lower 4 bits are padding on a 256-byte RSA-2048 signature.
+                        hdr_b64, pay_b64, sig_b64 = jwt_token.split(".")
+                        mid = len(sig_b64) // 2
+                        flipped = "B" if sig_b64[mid] != "B" else "A"
+                        bad_tok = f"{hdr_b64}.{pay_b64}.{sig_b64[:mid]}{flipped}{sig_b64[mid + 1:]}"
                         bad_auth = {**no_auth, "headers": [f"Authorization: Bearer {bad_tok}"]}
                         cmd = loadgen_cmd(loadgen, srv.port, bad_auth, 1, 0.0, 0.1, layout, min_reqs=2)
                         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -999,7 +1004,7 @@ def measure_one_stream_cell(
 
         load_before = read_loadavg()[0]
         stat0 = read_proc_stat()
-        throt0 = read_cgroup_throttled_us()
+        throt0 = read_cgroup_throttled_usec()
         srv_ticks0 = srv.total_cpu_ticks()
         t0 = time.monotonic()
 
@@ -1020,7 +1025,7 @@ def measure_one_stream_cell(
 
         t1 = time.monotonic()
         srv_ticks1 = srv.total_cpu_ticks()
-        throt1 = read_cgroup_throttled_us()
+        throt1 = read_cgroup_throttled_usec()
         stat1 = read_proc_stat()
         load_after = read_loadavg()[0]
         sampler.stop()
