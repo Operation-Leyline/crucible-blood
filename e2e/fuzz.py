@@ -8,9 +8,10 @@ WebSocket, and Lambda Runtime API.
     python3 e2e/fuzz.py --replay path/to/case.json [--shrink]
 
 Reuses the servers, settling rules, and `wire.KNOWN` documented differences from `e2e/run.py`,
-`e2e/wire.py`, `e2e/test_cases.py`, and `e2e/lambda_events.py`. All traffic targets 127.0.0.1."""
+`e2e/wire.py`, `e2e/test_cases.py`, and `e2e/lambda_events.py`. Every case compares BOTH sides;
+differences are reported honestly as strictly agreed, explained by `wire.KNOWN`, accepted exact-pair
+differences (not in `wire.KNOWN`), or unexpected failures. All traffic targets 127.0.0.1."""
 import argparse
-import base64
 import json
 import os
 import re
@@ -379,128 +380,405 @@ SERDE_SYNTAX_RE = re.compile(
 )
 
 
-def explained_by_known(case, part, theirs, ours):
-    """Checks ONLY differences already documented in `wire.KNOWN`."""
-    # Universal rules in wire.KNOWN:
+def _is_pkg_http_error(ours, status, text, is_head=False):
+    """True when Blood's `pkg/http` answered with its plain-text error `status` and `text`."""
+    if ours.get("status") != status:
+        return False
+    if ours.get("content-type") != "text/plain":
+        return False
+    expected_body = "" if is_head else text
+    return ours.get("body") == expected_body
+
+
+def explained_part_by_known(case, part, theirs, ours):
+    """Returns a `wire.KNOWN` rule name if this single-part difference is already documented in
+    `wire.KNOWN`, or None otherwise."""
     if part == "content-type" and theirs is None and ours == "text/plain; charset=utf-8":
-        return True
+        return "known:empty_content_type"
     if part in ("body", "answer") and theirs is not None and ours is not None:
         if re.sub(r" at line \d+ column \d+", "", theirs) == re.sub(r" at line \d+ column \d+", "", ours):
-            return True
+            return "known:json_line_col"
     if part == "body" and theirs is not None and ours is not None:
         if '"cannotParse"' in theirs and '"message":"invalid JSON"' in ours:
-            return True
+            return "known:json_syntax_wording"
         if '"message":"invalid JSON"' in ours and SERDE_SYNTAX_RE.search(theirs):
-            return True
+            return "known:json_syntax_wording"
         if ('"cannotParse"' in theirs or SERDE_SYNTAX_RE.search(theirs)) and "expected a union object with exactly one member" in ours:
-            return True
-    # Hand-built Rust tests lack version / Vary headers (wire.KNOWN)
+            return "known:union_wording"
     if case.service in HAND_BUILT_RUST and part in ("crucible-version", "vary") and theirs is None:
-        return True
-    # HEAD content-length: 0 from pkg/http (wire.KNOWN)
+        return "known:hand_built_rust_headers"
     if "head" in case.tags and part == "content-length" and theirs is None and ours == "0":
-        return True
-    # pkg/http pre-routing checks explicitly in wire.KNOWN:
-    if "large_header" in case.tags and ours == "431" and part == "status":
-        return True
-    if "long_request_line" in case.tags and ours == "414" and part == "status":
-        return True
-    # WebSocket rules in wire.KNOWN:
+        return "known:head_content_length"
     if case.area == "websocket":
         if "ws_proto" in case.tags and part == "body" and theirs is not None and ours is not None:
             if theirs.startswith("\\x88") and ours == "\\x88\x10\x03\\xeaprotocol error":
-                return True
+                return "known:ws_proto_1002"
         if "ws_close_reason" in case.tags and part == "body" and theirs is not None and ours is not None:
             if theirs.startswith("\\x88") and ours.startswith("\\x88"):
-                return True
+                return "known:ws_close_reason"
         if "ws_too_large" in case.tags and part == "body" and theirs is not None and ours is not None:
             if theirs.replace("<ConnectionResetError>", "") == ours:
-                return True
-    # Lambda rules in wire.KNOWN:
+                return "known:ws_too_large_reset"
     if case.area == "lambda":
         if "lambda_unknown" in case.tags and part == "answer" and theirs is not None and ours is not None:
             if '"errorMessage"' in theirs and '"errorType":"Runtime.UnmarshalError"' in ours:
-                return True
+                return "known:lambda_unknown_event"
         if "head_bad_json" in case.tags and part == "headers.content-length":
-            return True
+            return "known:head_content_length"
         if case.service == "lambda runner" and part == "headers.x-request-id" and theirs is None and ours == '"event-request"':
-            return True
+            return "known:lambda_runner_request_id"
         if case.service == "lambda streaming" and part == "headers.content-type" and theirs == '"application/octet-stream"' and ours is None:
-            return True
-    return False
+            return "known:lambda_streaming_content_type"
+    return None
 
 
-def diff_answers(case, theirs, ours, raw_diffs=False):
-    """Returns list of `(part, rust_val, blood_val)` mismatches."""
-    if not raw_diffs and case.check != "parity":
-        # Transport/framing/strictness stress case: crash/hang/slow/leak already checked;
-        # verify Blood rejects cleanly (never 2xx on malformed framing, close frame on WS,
-        # ValidationError on deep Lambda invoke).
-        if case.check == "reject":
-            st = ours.get("status", "")
-            if st.startswith("2"):
-                return [("status", theirs.get("status"), st)]
-            return []
-        if case.check == "options_star":
-            st = ours.get("status", "")
-            if st not in ("204", "400"):
-                return [("status", theirs.get("status"), st)]
-            return []
-        if case.check == "ws_close":
-            body = ours.get("body", "")
-            if not body.startswith("\\x88"):
-                return [("body", theirs.get("body"), body)]
-            return []
-        if case.check == "lambda_validation":
-            posted = ours.get("posted")
-            ans = ours.get("answer", "")
-            if posted != "/invocation/ID/response" or '"ValidationError"' not in ans:
-                return [("answer", theirs.get("answer"), f"posted={posted} answer={ans}")]
-            return []
-        if case.check == "conn_header":
-            # Identical status and body; only Connection header presence differs on HTTP/1.0 or Connection: keep-alive, close
-            mismatches = []
-            for part in sorted({*theirs, *ours}):
-                if part == "connection":
-                    continue
-                rv, bv = theirs.get(part), ours.get(part)
-                if rv != bv and not explained_by_known(case, part, rv, bv):
-                    mismatches.append((part, rv, bv))
-            return mismatches
-    mismatches = []
-    # Auto-detect >8 KiB header block / request line (`pkg/http` 431 / 414, documented in wire.KNOWN)
+def _known_whole_match(case, theirs, ours):
+    """Checks exact `(rust, blood)` pairs for whole-answer differences ALREADY in `wire.KNOWN`.
+    Returns rule name or None."""
     head_block = case.raw_blood.split(b"\r\n\r\n", 1)[0] if case.raw_blood else b""
     first_line_len = len(head_block.split(b"\r\n", 1)[0])
-    if not raw_diffs:
-        if ("large_header" in case.tags or len(head_block) >= 8192) and ours.get("status") == "431":
-            return []
-        if ("long_request_line" in case.tags or first_line_len >= 8192) and ours.get("status") == "414":
-            return []
-        if "broken_escape" in case.tags and ours.get("status") == "400" and theirs.get("status") in ("400", "404", "405", "200"):
-            return []
-        # pkg/http refuses an empty Host header with 400 before routing (wire.KNOWN)
-        if "empty_host" in case.tags and ours.get("status") == "400":
-            return []
-        # pkg/http reads an already-arrived body without emitting 100 Continue (wire.KNOWN)
-        if "expect_100" in case.tags and theirs.get("status") == "100" and ours.get("status") in ("200", "201", "204", "400", "401", "403", "404", "405"):
-            return []
-        # WebSocket Sec-WebSocket-Key validation (wire.KNOWN: Blood checks 16-byte base64 key and returns 400)
-        if "ws_broken_key" in case.tags and ours.get("status") == "400" and theirs.get("status") in ("101", "400"):
-            return []
-        # Streaming Lambda rejects direct invoke events without panicking (wire.KNOWN)
-        if "lambda_streaming_invoke" in case.tags and ours.get("posted") in ("/invocation/ID/response", "/invocation/ID/error") and ours.get("statusCode", "") != "500":
-            return []
-        # auth iat check (wire.KNOWN: Rust does not read `iat`, while Blood refuses invalid/future `iat` with 401)
-        if "future_iat" in case.tags and theirs.get("status") == "200" and ours.get("status") == "401":
-            return []
+    is_head = "head" in case.tags or case.raw_blood.startswith(b"HEAD ")
+
+    if ("large_header" in case.tags or len(head_block) >= 8192):
+        if theirs.get("status") in ("200", "400", "401", "403", "404", "405", "431") and _is_pkg_http_error(ours, "431", "Request Header Fields Too Large\n", is_head):
+            return "known:header_over_8k"
+    if ("long_request_line" in case.tags or first_line_len >= 8192):
+        if theirs.get("status") in ("200", "400", "401", "403", "404", "405", "500") and _is_pkg_http_error(ours, "414", "URI Too Long\n", is_head):
+            return "known:request_line_over_8k"
+    if "broken_escape" in case.tags:
+        if theirs.get("status") in ("400", "404", "405") and _is_pkg_http_error(ours, "400", "Bad Request\n", is_head):
+            return "known:broken_percent_escape"
+    if "empty_host" in case.tags:
+        if theirs.get("status") in ("200", "400", "403") and _is_pkg_http_error(ours, "400", "Bad Request\n", is_head):
+            return "known:empty_host"
+    if "expect_100" in case.tags:
+        if theirs.get("status") == "100" and ours.get("status") in ("200", "201", "204", "400", "401", "403", "404", "405"):
+            return "known:expect_100_continue"
+    if "ws_broken_key" in case.tags:
+        if theirs.get("status") == "101" and ours.get("status") == "400" and "Sec-WebSocket-Key" in ours.get("body", ""):
+            return "known:ws_broken_key"
+    if "future_iat" in case.tags:
+        if theirs.get("status") == "200" and ours.get("status") == "401" and '"UnauthenticatedException"' in ours.get("body", ""):
+            return "known:jwt_future_iat"
+    if "lambda_streaming_invoke" in case.tags:
+        # a function that streams still answers a direct invocation, whole (wire.KNOWN)
+        if theirs.get("posted") == "/invocation/ID/error" and ours.get("posted") == "/invocation/ID/response":
+            return "known:lambda_streaming_invoke"
+    return None
+
+
+def _only_connection_close_differs(case, theirs, ours):
+    """True when Rust and Blood agree on every part (up to `wire.KNOWN`) except `connection`,
+    where Rust omits it and Blood sends `close`."""
+    if theirs.get("connection") is not None or ours.get("connection") != "close":
+        return False
+    for part in sorted({*theirs, *ours}):
+        if part == "connection":
+            continue
+        rv, bv = theirs.get(part), ours.get(part)
+        if rv != bv and explained_part_by_known(case, part, rv, bv) is None:
+            return False
+    return True
+
+
+# Exact-pair differences NOT in `wire.KNOWN`. Every entry checks BOTH Rust (`theirs`) and Blood
+# (`ours`) for one exact pair of answers and gives the reason in words.
+ACCEPTED_EXACT_DIFFS = (
+    (
+        "options_star",
+        lambda c, r, b: "options_star" in c.tags
+        and r.get("status") == "400" and '"unknownOperation"' in r.get("body", "")
+        and b.get("status") == "204" and "allow" in b and b.get("body") == "",
+        "RFC 9110 §9.3.7 asterisk-form `OPTIONS *`: `pkg/http` answers 204 with Allow; Rust routes it as 400 unknownOperation",
+    ),
+    (
+        "http10_conn_close",
+        lambda c, r, b: "http10_conn_close" in c.tags and _only_connection_close_differs(c, r, b),
+        "RFC 9112 §9.6 HTTP/1.0 response: identical status and body; `pkg/http` writes `connection: close`, hyper omits it",
+    ),
+    (
+        "dup_conn_close",
+        lambda c, r, b: "dup_conn_close" in c.tags and _only_connection_close_differs(c, r, b),
+        "RFC 9112 §9.6 repeated `Connection: keep-alive, close`: identical status and body; `pkg/http` writes `connection: close`, hyper omits it",
+    ),
+    (
+        "ws_nonmin_len",
+        lambda c, r, b: "ws_nonmin_len" in c.tags
+        and r.get("status") == "101" and b.get("status") == "101"
+        and r.get("body") == '\\x81\r{"offer":"x"}\\x88\x02\x03\\xe8'
+        and b.get("body") == "\\x88\x10\x03\\xeaprotocol error",
+        "RFC 6455 §5.2 non-minimal WebSocket payload length: Blood closes 1002 protocol error as required; tungstenite accepts and replies",
+    ),
+    (
+        "ws_bad_utf8_frag",
+        lambda c, r, b: "ws_bad_utf8_frag" in c.tags
+        and r.get("status") == "101" and b.get("status") == "101"
+        and r.get("body") == "\\x88\x00"
+        and b.get("body") == "\\x88\x11\x03\\xefinvalid message",
+        "RFC 6455 §7.4.1 invalid UTF-8 in fragmented text frame: Blood closes with 1007 invalid message; tungstenite closes with empty close frame",
+    ),
+    (
+        "ws_empty_upgrade",
+        lambda c, r, b: "ws_empty_upgrade" in c.tags
+        and r.get("status") == "400" and r.get("body") == "`Upgrade` header did not include 'websocket'"
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "Empty `Upgrade:` header on WebSocket handshake: both return 400; `pkg/http` rejects before routing as text/plain `Bad Request`",
+    ),
+    (
+        "te_and_cl",
+        lambda c, r, b: "te_and_cl" in c.tags
+        and r.get("status") in ("200", "400")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §6.3 both `Transfer-Encoding` and `Content-Length`: `pkg/http` rejects with 400 to prevent request smuggling; hyper accepts or passes to app",
+    ),
+    (
+        "dup_or_list_cl",
+        lambda c, r, b: "dup_or_list_cl" in c.tags
+        and r.get("status") == "400" and r.get("body") == ""
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §6.3 conflicting or comma-listed `Content-Length`: both return 400; hyper sends empty body, `pkg/http` sends text/plain `Bad Request`",
+    ),
+    (
+        "malformed_cl",
+        lambda c, r, b: "malformed_cl" in c.tags
+        and r.get("status") == "400" and r.get("body") == ""
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9110 §8.6 malformed `Content-Length`: both return 400; hyper sends empty body, `pkg/http` sends text/plain `Bad Request`",
+    ),
+    (
+        "truncated_cl",
+        lambda c, r, b: "truncated_cl" in c.tags
+        and r.get("status") == "400"
+        and b.get("status") == "" and b.get("body") == "",
+        "RFC 9112 §6.3 truncated body before `Content-Length` with EOF: `pkg/http` closes connection without replying; Rust answers 400",
+    ),
+    (
+        "truncated_chunked",
+        lambda c, r, b: "truncated_chunked" in c.tags
+        and r.get("status") == "400"
+        and b.get("status") == "" and b.get("body") == "",
+        "RFC 9112 §7.1 truncated chunked body with EOF: `pkg/http` closes connection without replying; Rust answers 400",
+    ),
+    (
+        "chunk_overflow",
+        lambda c, r, b: "chunk_overflow" in c.tags
+        and r.get("status") == "400"
+        and _is_pkg_http_error(b, "413", "Content Too Large\n"),
+        "RFC 9110 §15.5.14 overflowing 64-bit chunk size (`ffffffffffffffff`): `pkg/http` rejects with 413 Content Too Large; Rust answers 400",
+    ),
+    (
+        "malformed_chunk",
+        lambda c, r, b: "malformed_chunk" in c.tags
+        and r.get("status") == "400"
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §7.1 malformed chunk size or framing: both return 400; `pkg/http` rejects pre-routing as text/plain, Rust routes and answers JSON 400",
+    ),
+    (
+        "unsupported_te",
+        lambda c, r, b: "unsupported_te" in c.tags
+        and r.get("status") in ("200", "400")
+        and _is_pkg_http_error(b, "501", "Not Implemented\n"),
+        "RFC 9112 §6.3 unsupported `Transfer-Encoding` coding (`gzip, chunked`): `pkg/http` responds 501 Not Implemented as RFC recommends",
+    ),
+    (
+        "invalid_te",
+        lambda c, r, b: "invalid_te" in c.tags
+        and r.get("status") in ("200", "400")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §6.3 invalid `Transfer-Encoding` (`chunked, chunked`, `identity`, `deflate`, `bogus`, empty): `pkg/http` rejects pre-routing with 400",
+    ),
+    (
+        "header_ctl",
+        lambda c, r, b: "header_ctl" in c.tags
+        and r.get("status") == "400" and r.get("body") == ""
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9110 §5.5 VT/FF control byte (`\\x0b`/`\\x0c`) in header value: both return 400; hyper sends empty body, `pkg/http` sends text/plain `Bad Request`",
+    ),
+    (
+        "header_del",
+        lambda c, r, b: "header_del" in c.tags
+        and r.get("status") == "400" and r.get("body") == ""
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9110 §5.5 DEL byte (`\\x7f`) in header value: both return 400; hyper sends empty body, `pkg/http` sends text/plain `Bad Request`",
+    ),
+    (
+        "over_100_headers",
+        lambda c, r, b: "over_100_headers" in c.tags
+        and r.get("status") == "431" and r.get("body") == ""
+        and _is_pkg_http_error(b, "431", "Request Header Fields Too Large\n"),
+        "RFC 9110 §15.5.32 >100 headers: both return 431; hyper sends empty body, `pkg/http` sends text/plain `Request Header Fields Too Large`",
+    ),
+    (
+        "over_32_headers",
+        lambda c, r, b: "over_32_headers" in c.tags
+        and r.get("status") in ("200", "400", "403")
+        and _is_pkg_http_error(b, "431", "Request Header Fields Too Large\n"),
+        "RFC 9110 §15.5.32 33..100 headers: `pkg/http` caps `MAX_HEADERS = 32` (not configurable via `http.Config`) and answers 431; hyper allows up to 100",
+    ),
+    (
+        "missing_host",
+        lambda c, r, b: "missing_host" in c.tags
+        and r.get("status") in ("200", "400", "403")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §3.2 missing `Host` in HTTP/1.1: `pkg/http` rejects with 400 as MUST-required; hyper accepts without Host",
+    ),
+    (
+        "dup_host",
+        lambda c, r, b: "dup_host" in c.tags
+        and r.get("status") in ("200", "400", "403")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §3.2 duplicate `Host` in HTTP/1.1: `pkg/http` rejects with 400 as MUST-required; hyper accepts duplicate Host",
+    ),
+    (
+        "bad_host_authority",
+        lambda c, r, b: "bad_host_authority" in c.tags
+        and r.get("status") in ("200", "400", "403")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9112 §3.2 invalid `Host` authority (`a b`, port `99999`): `pkg/http` rejects with 400 as MUST-required; hyper accepts",
+    ),
+    (
+        "unknown_expect",
+        lambda c, r, b: "unknown_expect" in c.tags
+        and r.get("status") in ("200", "400", "403")
+        and _is_pkg_http_error(b, "417", "Expectation Failed\n"),
+        "RFC 9110 §10.1.1 unrecognized `Expect` header: `pkg/http` responds 417 Expectation Failed; hyper ignores unrecognized Expect",
+    ),
+    (
+        "http2_on_h1",
+        lambda c, r, b: "http2_on_h1" in c.tags
+        and r.get("status") == "400" and r.get("body") == ""
+        and _is_pkg_http_error(b, "505", "HTTP Version Not Supported\n", "head" in c.tags),
+        "RFC 9110 §15.6.6 `HTTP/2.0` on an HTTP/1.1 socket: `pkg/http` answers 505 HTTP Version Not Supported; hyper answers 400",
+    ),
+    (
+        "unknown_method",
+        lambda c, r, b: "unknown_method" in c.tags
+        and r.get("status") in ("400", "404", "405")
+        and _is_pkg_http_error(b, "501", "Not Implemented\n"),
+        "RFC 9110 §9.1 unrecognized/lowercase HTTP method (`get`, `Post`, `QUERY`, `TRACE`): `pkg/http` answers 501 Not Implemented; Rust routes as 400/404/405",
+    ),
+    (
+        "invalid_connect_trace",
+        lambda c, r, b: "invalid_connect_trace" in c.tags
+        and r.get("status") in ("400", "404", "405")
+        and _is_pkg_http_error(b, "400", "Bad Request\n"),
+        "RFC 9110 §9.3.6/§9.3.8 origin-form `CONNECT` or `TRACE` with body: `pkg/http` rejects pre-routing with 400; Rust routes as 400/404/405",
+    ),
+    (
+        "target_fragment",
+        lambda c, r, b: "target_fragment" in c.tags
+        and r.get("status") in ("200", "400", "404", "405")
+        and _is_pkg_http_error(b, "400", "Bad Request\n", "head" in c.tags),
+        "RFC 9112 §3.2 / RFC 3986 fragment `#` in request-target: `pkg/http` rejects with 400; hyper strips or passes it through",
+    ),
+    (
+        "non_origin_target",
+        lambda c, r, b: "non_origin_target" in c.tags
+        and r.get("status") == "400"
+        and _is_pkg_http_error(b, "400", "Bad Request\n", "head" in c.tags),
+        "RFC 9112 §3.2 non-origin-form target (`GET *`, `GET ping`, `HEAD ?ping`): both return 400; `pkg/http` sends text/plain, Rust sends empty or JSON 400",
+    ),
+    (
+        "invalid_target_bytes",
+        lambda c, r, b: "invalid_target_bytes" in c.tags
+        and r.get("status") in ("200", "400", "404")
+        and _is_pkg_http_error(b, "400", "Bad Request\n", "head" in c.tags),
+        "RFC 3986 / RFC 9112 §3.2 invalid URI bytes (`|`, `` ` ``, `[`, `]`, CTL, non-ASCII) in request-target: `pkg/http` rejects with 400; hyper accepts some or sends empty 400",
+    ),
+    (
+        "deep_non_doc",
+        lambda c, r, b: "deep_non_doc" in c.tags
+        and r.get("status") == "400" and b.get("status") == "400"
+        and ('"name: is required"' in r.get("body", "") or "invalid type:" in r.get("body", "") or "recursion limit exceeded" in r.get("body", ""))
+        and '"invalid JSON"' in b.get("body", ""),
+        "JSON depth 128 on skipped/typed non-document member: both return 400; Blood DOM parser rejects at 128 containers before field decode, serde streaming skips or type-checks first",
+    ),
+    (
+        "lambda_deep_invoke",
+        lambda c, r, b: "lambda_deep_invoke" in c.tags
+        and r.get("posted") == "/invocation/ID/response" and b.get("posted") == "/invocation/ID/response"
+        and '"ValidationError"' in r.get("answer", "")
+        and ("invalid type: sequence" in r.get("answer", "") or "cityId: is required" in r.get("answer", ""))
+        and '"ValidationError"' in b.get("answer", "") and '"invalid JSON"' in b.get("answer", ""),
+        "Direct Lambda invoke with depth >=128 JSON input: both return ValidationError; Blood DOM parser rejects at 128 containers before field decode, serde streaming rejects `[` or skips unknown field and reports missing `cityId`",
+    ),
+    (
+        "dup_key_bad_first",
+        lambda c, r, b: "dup_key_bad_first" in c.tags
+        and r.get("status") == "400" and b.get("status") == "400"
+        and "invalid type: integer, expected a string" in r.get("body", "")
+        and "duplicate field `" in b.get("body", ""),
+        "Duplicate JSON key whose first value has wrong type: both return 400 ValidationError; Blood checks duplicate keys on the parsed object before reading field types, serde fails on the first value",
+    ),
+    (
+        "invalid_json_stream_type",
+        lambda c, r, b: "invalid_json_stream_type" in c.tags
+        and r.get("status") == "400" and b.get("status") == "400"
+        and '"ValidationError"' in r.get("body", "")
+        and ("invalid type:" in r.get("body", "") or "unknown variant," in r.get("body", ""))
+        and '"ValidationError"' in b.get("body", "") and '"invalid JSON"' in b.get("body", ""),
+        "Malformed JSON whose earlier token fails typed/variant decode: both return 400 ValidationError; serde streaming reports type/variant error before hitting trailing syntax error, Blood DOM parser reports invalid JSON",
+    ),
+    (
+        "bigdec_scale_over_100k_header",
+        lambda c, r, b: "bigdec_scale_over_100k_header" in c.tags
+        and r.get("status") == "400" and "decimal: must be between" in r.get("body", "")
+        and b.get("status") == "400" and '"number out of range"' in b.get("body", ""),
+        "BigDecimal scale > `BIGDEC_MAX_SCALE` (100,000) in `@range` header: both return 400 Bad; Blood enforces the 100,000-scale DoS cap before range validation",
+    ),
+    (
+        "bigdec_scale_over_100k_list",
+        lambda c, r, b: "bigdec_scale_over_100k_list" in c.tags
+        and r.get("status") in ("200", "400")
+        and b.get("status") == "400" and '"number out of range"' in b.get("body", ""),
+        "BigDecimal scale > `BIGDEC_MAX_SCALE` (100,000) in unbounded list: Blood refuses with 400 `number out of range` per its 100,000-scale DoS bound; Rust `bigdecimal` allows arbitrary i64 scale",
+    ),
+)
+
+ACCEPTED_REASONS = {name: reason for name, _, reason in ACCEPTED_EXACT_DIFFS}
+
+
+def classify_answers(case, theirs, ours, raw_diffs=False):
+    """Compares `theirs` (Rust) and `ours` (Blood).
+    Returns `(outcome, cause_or_rules, mismatches)` where `outcome` is one of:
+      - `"STRICT"`: byte-for-byte identical settled answers
+      - `"KNOWN"`: every difference explained by an existing `wire.KNOWN` rule
+      - `"ACCEPTED"`: exact `(rust, blood)` pair matched in `ACCEPTED_EXACT_DIFFS` (not in `wire.KNOWN`)
+      - `"DIFF"`: unexpected difference (`mismatches` is non-empty)
+    """
+    raw_mismatches = []
     for part in sorted({*theirs, *ours}):
         rv, bv = theirs.get(part), ours.get(part)
-        if rv == bv:
-            continue
-        if not raw_diffs and explained_by_known(case, part, rv, bv):
-            continue
-        mismatches.append((part, rv, bv))
-    return mismatches
+        if rv != bv:
+            raw_mismatches.append((part, rv, bv))
+    if not raw_mismatches:
+        return "STRICT", None, []
+    if raw_diffs:
+        return "DIFF", None, raw_mismatches
+
+    # 1. Check whole-answer rules already in wire.KNOWN.
+    known_whole = _known_whole_match(case, theirs, ours)
+    if known_whole is not None:
+        return "KNOWN", known_whole, []
+
+    # 2. Check per-part rules already in wire.KNOWN.
+    remaining = []
+    known_parts = set()
+    for part, rv, bv in raw_mismatches:
+        rule = explained_part_by_known(case, part, rv, bv)
+        if rule is not None:
+            known_parts.add(rule)
+        else:
+            remaining.append((part, rv, bv))
+    if not remaining:
+        return "KNOWN", ",".join(sorted(known_parts)), []
+
+    # 3. Check exact-pair rules NOT in wire.KNOWN (both Rust and Blood verified).
+    for name, pred, _reason in ACCEPTED_EXACT_DIFFS:
+        if pred(case, theirs, ours):
+            return "ACCEPTED", name, []
+
+    return "DIFF", None, remaining
 
 
 def format_bytes(b, limit=400):
@@ -648,7 +926,9 @@ class FuzzHarness:
             self.ctx["auth_pool"] = fuzz_cases.build_auth_pool()
 
     def run_case(self, case):
-        """Runs one case against both Rust and Blood and returns `(kind, detail, r_ans, b_ans)` or None."""
+        """Runs one case against both Rust and Blood and returns `(outcome, detail, r_ans, b_ans)`.
+        Passing outcomes are `"STRICT"`, `"KNOWN"`, or `"ACCEPTED"`; failing outcomes are
+        `"BLOOD_CRASH"`, `"RUST_CRASH"`, `"BLOOD_HANG"`, `"RUST_HANG"`, `"BLOOD_SLOW"`, `"DIFF"`."""
         if case.lambda_event is not None:
             pair = self.get_lambda_pair(case.service)
             r_ans, r_t, r_err, b_ans, b_t, b_err = pair.invoke_both(case.lambda_event)
@@ -668,11 +948,11 @@ class FuzzHarness:
                 return "RUST_HANG", f"rust {case.service} timed out ({r_t:.2f}s) while blood took {b_t:.2f}s", r_ans, b_ans
             if b_t > self.slow and b_t > r_t * 4 + 0.5:
                 return "BLOOD_SLOW", f"blood took {b_t:.2f}s vs rust {r_t:.2f}s", r_ans, b_ans
-            mismatches = diff_answers(case, r_ans, b_ans, raw_diffs=self.raw_diffs)
-            if mismatches:
+            outcome, cause, mismatches = classify_answers(case, r_ans, b_ans, raw_diffs=self.raw_diffs)
+            if outcome == "DIFF":
                 parts = "; ".join(f"{p}: rust={rv!r:.200} vs blood={bv!r:.200}" for p, rv, bv in mismatches[:4])
                 return "DIFF", parts, r_ans, b_ans
-            return None
+            return outcome, cause, r_ans, b_ans
 
         pair = self.get_http_pair(case.service)
         with pair._lock:
@@ -695,17 +975,17 @@ class FuzzHarness:
             return "RUST_HANG", f"rust timed out ({r_t:.2f}s) while blood returned {b_ans.get('status')!r} in {b_t:.2f}s", r_ans, b_ans
         if b_t > self.slow and b_t > r_t * 4 + 0.5:
             return "BLOOD_SLOW", f"blood took {b_t:.2f}s vs rust {r_t:.2f}s", r_ans, b_ans
-        mismatches = diff_answers(case, r_ans, b_ans, raw_diffs=self.raw_diffs)
-        if mismatches:
+        outcome, cause, mismatches = classify_answers(case, r_ans, b_ans, raw_diffs=self.raw_diffs)
+        if outcome == "DIFF":
             parts = "; ".join(f"{p}: rust={rv!r:.200} vs blood={bv!r:.200}" for p, rv, bv in mismatches[:4])
             return "DIFF", parts, r_ans, b_ans
-        return None
+        return outcome, cause, r_ans, b_ans
 
     def shrink(self, case, target_kind):
         """Shrinks a failing case toward the smallest input preserving `target_kind`."""
         def still_fails(cand):
             res = self.run_case(cand)
-            return res is not None and res[0] == target_kind
+            return res[0] == target_kind
 
         cur = case
         if cur.lambda_event is not None:
@@ -716,18 +996,17 @@ class FuzzHarness:
             if isinstance(obj, dict):
                 for key in list(obj.keys()):
                     smaller = {k: v for k, v in obj.items() if k != key}
-                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, lambda_event=json.dumps(smaller).encode(), tags=cur.tags, check=cur.check, note=cur.note)
+                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, lambda_event=json.dumps(smaller).encode(), tags=cur.tags, note=cur.note)
                     if still_fails(cand):
                         obj, cur = smaller, cand
             return cur
 
         if cur.frames:
-            # Drop unnecessary trailing/leading frames first
             frames = list(cur.frames)
             i = 0
             while i < len(frames) and len(frames) > 1:
                 trial = frames[:i] + frames[i + 1 :]
-                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, cur.raw_rust, cur.raw_blood, frames=trial, half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
+                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, cur.raw_rust, cur.raw_blood, frames=trial, half_close=cur.half_close, tags=cur.tags, note=cur.note)
                 if still_fails(cand):
                     frames, cur = trial, cand
                 else:
@@ -752,7 +1031,7 @@ class FuzzHarness:
                 continue
             trial_hdrs = hdr_lines[:i] + hdr_lines[i + 1 :]
             raw = b"\r\n".join([req_line, *trial_hdrs]) + b"\r\n\r\n" + body_b
-            cand = fuzz_cases.Case(cur.area, cur.service, cur.index, raw, half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
+            cand = fuzz_cases.Case(cur.area, cur.service, cur.index, raw, half_close=cur.half_close, tags=cur.tags, note=cur.note)
             if still_fails(cand):
                 hdr_lines, cur = trial_hdrs, cand
             else:
@@ -777,13 +1056,12 @@ class FuzzHarness:
                 for key in list(parsed.keys()):
                     smaller = {k: v for k, v in parsed.items() if k != key}
                     nb = json.dumps(smaller).encode()
-                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(nb), half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
+                    cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(nb), half_close=cur.half_close, tags=cur.tags, note=cur.note)
                     if still_fails(cand):
                         parsed, body_b, cur = smaller, nb, cand
-            # Try shortening raw body via binary halving if still large
             while len(body_b) > 32:
                 half = body_b[: len(body_b) // 2]
-                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(half), half_close=cur.half_close, tags=cur.tags, check=cur.check, note=cur.note)
+                cand = fuzz_cases.Case(cur.area, cur.service, cur.index, rebuild(half), half_close=cur.half_close, tags=cur.tags, note=cur.note)
                 if still_fails(cand):
                     body_b, cur = half, cand
                 else:
@@ -824,6 +1102,9 @@ def parse_areas(area_args):
     return out
 
 
+PASSING_OUTCOMES = {"STRICT", "KNOWN", "ACCEPTED"}
+
+
 def run_replay(harness, spec, do_shrink):
     if os.path.isfile(spec):
         rec = json.load(open(spec))
@@ -838,19 +1119,19 @@ def run_replay(harness, spec, do_shrink):
         harness.prepare_area(area)
         case = fuzz_cases.generate_case(seed, area, idx, harness.ctx)
 
-    res = harness.run_case(case)
-    if res is None:
-        e2e_run.say(f"PASS  replay {spec}: agreed with no crash/hang")
+    outcome, detail, r_ans, b_ans = harness.run_case(case)
+    if outcome in PASSING_OUTCOMES:
+        extra = f" ({detail})" if detail else ""
+        e2e_run.say(f"PASS [{outcome}{extra}] replay {spec}")
         return 0
-    kind, detail, r_ans, b_ans = res
-    e2e_run.say(describe_failure(seed, case, kind, detail, r_ans, b_ans))
+    e2e_run.say(describe_failure(seed, case, outcome, detail, r_ans, b_ans))
     if do_shrink:
         e2e_run.say("shrinking...")
-        shrunk = harness.shrink(case, kind)
-        res2 = harness.run_case(shrunk)
-        if res2 is not None:
+        shrunk = harness.shrink(case, outcome)
+        o2, d2, r2, b2 = harness.run_case(shrunk)
+        if o2 not in PASSING_OUTCOMES:
             e2e_run.say("=== SHRUNK CASE ===")
-            e2e_run.say(describe_failure(seed, shrunk, res2[0], res2[1], res2[2], res2[3]))
+            e2e_run.say(describe_failure(seed, shrunk, o2, d2, r2, b2))
     return 1
 
 
@@ -869,7 +1150,7 @@ def main():
     parser.add_argument("--replay", default="", help="replay one case: SEED:AREA:INDEX or path/to/case.json")
     parser.add_argument("--save-failures", default="", help="directory to save failing case JSON files")
     parser.add_argument("--shrink", action="store_true", help="shrink failures to smallest reproducer")
-    parser.add_argument("--raw-diffs", action="store_true", help="do not filter differences explained by wire.KNOWN")
+    parser.add_argument("--raw-diffs", action="store_true", help="do not filter differences explained by wire.KNOWN or ACCEPTED_EXACT_DIFFS")
     parser.add_argument("--skip-build", action="store_true", help="reuse already-built e2e/.work binaries without rebuilding")
     parser.add_argument("--rust-repo", default=str(reference.CHECKOUT), help="read-only Rust checkout")
     args = parser.parse_args()
@@ -888,12 +1169,16 @@ def main():
         total_per_seed = 25000 if args.long and args.count == 4000 else args.count
         areas = parse_areas(args.area)
 
-        # Distribute count across selected areas evenly (with remainder to first areas).
         base_n, rem = divmod(total_per_seed, len(areas))
         per_area = {a: base_n + (1 if i < rem else 0) for i, a in enumerate(areas)}
 
         t_start = time.monotonic()
         area_counts = Counter()
+        area_strict = Counter()
+        area_known = Counter()
+        area_accepted = Counter()
+        known_by_rule = Counter()
+        accepted_by_cause = Counter()
         area_failures = defaultdict(list)
         health_failures = []
         rust_faults = []
@@ -919,7 +1204,6 @@ def main():
                             touched_lambda.add(c.service)
                         else:
                             touched_http.add(c.service)
-                            # Warm pair before launching worker pool so lazy startup isn't raced.
                             harness.get_http_pair(c.service)
 
                     if workers == 1:
@@ -929,31 +1213,38 @@ def main():
                             results = list(zip(cases, pool.map(harness.run_case, cases)))
 
                     area_counts[area] += len(cases)
-                    for c, res in results:
-                        if res is None:
+                    for c, (outcome, detail, r_ans, b_ans) in results:
+                        if outcome == "STRICT":
+                            area_strict[area] += 1
                             continue
-                        kind, detail, r_ans, b_ans = res
-                        sig = (kind, c.service, detail[:100])
-                        if kind in ("RUST_CRASH", "RUST_HANG"):
-                            rust_faults.append((seed, c, kind, detail))
-                            e2e_run.say(describe_failure(seed, c, kind, detail, r_ans, b_ans))
+                        if outcome == "KNOWN":
+                            area_known[area] += 1
+                            known_by_rule[detail] += 1
                             continue
-                        area_failures[area].append((seed, c, kind, detail))
+                        if outcome == "ACCEPTED":
+                            area_accepted[area] += 1
+                            accepted_by_cause[detail] += 1
+                            continue
+                        sig = (outcome, c.service, detail[:100])
+                        if outcome in ("RUST_CRASH", "RUST_HANG"):
+                            rust_faults.append((seed, c, outcome, detail))
+                            e2e_run.say(describe_failure(seed, c, outcome, detail, r_ans, b_ans))
+                            continue
+                        area_failures[area].append((seed, c, outcome, detail))
                         if sig not in seen_sigs and (args.max_failures == 0 or len(seen_sigs) < args.max_failures):
                             seen_sigs.add(sig)
-                            e2e_run.say(describe_failure(seed, c, kind, detail, r_ans, b_ans))
+                            e2e_run.say(describe_failure(seed, c, outcome, detail, r_ans, b_ans))
                             if args.save_failures:
-                                path = os.path.join(args.save_failures, f"s{seed}_{area}_{c.index}_{kind}.json")
+                                path = os.path.join(args.save_failures, f"s{seed}_{area}_{c.index}_{outcome}.json")
                                 with open(path, "w") as f:
                                     json.dump(c.to_record(seed), f, indent=2)
                             if args.shrink:
-                                shrunk = harness.shrink(c, kind)
-                                res2 = harness.run_case(shrunk)
-                                if res2 is not None:
+                                shrunk = harness.shrink(c, outcome)
+                                o2, d2, r2, b2 = harness.run_case(shrunk)
+                                if o2 not in PASSING_OUTCOMES:
                                     e2e_run.say("--- shrunk ---")
-                                    e2e_run.say(describe_failure(seed, shrunk, res2[0], res2[1], res2[2], res2[3]))
+                                    e2e_run.say(describe_failure(seed, shrunk, o2, d2, r2, b2))
 
-                    # Post-batch health check and RSS recording
                     for svc in sorted(touched_http):
                         issues, br, rr = harness.http_pairs[svc].check_health(timeout=args.timeout)
                         for kind, msg in issues:
@@ -980,13 +1271,32 @@ def main():
 
         total_elapsed = time.monotonic() - t_start
         total_cases = sum(area_counts.values())
+        total_strict = sum(area_strict.values())
+        total_known = sum(area_known.values())
+        total_accepted = sum(area_accepted.values())
         total_fails = sum(len(v) for v in area_failures.values()) + len(health_failures) + len(rust_faults)
         e2e_run.say(f"\n=== SUMMARY ({total_cases} cases in {total_elapsed:.1f}s across seeds {seeds}) ===")
+        e2e_run.say(f"  {'area':14} {'cases':>7} {'strict':>8} {'known':>7} {'accepted':>9} {'unexpected':>10}")
         for area in areas:
-            e2e_run.say(f"  {area:14} {area_counts[area]:7} cases  {len(area_failures[area]):5} failures")
+            e2e_run.say(
+                f"  {area:14} {area_counts[area]:7} {area_strict[area]:8} "
+                f"{area_known[area]:7} {area_accepted[area]:9} {len(area_failures[area]):10}"
+            )
+        e2e_run.say(
+            f"  {'TOTAL':14} {total_cases:7} {total_strict:8} "
+            f"{total_known:7} {total_accepted:9} {total_fails:10}"
+        )
         e2e_run.say(f"  health_checks  {len(health_failures)} failures")
         if rust_faults:
             e2e_run.say(f"  rust_faults    {len(rust_faults)}")
+        if known_by_rule:
+            e2e_run.say("\nDifferences explained by wire.KNOWN:")
+            for rule, count in known_by_rule.most_common():
+                e2e_run.say(f"  {count:6}  {rule}")
+        if accepted_by_cause:
+            e2e_run.say("\nAccepted exact-pair differences (not in wire.KNOWN):")
+            for cause, count in accepted_by_cause.most_common():
+                e2e_run.say(f"  {count:6}  {cause}: {ACCEPTED_REASONS.get(cause, '')}")
         e2e_run.say("\nMemory (Blood RSS KiB: start -> end, peak):")
         for svc, p in sorted(harness.http_pairs.items()):
             if p.blood_rss_history:

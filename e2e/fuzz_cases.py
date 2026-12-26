@@ -46,7 +46,6 @@ class Case:
         "half_close",
         "lambda_event",
         "tags",
-        "check",
         "note",
     )
 
@@ -61,7 +60,6 @@ class Case:
         half_close=False,
         lambda_event=None,
         tags=(),
-        check="parity",
         note="",
     ):
         self.area = area
@@ -73,7 +71,6 @@ class Case:
         self.half_close = half_close
         self.lambda_event = lambda_event
         self.tags = frozenset(tags)
-        self.check = check
         self.note = note
 
     def to_record(self, seed):
@@ -84,7 +81,6 @@ class Case:
             "index": self.index,
             "half_close": self.half_close,
             "tags": sorted(self.tags),
-            "check": self.check,
             "note": self.note,
         }
         if self.lambda_event is not None:
@@ -106,7 +102,6 @@ class Case:
                 index=rec.get("index", 0),
                 lambda_event=base64.b64decode(rec["lambda_event_b64"]),
                 tags=rec.get("tags", ()),
-                check=rec.get("check", "parity"),
                 note=rec.get("note", ""),
             )
         raw_rust = base64.b64decode(rec["raw_rust_b64"])
@@ -121,7 +116,6 @@ class Case:
             frames=frames,
             half_close=rec.get("half_close", False),
             tags=rec.get("tags", ()),
-            check=rec.get("check", "parity"),
             note=rec.get("note", ""),
         )
 
@@ -207,14 +201,20 @@ ODD_NUMBERS = (
     "01", "+1", ".5", "1.", "1e", "1e+", "-", "NaN", "Infinity", "-Infinity",
 )
 
-SCHEMA_NUMBERS = tuple(
-    n for n in ODD_NUMBERS
-    if n not in (
-        "1e309", "-1e309", "1e999", "-1e999",
-        "1e10000", "1e10001", "1e100000", "1e100001",
-        "1e-325", "1e-999", "1e-100000", "1e-100001",
-        "1." + "0" * 4000 + "1",
-    )
+SCHEMA_NUMBERS = (
+    "0", "-0", "0.0", "-0.0", "1e0", "1e+0", "1e-0", "0e99999999",
+    "127", "128", "-128", "-129",
+    "32767", "32768", "-32768", "-32769",
+    "2147483647", "2147483648", "-2147483648", "-2147483649",
+    "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+    "18446744073709551615", "18446744073709551616",
+    "999999999999999999999999999999", "-999999999999999999999999999999",
+    "1e308", "1.7976931348623157e308",
+    "1e-308", "5e-324",
+    "3.4028235e38", "3.4028236e38", "1e39", "-1e39",
+    "10000000000000000", "1e16", "1e-6", "0.000001", "1e-7", "0.0000001",
+    "1." + "0" * 400, "1." + "0" * 4000,
+    "01", "+1", ".5", "1.", "1e", "1e+", "-", "NaN", "Infinity", "-Infinity",
 )
 
 BAD_UTF8_SEQS = (
@@ -334,7 +334,6 @@ def gen_http_line(rng, index, ctx):
         body = b""
 
     tags = []
-    check = "parity"
     mut = rng.randrange(10)
     version = "HTTP/1.1"
     if mut == 0:
@@ -355,16 +354,16 @@ def gen_http_line(rng, index, ctx):
         elif choice == 5:
             path = rng.choice(("http://service.example/ping", "*", "ping", "/"))
             if path == "*" and method == "OPTIONS":
-                check = "options_star"
+                tags.append("options_star")
             elif path in ("*", "ping"):
-                check = "reject"
+                tags.append("non_origin_target")
         elif choice == 6:
             path = "/cities/" + "a%2F" * rng.choice((2, 8, 16, 18)) + "end"
         else:
             suf = rng.choice(("#frag", ";v=1", "?"))
             path = "/ping" + suf
             if suf == "#frag":
-                check = "reject"
+                tags.append("target_fragment")
         target = f"{path}{sep}{query}" if sep else path
     elif mut == 1:
         # Query parameter combinations and escapes
@@ -401,8 +400,10 @@ def gen_http_line(rng, index, ctx):
         method = rng.choice(("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", "QUERY", "get", "Post"))
         if method == "HEAD":
             tags.append("head")
-        if method in ("TRACE", "CONNECT", "QUERY", "get", "Post"):
-            check = "reject"
+        if method == "CONNECT" or (method == "TRACE" and body):
+            tags.append("invalid_connect_trace")
+        elif method in ("TRACE", "QUERY", "get", "Post"):
+            tags.append("unknown_method")
     elif mut == 3:
         # Long paths / queries (both below and above 8 KiB)
         path = target.split("?")[0]
@@ -423,9 +424,9 @@ def gen_http_line(rng, index, ctx):
         # HTTP version variations
         version = rng.choice(("HTTP/1.1", "HTTP/1.0", "HTTP/1.2", "HTTP/2.0"))
         if version == "HTTP/1.0":
-            check = "conn_header"
+            tags.append("http10_conn_close")
         elif version == "HTTP/2.0":
-            check = "reject"
+            tags.append("http2_on_h1")
     elif mut == 6:
         # Raw byte mutation on target
         tb = mutate_bytes(rng, target.encode("latin-1"), max_edits=1)
@@ -433,8 +434,10 @@ def gen_http_line(rng, index, ctx):
             target = tb
             if has_broken_escape(tb):
                 tags.append("broken_escape")
-            if not tb.startswith(b"/") or any(c < 0x21 or c > 0x7E or c in b'"<>\\^`{|}#[]' for c in tb):
-                check = "reject"
+            if not tb.startswith(b"/"):
+                tags.append("non_origin_target")
+            elif any(c < 0x21 or c > 0x7E or c in b'"<>\\^`{|}#[]' for c in tb):
+                tags.append("invalid_target_bytes")
     elif mut == 7:
         # Invoke URL path mutations
         service = "weather"
@@ -457,7 +460,7 @@ def gen_http_line(rng, index, ctx):
             "mode=echo&flag#tail",
         ))
         if "#tail" in q:
-            check = "reject"
+            tags.append("target_fragment")
         method, target, body = "POST", f"/echo?{q}", b"{}"
         headers = [("host", "service.example"), ("connection", "close"), ("content-type", JSON_CT), ("content-length", "2")]
     else:
@@ -468,7 +471,7 @@ def gen_http_line(rng, index, ctx):
     if method == "HEAD":
         tags.append("head")
     raw = build_raw(method, target, headers, body, version)
-    return Case("http_line", service, index, raw, tags=tags, check=check, note=f"mut={mut}")
+    return Case("http_line", service, index, raw, tags=tags, note=f"mut={mut}")
 
 
 # ---- Area 2: headers -----------------------------------------------------------------------
@@ -520,7 +523,6 @@ def gen_headers(rng, index, ctx):
             ]
 
     tags = []
-    check = "parity"
     mut = rng.randrange(10)
     if mut == 0:
         # Duplicate headers (same or different values)
@@ -547,17 +549,19 @@ def gen_headers(rng, index, ctx):
         # OWS and non-ASCII whitespace around values
         ws = rng.choice((b" ", b"\t", b"  \t ", b"\xc2\xa0", b"\x0b", b"\x0c"))
         if ws in (b"\x0b", b"\x0c"):
-            check = "reject"
+            tags.append("header_ctl")
         headers.append((b"x-request-id", ws + b"req-1" + ws))
         if service == "shop":
             headers = [(k, ws + v.encode("latin-1") + ws if k == "crucible-version" else v) for k, v in headers]
     elif mut == 2:
-        # Many headers (`pkg/http` caps at 64 headers with 431)
+        # Many headers (`pkg/http` caps at 32 headers with 431; hyper caps at 100)
         count = rng.choice((20, 64, 100, 140))
         for i in range(count):
             headers.append((f"x-fuzz-{i}", f"v{i}"))
-        if len(headers) > 64:
-            check = "reject"
+        if len(headers) > 100:
+            tags.append("over_100_headers")
+        elif len(headers) > 32:
+            tags.append("over_32_headers")
     elif mut == 3:
         # Header size boundary around 4 KiB / 8 KiB
         size = rng.choice((128, 1024, 4096, 7800, 8192, 9000))
@@ -571,14 +575,14 @@ def gen_headers(rng, index, ctx):
             tags.append("empty_host")
         if host_val is None:
             headers = [(k, v) for k, v in headers if k != "host"]
-            check = "reject"
+            tags.append("missing_host")
         else:
             headers = [(k, host_val if k == "host" else v) for k, v in headers]
             if host_val in ("a b", "service.example:99999"):
-                check = "reject"
+                tags.append("bad_host_authority")
             if rng.randrange(3) == 0:
                 headers.append(("host", "other.example"))
-                check = "reject"
+                tags.append("dup_host")
     elif mut == 5:
         # CORS Access-Control-Request-Headers edge cases
         if service == "mcp-browser" and method == "OPTIONS":
@@ -610,7 +614,7 @@ def gen_headers(rng, index, ctx):
         # X-Request-Id edge cases (length, control chars, non-ASCII)
         rid = rng.choice((b"", b"a", b"x" * 128, b"x" * 129, b"a\tb", b"a b", b"a\x7fb", b"a\xc3\xa9b", b"req-ok-1"))
         if b"\x7f" in rid:
-            check = "reject"
+            tags.append("header_del")
         headers.append((b"x-request-id", rid))
     else:
         # Expect / Connection / custom casing
@@ -624,12 +628,12 @@ def gen_headers(rng, index, ctx):
         if added == ("Expect", "100-continue"):
             tags.append("expect_100")
         elif added == ("Expect", "unknown-expect"):
-            check = "reject"
+            tags.append("unknown_expect")
         elif added == ("Connection", "keep-alive, close"):
-            check = "conn_header"
+            tags.append("dup_conn_close")
 
     raw = build_raw(method, target, headers, body)
-    return Case("headers", service, index, raw, tags=tags, check=check, note=f"mut={mut}")
+    return Case("headers", service, index, raw, tags=tags, note=f"mut={mut}")
 
 
 # ---- Area 3: framing -----------------------------------------------------------------------
@@ -683,7 +687,6 @@ def gen_framing(rng, index, ctx):
     mut = rng.randrange(10)
     half_close = False
     tags = []
-    check = "parity"
     if mut == 0:
         # Valid chunked encoding with splits, extensions, trailers, uppercase/leading-zero hex
         n = max(1, len(body))
@@ -702,7 +705,7 @@ def gen_framing(rng, index, ctx):
         else:
             headers = base + [("transfer-encoding", "chunked"), ("content-length", cl)]
         raw = build_raw(method, target, headers, chunked if rng.randrange(2) else body)
-        check = "reject"
+        tags.append("te_and_cl")
     elif mut == 2:
         # Duplicate Content-Length (same or conflicting)
         cl1 = str(len(body))
@@ -710,10 +713,10 @@ def gen_framing(rng, index, ctx):
         if rng.randrange(2):
             headers = base + [("content-length", cl1), ("content-length", cl2)]
             if cl1 != cl2:
-                check = "reject"
+                tags.append("dup_or_list_cl")
         else:
             headers = base + [("content-length", f"{cl1}, {cl2}")]
-            check = "reject"
+            tags.append("dup_or_list_cl")
         raw = build_raw(method, target, headers, body)
     elif mut == 3:
         # Malformed Content-Length values
@@ -721,14 +724,14 @@ def gen_framing(rng, index, ctx):
         headers = base + [("content-length", cl)]
         raw = build_raw(method, target, headers, body)
         if cl not in ("00" + str(len(body)), " 5 "):
-            check = "reject"
+            tags.append("malformed_cl")
     elif mut == 4:
         # Truncated body (Content-Length > actual bytes sent)
         extra = rng.choice((1, 10, 1000))
         headers = base + [("content-length", str(len(body) + extra))]
         raw = build_raw(method, target, headers, body[: max(0, len(body) - rng.randint(0, len(body)))])
         half_close = True
-        check = "reject"
+        tags.append("truncated_cl")
     elif mut == 5:
         # Oversized Content-Length against body limits (4 KiB photo vs 1 MiB JSON)
         declared = rng.choice((4096, 4097, 65536, 1048576, 1048577, 10_000_000))
@@ -737,7 +740,7 @@ def gen_framing(rng, index, ctx):
         raw = build_raw(method, target, headers, send_body)
         half_close = len(send_body) < declared
         if half_close:
-            check = "reject"
+            tags.append("truncated_cl")
     elif mut == 6:
         # Malformed chunked framing
         bad_chunk = rng.choice((
@@ -752,14 +755,22 @@ def gen_framing(rng, index, ctx):
         headers = base + [("transfer-encoding", "chunked")]
         raw = build_raw(method, target, headers, bad_chunk)
         half_close = True
-        check = "reject"
+        if bad_chunk.startswith(b"ffffffffffffffff"):
+            tags.append("chunk_overflow")
+        elif bad_chunk in (b"5\r\nhi", b"0\r\n", b"1\r\na\r\n"):
+            tags.append("truncated_chunked")
+        else:
+            tags.append("malformed_chunk")
     elif mut == 7:
         # Unusual Transfer-Encoding values
         te = rng.choice(("gzip, chunked", "chunked, chunked", "identity", "chunked, identity", "deflate", "bogus", ""))
         chunked = chunk_encode(body, [len(body)])
         headers = base + [("transfer-encoding", te)]
         raw = build_raw(method, target, headers, chunked)
-        check = "reject"
+        if te == "gzip, chunked":
+            tags.append("unsupported_te")
+        else:
+            tags.append("invalid_te")
     elif mut == 8:
         # Missing Content-Length on POST/PUT with empty or non-empty body (both treat as 0-byte body)
         headers = base
@@ -771,7 +782,7 @@ def gen_framing(rng, index, ctx):
         sent = b"" if rng.randrange(2) else body
         raw = build_raw(method, target, headers, sent)
 
-    return Case("framing", service, index, raw, half_close=half_close, tags=tags, check=check, note=f"mut={mut}")
+    return Case("framing", service, index, raw, half_close=half_close, tags=tags, note=f"mut={mut}")
 
 
 # ---- Area 4: json_body ---------------------------------------------------------------------
@@ -810,7 +821,6 @@ def gen_json_body(rng, index, ctx):
         headers += [("accept", "application/json, text/event-stream"), ("mcp-protocol-version", "2025-06-18")]
 
     tags = []
-    check = "parity"
     mut = rng.randrange(11)
     if mut == 0:
         # Deep nesting around MAX_DEPTH=128 (in document slots where both sides parse JSON Value)
@@ -830,7 +840,7 @@ def gen_json_body(rng, index, ctx):
         else:
             body = ('{"cityId":' + nest + "}").encode()
             if depth >= 125 and target != "/mcp":
-                check = "reject"
+                tags.append("deep_non_doc")
     elif mut == 1:
         # Huge and odd numbers in typed integer, float, document, and JSON-RPC id slots
         num = rng.choice(ODD_NUMBERS)
@@ -895,8 +905,7 @@ def gen_json_body(rng, index, ctx):
                 '{"profile":{"name":"a","password":"p"},"profile":{"name":"b","password":"q"}}',
             )).encode()
             if body == b'{"profile":{"name":5,"name":"b","password":"p"}}':
-                # Both reject with 400 ValidationError (duplicate field vs type error first)
-                check = "reject"
+                tags.append("dup_key_bad_first")
         elif service == "sparse":
             body = rng.choice((
                 '{"params":{"a":1,"a":2},"dense":[]}',
@@ -917,7 +926,7 @@ def gen_json_body(rng, index, ctx):
                 b'{"cityId":"nope","cityId":5}',
             ))
             if body == b'{"cityId":5,"cityId":"nope"}':
-                check = "reject"
+                tags.append("dup_key_bad_first")
     elif mut == 5:
         # Cut short / truncated JSON
         raw_v = valid.encode()
@@ -978,11 +987,11 @@ def gen_json_body(rng, index, ctx):
             try:
                 json.loads(body)
             except Exception:
-                check = "reject"
+                tags.append("invalid_json_stream_type")
 
     headers.append(("content-length", str(len(body))))
     raw = build_raw(method, target, headers, body)
-    return Case("json_body", service, index, raw, tags=tags, check=check, note=f"mut={mut}")
+    return Case("json_body", service, index, raw, tags=tags, note=f"mut={mut}")
 
 
 # ---- Area 5: numbers_time ------------------------------------------------------------------
@@ -1001,7 +1010,7 @@ def gen_numbers_time(rng, index, ctx):
             raw = build_raw("GET", f"/cities/c-00000001?at={q}", [("host", "service.example"), ("connection", "close")])
         else:
             rev = rng.choice(ODD_NUMBERS)
-            body = b'{"name":""}'
+            body = b'{"name":"' + b"x" * 60 + b'"}'
             raw = build_raw(
                 "POST",
                 "/cities",
@@ -1059,12 +1068,12 @@ def gen_numbers_time(rng, index, ctx):
         "9" * 10000, "9" * 10001, *ODD_NUMBERS[:20],
     )
     sub = rng.randrange(4)
-    check = "parity"
+    tags = []
     hdr_dec = "12345678901234567890.5"
     if sub == 0:
         hdr_dec = rng.choice(dec_candidates)
         if hdr_dec in ("1e100001", "1e-100001"):
-            check = "reject"
+            tags.append("bigdec_scale_over_100k_header")
         body = b"{}"
     elif sub == 1:
         bi = rng.choice(bigint_candidates)
@@ -1083,7 +1092,7 @@ def gen_numbers_time(rng, index, ctx):
         )
         a, b = rng.choice(pairs)
         if a in ("1e100001", "1e-100001") or b in ("1e100001", "1e-100001"):
-            check = "reject"
+            tags.append("bigdec_scale_over_100k_list")
         body = f'{{"choice":{{"numbers":[{a},{b}]}}}}'.encode()
     else:
         # epoch-seconds timestamps in sparse list inside map
@@ -1103,7 +1112,7 @@ def gen_numbers_time(rng, index, ctx):
         ],
         body,
     )
-    return Case("numbers_time", service, index, raw, check=check, note=f"extended sub={sub}")
+    return Case("numbers_time", service, index, raw, tags=tags, note=f"extended sub={sub}")
 
 
 # ---- Area 6: page_tokens -------------------------------------------------------------------
@@ -1643,7 +1652,8 @@ def gen_websocket(rng, index, ctx):
             up = rng.choice(("h2c", "WEBSOCKET", "http/1.1, websocket", "", None))
             raw = wire.handshake(socket_path, upgrade=up, **known)
             if up == "":
-                return Case("websocket", service, index, raw, tags=tags, check="reject", note="ws_hs_3")
+                tags.append("ws_empty_upgrade")
+                return Case("websocket", service, index, raw, tags=tags, note="ws_hs_3")
         elif choice == 4:
             raw = wire.handshake(socket_path, sec_websocket_protocol=rng.choice(("chat", "a, b", "", "bad proto")), **known)
             return Case("websocket", service, index, raw, frames=(closing,), tags=tags, note="ws_hs_proto")
@@ -1773,7 +1783,8 @@ def gen_websocket(rng, index, ctx):
         # Non-minimal length encoding (RFC 6455 §5.2 requires 1002 close)
         mode = rng.choice(("16", "64"))
         frames = (raw_ws_frame(1, b'{"keepalive":"x"}', fin=True, len_mode=mode), closing)
-        return Case("websocket", service, index, hs, frames=frames, tags=tags, check="ws_close", note=f"ws_nonmin_{mode}")
+        tags.append("ws_nonmin_len")
+        return Case("websocket", service, index, hs, frames=frames, tags=tags, note=f"ws_nonmin_{mode}")
 
     if sub == 9:
         # Invalid UTF-8 in text frame (single -> 1002; fragmented -> RFC 6455 §7.4.1 1007)
@@ -1783,7 +1794,8 @@ def gen_websocket(rng, index, ctx):
             tags.append("ws_proto")
             return Case("websocket", service, index, hs, frames=frames, tags=tags, note="ws_bad_utf8")
         frames = (raw_ws_frame(1, b'{"keepalive":"', fin=False), raw_ws_frame(0, bad + b'"}', fin=True))
-        return Case("websocket", service, index, hs, frames=frames, tags=tags, check="ws_close", note="ws_bad_utf8_frag")
+        tags.append("ws_bad_utf8_frag")
+        return Case("websocket", service, index, hs, frames=frames, tags=tags, note="ws_bad_utf8_frag")
 
     if sub == 10:
         # Binary frame
@@ -1812,7 +1824,6 @@ def gen_websocket(rng, index, ctx):
 def gen_lambda(rng, index, ctx):
     suite = rng.choice(("lambda weather", "lambda mcp", "lambda runner", "lambda streaming"))
     tags = []
-    check = "parity"
     mut = rng.randrange(11)
 
     if mut == 0:
@@ -1837,13 +1848,13 @@ def gen_lambda(rng, index, ctx):
             ev["cookies"] = rng.choice(([], ["a=1", "b=2"], ["=bad"]))
         raw = json.dumps(ev).encode()
     elif mut == 1:
-        # Mutated REST API (V1) event
+        # Mutated REST API (V1) event (use >40-char city name so POST /cities rejects cleanly without growing store)
         ev = lambda_events.rest(
             method=rng.choice(("GET", "POST", "DELETE")),
             path=rng.choice(("/ping", "/cities", "/nowhere", "/cities/nope")),
             headers=rng.choice(({}, {"host": "api.example.com"}, {"content-type": JSON_CT})),
             query=rng.choice((None, {}, {"maxResults": "1"}, {"maxResults": "0"}, {"at": "yesterday"})),
-            body=rng.choice((None, "", "{}", '{"name":""}')),
+            body=rng.choice((None, "", "{}", '{"name":"' + "x" * 60 + '"}')),
         )
         if rng.randrange(3) == 0:
             ev["multiValueHeaders"] = {"x-multi": ["a", "b"]}
@@ -1882,7 +1893,7 @@ def gen_lambda(rng, index, ctx):
             if suite == "lambda streaming":
                 tags.append("lambda_streaming_invoke")
             elif depth >= 127:
-                check = "lambda_validation"
+                tags.append("lambda_deep_invoke")
         else:
             raw = nest.encode()
             tags.append("lambda_unknown")
@@ -1963,7 +1974,7 @@ def gen_lambda(rng, index, ctx):
         raw = mutate_bytes(rng, base_ev, max_edits=2)
         tags.append("lambda_unknown")
 
-    return Case("lambda", suite, index, lambda_event=raw, tags=tags, check=check, note=f"mut={mut}")
+    return Case("lambda", suite, index, lambda_event=raw, tags=tags, note=f"mut={mut}")
 
 
 GENERATORS = {
