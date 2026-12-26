@@ -77,7 +77,7 @@ fn service(name: &str) -> crucible_server_runtime_rust::Crucible {
         "permissions-versions" => permissions_versions::e2e(),
         "idempotency" | "idempotency-tenants" => idempotency::e2e(name),
         "mcp-browser" | "mcp-scopes" => mcp_browser::e2e(name),
-        "mcp-custom" | "mcp-custom-hidden" | "mcp-custom-limits" | "mcp-custom-plain" | "mcp-custom-secured" => mcp_custom_tools::e2e(name),
+        "mcp-custom" | "mcp-custom-hidden" | "mcp-custom-limits" | "mcp-custom-numbers" | "mcp-custom-plain" | "mcp-custom-secured" => mcp_custom_tools::e2e(name),
         "mcp-clients" | "mcp-oauth" => mcp_oauth_server::e2e(name),
         "mcp-tokens" => mcp_auth::e2e(),
         "mcp-chosen" | "mcp-empty" | "mcp-limits" | "mcp-origins" | "mcp-visible" => mcp::e2e(name),

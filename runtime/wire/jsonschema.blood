@@ -73,26 +73,24 @@ priv fn add_pattern(mut patterns: Vec<SchemaPattern>, source: str) fails { Schem
     patterns.push(SchemaPattern { source: source.clone(), matcher: m })
 }
 
-/// A schema's numeric bound: a number whose exponent fits `i64`.
+/// A schema's numeric bound: any valid JSON number.
 priv fn is_bound(v: std.json.Value) -> bool {
-    match exact_number(v) {
-        .Some(n) => n.overflow == 0i8,
-        .None => false,
-    }
+    exact_number(v).is_some()
 }
 
+/// A schema count keyword (`minLength`, `maxItems`, etc.): a non-negative integer that fits
+/// finite `f64`, matching Rust `numeric_keywords::number_breaks_meta`.
 priv fn is_count(v: std.json.Value) -> bool {
-    match v {
-        std.json.Value.Number { value } => {
-            let t: str = value.text
-            let b: [u8] = t
-            if b.len == 0u64 || b[0u64] == '-' {
-                return false
-            }
-            json_integral(v)
-        }
-        _ => false,
+    let .Some(t) = json_number_text(v) else { return false }
+    let .Some(n) = ExactNumber.parse(t) else { return false }
+    if n.is_zero() {
+        return true
     }
+    if n.negative || !n.is_integer() {
+        return false
+    }
+    let as_float: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return false }
+    as_float.is_finite()
 }
 
 priv fn check_schema(root: std.json.Value, schema: std.json.Value, mut patterns: Vec<SchemaPattern>, depth: u64) fails { SchemaError } {
@@ -157,6 +155,25 @@ priv fn check_schema(root: std.json.Value, schema: std.json.Value, mut patterns:
                         }
                         _ => {}
                     }
+                } else if k == "dependencies" {
+                    match v {
+                        std.json.Value.Object { keys: _, values: subs } => {
+                            for j in 0u64..subs.len() {
+                                let sub: std.json.Value = subs.get(j)
+                                match sub {
+                                    std.json.Value.List { items } => {
+                                        for m in 0u64..items.len() {
+                                            if json_as_str(items.get(m)).is_none() {
+                                                fail schema_err("`dependencies` property lists must hold strings")
+                                            }
+                                        }
+                                    }
+                                    _ => check_schema(root, sub, mut patterns, depth + 1u64)?,
+                                }
+                            }
+                        }
+                        _ => fail schema_err("`dependencies` must be an object"),
+                    }
                 } else if k == "patternProperties" {
                     match v {
                         std.json.Value.Object { keys: pk, values: subs } => {
@@ -186,8 +203,8 @@ priv fn check_schema(root: std.json.Value, schema: std.json.Value, mut patterns:
                         fail schema_err("a numeric bound must be a number")
                     }
                 } else if k == "multipleOf" {
-                    let positive: bool = match json_number_text(v) {
-                        .Some(t) => is_bound(v) && !t.starts_with("-") && json_number_cmp(v, json_number("0")) == .Some(Ordering.Greater),
+                    let positive: bool = match exact_number(v) {
+                        .Some(n) => n.is_positive(),
                         .None => false,
                     }
                     if !positive {
@@ -293,16 +310,29 @@ priv fn parse_index(s: str) -> Option<u64> {
     }
 }
 
-/// Whether a JSON value is an integral number (as `jsonschema` checks `integer`: a finite
-/// value with no fractional part).
+/// Whether a JSON value is an integral number (mathematical integer: zero, or no digits right
+/// of the decimal point, regardless of `f64` range).
 pub fn json_integral(v: std.json.Value) -> bool {
     let .Some(t) = json_number_text(v) else { return false }
-    let as_float: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return false }
-    if !as_float.is_finite() {
+    if !is_json_number(t) {
         return false
     }
-    match exact_number(v) {
-        .Some(n) => n.digits.len() == 0u64 || (n.overflow == 0i8 && n.power >= 0i64),
+    if !t.contains("e") && !t.contains("E") {
+        let b: [u8] = t
+        for i in 0u64..b.len {
+            if b[i] == '.' {
+                for j in (i + 1u64)..b.len {
+                    if b[j] != '0' {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+        return true
+    }
+    match ExactNumber.parse(t) {
+        .Some(n) => n.is_integer(),
         .None => false,
     }
 }
@@ -328,65 +358,511 @@ priv fn child_path(path: Vec<str>, segment: str) -> Vec<str> {
     p
 }
 
-/// A JSON number as `digits x 10^power` with no leading or trailing zeros in `digits` (empty
-/// for zero). `overflow` is the written exponent's overflow past `i64` (`1` up, `-1` down),
-/// in which case `power` only carries its sign.
+/// Canonical signed integer exponent.
+///
+/// Invariant: `Huge` never holds a value that fits in `i64`, and its `digits` are non-empty
+/// ASCII decimal digits with no leading zeros. That keeps derived `Eq` canonical across every
+/// spelling while leaving the common `i64` case allocation-free.
+@derive(std.Eq, std.Show)
+priv enum DecimalExp {
+    Small { value: i64 },
+    Huge { negative: bool, digits: str },
+}
+
+priv fn leading_zeros(b: [u8]) -> u64 {
+    let start: u64 = 0u64
+    while start < b.len && b[start] == '0' {
+        start += 1u64
+    }
+    start
+}
+
+priv fn parse_u64_ascii(digits: [u8]) -> Option<u64> {
+    if digits.len == 0u64 || digits.len > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..digits.len {
+        let c: u8 = digits[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let next: Option<u64> = try {
+            let t: u64 = acc.checked_mul(10u64)?
+            .Some(t.checked_add((c - '0').to_u64())?)
+        } catch { std.Overflow { .. } => .None }
+        let .Some(v) = next else { return .None }
+        acc = v
+    }
+    .Some(acc)
+}
+
+priv fn signed_i64(negative: bool, mag: u64) -> Option<i64> {
+    if !negative {
+        if mag <= 9223372036854775807u64 { .Some(mag.to_i64()) } else { .None }
+    } else if mag == 9223372036854775808u64 {
+        .Some(std.i64.MIN)
+    } else if mag <= 9223372036854775807u64 {
+        .Some(-(mag.to_i64()))
+    } else {
+        .None
+    }
+}
+
+priv fn abs_u64(x: i64) -> u64 {
+    if x == std.i64.MIN {
+        9223372036854775808u64
+    } else if x < 0i64 {
+        (-x).to_u64()
+    } else {
+        x.to_u64()
+    }
+}
+
+priv fn reverse_ascii(rev: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rev.len)
+    let i: u64 = rev.len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn cmp_mag_bytes(a: [u8], b: [u8]) -> Ordering {
+    let sa: u64 = leading_zeros(a)
+    let sb: u64 = leading_zeros(b)
+    let la: u64 = a.len - sa
+    let lb: u64 = b.len - sb
+    if la < lb {
+        return Ordering.Less
+    }
+    if la > lb {
+        return Ordering.Greater
+    }
+    for i in 0u64..la {
+        let ca: u8 = a[sa + i]
+        let cb: u8 = b[sb + i]
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+    }
+    Ordering.Equal
+}
+
+/// Base-10 `digits + delta` in `O(digits.len)`.
+priv fn add_mag_u64(digits: [u8], delta: u64) -> str {
+    let rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len + 1u64)
+    let carry: u64 = delta
+    let i: u64 = digits.len
+    while i > 0u64 {
+        i -= 1u64
+        let sum: u64 = (digits[i] - '0').to_u64() + (carry % 10u64)
+        carry = (carry / 10u64) + (sum / 10u64)
+        rev.push_byte('0' + (sum % 10u64).to_u8())
+    }
+    while carry > 0u64 {
+        rev.push_byte('0' + (carry % 10u64).to_u8())
+        carry = carry / 10u64
+    }
+    reverse_ascii(rev.view_of())
+}
+
+/// Base-10 `digits - delta` in `O(digits.len)` (requires `digits >= delta`).
+priv fn sub_mag_u64(digits: [u8], delta: u64) -> str {
+    let rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len)
+    let borrow_val: u64 = delta
+    let borrow: u64 = 0u64
+    let i: u64 = digits.len
+    while i > 0u64 {
+        i -= 1u64
+        let d: u64 = (digits[i] - '0').to_u64()
+        let sub: u64 = (borrow_val % 10u64) + borrow
+        borrow_val = borrow_val / 10u64
+        if d >= sub {
+            rev.push_byte('0' + (d - sub).to_u8())
+            borrow = 0u64
+        } else {
+            rev.push_byte('0' + (d + 10u64 - sub).to_u8())
+            borrow = 1u64
+        }
+    }
+    reverse_ascii(rev.view_of())
+}
+
+/// Base-10 `a - b` in `O(a.len)` (requires `a >= b`, unsigned ASCII digits).
+priv fn sub_mag_slice(a: [u8], b: [u8]) -> str {
+    let rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len)
+    let borrow: u8 = 0u8
+    let ib: u64 = b.len
+    let ia: u64 = a.len
+    while ia > 0u64 {
+        ia -= 1u64
+        let db: u8 = if ib > 0u64 {
+            ib -= 1u64
+            b[ib] - '0'
+        } else {
+            0u8
+        }
+        let d: u8 = a[ia] - '0'
+        let sub: u8 = db + borrow
+        if d >= sub {
+            rev.push_byte('0' + (d - sub))
+            borrow = 0u8
+        } else {
+            rev.push_byte('0' + (d + 10u8 - sub))
+            borrow = 1u8
+        }
+    }
+    let raw: str = reverse_ascii(rev.view_of())
+    let rb: [u8] = raw
+    let start: u64 = leading_zeros(rb)
+    if start >= rb.len {
+        return "0"
+    }
+    let trimmed: view str = raw[start..rb.len]
+    trimmed.to_owned()
+}
+
+/// Base-10 `a + b` in `O(max(a.len, b.len))`.
+priv fn add_mag_slice(a: [u8], b: [u8]) -> str {
+    let cap: u64 = std.num.max(a.len, b.len) + 1u64
+    let rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let carry: u8 = 0u8
+    let ia: u64 = a.len
+    let ib: u64 = b.len
+    while ia > 0u64 || ib > 0u64 || carry > 0u8 {
+        let da: u8 = if ia > 0u64 {
+            ia -= 1u64
+            a[ia] - '0'
+        } else {
+            0u8
+        }
+        let db: u8 = if ib > 0u64 {
+            ib -= 1u64
+            b[ib] - '0'
+        } else {
+            0u8
+        }
+        let sum: u8 = da + db + carry
+        if sum >= 10u8 {
+            rev.push_byte('0' + (sum - 10u8))
+            carry = 1u8
+        } else {
+            rev.push_byte('0' + sum)
+            carry = 0u8
+        }
+    }
+    reverse_ascii(rev.view_of())
+}
+
+priv fn DecimalExp.canonicalize(negative: bool, digits: str) -> DecimalExp {
+    let b: [u8] = digits
+    let start: u64 = leading_zeros(b)
+    if start >= b.len {
+        return DecimalExp.Small { value: 0i64 }
+    }
+    let sig: [u8] = b[start..b.len]
+    if sig.len <= 19u64 {
+        if parse_u64_ascii(sig) is .Some(mag) {
+            if signed_i64(negative, mag) is .Some(v) {
+                return DecimalExp.Small { value: v }
+            }
+        }
+    }
+    let kept: view str = digits[start..b.len]
+    DecimalExp.Huge { negative, digits: kept.to_owned() }
+}
+
+priv fn DecimalExp.from_written(exp_neg: bool, raw_digits: [u8], shift_neg: bool, shift_mag: u64) -> DecimalExp {
+    let start: u64 = leading_zeros(raw_digits)
+    let sig: [u8] = raw_digits[start..raw_digits.len]
+    if sig.len == 0u64 {
+        if shift_mag == 0u64 {
+            return DecimalExp.Small { value: 0i64 }
+        }
+        if signed_i64(shift_neg, shift_mag) is .Some(v) {
+            return DecimalExp.Small { value: v }
+        }
+        return DecimalExp.canonicalize(shift_neg, "$shift_mag")
+    }
+    if sig.len <= 19u64 {
+        if parse_u64_ascii(sig) is .Some(mag) {
+            if signed_i64(exp_neg, mag) is .Some(signed_exp) {
+                if signed_i64(shift_neg, shift_mag) is .Some(signed_shift) {
+                    let sum: Option<i64> = try { .Some(signed_exp.checked_add(signed_shift)?) } catch { std.Overflow { .. } => .None }
+                    if sum is .Some(v) {
+                        return DecimalExp.Small { value: v }
+                    }
+                }
+            }
+        }
+    }
+    if shift_mag == 0u64 {
+        return DecimalExp.canonicalize(exp_neg, std.text.from_utf8_lossy(sig))
+    }
+    if exp_neg == shift_neg {
+        return DecimalExp.canonicalize(exp_neg, add_mag_u64(sig, shift_mag))
+    }
+    let delta_str: str = "$shift_mag"
+    let delta_bytes: [u8] = delta_str
+    match cmp_mag_bytes(sig, delta_bytes) {
+        Ordering.Equal => DecimalExp.Small { value: 0i64 },
+        Ordering.Greater => DecimalExp.canonicalize(exp_neg, sub_mag_u64(sig, shift_mag)),
+        Ordering.Less => DecimalExp.canonicalize(shift_neg, sub_mag_slice(delta_bytes, sig)),
+    }
+}
+
+priv fn DecimalExp.is_negative(e: DecimalExp) -> bool {
+    match e {
+        .Small { value } => value < 0i64,
+        .Huge { negative, digits: _ } => negative,
+    }
+}
+
+priv fn DecimalExp.cmp(a: DecimalExp, b: DecimalExp) -> Ordering {
+    match a {
+        .Small { value: xa } => match b {
+            .Small { value: xb } => if xa < xb { Ordering.Less } else if xa > xb { Ordering.Greater } else { Ordering.Equal },
+            .Huge { negative, digits: _ } => if negative { Ordering.Greater } else { Ordering.Less },
+        },
+        .Huge { negative: na, digits: da } => match b {
+            .Small { value: _ } => if na { Ordering.Less } else { Ordering.Greater },
+            .Huge { negative: nb, digits: db } => {
+                if na != nb {
+                    return if na { Ordering.Less } else { Ordering.Greater }
+                }
+                let mag: Ordering = cmp_mag_bytes(da, db)
+                if !na {
+                    mag
+                } else if mag == Ordering.Less {
+                    Ordering.Greater
+                } else if mag == Ordering.Greater {
+                    Ordering.Less
+                } else {
+                    Ordering.Equal
+                }
+            }
+        },
+    }
+}
+
+priv fn DecimalExp.add_u64(e: DecimalExp, delta: u64) -> DecimalExp {
+    if delta == 0u64 {
+        return e.clone()
+    }
+    match e {
+        .Small { value: x } => {
+            if delta <= 9223372036854775807u64 {
+                let sum: Option<i64> = try { .Some(x.checked_add(delta.to_i64())?) } catch { std.Overflow { .. } => .None }
+                if sum is .Some(v) {
+                    return DecimalExp.Small { value: v }
+                }
+            }
+            if x >= 0i64 {
+                let xu: u64 = x.to_u64()
+                let mag: Option<u64> = try { .Some(xu.checked_add(delta)?) } catch { std.Overflow { .. } => .None }
+                match mag {
+                    .Some(m) => DecimalExp.canonicalize(false, "$m"),
+                    .None => DecimalExp.canonicalize(false, add_mag_u64("$xu", delta)),
+                }
+            } else {
+                let x_abs: u64 = abs_u64(x)
+                if delta >= x_abs {
+                    let diff: u64 = delta - x_abs
+                    DecimalExp.canonicalize(false, "$diff")
+                } else {
+                    let diff: u64 = x_abs - delta
+                    DecimalExp.canonicalize(true, "$diff")
+                }
+            }
+        }
+        .Huge { negative: false, digits } => DecimalExp.Huge { negative: false, digits: add_mag_u64(digits, delta) },
+        .Huge { negative: true, digits } => {
+            let delta_str: str = "$delta"
+            let delta_bytes: [u8] = delta_str
+            match cmp_mag_bytes(digits, delta_bytes) {
+                Ordering.Equal => DecimalExp.Small { value: 0i64 },
+                Ordering.Greater => DecimalExp.canonicalize(true, sub_mag_u64(digits, delta)),
+                Ordering.Less => DecimalExp.canonicalize(false, sub_mag_slice(delta_bytes, digits)),
+            }
+        }
+    }
+}
+
+priv fn DecimalExp.sign_digits(e: DecimalExp) -> (bool, str) {
+    match e {
+        .Small { value: x } => (x < 0i64, "${abs_u64(x)}"),
+        .Huge { negative, digits } => (negative, digits.clone()),
+    }
+}
+
+/// Returns `.None` if `a < b`, otherwise `.Some(min(a - b, cap))` in `O(n)`.
+priv fn DecimalExp.bounded_sub(a: DecimalExp, b: DecimalExp, cap: u64) -> Option<u64> {
+    if DecimalExp.cmp(a, b) == Ordering.Less {
+        return .None
+    }
+    match a {
+        .Small { value: xa } => {
+            if b is .Small { value: xb } {
+                let diff: u64 = if xb >= 0i64 || xa < 0i64 {
+                    (xa - xb).to_u64()
+                } else {
+                    xa.to_u64() + abs_u64(xb)
+                }
+                return .Some(std.num.min(diff, cap))
+            }
+        }
+        .Huge { negative: _, digits: _ } => {}
+    }
+    if DecimalExp.cmp(b.add_u64(cap), a) != Ordering.Greater {
+        return .Some(cap)
+    }
+    let (sa, da) = a.sign_digits()
+    let (sb, db) = b.sign_digits()
+    let diff_digits: str = if !sa && !sb {
+        sub_mag_slice(da, db)
+    } else if sa && sb {
+        sub_mag_slice(db, da)
+    } else {
+        add_mag_slice(da, db)
+    }
+    let diff: u64 = parse_u64_ascii(diff_digits) ?? cap
+    .Some(std.num.min(diff, cap))
+}
+
+/// Canonical exact decimal number `(-1)^negative * digits * 10^exponent` with no leading or
+/// trailing zeros in `digits` (empty for zero, with `negative = false`, `exponent = Small(0)`).
+@derive(std.Eq, std.Show)
 priv struct ExactNumber {
     negative: bool
     digits: str
-    power: i64
-    overflow: i8
+    exponent: DecimalExp
+}
+
+priv fn ExactNumber.parse(text: str) -> Option<ExactNumber> {
+    if !is_json_number(text) {
+        return .None
+    }
+    let b: [u8] = text
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let negative: bool = false
+    if i < n && b[i] == '-' {
+        negative = true
+        i += 1u64
+    }
+    let digits: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        if !(digits.is_empty() && b[i] == '0') {
+            digits.push_byte(b[i])
+        }
+        i += 1u64
+    }
+    let frac_len: u64 = 0u64
+    if i < n && b[i] == '.' {
+        i += 1u64
+        let frac_start: u64 = i
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            if !(digits.is_empty() && b[i] == '0') {
+                digits.push_byte(b[i])
+            }
+            i += 1u64
+        }
+        frac_len = i - frac_start
+    }
+    let exp_neg: bool = false
+    let exp_start: u64 = n
+    let exp_end: u64 = n
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1u64
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            exp_neg = b[i] == '-'
+            i += 1u64
+        }
+        exp_start = i
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            i += 1u64
+        }
+        exp_end = i
+    }
+    let dv: [u8] = digits.view_of()
+    let end: u64 = dv.len
+    while end > 0u64 && dv[end - 1u64] == '0' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .Some(ExactNumber { negative: false, digits: "", exponent: DecimalExp.Small { value: 0i64 } })
+    }
+    let trailing: u64 = dv.len - end
+    let kept: str = std.text.from_utf8_lossy(dv[0u64..end])
+    let shift_neg: bool = frac_len > trailing
+    let shift_mag: u64 = if shift_neg { frac_len - trailing } else { trailing - frac_len }
+    let exp_slice: [u8] = if exp_start < exp_end { b[exp_start..exp_end] } else { b[0u64..0u64] }
+    let exponent: DecimalExp = DecimalExp.from_written(exp_neg, exp_slice, shift_neg, shift_mag)
+    .Some(ExactNumber { negative, digits: kept, exponent })
+}
+
+priv fn ExactNumber.is_zero(n: ExactNumber) -> bool {
+    n.digits.len() == 0u64
+}
+
+priv fn ExactNumber.is_positive(n: ExactNumber) -> bool {
+    n.digits.len() > 0u64 && !n.negative
+}
+
+priv fn ExactNumber.is_integer(n: ExactNumber) -> bool {
+    n.digits.len() == 0u64 || !n.exponent.is_negative()
+}
+
+priv fn ExactNumber.canonical_text(n: ExactNumber) -> str {
+    if n.digits.len() == 0u64 {
+        return "0"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.digits.len() + 24u64)
+    if n.negative {
+        out.push_byte('-')
+    }
+    out.push_str(n.digits)
+    out.push_byte('e')
+    match n.exponent {
+        .Small { value } => out.push_i64(value),
+        .Huge { negative, digits } => {
+            if negative {
+                out.push_byte('-')
+            }
+            out.push_str(digits)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0" }
 }
 
 priv fn exact_number(v: std.json.Value) -> Option<ExactNumber> {
     let .Some(text) = json_number_text(v) else { return .None }
-    let parts: NumberParts = try { NumberParts.parse(text)? } catch { NumberError { .. } => return .None }
-    let sig: str = parts.significant()
-    let b: [u8] = sig
-    let end: u64 = b.len
-    while end > 0u64 && b[end - 1u64] == '0' {
-        end -= 1u64
-    }
-    let kept: view str = sig[0u64..end]
-    let trailing: u64 = b.len - end
-    // power = exponent - frac_len + trailing; the last two are bounded by the text length.
-    let shift: i64 = trailing.to_i64() - std.num.min(parts.frac_len, 0x3FFFFFFFFFFFFFFFu64).to_i64()
-    let overflow: i8 = parts.exponent_overflow
-    let power: i64 = try { parts.exponent.checked_add(shift)? } catch {
-        std.Overflow { .. } => {
-            overflow = if parts.exponent > 0i64 { 1i8 } else { -1i8 }
-            parts.exponent
-        }
-    }
-    .Some(ExactNumber { negative: parts.negative, digits: kept.to_owned(), power, overflow })
+    ExactNumber.parse(text)
 }
 
 priv fn magnitude_cmp(a: ExactNumber, b: ExactNumber) -> Ordering {
-    if a.overflow != b.overflow {
-        return if a.overflow < b.overflow { Ordering.Less } else { Ordering.Greater }
-    }
-    // Leading-digit positions pa + na and pb + nb compared as pa - pb against nb - na, so
-    // nothing saturates; a `pa - pb` that overflows i64 already decides.
-    let d: Option<i64> = try { .Some(a.power.checked_sub(b.power)?) } catch { std.Overflow { .. } => .None }
-    let .Some(gap) = d else {
-        return if a.power > b.power { Ordering.Greater } else { Ordering.Less }
-    }
-    let lengths: i64 = b.digits.len().to_i64() - a.digits.len().to_i64()
-    if gap != lengths {
-        return if gap > lengths { Ordering.Greater } else { Ordering.Less }
+    let la: DecimalExp = a.exponent.add_u64(a.digits.len())
+    let lb: DecimalExp = b.exponent.add_u64(b.digits.len())
+    let pos: Ordering = DecimalExp.cmp(la, lb)
+    if pos != Ordering.Equal {
+        return pos
     }
     // Same leading position: compare digit by digit; without trailing zeros, the longer
     // string with an equal prefix is the larger.
-    let c: Ordering = compare_bytes(a.digits, b.digits)
-    c
+    compare_bytes(a.digits, b.digits)
 }
 
 /// Exact order of two JSON numbers, whatever their exponents.
 pub fn json_number_cmp(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
     let .Some(x) = exact_number(a) else { return .None }
     let .Some(y) = exact_number(b) else { return .None }
-    let xz: bool = x.digits.len() == 0u64
-    let yz: bool = y.digits.len() == 0u64
+    let xz: bool = x.is_zero()
+    let yz: bool = y.is_zero()
     if xz && yz {
         return .Some(Ordering.Equal)
     }
@@ -404,6 +880,82 @@ pub fn json_number_cmp(a: std.json.Value, b: std.json.Value) -> Option<Ordering>
         return .Some(m)
     }
     .Some(if m == Ordering.Less { Ordering.Greater } else if m == Ordering.Greater { Ordering.Less } else { Ordering.Equal })
+}
+
+/// Exact canonical key for JSON Schema `const`, `enum`, and `uniqueItems`, so numbers with
+/// arbitrary exponents and objects with different member orders compare identically.
+priv fn schema_structural_key(v: std.json.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_schema_structural(v, mut out, 0u64)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn write_schema_structural(v: std.json.Value, mut out: std.bytes.Bytes, depth: u64) {
+    if depth >= MAX_DEPTH {
+        out.push_str("null")
+        return
+    }
+    match v {
+        std.json.Value.Number { value } => {
+            match ExactNumber.parse(value.text) {
+                .Some(n) => out.push_str(n.canonical_text()),
+                .None => out.push_str(value.text),
+            }
+        }
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                write_schema_structural(items.get(i), mut out, depth + 1u64)
+            }
+            out.push_byte(']')
+        }
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min(keys.len(), values.len())
+            let order: Vec<u64> = sorted_key_order(keys, n)
+            out.push_byte('{')
+            let wrote: bool = false
+            for j in 0u64..order.len() {
+                let .Some(i) = order.get_cloned(j) else { break }
+                let last_of_run: bool = match order.get_cloned(j + 1u64) {
+                    .Some(next) => keys.get(next) != keys.get(i),
+                    .None => true,
+                }
+                if last_of_run {
+                    if wrote {
+                        out.push_byte(',')
+                    }
+                    wrote = true
+                    std.json.push_str(mut out, keys.get(i))
+                    out.push_byte(':')
+                    write_schema_structural(values.get(i), mut out, depth + 1u64)
+                }
+            }
+            out.push_byte('}')
+        }
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        std.json.Value.Str { value } => std.json.push_str(mut out, value),
+    }
+}
+
+priv fn schema_values_unique(items: Vec<std.json.Value>) -> bool {
+    let keys: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0u64..items.len() {
+        let .Some(item) = items.get_view(i) else { break }
+        keys.push(schema_structural_key(item))
+    }
+    keys.sort_by { a, b => compare_bytes(a, b) }
+    for i in 1u64..keys.len() {
+        let .Some(a) = keys.get_view(i - 1u64) else { break }
+        let .Some(b) = keys.get_view(i) else { break }
+        if a == b {
+            return false
+        }
+    }
+    true
 }
 
 /// `digits mod modulus` computed in 18-digit chunks without materializing a huge `BigInt`.
@@ -454,19 +1006,17 @@ priv fn pow10_mod(exp: u64, modulus: std.bigint.BigInt) -> Option<std.bigint.Big
 pub fn json_multiple_of(a: std.json.Value, b: std.json.Value) -> bool {
     let .Some(x) = exact_number(a) else { return false }
     let .Some(y) = exact_number(b) else { return false }
-    if x.digits.len() == 0u64 {
+    if x.is_zero() {
         return true
     }
-    if y.digits.len() == 0u64 {
-        return false
-    }
-    if x.overflow < y.overflow || (x.overflow == y.overflow && x.power < y.power) {
+    if !y.is_positive() {
         return false
     }
     if y.digits == "1" {
-        return true
+        return DecimalExp.cmp(x.exponent, y.exponent) != Ordering.Less
     }
     let db = try { std.bigint.BigInt.parse(y.digits)? } catch { std.Malformed { .. } => return false }
+    let .Some(gap) = DecimalExp.bounded_sub(x.exponent, y.exponent, db.bit_len()) else { return false }
     let rem_a = if x.digits.len() > 1024u64 {
         let .Some(r) = digits_mod(x.digits, db) else { return false }
         r
@@ -476,13 +1026,6 @@ pub fn json_multiple_of(a: std.json.Value, b: std.json.Value) -> bool {
     }
     if rem_a.is_zero() {
         return true
-    }
-    let cap: u64 = db.bit_len()
-    let gap: u64 = if x.overflow != y.overflow {
-        cap
-    } else {
-        let d: i64 = try { x.power.checked_sub(y.power)? } catch { std.Overflow { .. } => 0x7FFFFFFFFFFFFFFFi64 }
-        std.num.min(d.to_u64(), cap)
     }
     if gap == 0u64 {
         return false
@@ -610,7 +1153,7 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
         }
     }
     if k == "const" {
-        if structural_key(v) != structural_key(instance) {
+        if schema_structural_key(v) != schema_structural_key(instance) {
             return failure(path, "const")
         }
         return .None
@@ -618,9 +1161,9 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
     if k == "enum" {
         match v {
             std.json.Value.List { items } => {
-                let want: str = structural_key(instance)
+                let want: str = schema_structural_key(instance)
                 for i in 0u64..items.len() {
-                    if structural_key(items.get(i)) == want {
+                    if schema_structural_key(items.get(i)) == want {
                         return .None
                     }
                 }
@@ -714,7 +1257,7 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
                 std.json.Value.Bool { value } => value,
                 _ => false,
             }
-            if on && !values_unique(items) {
+            if on && !schema_values_unique(items) {
                 return failure(path, "uniqueItems")
             }
             return .None
@@ -776,7 +1319,7 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
         return .None
     }
     // objects
-    if k == "required" || k == "minProperties" || k == "maxProperties" || k == "properties" || k == "patternProperties" || k == "additionalProperties" || k == "propertyNames" || k == "dependentRequired" || k == "dependentSchemas" {
+    if k == "required" || k == "minProperties" || k == "maxProperties" || k == "properties" || k == "patternProperties" || k == "additionalProperties" || k == "propertyNames" || k == "dependentRequired" || k == "dependentSchemas" || k == "dependencies" {
         let .Some(count) = json_object_len(instance) else { return .None }
         let members: Members = Members { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         match normalize_json(instance) {
@@ -799,6 +1342,37 @@ priv fn keyword(s: JsonSchema, schema: std.json.Value, k: str, v: std.json.Value
             let _c: u64 = count
             if (k == "minProperties" && unique < limit) || (k == "maxProperties" && unique > limit) {
                 return failure(path, k)
+            }
+            return .None
+        }
+        if k == "dependencies" {
+            match v {
+                std.json.Value.Object { keys: dk, values: dv } => {
+                    for i in 0u64..std.num.min(dk.len(), dv.len()) {
+                        if json_get(instance, dk.get(i)).is_none() {
+                            continue
+                        }
+                        let dep: std.json.Value = dv.get(i)
+                        match dep {
+                            std.json.Value.List { items: _ } => {
+                                let .Some(names) = list_values(dep) else { continue }
+                                for j in 0u64..names.len() {
+                                    let name: str = json_as_str(names.get_cloned(j) ?? std.json.Value.Null) ?? ""
+                                    if json_get(instance, name).is_none() {
+                                        return failure(path, "dependencies")
+                                    }
+                                }
+                            }
+                            _ => {
+                                let f = eval(s, dep, instance, path, dk.get(i), d)
+                                if f.is_some() {
+                                    return f
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             return .None
         }
@@ -990,19 +1564,26 @@ priv fn list_values(v: std.json.Value) -> Option<Vec<std.json.Value>> {
 
 priv fn count_of(v: std.json.Value) -> u64 {
     let .Some(t) = json_number_text(v) else { return 0u64 }
-    let d: crucible.compat_pure.BigDecimal = try { parse_big_decimal(t)? } catch { NumberError { .. } => return 0xFFFFFFFFFFFFFFFFu64 }
-    let n = d.normalize()
-    if n.scale() > 0i64 || n.is_neg() {
+    let .Some(n) = ExactNumber.parse(t) else { return 0xFFFFFFFFFFFFFFFFu64 }
+    if n.is_zero() || n.negative || n.exponent.is_negative() {
         return 0u64
     }
-    if n.scale() < -20i64 {
+    let exp: u64 = match n.exponent {
+        DecimalExp.Small { value } => value.to_u64(),
+        DecimalExp.Huge { negative: _, digits: _ } => return 0xFFFFFFFFFFFFFFFFu64,
+    }
+    let b: [u8] = n.digits
+    if b.len > 20u64 || exp > 20u64 || b.len + exp > 20u64 {
         return 0xFFFFFFFFFFFFFFFFu64
     }
-    let text: str = n.to_str()
-    try { std.num.parse_u64(text)? } catch {
-        std.Malformed { .. } => 0xFFFFFFFFFFFFFFFFu64,
-        std.Overflow { .. } => 0xFFFFFFFFFFFFFFFFu64,
+    let .Some(base) = parse_u64_ascii(b) else { return 0xFFFFFFFFFFFFFFFFu64 }
+    let acc: u64 = base
+    for _ in 0u64..exp {
+        let next: Option<u64> = try { .Some(acc.checked_mul(10u64)?) } catch { std.Overflow { .. } => .None }
+        let .Some(v2) = next else { return 0xFFFFFFFFFFFFFFFFu64 }
+        acc = v2
     }
+    acc
 }
 
 // --- formats --------------------------------------------------------------------------------

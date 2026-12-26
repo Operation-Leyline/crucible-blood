@@ -212,6 +212,50 @@ def weather():
             yield f"{source}: {host}", event("POST", "/cities", headers=host)
         for size in ("text:1000000", "text:1048560", "text:2097152", "text:6000000", "text:6291440", "text:7340032", "bytes:3000", "bytes:5242880"):
             yield f"{source}: {size}", event(headers={"x-probe": size})
+    # Malformed or authority-splitting Host headers must be refused (lambda_malformed.rs).
+    for host in (
+        {"host": ""},
+        {"host": ["", "example.com"]},
+        {"host": "\t"},
+        {"host": " "},
+        {"host": "/"},
+        {"host": "example.com@other"},
+        {"host": "a?b"},
+        {"host": "a#b"},
+        {"host": "a\\b"},
+    ):
+        yield f"load balancer: bad host {host['host']!r}", alb("GET", "/prefix/ping", headers=host)
+    yield "load balancer: multiValueHeaders empty host /prefix/ping", {
+        "requestContext": {"elb": {"targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/weather/0123456789abcdef"}},
+        "httpMethod": "GET", "path": "/prefix/ping", "queryStringParameters": {},
+        "multiValueHeaders": {"host": [""]}, "isBase64Encoded": False,
+    }
+    yield "load balancer: multiValueHeaders empty host /ping", {
+        "requestContext": {"elb": {"targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/weather/0123456789abcdef"}},
+        "httpMethod": "GET", "path": "/ping", "queryStringParameters": {},
+        "multiValueHeaders": {"host": [""]}, "isBase64Encoded": False,
+    }
+    for host in ({"host": ""}, {"host": ["", "example.com"]}, {"host": "\t"}):
+        yield f"REST API: bad host {host['host']!r}", {
+            "httpMethod": "GET", "path": "/prefix/ping", "headers": host,
+            "requestContext": {"stage": "$default", "requestId": "rest-empty-host", "httpMethod": "GET"},
+            "isBase64Encoded": False,
+        }
+        yield f"HTTP API: bad host {host['host']!r}", {
+            "version": "2.0", "routeKey": "$default", "rawPath": "/prefix/ping", "rawQueryString": "",
+            "headers": host,
+            "requestContext": {
+                "http": {"method": "GET", "path": "/prefix/ping", "protocol": "HTTP/1.1", "sourceIp": "192.0.2.1"},
+                "requestId": "v2-empty-host", "stage": "$default",
+            },
+            "isBase64Encoded": False,
+        }
+    yield "REST API: multiValueHeaders empty host /prefix/ping", {
+        "httpMethod": "GET", "path": "/prefix/ping",
+        "multiValueHeaders": {"host": [""]},
+        "requestContext": {"stage": "$default", "requestId": "rest-mv-host", "httpMethod": "GET"},
+        "isBase64Encoded": False,
+    }
     for source in (v2, function_url):
         for query in ('q="x"', "q=a b", "q=<b>", "q=a\\b^`{|}", "maxResults=100%", "maxResults=%zz", 'maxResults="5"', "maxResults=many", "maxResults=1&maxResults=2", "maxResults=%31"):
             yield f"{source.__name__}: the query {query}", source(path="/cities", query=query)
