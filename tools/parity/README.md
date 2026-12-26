@@ -74,7 +74,7 @@ The whole layer takes about three minutes on 16 processors; `--jobs` sets how ma
 
 A session (`language_server.py`) opens files of a model in both servers, then edits them at random: text put in and taken out anywhere, misspelt names, broken patterns and manifests. In each of its 12 rounds it asks both servers the same 19 kinds of question about the same place: completion, hover, definition, type definition, references, rename and its preparation, highlights, signature help, code actions, symbols of the file and of the workspace, folding, links, code lenses, semantic tokens, formatting of the file and of a range, and inlay hints. The answers must be equal, in the same order, and so must the server's capabilities, its own requests to the editor, the diagnostics last published for each file, and the exit code. A routine run has 200 sessions, and fails if a kind of question had no answer in any of them.
 
-When the Rust server cannot read a manifest it takes the open files alone, in an order that changes from run to run. A session that edits the manifest therefore opens one other file only.
+When the Rust server cannot read a manifest it takes the open files alone, in an order that changes from run to run. A session that edits the manifest therefore opens one other file only. The session copies sibling packages named in the manifest alongside the model so that a missing dependency does not trigger the same fallback during ordinary edits.
 
 `fmt` changes the spaces of every model's files, and compares what `crucible fmt` makes of them with the Rust server's formatting, as the Rust CLI has no such command.
 
@@ -82,8 +82,8 @@ When the Rust server cannot read a manifest it takes the open files alone, in an
 
 | Group | Cases | What they are |
 |---|---|---|
-| `mutated models` | 1,500 and one written | A model with one to three words of one file replaced, dropped, added, exchanged or repeated |
-| `mutated manifests` | 700 | The same with a model's `crucible.toml` |
+| `mutated models` | 1,500 and 25 focused | One to three words replaced, dropped, added, exchanged or repeated, invisible characters, padded doc links, and pairs of valid models with one member changed, compared both ways |
+| `mutated manifests` | 700 and 15 focused | Word edits in `crucible.toml` and targeted changes to exports, dependencies, naming and baseline paths |
 | `mutated policies` | 700 | The same with an API policy, for `check --config` and `diff --config` |
 | `damaged releases` | 700 | A frozen release or `crucible.lock` with a value replaced, a character lost, the end cut off or another format number |
 | `texts of tests` | 1,500 | What the Rust tests write in the model language: 1,500 of some 6,300 texts |

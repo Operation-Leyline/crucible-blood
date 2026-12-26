@@ -73,6 +73,10 @@ def cases(group: str, rust_repo: Path, seed: int, scale: int) -> Iterable[Case]:
     draw = {"mutated models": model_cases, "mutated manifests": manifest_cases, "mutated policies": policy_cases, "damaged releases": release_cases}[group](rust_repo)
     if group == "mutated models":
         yield unseen_characters(rust_repo)
+        yield padded_doc_links()
+        yield from member_changes(seed)
+    if group == "mutated manifests":
+        yield from package_keys()
     yield from (draw(f"{group} {i}", random.Random(f"{seed} {group} {i}")) for i in range(count))
 
 
@@ -130,6 +134,79 @@ def unseen_characters(rust_repo: Path) -> Case:
     text = (model / "service.cru").read_text(encoding="utf-8")
     changed = text.replace('HISTORY = "history"', 'HISTORY = "a\u2028b\u2029c\ufeffd"')
     return Case("mutated models", "a value with characters nobody sees", [["check", "m"]], chain(copy_of(model), files({"m/service.cru": changed})))
+
+
+def padded_doc_links() -> Case:
+    """A space at the edge of a reference label still leaves a link to resolve."""
+    model = '/// [ Ping.value ] and [the input][Ping.value ].\n' + sources.SERVICE
+    model += '/// See [the call][ Ping], [ Ping ] and [ Ping ][].\noperation Ping { http POST "/ping" input { value: string } }\n'
+    lines = [
+        ["check", "m"], ["compile", "m", "--json"],
+        ["generate", "docs", "m", "--out", "docs"],
+        ["generate", "ts", "m", "--out", "ts", *PACKAGES["ts"]],
+    ]
+    return Case("mutated models", "padded doc links", lines, files({"m/crucible.toml": MANIFEST, "m/shop.cru": model}))
+
+
+def member_changes(seed: int) -> Iterable[Case]:
+    """Keep both services valid so diff reaches each member, in both directions."""
+    for side in ("input", "output"):
+        draw = random.Random(f"{seed} {side} bounds")
+        limit = draw.randint(2, 100)
+        changes = {
+            "presence": ("value: string", "value?: string"),
+            "default": ("value: integer = 0", f"value: integer = {limit}"),
+            "timestamp": ("value: timestamp", "value: timestamp { format epoch-seconds }"),
+            "length": (f"value: string {{ length 1..{limit} }}", f"value: string {{ length 2..{limit + 1} }}"),
+            "pattern": ('value: string { pattern "^a" }', 'value: string { pattern "^ab" }'),
+            "unique": ("value: Names", "value: Names { unique }"),
+            "binding": ('@header("x-one") value?: string', '@header("x-two") value?: string'),
+        }
+        if side == "input":
+            changes["clearable"] = ("value?: string", "clearable value?: string")
+        # These bounds differ exactly but can round to the same integer or float.
+        for kind in ("integer", "float", "double", "bigDecimal"):
+            prefix = f"value: {kind} {{ range ..{limit}"
+            changes[f"{kind} range"] = (prefix + " }", prefix + draw.choice([".5", ".00000001", ".000000000000000001"]) + " }")
+        for what, pair in changes.items():
+            contents = {}
+            for folder, member in zip(("old", "new"), pair):
+                contents[f"{folder}/crucible.toml"] = MANIFEST
+                contents[f"{folder}/shop.cru"] = (
+                    f'{sources.SERVICE}operation Ping {{\n http POST "/ping"\n {side} {{ {member} }}\n}}\n'
+                    "list Names: string\n"
+                )
+            lines = [["check", "old"], ["check", "new"], ["diff", "old", "new", "--json"], ["diff", "new", "old", "--json"]]
+            yield Case("mutated models", f"{side} {what}", lines, files(contents))
+
+
+def package_keys() -> Iterable[Case]:
+    """Only one corpus package declares exports and one declares dependencies."""
+    dependency = '[model.dependencies]\n"example.types" = '
+    for name, setting in {
+        "exports short and qualified": 'exports = ["Name", "example.shop#Name"]',
+        "exports operation": 'exports = ["Ping"]',
+        "exports member": 'exports = ["Name$member"]',
+        "exports bad namespace": 'exports = ["bad..name#Name"]',
+        "exports mixed types": 'exports = ["Name", 1]',
+        "dependency sibling": dependency + '{ path = "../types" }',
+        "dependency absent": dependency + '{ path = "../absent" }',
+        "dependency wrong namespace": '[model.dependencies]\n"wrong.name" = { path = "../types" }',
+        "dependency non-string path": dependency + '{ path = 1 }',
+        "dependency unknown key": dependency + '{ paths = [] }',
+        "dependency bare path": dependency + '"../types"',
+        "naming collision": 'naming.input = "{Operation}Output"',
+        "naming punctuation": 'naming.input = "{Operation}-Input"',
+        "baseline outside package": 'baseline.path = "../types/v1.json"',
+        "baseline wrong file": 'baseline.path = "shop.cru"',
+    }.items():
+        contents = {
+            "m/crucible.toml": MANIFEST + setting + "\n",
+            "m/shop.cru": sources.SERVICE + 'operation Ping { http POST "/ping" }\nstring Name\n',
+            "types/crucible.toml": '[model]\nnamespace = "example.types"\n',
+            "types/types.cru": "string Other\n",
+        }
+        yield Case("mutated manifests", name, [["check", "m"], ["compile", "m", "--json"]], files(contents))
 
 
 def model_cases(rust_repo: Path) -> Draw:
