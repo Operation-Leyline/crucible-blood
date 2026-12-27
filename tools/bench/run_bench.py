@@ -1713,7 +1713,7 @@ def blood_build_env(store: Path, *, clean: bool) -> dict[str, str]:
 
 
 def run_build_benchmarks(rust_repo: Path, rounds: int, on_progress=None) -> dict:
-    # Blood 0.0.23 keeps the default store even after we delete the workspace.
+    # Use a private store so a clean round cannot reuse the previous build.
     with tempfile.TemporaryDirectory(prefix="crucible-bench-") as scratch:
         return measure_builds(rust_repo, rounds, Path(scratch) / "store", on_progress)
 

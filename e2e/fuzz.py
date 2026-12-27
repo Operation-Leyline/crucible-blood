@@ -28,6 +28,7 @@ REPO = os.path.dirname(HERE)
 sys.path[:0] = [HERE, f"{REPO}/codegen/blood/e2e", f"{REPO}/tools/parity"]
 
 import fuzz_cases  # noqa: E402
+import head_limits  # noqa: E402
 import lambda_events  # noqa: E402
 import reference  # noqa: E402
 import run as e2e_run  # noqa: E402
@@ -455,16 +456,12 @@ def explained_part_by_known(case, part, theirs, ours):
 def _known_whole_match(case, theirs, ours):
     """Checks exact `(rust, blood)` pairs for whole-answer differences ALREADY in `wire.KNOWN`.
     Returns rule name or None."""
-    head_block = case.raw_blood.split(b"\r\n\r\n", 1)[0] if case.raw_blood else b""
-    first_line_len = len(head_block.split(b"\r\n", 1)[0])
     is_head = "head" in case.tags or case.raw_blood.startswith(b"HEAD ")
-
-    if ("large_header" in case.tags or len(head_block) >= 8192):
-        if theirs.get("status") in ("200", "400", "401", "403", "404", "405", "431") and _is_pkg_http_error(ours, "431", "Request Header Fields Too Large\n", is_head):
-            return "known:header_over_8k"
-    if ("long_request_line" in case.tags or first_line_len >= 8192):
-        if theirs.get("status") in ("200", "400", "401", "403", "404", "405", "500") and _is_pkg_http_error(ours, "414", "URI Too Long\n", is_head):
-            return "known:request_line_over_8k"
+    # A pair of long authorization fields can still exceed the whole head budget.
+    end = case.raw_blood.find(b"\r\n\r\n")
+    if end + 4 > head_limits.BLOOD_HEAD:
+        if theirs.get("status") in ("200", "400", "401", "403", "404", "405") and _is_pkg_http_error(ours, "431", "Request Header Fields Too Large\n", is_head):
+            return "known:head_over_16k"
     if "broken_escape" in case.tags:
         if theirs.get("status") in ("400", "404", "405") and _is_pkg_http_error(ours, "400", "Bad Request\n", is_head):
             return "known:broken_percent_escape"
@@ -627,13 +624,6 @@ ACCEPTED_EXACT_DIFFS = (
         and r.get("status") == "431" and r.get("body") == ""
         and _is_pkg_http_error(b, "431", "Request Header Fields Too Large\n"),
         "RFC 9110 §15.5.32 >100 headers: both return 431; hyper sends empty body, `pkg/http` sends text/plain `Request Header Fields Too Large`",
-    ),
-    (
-        "over_32_headers",
-        lambda c, r, b: "over_32_headers" in c.tags
-        and r.get("status") in ("200", "400", "403")
-        and _is_pkg_http_error(b, "431", "Request Header Fields Too Large\n"),
-        "RFC 9110 §15.5.32 33..100 headers: `pkg/http`'s reactor opens connections with `Conn.open` defaults (`MAX_HEADERS = 32`; `Conn.with_limits` is not exposed via `http.Config` or `http.ServerConfig`) and answers 431; hyper allows up to 100",
     ),
     (
         "missing_host",
