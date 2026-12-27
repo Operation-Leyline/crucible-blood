@@ -45,13 +45,13 @@ def cases():
 def response(address, raw):
     host, port = address.rsplit(":", 1)
     with socket.create_connection((host, int(port)), timeout=5) as link:
-        link.sendall(raw)
-        with http.client.HTTPResponse(link) as reply:
-            try:
+        try:
+            link.sendall(raw)
+            with http.client.HTTPResponse(link) as reply:
                 reply.begin()
-            except http.client.RemoteDisconnected:
-                return None
-            return reply.status, reply.read()
+                return reply.status, reply.read()
+        except ConnectionError:
+            return None
 
 
 def check(tally, rust, blood):
