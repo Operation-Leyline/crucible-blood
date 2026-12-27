@@ -11,6 +11,8 @@ import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
 
+import head_limits
+
 JSON = {"content-type": "application/json"}
 # How long a server may be silent before its answer counts as ended.
 PATIENCE = 3
@@ -165,6 +167,9 @@ def weather():
     invoke = lambda operation, body: request("POST", f"/service/Weather/operation/{operation}", {}, body)
     bad = lambda body: request("POST", "/cities", {}, body)
     yield "ping", request("GET", "/ping")
+    fixed = len(request("GET", "/ping", {"x-pad": ""}))
+    for n in (head_limits.BLOOD_HEAD, head_limits.BLOOD_HEAD + 1):
+        yield f"a head of {n} bytes", request("GET", "/ping", {"x-pad": "a" * (n - fixed)})
     for body in ("{}", "[]", '{"nope":1}', "null", "{nope"):
         yield f"ping with the body {body}", request("GET", "/ping", JSON, body)
     yield "status", request("GET", "/status")
@@ -407,7 +412,7 @@ def both(holds):
     return lambda rust, blood: rust is not None and blood is not None and holds(rust, blood)
 
 
-# What differs from Rust on purpose or by the limits of Blood 0.0.23, by `service: case: part`,
+# What differs from Rust on purpose or by the limits of Blood 0.0.25, by `service: case: part`,
 # and why. A reason that explains nothing any more fails the run.
 KNOWN = {
     r".*: content-type": (
@@ -422,6 +427,17 @@ KNOWN = {
         both(lambda rust, blood: '"cannotParse"' in rust and '"message":"invalid JSON"' in blood),
         "`std.json` does not say what is wrong with text that is no JSON",
     ),
+    r"weather: a head of 16385 bytes: status": (
+        lambda rust, blood: (rust, blood) == ("200", "431"),
+        "Blood bounds unfinished request heads at 16 KiB by default, well below Rust's read buffer",
+    ),
+    r"weather: a head of 16385 bytes: (body|content-type|content-length|crucible-version|vary|x-request-id)": (
+        lambda rust, blood: (rust, blood) in {
+            ("", "Request Header Fields Too Large\n"), (None, "text/plain"), ("0", "<true>"),
+            ("2026-10-01", None), ("crucible-version", None), ("<uuid>", None),
+        },
+        "the host sends a plain 431 before the service can add version and request headers",
+    ),
     r"weather: a broken escape in a label: .*": (
         lambda rust, blood: True,
         "`pkg/http` refuses a path with a broken escape before the service sees it",
@@ -433,10 +449,6 @@ KNOWN = {
     r"auth: an ID token whose iat is 9999999999: .*": (
         lambda rust, blood: True,
         "`crucible.auth` refuses a token issued in the future; Rust does not read `iat`",
-    ),
-    r"auth: a token too long: .*": (
-        lambda rust, blood: True,
-        "`pkg/http` refuses a header over 8 KiB with a 431 of its own; Rust reads it and refuses the token",
     ),
     r"weather: an expectation: .*": (
         lambda rust, blood: True,

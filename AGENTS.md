@@ -1,13 +1,13 @@
 # crucible-blood — Agent Engineering Contract
 
-`crucible-blood` is the full-parity Blood (`0.0.23`) implementation of [Crucible](https://github.com/Operation-Leyline/crucible).
+`crucible-blood` is the full-parity Blood (`0.0.25`) implementation of [Crucible](https://github.com/Operation-Leyline/crucible).
 `CLAUDE.md` imports this file (`@AGENTS.md`): edit `AGENTS.md`, never duplicate rules in `CLAUDE.md`.
 
 Read [PLAN.md](./PLAN.md) before making architectural changes, and consult `blood guide` from the pinned toolchain for syntax and `std` signatures.
 
 ## 1. Commands & Finish Gates
 
-Ensure `~/.blood/bin` is on `PATH` (pinned toolchain `0.0.23`). Blood now shares fetched packages and keeps workspace stores outside the checkout. For a disposable build, set `BLOOD_CACHE_DIR` to a private directory outside the checkout and remove it afterwards.
+Ensure `~/.blood/bin` is on `PATH` (pinned toolchain `0.0.25`). Blood now shares fetched packages and keeps workspace stores outside the checkout. For a disposable build, set `BLOOD_CACHE_DIR` to a private directory outside the checkout and remove it afterwards. Give different toolchain releases separate caches. Blood 0.0.24 and later can evict stores still in use by 0.0.23 ([issue 8168](https://github.com/anomalyco/blood/issues/8168)).
 
 ```sh
 # Inner loop (fast, auto-syncs disk edits)
@@ -27,7 +27,7 @@ python3 tools/parity/run_parity.py --layer 1
 
 `tools/parity/reference.py` names the Rust commit this repository is compared with and the checkout of it. Never edit or dirty that checkout, or `/home/orca/projects/crucible/crucible`: both are read-only references.
 
-## 2. Blood `0.0.23` Idioms & Pitfalls
+## 2. Blood `0.0.25` Idioms & Pitfalls
 
 Follow the Blood language guide strictly:
 - **Visibility:** explicit `pub` or `priv` on every item and field.
@@ -37,8 +37,8 @@ Follow the Blood language guide strictly:
 - **Comments & blocks:** `//` and `///` only (`/* */` is refused); one statement per line; empty block is `{}`; omit trailing `;`.
 - **No FFI in core packages:** Never add FFI packages (`pkg/diff`, `pkg/walk`, `pkg/watch`) to `compiler/*`, `codegen/*`, or `runtime/*`. Use `std.sys.Fs.list` and pure Blood algorithms.
 
-### Observed Blood `0.0.23` Compiler & Ownership Quirks (MANDATORY)
-1. **Closure returns:** Prefer expression-oriented `if / else` blocks. Blood `0.0.23` also accepts early `return` in `Shared.with_mutex` callbacks.
+### Observed Blood `0.0.25` Compiler & Ownership Quirks (MANDATORY)
+1. **Closure returns:** Prefer expression-oriented `if / else` blocks. Blood `0.0.25` also accepts early `return` in `Shared.with_mutex` callbacks.
 2. **Capturing closures:** Pass them directly at call sites or use `service` / `layer` dispatch. Only functions and closures without captures, `needs` or `fails` can be stored as `fn(T) -> R`.
 3. **Borrowed string slices:** Annotate borrowed slices as `let tail: view str = s[a..b]` when keeping zero-allocation views.
 4. **No `str.clear()` in pure functions:** It taints tests as `HostEffectful` (uncacheable); reuse `std.bytes.Bytes` (`b.clear()`) instead.
@@ -47,7 +47,7 @@ Follow the Blood language guide strictly:
 
 ## 3. Trap-Safety & Security Rules (HARD GATES)
 
-In Blood `0.0.23`, a runtime trap (`exit 101`) terminates the entire process immediately, bypassing `defer` and dropping all in-flight requests. Therefore, on **all untrusted input** (`.cru` source, JSON bodies, HTTP headers/query/path, JWTs, JWKs, Lambda events, CLI arguments):
+In Blood `0.0.25`, a runtime trap (`exit 101`) terminates the entire process immediately, bypassing `defer` and dropping all in-flight requests. Therefore, on **all untrusted input** (`.cru` source, JSON bodies, HTTP headers/query/path, JWTs, JWKs, Lambda events, CLI arguments):
 
 1. **Zero unchecked indexing:** NEVER write `v[i]` or `s[a..b]` on untrusted offsets/indices. Always use `v.get_view(i)` / `v.get_cloned(i)`, explicit bounds checks (`i < slice.len`), and `s.is_char_boundary(i)` before slicing strings.
 2. **Zero unchecked arithmetic:** NEVER write raw `+`, `-`, `*`, `/` on untrusted numbers (lengths, scales, limits, timestamps, decimal math, JSON numbers). Always use `checked_add`, `checked_sub`, `checked_mul`, `checked_div` (or `std.bigint.BigInt` with explicit size bounds) and map `std.Overflow` / `std.DivByZero` to structured errors.
@@ -59,7 +59,7 @@ In Blood `0.0.23`, a runtime trap (`exit 101`) terminates the entire process imm
 
 ## 4. Capability Split (`compat_pure` vs `compat`)
 
-Blood `0.0.23` requires a package's declared `caps` to cover every capability declared by its workspace dependencies. To preserve strict `caps: []` (zero host I/O, zero network, 100% deterministic caching) on `compiler/*` and `codegen/*`:
+Blood `0.0.25` requires a package's declared `caps` to cover every capability declared by its workspace dependencies. To preserve strict `caps: []` (zero host I/O, zero network, 100% deterministic caching) on `compiler/*` and `codegen/*`:
 - **`runtime/compat_pure` (`crucible.compat_pure`, `caps: []`):** Pure pre-1.0 shims & pure crypto (`BigDecimal`, `PathCursor`, `SecureMap` with explicit `SipKey`, `Secret`/`Redacted`, SHA-256/HMAC/ct_eq, ChaCha20-Poly1305/HKDF, HS/EdDSA JWT via `pkg/jwt`).
 - **`runtime/compat` (`crucible.compat`, `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`):** Host/TLS-touching shims (`crypto_jws_asym` RS256/384/512 + ES256 over `pkg/tls`, `http_tls` over `pkg/http` + `pkg/http.tls`, random-seeded `SecureMap`).
 

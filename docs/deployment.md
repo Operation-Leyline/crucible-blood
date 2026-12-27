@@ -69,7 +69,7 @@ api.example.com {
 
 The host does not know who is at the other end of a connection, and takes no address from a header. Limit rates and block addresses at the proxy.
 
-**Keep forwarded request heads within 8 KiB and 32 headers.** `pkg/http` `0.0.23` caps each accepted HTTP/1.1 connection at 8,192 bytes for the entire request head (request line, all headers and the trailing blank line) and 32 header lines, and neither limit is configurable yet. Larger heads or more headers are refused before reaching the service with `431 Request Header Fields Too Large` (or `414 URI Too Long` when the request target itself runs past 8,192 bytes). Strip unneeded proxy headers and avoid forwarding oversized cookies or bearer tokens to the service.
+Keep the request line, forwarded headers and final blank line together within [the host's limits](#limits-and-logs). By default that means **16 KiB and 100 header lines**. Count the headers the proxy adds. Strip unneeded cookies and forwarding headers before raising the limits.
 
 ## A container
 
@@ -96,6 +96,8 @@ The certificates are for outbound HTTPS, such as an issuer's keys. A service tha
 | Setting | Default |
 |---|---|
 | `HostConfig.max_connections` | 10000 |
+| `HostConfig.max_head` | 16,384 bytes, including the request line and final blank line |
+| `HostConfig.max_headers` | 100 lines, including `Host` and each occurrence of a repeated field |
 | `HostConfig.request_read_ms`, `read_progress_ms` | 60 seconds including keep-alive idle time, 30 between reads |
 | `HostConfig.write_ms` | 30 seconds |
 | `AppConfig.body_limit` | 10 MiB |
@@ -103,6 +105,16 @@ The certificates are for outbound HTTPS, such as an issuer's keys. A service tha
 
 On a reused connection, `HostConfig.request_read_ms` starts when the previous response goes out. The first byte of the next request does not restart it. With the default 60 seconds, a request that starts after 59.5 seconds of silence and takes a second to arrive can get [`408 Request Timeout`](https://github.com/anomalyco/blood/issues/3806). Set the proxy's upstream idle timeout low enough to leave time for a whole request, or raise `request_read_ms`. Raising it also lets idle connections occupy a slot longer. `read_progress_ms` limits gaps after the first byte and cannot extend the deadline.
 
-`pkg/http` `0.0.23` also fixes two HTTP/1.1 request-head limits on every accepted connection that `HostConfig` cannot raise: **8,192 bytes (8 KiB)** for the entire request head (request line, all headers and the trailing blank line) and **32 header lines**. Past either limit the host closes the connection with `431 Request Header Fields Too Large` (`414 URI Too Long` when the request target itself runs past 8,192 bytes).
+Both standalone hosts serve HTTP/1.1. For HTTP/2, terminate the connection at a proxy. On the HTTP/2 connection preface Rust closes without a response and Blood sends HTTP/1.1 `501 Not Implemented`.
+
+Blood counts bytes across the whole request head. A single field can use whatever space remains. Past either limit Blood closes with `431 Request Header Fields Too Large`, or `414 URI Too Long` if the request target reaches the byte limit before its terminating space. The body is the reason phrase followed by a newline. For example, with just `Host: a`, a GET target can occupy 16,358 bytes. A longer target that still fits on the request line can leave too little room for headers and get 431.
+
+Rust also accepts 100 lines. It returns 431 for a 101st line and 414 for targets longer than 65,534 bytes, both with empty bodies. With one large field or 16 smaller ones, the reference host returned an empty 431 on reaching 417,792 bytes **without** the final line feed. It accepted complete heads of that size. A larger head can also pass if the last socket read completes it before the buffer check. Do not rely on that extra space.
+
+Size `max_head` together with `max_connections`. Buffers grow as bytes arrive. Across 128 open connections on Linux, a head one byte short of the limit added about 17 KiB of resident memory per connection at 16 KiB, versus 8 KiB at the previous 8 KiB limit and 495 KiB at 417,792 bytes. At 10,000 such connections the last setting would cost about 4.7 GiB for partial heads alone. This is why the default stays below Rust's buffer threshold. You can change both limits at startup.
+
+```blood
+crucible.server.host_from_env(crucible.server.HostConfig { max_head: 32768u64, max_headers: 100u64 })?
+```
 
 `log.Stderr` writes a line per record to standard error. `Middleware.ServiceLog`, `Middleware.Health` and `Middleware.Metrics` are in [Writing a service](services.md#the-layers-of-main).

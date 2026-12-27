@@ -409,8 +409,6 @@ def gen_http_line(rng, index, ctx):
         # Long paths / queries (both below and above 8 KiB)
         path = target.split("?")[0]
         length = rng.choice((512, 2048, 4096, 7800, 8192, 9000))
-        if length >= 8192:
-            tags.append("long_request_line")
         target = f"{path}?pad=" + "a" * length
     elif mut == 4:
         # Percent-encoding valid characters in literal path
@@ -555,19 +553,15 @@ def gen_headers(rng, index, ctx):
         if service == "shop":
             headers = [(k, ws + v.encode("latin-1") + ws if k == "crucible-version" else v) for k, v in headers]
     elif mut == 2:
-        # Many headers (`pkg/http` caps at 32 headers with 431; hyper caps at 100)
+        # Both standalone hosts count all header lines, including Host.
         count = rng.choice((20, 64, 100, 140))
         for i in range(count):
             headers.append((f"x-fuzz-{i}", f"v{i}"))
         if len(headers) > 100:
             tags.append("over_100_headers")
-        elif len(headers) > 32:
-            tags.append("over_32_headers")
     elif mut == 3:
         # Header size boundary around 4 KiB / 8 KiB
         size = rng.choice((128, 1024, 4096, 7800, 8192, 9000))
-        if size >= 8192:
-            tags.append("large_header")
         headers.append((rng.choice(("x-request-id", "x-pad", "accept")), "x" * size))
     elif mut == 4:
         # Host header edge cases
@@ -1353,8 +1347,6 @@ def gen_auth(rng, index, ctx):
             tags.extend(ttags)
         if rng.randrange(2) == 0:
             tok = mutate_jwt(rng, tok)
-        if len(tok) > 8000:
-            tags.append("large_header")
         scheme = rng.choice(("Bearer ", "Bearer ", "bearer ", "BEARER ", "Bearer  ", "Basic ", ""))
         hdrs = [("host", "service.example"), ("connection", "close"), ("authorization", f"{scheme}{tok}")]
         if rng.randrange(8) == 0:
@@ -1372,8 +1364,6 @@ def gen_auth(rng, index, ctx):
         h2 = rng.choice((f"Bearer {t1}", f"Bearer {t2}", "Basic dGVzdA==", "", None))
         if h1 == f"Bearer {t2}" or h2 == f"Bearer {t2}":
             tags.extend(ttags2)
-        if (h1 is not None and len(h1) > 8000) or (h2 is not None and len(h2) > 8000):
-            tags.append("large_header")
         hdrs = [("host", "service.example"), ("connection", "close")]
         if h1 is not None:
             hdrs.append(("x-leyline-authorization", h1))
@@ -1397,8 +1387,6 @@ def gen_auth(rng, index, ctx):
             pool[1][1],
             "",
         ))
-        if len(key) > 8000:
-            tags.append("large_header")
         scheme = rng.choice(("Bearer ", "Bearer ", "bearer ", "", "Basic "))
         hdrs = [("host", "service.example"), ("connection", "close"), ("authorization", f"{scheme}{key}")]
         if rng.randrange(6) == 0:
@@ -1411,8 +1399,6 @@ def gen_auth(rng, index, ctx):
     tags.extend(ttags)
     if rng.randrange(2):
         tok = mutate_jwt(rng, tok)
-    if len(tok) > 8000:
-        tags.append("large_header")
     body = rng.choice((
         b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
         b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}',

@@ -33,7 +33,8 @@ with the one Rust's `crucible` writes.
 `wire` and `lambda` compare status, every header, the body byte for byte and each frame of a
 stream or socket. What must differ (request ids, sealed tokens, today's date) is replaced by its
 kind first (`wire.settled`). A difference passes only when `wire.KNOWN` gives its reason, and a
-reason that no answer needs any more fails the run.
+reason that no answer needs any more fails the run. The socket checks in `head_limits.py`
+also pin each host's status and body at its own boundaries.
 
 For `wire`, Rust serves the very service each Rust test builds: the runner appends
 `rust/tests/<test>.rs` to a copy of the test and serves what it returns. `test_services` serves
@@ -129,6 +130,11 @@ The benchmarks and the tests of the Rust packages themselves are outside this su
 `wire.KNOWN` lists each difference the comparisons accept, with its reason, and is the list to
 read. In short:
 
+- **The HTTP/1.1 head budget** defaults to 16 KiB on Blood to bound memory while a head
+  is arriving. Rust accepts much larger heads. Both allow 100 header lines. Rust sends
+  empty 431 and 414 responses and Blood sends the reason phrase and a newline. Neither
+  standalone host serves HTTP/2. Rust closes on its preface and Blood answers 501.
+  See [the measurements and settings](../docs/deployment.md#limits-and-logs).
 - **`pkg/http` answers for itself** what it refuses before the service sees it: a broken escape in
   a path or query, an empty `Host`, a header or a request line that is too long. It names a content type
   on every answer that may have a body, a length on every answer it sends whole, and 1002 for

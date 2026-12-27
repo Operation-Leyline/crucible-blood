@@ -32,7 +32,7 @@ Three Rust crates have no package here:
 
 ## 2. Capabilities
 
-A Blood package declares what it may touch: files, network, clock. Two rules of `0.0.23` shaped the packages:
+A Blood package declares what it may touch: files, network, clock. Two rules of `0.0.25` shaped the packages:
 
 - **A package must declare every capability of the packages it depends on.** `compiler/*` and `codegen/*` declare none, so nothing they depend on may have any. That is why there are two compatibility packages: `runtime/compat_pure` without capabilities, and `runtime/compat` with them.
 - **A program must grant what its indirect dependencies need**, in its root `workspace.blood`. A package that is a direct dependency takes its rights from the `Dep` line and must not have a grant too.
@@ -66,7 +66,7 @@ None of Blood's cryptography is audited. Only two packages may import it, and ea
 
 The server has no TLS. It would put `pkg/tls` on the internet, so a proxy or a load balancer ends TLS in front of it.
 
-## 5. What Blood `0.0.23` imposes
+## 5. What Blood `0.0.25` imposes
 
 - **A trap ends the process.** An index out of range, an overflow or a division by zero runs no `defer` and answers no request. So nothing a caller sends may reach an unchecked operation: [AGENTS.md](AGENTS.md#3-trap-safety--security-rules-hard-gates) has the rules.
 - **One thread serves everything.** `pkg/http` runs handlers on the thread that reads the sockets. Several processes share a port with `HostConfig.reuseport`.

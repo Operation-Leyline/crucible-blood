@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORK = os.path.join(HERE, ".work")
 sys.path[:0] = [f"{REPO}/codegen/blood/e2e", f"{REPO}/tools/parity"]
+import head_limits  # noqa: E402
 import lambda_events  # noqa: E402
 import models  # noqa: E402  the model of each generated package
 import reference  # noqa: E402  the Rust commit this repository is compared with
@@ -515,6 +516,7 @@ def same_answers(run):
     """The same bytes to both servers over HTTP: the end-to-end services, and those of the Rust
     tests that need models or handlers of their own."""
     trust_issuer(run)
+    head_limits.check(run.tally, run.servers.serve(run.rust_server(), "weather"), run.servers.serve(run.blood_server(), "weather"))
     services = [
         (name, cases, programs)
         for suite, programs in (
