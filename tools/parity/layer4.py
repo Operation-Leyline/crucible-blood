@@ -647,7 +647,7 @@ def files(contents: dict[str, str | bytes]) -> Setup:
 
 
 def link_documentation(model: Path) -> None:
-    """Documents every operation and structure of the model at `model` with links to one of its
+    """Documents every operation, structure and resource of the model at `model` with links to one of its
     operations that have whitespace before the target, on one line and across two."""
     sources = sorted(model.rglob("*.cru"))
     declared = re.compile(r"^\s*operation\s+([A-Z]\w*)", re.MULTILINE)
@@ -656,7 +656,7 @@ def link_documentation(model: Path) -> None:
     for file in sources:
         out: list[str] = []
         for line in file.read_text(encoding="utf-8").splitlines():
-            if re.match(r"\s*(operation|struct)\s+[A-Z]", line):
+            if re.match(r"\s*(operation|structure|union|resource)\s+[A-Z]", line):
                 # Above its traits, which a doc comment may not follow.
                 at = len(out)
                 while at and out[at - 1].lstrip().startswith("@"):
