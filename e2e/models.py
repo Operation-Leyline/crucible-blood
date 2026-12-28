@@ -47,6 +47,7 @@ PACKAGES = {
     "extended": ("server", f"{CLIENT_FIXTURES}/extended-runtime", []),
     "extended_sdk": ("client", f"{CLIENT_FIXTURES}/extended-runtime", []),
     "floats": ("server", FLOATS, ["mcp"]),
+    "floats_sdk": ("client", FLOATS, []),
     "external_sdk": ("client", f"{MODELS}/internal", []),
     "hardening_sdk": ("client", f"{MODELS}/review-hardening", []),
     "internal_sdk": ("client", f"{MODELS}/internal", ["internal"]),

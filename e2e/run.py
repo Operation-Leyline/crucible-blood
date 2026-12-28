@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 WORK = os.path.join(HERE, ".work")
 sys.path[:0] = [f"{REPO}/codegen/blood/e2e", f"{REPO}/tools/parity"]
+import floats_proxy  # noqa: E402
 import head_limits  # noqa: E402
 import lambda_events  # noqa: E402
 import models  # noqa: E402  the model of each generated package
@@ -30,7 +31,7 @@ import verify  # noqa: E402  the generator's own workspace, driver and manifests
 import wire  # noqa: E402
 
 # The Blood packages beside this file.
-BLOOD = ("client_models", "hosting", "test_services", "weather_client", "weather_service")
+BLOOD = ("client_models", "floats_client", "hosting", "test_services", "weather_client", "weather_service")
 
 SLOT = os.environ.get("BLOOD_SLOT", "").split()
 
@@ -233,6 +234,7 @@ def rust_changes(rust_repo):
     # The model of this repository that the Rust test services also serve.
     floats = {f"weather-service/e2e-floats/{file}": open(f"{models.FLOATS}/{file}").read() for file in sorted(os.listdir(models.FLOATS))}
     build = replaced(read("weather-service/build.rs"), "fn main() {\n", "fn main() {\n    e2e_floats();\n") + "\n" + ours("floats_build.rs")
+    client_build = replaced(read("weather-client/build.rs"), "fn main() {\n", "fn main() {\n    e2e_floats_client();\n") + "\n" + ours("floats_client_build.rs")
     served = {f"weather-service/tests/{file}": read(f"weather-service/tests/{file}") + "\n" + ours(f"tests/{file}") for file in sorted(os.listdir(f"{HERE}/rust/tests"))}
     return {
         **served,
@@ -242,6 +244,8 @@ def rust_changes(rust_repo):
         "weather-service/examples/e2e_server.rs": ours("server.rs"),
         "weather-service/examples/e2e_tests.rs": ours("test_services.rs"),
         "weather-service/examples/serving/mod.rs": ours("serving.rs"),
+        "weather-client/build.rs": client_build,
+        "weather-client/examples/e2e_floats_client.rs": ours("floats_client.rs"),
         "weather-client/tests/live/mod.rs": live,
         "weather-client/tests/live_client.rs": client,
         "weather-client/tests/live_channels.rs": channels,
@@ -506,6 +510,34 @@ def client_models(run):
     blood_tests(run, "Blood clients of the Rust client tests' models", "e2e/client_models", E2E_RUST=run.rust_repo)
 
 
+def floats(run):
+    """The clients of `e2e/floats`, Rust's and Blood's, each against both servers: every request the
+    one sends and every answer the one gives beside the other's."""
+    servers = {"Rust": run.rust_server("e2e_tests"), "Blood": run.blood_server("test_services")}
+    cargo(f"{run.rust()}/e2e", "build", "--locked", "-p", "weather-client", "--example", "e2e_floats_client")
+    sent, answered = {}, {}
+    for side, program in servers.items():
+        address = run.servers.serve(program, "floats")
+        for client in ("Rust", "Blood"):
+            proxy = floats_proxy.Proxy(address)
+            pairing = f"{client} floats client -> {side} service"
+            try:
+                if client == "Blood":
+                    blood_tests(run, pairing, "e2e/floats_client", E2E_FLOATS=f"http://{proxy.address}")
+                else:
+                    ok, said = run.servers.run([f"{run.rust()}/e2e/target/debug/examples/e2e_floats_client", f"http://{proxy.address}"], run.rust())
+                    run.tally.add(pairing, int(ok), int(not ok), said)
+            finally:
+                proxy.close()
+            sent[client, side], answered[client, side] = proxy.requests, proxy.answers
+    for side in servers:
+        agreed, found = floats_proxy.differences("request", sent["Rust", side], sent["Blood", side])
+        run.tally.add(f"floats: requests of the Rust and Blood clients to the {side} service compared", agreed, len(found), "\n".join(found[:10]))
+    for client in ("Rust", "Blood"):
+        agreed, found = floats_proxy.differences("answer", answered[client, "Rust"], answered[client, "Blood"])
+        run.tally.add(f"floats: answers of Rust and Blood to the {client} client compared", agreed, len(found), "\n".join(found[:10]))
+
+
 def compared(run, name, results):
     """Tallies one comparison of the two servers' answers."""
     agreed, found, used = results
@@ -566,6 +598,7 @@ PAIRINGS = {
     "blood-rust": lambda run: blood_client(run, "Rust", run.rust_server()),
     "blood-blood": lambda run: blood_client(run, "Blood", run.blood_server()),
     "models": client_models,
+    "floats": floats,
     "wire": same_answers,
     "lambda": same_events,
 }

@@ -445,16 +445,58 @@ def mcp_custom_numbers():  # mcp_custom_tools.rs
         yield label, raw_call(args)
 
 
-def floats():  # e2e/floats, numbers too large for a float or double (Rust mcp_numbers.rs)
-    def call(arguments):
+# Each side of every size where Rust changes notation, for a `float` and a `double`, and values whose
+# `f64` spelling is longer than their own.
+AWKWARD = (
+    "0", "-0", "-0.0", "1", "-1", "0.1", "0.333333333333", "16777216", "16777217", "3.4028235e38", "-3.4028235e38",
+    "1.1754944e-38", "1.1754942e-38", "1e-45", "1e-7", "9.999999e-7", "1e-6", "0.000009999999", "0.00001", "999999900000",
+    "1000000000000", "9999999000000", "1e13", "1e14", "1e15", "1e16", "1e17", "25000000000000", "1e38", "123456789e-30",
+)
+# The same of a `double`.
+AWKWARD_DOUBLE = ("-0.0", "1", "0.1", "1e-6", "0.00001", "1e15", "1e16", "1e300", "5e-324", "1.7976931348623157e308")
+
+
+def floats():  # e2e/floats: what both write of a `float`, and numbers too large for one (Rust mcp_numbers.rs)
+    def call(arguments, tool="Measure"):
         return request(
             "POST",
             "/mcp",
             {**JSON, "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"},
-            f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"Measure","arguments":{arguments}}}}}',
+            f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}',
         )
 
+    def echo(label="1", query="", headers=None, body="{}"):
+        return request("POST", f"/echo/{label}{query}", {**JSON, **(headers or {})}, body)
+
+    def body(number, extra=""):
+        nested = f'{{"value":{number},"named":{{"b":{number},"a":{number}}},"next":{{"value":{number}}}}}'
+        return (f'{{"single":{number},"singles":[{number},{number}],"gaps":[null,{number}],"distinct":[{number}],"named":{{"z":{number},"a":{number}}},'
+                f'"choice":{{"singles":[{number}]}},"nested":{nested},"assumed":{number},"huge":{number},"negativeZero":{number},"whole":{number}{extra}}}')
+
     yield "the tools", rpc("tools/list")
+    powers = [f"1e{exponent}" for exponent in range(-45, 39)]
+    every = ",".join(powers + [f"-{number}" for number in powers])
+    yield "every power of ten in a body", echo(body=f'{{"singles":[{every}],"gaps":[{every}]}}')
+    yield "every power of ten in the query and a header", echo(query="?" + "&".join(f"qs={number}" for number in powers), headers={"x-singles": ", ".join(powers)})
+    yield "every power of ten over MCP", call(f'{{"label":1,"singles":[{every}]}}', "Echo")
+    yield "nothing sent but what is required", echo()
+    for number in AWKWARD:
+        yield f"{number} in a body", echo(body=body(number))
+        yield f"{number} in a union", echo(body=f'{{"choice":{{"single":{number}}}}}')
+        yield f"{number} in the path, query and headers", echo(number, f"?q={number}&qs={number}&qs={number}", {"x-single": number, "x-singles": f"{number}, {number}"})
+        yield f"{number} in an error", echo(headers={"x-single": number, "x-singles": f"{number}, {number}"}, body=f'{{"refuse":true,"single":{number},"singles":[{number}]}}')
+        yield f"{number} over MCP", call(f'{{"label":{number},"query":{number},"header":{number},"headers":[{number}],"single":{number},"named":{{"a":{number}}}}}', "Echo")
+    for number in AWKWARD_DOUBLE:
+        yield f"double {number}", echo(query=f"?d={number}", headers={"x-double": number}, body=f'{{"choice":{{"double":{number}}},"precise":{number}}}')
+        yield f"double {number} over MCP", call(f'{{"needed":{number},"double":{number},"doubles":[{number}],"gaps":[{number}]}}')
+    for number in ("1e39", "-1e39", "3.4028236e38", "NaN", "inf", "x"):
+        yield f"{number} in the path", echo(number)
+        yield f"{number} in the query", echo(query=f"?q={number}")
+        yield f"{number} in a header", echo(headers={"x-single": number})
+    for member, number in (("ranged", "1e20"), ("ranged", "1.0000001e20"), ("ranged", "-1e38"), ("small", "0.1"), ("small", "0.5"), ("small", "0.7"), ("small", "0.099999994"), ("small", "1e-45")):
+        yield f"{member} {number}", echo(body=f'{{"{member}":{number}}}')
+    for items in ("[0.1,0.1]", "[0,-0.0]", "[1,1.0]", "[1e38,100000000000000000000000000000000000000]", "[1,2]"):
+        yield f"distinct {items}", echo(body=f'{{"distinct":{items}}}')
     members = {
         "needed": "{}", "single": "{}", "double": "{}", "cleared": "{}",
         "doubles": "[1,{}]", "singles": "[1,{}]", "gaps": "[null,{}]",
