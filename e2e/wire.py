@@ -522,10 +522,6 @@ KNOWN = {
         both(lambda rust, blood: '"code":-32602' in rust and '"message":"invalid number"' in rust and '"code":-32602' in blood and '"message":"invalid type: floating point, expected i64"' in blood),
         "over MCP, `serde_json::from_value` under `arbitrary_precision` rejects float-spelled integers as `invalid number`; Blood keeps its HTTP decoder's wording (`invalid type: floating point, expected i64`)",
     ),
-    r"weather: mcp number latitude 1e309: body": (
-        both(lambda rust, blood: '"isError":true' in rust and '"code":-32602' in blood and 'number out of range' in blood),
-        "over MCP, a modelled `double` without a maximum refuses `1e309` in Blood (`-32602`, matching plain HTTP); Rust passes `f64::INFINITY` through `serde_json::from_value`",
-    ),
 }
 
 

@@ -445,6 +445,30 @@ def mcp_custom_numbers():  # mcp_custom_tools.rs
         yield label, raw_call(args)
 
 
+def floats():  # e2e/floats, numbers too large for a float or double (Rust mcp_numbers.rs)
+    def call(arguments):
+        return request(
+            "POST",
+            "/mcp",
+            {**JSON, "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"},
+            f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"Measure","arguments":{arguments}}}}}',
+        )
+
+    yield "the tools", rpc("tools/list")
+    members = {
+        "needed": "{}", "single": "{}", "double": "{}", "cleared": "{}",
+        "doubles": "[1,{}]", "singles": "[1,{}]", "gaps": "[null,{}]",
+    }
+    numbers = (
+        "1e309", "-1e309", "1e1000000000", "1.7976931348623159e308", "1.7976931348623157e308", "-1e308", "1e39", "-1e39",
+        "3.4028235e38", "3.4028236e38", "1e38", "1e-50", "1e-400", "0e999999999999", "null", '"1"', "1",
+    )
+    for member, shape in members.items():
+        for number in numbers:
+            needed = "" if member == "needed" else '"needed":1,'
+            yield f"{member} {number}", call(f'{{{needed}"{member}":{shape.format(number)}}}')
+
+
 def mcp_custom_secured():  # mcp_custom_tools.rs
     at = {"host": "api.example", "origin": "https://agent.example"}
     for token in ("full", "limited", "bad", None):
@@ -834,5 +858,5 @@ CASES = {
     "mail-shadow": mail, "mail-refusals": mail, "conditions": conditions, "desk": desk, "desk-shadow": desk,
     "permissions-versions": permissions_versions, "pages": pages, "pages-refusals": pages, "pages-versions": pages_versions, "idempotency": idempotency, "idempotency-tenants": idempotency, "observability": observability, "mcp-empty": mcp_tools, "mcp-chosen": mcp_tools, "mcp-visible": mcp_tools, "mcp-limits": mcp_limits,
     "mcp-origins": mcp_origins, "mcp-browser": mcp_browser, "mcp-scopes": mcp_scopes, "mcp-custom": mcp_custom, "mcp-custom-limits": mcp_custom, "mcp-custom-numbers": mcp_custom_numbers, "mcp-custom-plain": mcp_custom,
-    "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "mcp-clients": mcp_clients, "roles": roles,
+    "floats": floats, "mcp-custom-secured": mcp_custom_secured, "mcp-custom-hidden": mcp_custom_secured, "mcp-tokens": mcp_tokens, "mcp-oauth": mcp_oauth, "mcp-clients": mcp_clients, "roles": roles,
 }
