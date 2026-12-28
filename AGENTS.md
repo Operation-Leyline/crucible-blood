@@ -9,6 +9,8 @@ Read [PLAN.md](./PLAN.md) before making architectural changes, and consult `bloo
 
 Ensure `~/.blood/bin` is on `PATH` (pinned toolchain `0.0.25`). Blood now shares fetched packages and keeps workspace stores outside the checkout. For a disposable build, set `BLOOD_CACHE_DIR` to a private directory outside the checkout and remove it afterwards. Give different toolchain releases separate caches. Blood 0.0.24 and later can evict stores still in use by 0.0.23 ([issue 8168](https://github.com/anomalyco/blood/issues/8168)).
 
+While editing, use `blood check`, then `blood test <package>`, and `blood build --dev` when you need the binary. Release builds (`tools/build_cli.sh`, `blood build --release`) are for shipping and the final checks.
+
 ```sh
 # Inner loop (fast, auto-syncs disk edits)
 blood test <package-or-file>
