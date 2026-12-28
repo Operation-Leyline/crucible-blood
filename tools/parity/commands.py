@@ -12,7 +12,8 @@ from typing import Iterable
 
 import sources
 from judging import Case
-from layer4 import PACKAGES, Setup, chain, files
+from layer4 import PACKAGES
+from layer4_setup import Setup, chain, files
 
 # The layer each group of cases belongs to.
 LAYERS = {1: ["check"], 2: ["compile"], 3: ["diff", "upgrade-guide", "freeze"]}

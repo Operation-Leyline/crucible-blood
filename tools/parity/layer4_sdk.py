@@ -18,7 +18,9 @@ from typing import Callable, Iterable
 import reference
 import sources
 from judging import Case
-from layer4 import PACKAGES, SDK_FILES, SHOP_SDKS, WEATHER_SDKS, Setup, chain, directories, files, links, remove
+from layer4 import PACKAGES
+from layer4_fixtures import SDK_FILES, SHOP_SDKS, WEATHER_SDKS
+from layer4_setup import Setup, chain, directories, files, links, remove
 
 RUNTIME = 'runtime = { git = "https://github.com/Operation-Leyline/crucible", rev = "0123456789abcdef0123456789abcdef01234567", version = "0.6" }'
 RELEASED = f"""[sdk.rust]
