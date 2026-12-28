@@ -176,13 +176,13 @@ A test can call the service through its generated client, with real HTTP framing
 crucible generate blood model --client --out tasks-sdk
 ```
 
-Add `"tasks-sdk"` to the members of `workspace.blood`, and this to `service/package.blood`, after `deps`:
+Add `"tasks-sdk"` to the members of `workspace.blood`, and this to `service/package.blood`, after `deps`. Replace `REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION` with the commit your `crucible` was built from, the second line of `crucible --version`:
 
 ```blood
     test_deps: [
         Dep { name: "task_service_sdk", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.client", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crucible.test", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/test" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 ```
 

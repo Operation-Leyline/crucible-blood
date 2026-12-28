@@ -35,10 +35,10 @@ pub fn main() fails { crucible.server.HostError, crucible.server.BuildError, std
 - `RuntimeLink.Live` and `LambdaRunner.Aws` come after the app.
 - `Pusher.Unavailable` is for a service without channels. One with channels uses `Pusher.Management`, which calls API Gateway.
 
-Add this line to `deps` in `service/package.blood`. The `Grant` list stays as it is:
+Add this line to `deps` in `service/package.blood`, replacing `REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION` with the commit your `crucible` was built from (the second line of `crucible --version`). The `Grant` list stays as it is:
 
 ```blood
-        Dep { name: "crucible.lambda", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/lambda" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.lambda", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/lambda" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 ## Build for Amazon Linux
