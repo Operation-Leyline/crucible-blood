@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import platform
+import socket
 import statistics
 import subprocess
 import sys

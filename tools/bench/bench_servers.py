@@ -130,7 +130,6 @@ def prepare_blood_workspace(rust_repo: Path) -> Path:
     mirror(REPO / "runtime", work / "runtime", lambda rel: rel.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(REPO / "compiler" / folder, work / "compiler" / folder, lambda rel: rel.endswith("_tests.blood"))
-    mirror(REPO / "tools/host_support", work / "tools/host_support")
 
     # Copy bench_server Blood source and synthesize its package.blood inside WORK/blood.
     mirror(HERE / "blood_src", work / "bench_server")
@@ -157,7 +156,7 @@ def prepare_blood_workspace(rust_repo: Path) -> Path:
     root_ws = (REPO / "workspace.blood").read_text()
     ws_text = re.sub(
         r"(?s)members: \[.*?\]",
-        'members: [\n        "compiler/*"\n        "runtime/*"\n        "tools/host_support"\n        "gen/*"\n        "bench_server"\n    ]',
+        'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "bench_server"\n    ]',
         root_ws,
         count=1,
     )
