@@ -53,3 +53,8 @@ class Workspaces(unittest.TestCase):
 
     def test_the_build_workspace(self):
         self.assertEqual(self.missing(run_bench.prepare_blood_service_build_dir, "build"), [])
+
+
+class Ports(unittest.TestCase):
+    def test_a_free_port_is_picked(self):
+        self.assertGreater(run_bench.pick_free_port(), 0)

@@ -1,0 +1,139 @@
+namespace crucible.lang
+
+// ---- metadata declarations -----------------------------------------------------------
+
+priv const METADATA_TARGETS: [str; 12] = ["service", "resource", "operation", "structure", "union", "error", "enum", "scalar", "list", "map", "member", "enum value"]
+
+priv const BUILT_IN_ANNOTATIONS: [str; 19] = ["errorReason", "deprecated", "since", "unstable", "externalDocs", "query", "header", "payload", "token", "mutability", "sender", "mcp", "permissionTypes", "authorizationName", "permissionOnly", "notGrantable", "aliasOf", "roleTypes", "scopeTypes"]
+
+/// Modifier names are valid conflict operands, not reserved metadata names: custom annotations
+/// use a distinct `@` spelling.
+priv const CONFLICT_MODIFIERS: [str; 9] = ["internal", "sensitive", "strict", "readonly", "idempotent", "anonymous", "public", "sparse", "clearable"]
+
+priv fn metadata_target_words() -> str {
+    let words: Vec<str> = [w.clone() for w in METADATA_TARGETS]
+    std.text.join(words, ", ")
+}
+
+/// Each metadata declaration once, rather than at every use: targets, conflicts, retention,
+/// the value type, and no shadowing of a built-in annotation, which would always win.
+priv fn check_metadata(mut lw: Lowerer, m: Model) {
+    let types: Vec<crucible.ir.ShapeId> = []
+    for d in all_decls(m) {
+        if item_at(m, d).decl is .Metadata(metadata) {
+            if check_metadata_decl(mut lw, m, d.file, metadata) is .Some(id) {
+                types.push(id)
+            }
+        }
+    }
+    // Lower the value types for checking values against, apart from the service's shapes:
+    // their problems are reported where they are declared, and a type used only by metadata
+    // adds no requirement.
+    let requirements = lw.requirements.clone()
+    let reported = lw.diagnostics.len()
+    let unplaced = lw.unplaced.clone()
+    lw.unplaced = crucible.ir.IdMap.new()
+    for id in types {
+        lw_visit(mut lw, m, id)
+    }
+    lw.diagnostics.truncate(reported)
+    lw.unplaced = unplaced
+    lw.requirements = requirements
+    lw.meta_shapes = lw.shapes.clone()
+    lw.shapes = crucible.ir.IdMap.new()
+}
+
+/// Checks one declaration; its value type, when it has one to lower.
+priv fn check_metadata_decl(mut lw: Lowerer, m: Model, file: u64, metadata: Metadata) -> Option<crucible.ir.ShapeId> {
+    let name: view Ident = metadata.name
+    if word_in(BUILT_IN_ANNOTATIONS, name.name) {
+        lw_error(mut lw, file, name.span, "`@${name.name}` is a built-in annotation; a metadata key cannot take its name")
+    }
+    let targets: crucible.ir.StrSet = crucible.ir.StrSet.new()
+    for words in metadata.targets {
+        let target = target_words(words)
+        let span = if words.get_view(0) is .Some(w) { w.span } else { name.span }
+        if !word_in(METADATA_TARGETS, target) {
+            lw_error(mut lw, file, span, "`${target}` is not a metadata target; targets are ${metadata_target_words()}")
+        } else if !targets.insert(target.clone()) {
+            lw_error(mut lw, file, span, "`${target}` is listed twice")
+        }
+    }
+    for conflict in metadata.conflicts {
+        let known = word_in(CONFLICT_MODIFIERS, conflict.name) || word_in(BUILT_IN_ANNOTATIONS, conflict.name) || is_metadata_name(m, conflict.name)
+        if conflict.name == name.name {
+            lw_error(mut lw, file, conflict.span, "a metadata key cannot conflict with itself")
+        } else if !known {
+            lw_error(mut lw, file, conflict.span, "`${conflict.name}` is not a metadata key, built-in annotation or modifier")
+        } else if conflict.name == "public" && !m.decls.contains("public") {
+            lw.diagnostics.push(FileDiagnostic { file: .Some(file), diagnostic: deprecated_public(conflict.span, "in `conflicts`") })
+        }
+    }
+    if metadata.retention is .Some(retention) {
+        if retention.name != "source" && retention.name != "runtime" {
+            lw_error(mut lw, file, retention.span, "retention is `source` or `runtime`")
+        }
+    }
+    match metadata.ty {
+        .None => .None,
+        .Some(.Enum(values)) => {
+            let seen: crucible.ir.StrSet = crucible.ir.StrSet.new()
+            for value in values {
+                if !seen.insert(value.name.name.clone()) {
+                    lw_error(mut lw, file, value.name.span, "`${value.name.name}` is listed twice")
+                }
+            }
+            .None
+        }
+        .Some(.Type(ty)) => {
+            let .Some(id) = resolve_type(mut lw, m, file, ty.name) else { return .None }
+            if !is_metadata_type(m, id, true) {
+                lw_error(mut lw, file, ty.name.span, "a metadata value is a scalar, an enum or a structure of those (decision 44)")
+            }
+            let _ = constraint_block(mut lw, file, ty.constraints)
+            if prelude_type(ty.name.name) is .Some(p) {
+                check_constraints(mut lw, file, ty.constraints, on_kind(p.kind), true)
+            }
+            lw.named_types.insert(id.clone())
+            .Some(id)
+        }
+    }
+}
+
+priv fn is_metadata_name(m: Model, name: str) -> bool {
+    match named_item(m, name) {
+        .Some(item) => item.decl is .Metadata(_),
+        .None => false,
+    }
+}
+
+/// A scalar, an enum, or (at the top) a structure of those.
+priv fn is_metadata_type(m: Model, id: crucible.ir.ShapeId, top: bool) -> bool {
+    if id.is_prelude() {
+        return match prelude_kind(id.name) {
+            .Some(kind) => !(kind is .Document),
+            .None => false,
+        }
+    }
+    let .Some(item) = named_item(m, id.name) else { return false }
+    match item.decl {
+        .Scalar(s) => s.kind.name != "document",
+        .Enum(_) => true,
+        .Structure(s) => {
+            if !top {
+                return false
+            }
+            for member in s.members {
+                let ok = match member.kind {
+                    .Field { ty: .Some(ty), .. } => is_metadata_type(m, named_type_id(m, ty.name.name), false),
+                    _ => false,
+                }
+                if !ok {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}

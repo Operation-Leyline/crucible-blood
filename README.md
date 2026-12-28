@@ -117,16 +117,16 @@ Package {
     entry: "hello.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/wire" } }
-        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "98d661eea2c1323a8bfdf43c7f5d3f4d6919f2ba", path: "runtime/compat_pure" } }
+        Dep { name: "crucible.server", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crucible.wire", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/wire" } }
+        Dep { name: "crucible.compat_pure", source: .Git { url: "https://github.com/Operation-Leyline/crucible-blood.git", rev: "REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION", path: "runtime/compat_pure" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
 }
 ```
 
-Blood has no package registry, so the runtime comes from this repository by commit. Use the commit your `crucible` was built from, which is the second line of `crucible --version`.
+Blood has no package registry, so the runtime comes from this repository by commit. Replace `REPLACE_WITH_COMMIT_FROM_CRUCIBLE_VERSION` with the commit your `crucible` was built from, which is the second line of `crucible --version`.
 
 `workspace.blood`:
 

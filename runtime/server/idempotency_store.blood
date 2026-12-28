@@ -1,0 +1,135 @@
+/// The idempotency store contract and keys (Rust `idempotency/idempotency_store.rs`).
+namespace crucible.server
+
+priv const IDEMPOTENCY: str = "idempotency"
+priv const IDEMPOTENCY_TARGET: str = "crucible.server.idempotency"
+/// The longest token accepted. SDKs send a UUID.
+priv const MAX_IDEMPOTENCY_TOKEN: u64 = 256
+/// Past its deadline a request has been stopped; this leaves time to settle its claim.
+priv const CLAIM_GRACE_MS: u64 = 60000
+
+/// Why a request was refused.
+@derive(std.Eq, std.Show)
+pub enum IdempotencyRefusal {
+    /// The request carries no token, or an empty one, at `member`.
+    Missing { member: str },
+    /// The token is over 256 characters, or not visible ASCII.
+    Invalid { member: str },
+    /// The caller used the token on this operation for a request with other input.
+    Mismatch,
+    /// The token's first request still runs, or its outcome could not be recorded.
+    InFlight,
+    /// This request outlived its claim before a point of no return, so it stopped there:
+    /// another attempt may have taken the token.
+    Lapsed,
+    /// The first request succeeded, but its response cannot be replayed.
+    Unreplayable,
+    /// The first request failed after a point of no return, so it may have taken effect.
+    Failed,
+}
+
+pub fn IdempotencyRefusal.message(r: IdempotencyRefusal) -> str {
+    match r {
+        .Missing { member: _ } => "an idempotency token is required: send a unique value for each intended operation, and the same value when retrying it",
+        .Invalid { member: _ } => "an idempotency token must be at most 256 visible ASCII characters",
+        .Mismatch => "the idempotency token was already used for a different request; send a new token for a new request",
+        .InFlight => "a request with this idempotency token is still in progress, so its response cannot be replayed yet; retry after it finishes",
+        .Lapsed => "this request took longer than its idempotency claim lasts, so it was stopped before its irreversible step; retry with the same token",
+        .Unreplayable => UNREPLAYABLE.clone(),
+        .Failed => "a request with this idempotency token failed after it may have taken effect, so it is not run again; check whether it took effect before sending a new token",
+    }
+}
+
+/// The service's validation error for a missing or malformed token, and a 409 otherwise.
+pub fn IdempotencyRefusal.default_failure(r: IdempotencyRefusal) -> Failure {
+    match r {
+        .Missing { member } => Failure.rejected(crucible.wire.Rejection.constraint(member, r.message())),
+        .Invalid { member } => Failure.rejected(crucible.wire.Rejection.constraint(member, r.message())),
+        _ => Failure.conflict(r.message()),
+    }
+}
+
+/// Whose token a claim is for. Two callers that send the same token hold two keys.
+@derive(std.Eq, std.Show)
+pub struct IdempotencyKey {
+    pub service: str
+    pub operation: str
+    /// `.None` for an anonymous caller.
+    pub caller: Option<str>
+    pub token: str
+}
+
+/// One fixed-length text for the whole key (64 hex digits). Each part is length-prefixed, and
+/// an anonymous caller never reads like one named "".
+pub fn IdempotencyKey.digest(k: IdempotencyKey) -> str {
+    let bytes: Vec<u8> = bytes_of("crucible idempotency key v1\0")
+    push_part(mut bytes, k.service)
+    push_part(mut bytes, k.operation)
+    push_part(mut bytes, k.caller ?? "")
+    push_part(mut bytes, k.token)
+    bytes.push(if k.caller.is_some() { 1u8 } else { 0u8 })
+    crucible.compat_pure.sha256_hex(bytes.view_of())
+}
+
+priv fn push_part(mut out: Vec<u8>, part: str) {
+    let n: u64 = part.len()
+    for i in 0u64..8u64 {
+        out.push(((n >> ((7u64 - i) * 8u64)) & 255u64).to_u8())
+    }
+    push_ascii(mut out, part)
+}
+
+/// What a request asked for: its input without the token, in canonical JSON, digested. The
+/// same input reads alike whichever protocol or member order carried it.
+pub fn idempotency_fingerprint(input: std.json.Value) -> str {
+    let bytes: Vec<u8> = bytes_of("crucible idempotency fingerprint v1\0")
+    push_ascii(mut bytes, crucible.wire.canonical_json(input))
+    crucible.compat_pure.sha256_hex(bytes.view_of())
+}
+
+/// What `IdempotencyStore.claim` found.
+@derive(std.Eq, std.Show)
+pub enum Claim {
+    /// This attempt holds the key now.
+    Fresh,
+    /// An earlier attempt finished and left `response`.
+    Replay { fingerprint: str, response: str },
+    /// An earlier attempt holds the key and has not finished.
+    InFlight { fingerprint: str },
+}
+
+/// Whether a record was still the attempt's to change.
+@derive(std.Eq, std.Show, Copy)
+pub enum Ownership {
+    Held,
+    Lost,
+}
+
+/// The store could not answer: an outage. The message reaches the service log, so it must not
+/// carry the token.
+@derive(std.Eq, std.Show)
+pub struct StoreUnavailable {
+    pub message: str
+}
+
+/// Where a service keeps its idempotency records: a table with conditional writes. Times are
+/// milliseconds since the epoch.
+///
+/// `claim` is one atomic write: when no record of `key` is unexpired at `now_ms` it writes one
+/// in flight for `attempt`, and otherwise changes nothing and answers what is there. `hold`,
+/// `complete` and `release` change a record only while it is `attempt`'s and in flight, expired
+/// or not, and answer `Lost` otherwise. On DynamoDB, with `IdempotencyKey.digest` as the
+/// partition key, `claim` is a `PutItem` conditioned on `attribute_not_exists(pk) OR expires <=
+/// :now` that returns the old item on failure, never a separate read. A store bounds its own
+/// calls: Blood cannot stop one that does not return.
+pub service IdempotencyStore {
+    fn claim(key: IdempotencyKey, fingerprint: str, attempt: str, now_ms: u64, expires_ms: u64) -> Claim fails { StoreUnavailable }
+
+    /// Keeps the in-flight record until `expires_ms`.
+    fn hold(key: IdempotencyKey, attempt: str, expires_ms: u64) -> Ownership fails { StoreUnavailable }
+
+    /// Finishes the record with `response`, which the store keeps as it is.
+    fn complete(key: IdempotencyKey, attempt: str, response: str, expires_ms: u64) -> Ownership fails { StoreUnavailable }
+
+    fn release(key: IdempotencyKey, attempt: str) -> Ownership fails { StoreUnavailable }
+}

@@ -24,7 +24,7 @@ missing one is refused.
 | `schema.blood`, `docs.blood` | The embedded schema document, and docstrings |
 | `manifest.blood` | `pyproject.toml` |
 | `runtime.blood` | `runtime.py`, with error documentation only where the model declares it |
-| `runtime_source.blood`, `stream_source.blood`, `support_source.blood` | The runtime's modules, byte for byte Rust's `runtime/*.py` |
+| `runtime_source.blood`, `stream_source.blood`, `auth_source.blood`, `policy_source.blood`, `telemetry_source.blood`, `timestamp_source.blood` | The runtime's modules, byte for byte Rust's `runtime/*.py` |
 | `surface.blood`, `snippet.blood`, `guide.blood` | What `PythonSurface` describes |
 
 The generated client's behaviour lives in those runtime modules: transport, retries, pagination,

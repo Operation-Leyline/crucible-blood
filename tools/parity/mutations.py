@@ -18,7 +18,8 @@ from typing import Callable, Iterable
 import sources
 from commands import copy_of
 from judging import Case
-from layer4 import PACKAGES, chain, files
+from layer4 import PACKAGES
+from layer4_setup import chain, files
 
 # The groups, and how many cases a routine run has of each.
 SIZES = {

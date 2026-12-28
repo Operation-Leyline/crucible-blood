@@ -3,7 +3,8 @@
 These cover what is particular to Blood. Start with the [quick start](../README.md#quick-start).
 
 - [Writing a service](services.md): handlers, errors, state, middleware, limits, tests.
-- [Authentication and OAuth](auth.md): API keys, tokens of an issuer, and signing users in yourself.
+- [Authentication](auth.md): API keys, tokens of an issuer, and testing with tokens.
+- [OAuth server and MCP clients](oauth.md): signing users in yourself, and MCP client sign-in.
 - [Streams and channels](streaming.md): server-sent events and WebSockets.
 - [AWS Lambda](lambda.md): the layers to add, how to build for it, and how to try it locally.
 - [Clients](clients.md): generating them, configuring the Blood one, and testing with it.

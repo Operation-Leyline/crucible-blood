@@ -36,6 +36,9 @@ the command's error. Paths passed to `publish_release` must be absolute.
 | `release.blood`, `provenance.blood`, `legacy.blood` | What a past release says about itself |
 | `archive.blood`, `tar.blood`, `zip.blood` | Package trees, bounded archive readers, digests |
 | `http.blood`, `command.blood`, `secret.blood` | The two injectable services, and credentials |
+| `json.blood` | JSON records read with serde's words |
+| `files.blood` | Small file helpers over `std.sys.Fs` |
+| `text.blood` | Rust-debug quoting and short text helpers |
 
 ## Safety
 
