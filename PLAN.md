@@ -14,9 +14,10 @@ The aim is parity: the same models accepted, the same files generated, the same 
 | Folder | Holds | Used by |
 |---|---|---|
 | `compiler/*` | The model: IR, language, API policy | The tools |
-| `codegen/*` | One package per target, over `codegen/core` and `codegen/common` | The CLI |
+| `codegen/*` | One package per target, over `codegen/core` and `codegen/common`. `codegen/fixtures` is for tests only | The CLI |
 | `runtime/*` | What generated Blood servers and clients run on | Services, by Git dependency |
 | `apps/cli`, `apps/lsp` | The programs `crucible` and `crucible-lsp` | Users |
+| `tools/host_support` | Reading model packages and policies from disk | The CLI, the language server, `crucible sdk` |
 | `tools/sdk_release` | `crucible sdk`: packing and publishing SDKs | The CLI |
 | `tools/parity` | Python programs that compare this with Rust Crucible | CI and contributors |
 | `e2e` | Servers and clients of both, run against each other. Not a member of the workspace | Contributors |
