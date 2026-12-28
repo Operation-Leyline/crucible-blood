@@ -103,6 +103,11 @@ def settled(text):
 def answer(address, raw, frames=()):
     """The answer as a dictionary to compare: `status`, one entry per header, and `body`."""
     head, rest = exchange(address, raw, frames)
+    return parse_answer(head, rest)
+
+
+def parse_answer(head, rest, fold_transfer_encoding=False):
+    """Normalize one answer's head and body into `status`, headers and `body`."""
     first, *lines = head.split("\r\n")
     found = {"status": first.split(" ")[1] if " " in first else first}
     for line in lines:
@@ -110,7 +115,8 @@ def answer(address, raw, frames=()):
         name, value = name.lower(), value.strip()
         if name == "date":
             value = "<date>"
-        if name == "transfer-encoding" and value == "chunked":
+        coded = value.lower() if fold_transfer_encoding else value
+        if name == "transfer-encoding" and coded == "chunked":
             rest = dechunked(rest)
         found[name] = f"{found[name]}, {settled(value)}" if name in found else settled(value)
     # A body with a time in it varies in length; what matters is that its length is true.
