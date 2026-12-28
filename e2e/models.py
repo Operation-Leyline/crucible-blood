@@ -1,4 +1,5 @@
-"""The model packages the pairings generate Blood from, all of them the Rust repository's own."""
+"""The model packages the pairings generate Blood from: the Rust repository's own, and those
+beside this file, which are named `e2e/...` here."""
 import os
 import shutil
 
@@ -7,6 +8,8 @@ FIXTURES = f"{SERVICE}/tests/fixtures"
 MODELS = "tests/models"
 SHARED = "tests/fixtures"
 CLIENT_FIXTURES = "e2e/weather-client/tests/fixtures"
+# A model of this repository, which the runner also serves with Rust.
+FLOATS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "floats")
 
 # Blood package: (side, model package, generator options). Two models may name one namespace, so
 # each package is generated under its own.
@@ -43,6 +46,7 @@ PACKAGES = {
     "clearable_sdk": ("client", f"{MODELS}/clearable", []),
     "extended": ("server", f"{CLIENT_FIXTURES}/extended-runtime", []),
     "extended_sdk": ("client", f"{CLIENT_FIXTURES}/extended-runtime", []),
+    "floats": ("server", FLOATS, ["mcp"]),
     "external_sdk": ("client", f"{MODELS}/internal", []),
     "hardening_sdk": ("client", f"{MODELS}/review-hardening", []),
     "internal_sdk": ("client", f"{MODELS}/internal", ["internal"]),
@@ -59,7 +63,8 @@ def path(rust_repo, model, work):
     """Where `model` is. The additive one is `versioned` with an operation and a member added, as
     `additive` in the Rust service's build.rs makes it."""
     if model != "additive":
-        return f"{rust_repo}/{model}"
+        # An absolute path, one of this repository's, stays as it is.
+        return os.path.join(rust_repo, model)
     out = f"{work}/additive"
     shutil.rmtree(out, ignore_errors=True)
     shutil.copytree(f"{rust_repo}/{SERVICE}/versioned", out)

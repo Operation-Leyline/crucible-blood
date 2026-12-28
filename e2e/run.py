@@ -230,9 +230,15 @@ def rust_changes(rust_repo):
     channels = replaced(channels, "use weather_service::runner::{self, Hub, RunnerChannelSender, RunnerEvent as ServerEvent};\n", "")
     channels = replaced(channels, "use crucible_server_runtime_rust::Crucible;\n", "")
     ours = lambda path: open(f"{HERE}/rust/{path}").read()
+    # The model of this repository that the Rust test services also serve.
+    floats = {f"weather-service/e2e-floats/{file}": open(f"{models.FLOATS}/{file}").read() for file in sorted(os.listdir(models.FLOATS))}
+    build = replaced(read("weather-service/build.rs"), "fn main() {\n", "fn main() {\n    e2e_floats();\n") + "\n" + ours("floats_build.rs")
     served = {f"weather-service/tests/{file}": read(f"weather-service/tests/{file}") + "\n" + ours(f"tests/{file}") for file in sorted(os.listdir(f"{HERE}/rust/tests"))}
     return {
         **served,
+        **floats,
+        "weather-service/build.rs": build,
+        "weather-service/examples/e2e_floats/mod.rs": ours("floats.rs"),
         "weather-service/examples/e2e_server.rs": ours("server.rs"),
         "weather-service/examples/e2e_tests.rs": ours("test_services.rs"),
         "weather-service/examples/serving/mod.rs": ours("serving.rs"),

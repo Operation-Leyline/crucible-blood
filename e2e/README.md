@@ -40,6 +40,10 @@ For `wire`, Rust serves the very service each Rust test builds: the runner appen
 `rust/tests/<test>.rs` to a copy of the test and serves what it returns. `test_services` serves
 the same models with the same handlers in Blood.
 
+The models are the Rust repository's own, but for `floats`, which is beside this file: a modelled
+MCP tool that takes a `float` or a `double` in every way, for the numbers too large for them. Its
+Rust server is built from the same files (`rust/floats.rs`).
+
 ## What covers each Rust test
 
 *Compared* means that the test's requests are among those sent to both servers, by the service
@@ -140,9 +144,8 @@ read. In short:
   on every answer that may have a body, a length on every answer it sends whole, and 1002 for
   every breach of the WebSocket protocol.
 - **`std.json` says less** about text that is no JSON, and not where in it a value was.
-- **Blood is stricter** about a token issued in the future, about a WebSocket key that is not
-  16 bytes, and about a modelled `double` without a maximum over MCP (refusing `1e309` with
-  `-32602`, matching plain HTTP, where Rust passes `f64::INFINITY`).
+- **Blood is stricter** about a token issued in the future and about a WebSocket key that is not
+  16 bytes.
 - **Lambda**: a load balancer's query is passed on as it was sent, a function that streams still
   answers a direct invocation, and the framework names no type for an answer without one.
 

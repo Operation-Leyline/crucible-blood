@@ -102,6 +102,7 @@ class Suite:
 
     def target_cases(self, target: str) -> Iterable[Case]:
         yield from self.model_cases(target)
+        yield from self.doc_link_cases(target)
         yield from self.option_cases(target)
         if target in FILE_TARGETS:
             yield from self.file_cases(target)
@@ -173,6 +174,24 @@ class Suite:
                 yield Case(target, f"{name} @{release}", [[*line, "--api-version", release]])
             if target == "docs":
                 yield Case(target, f"{name} all-releases", [[*line, "--all-releases", "--openapi", "--schemas", "shared"]])
+
+    # ── Doc links ──
+
+    def doc_link_cases(self, target: str) -> Iterable[Case]:
+        """A model whose documentation writes `[text][ Name]`, with whitespace before the target."""
+        source = self.model_of(target)
+
+        def setup(root: Path) -> None:
+            shutil.copytree(source, root / "linked")
+            link_documentation(root / "linked")
+
+        if target == "json-schema":
+            line = ["generate", target, "linked", "--out", "out.json", "--shape", "CreateCityInput"]
+        else:
+            line = self.line(target, "linked")
+        yield Case(target, "doc links with space before the target", [line], setup)
+        if target not in ("cdk", "terraform"):
+            yield Case(target, "doc links with space before the target internal", [[*line, "--audience", "internal"]], setup)
 
     # ── Options ──
 
@@ -625,6 +644,27 @@ def files(contents: dict[str, str | bytes]) -> Setup:
             path.write_bytes(text if isinstance(text, bytes) else text.encode())
 
     return setup
+
+
+def link_documentation(model: Path) -> None:
+    """Documents every operation and structure of the model at `model` with links to one of its
+    operations that have whitespace before the target, on one line and across two."""
+    sources = sorted(model.rglob("*.cru"))
+    declared = re.compile(r"^\s*operation\s+([A-Z]\w*)", re.MULTILINE)
+    name = next(found[1] for file in sources if (found := declared.search(file.read_text(encoding="utf-8"))))
+    links = [f"/// See [one call][ {name}], [two][  {name} ], [three][\t {name}] and [four][", f"/// {name}]."]
+    for file in sources:
+        out: list[str] = []
+        for line in file.read_text(encoding="utf-8").splitlines():
+            if re.match(r"\s*(operation|struct)\s+[A-Z]", line):
+                # Above its traits, which a doc comment may not follow.
+                at = len(out)
+                while at and out[at - 1].lstrip().startswith("@"):
+                    at -= 1
+                indent = line[: len(line) - len(line.lstrip())]
+                out[at:at] = [indent + link for link in links]
+            out.append(line)
+        file.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def directories(*names: str) -> Setup:

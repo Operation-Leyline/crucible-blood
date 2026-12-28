@@ -2,6 +2,7 @@
 //! Blood `test_services.main` does: `e2e_tests NAME [ADDRESS]`.
 #![allow(dead_code, deprecated, unused_imports, unused_macros)]
 
+mod e2e_floats;
 mod serving;
 #[path = "../tests/api_versions_additive.rs"]
 mod api_versions_additive;
@@ -72,6 +73,7 @@ fn service(name: &str) -> crucible_server_runtime_rust::Crucible {
         "auth-versions" => auth_versions::e2e(),
         "mail" | "mail-story" | "mail-shadow" | "mail-refusals" => permissions::e2e(name),
         "conditions" => permissions_conditions::e2e(),
+        "floats" => e2e_floats::e2e(),
         "desk" => permissions_not_found::e2e(false),
         "desk-shadow" => permissions_not_found::e2e(true),
         "permissions-versions" => permissions_versions::e2e(),

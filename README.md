@@ -250,6 +250,7 @@ Two rules decide what your list looks like:
 | The server has no TLS | It serves HTTP/1.1 in the clear. Put [a proxy](docs/deployment.md#a-proxy-for-tls) in front. |
 | The default HTTP/1.1 head limit is 16 KiB | Both hosts accept 100 header lines. Rust accepts larger heads. Set `HostConfig.max_head` and `max_headers` to suit the [proxy and connection budget](docs/deployment.md#limits-and-logs). |
 | Outbound HTTPS requires TLS 1.3 | The HTTP/1.1 reactor tries IPv4 before IPv6. HTTP/2, WebSockets and OAuth client metadata fetches still need IPv4. |
+| `bigDecimal` has bounds | A value of more than 100,000 digits, or with a scale past ±100,000, is refused as `number out of range`. Rust takes any 64-bit exponent. |
 | No wasm32 server | Rust's runtime also builds for wasm32. Blood's runs on Linux, over HTTP or on AWS Lambda. |
 | Declared authentication must be checked | A service whose model declares `auth` does not start when nothing checks it. Rust starts and serves everyone. See [Authentication](docs/auth.md). |
 | `Authenticate` has no `only` or `except` | One chain covers every operation. A credential kind is matched by what it looks like, not by operation. |
