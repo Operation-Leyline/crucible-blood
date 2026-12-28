@@ -34,6 +34,11 @@ def corpus(rust_repo: Path) -> list[tuple[str, Path]]:
     return sorted(found.items())
 
 
+def releases(model: Path) -> list[str]:
+    """The releases frozen beside a model, oldest first."""
+    return [file.stem for file in sorted((model / "releases").glob("*.json"))]
+
+
 @cache
 def strings(rust_repo: Path) -> list[tuple[str, list[str]]]:
     """The string literals of each Rust file under `crates`, by its path there."""

@@ -52,7 +52,7 @@ class Stamp(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name).resolve()
         self.root = self.home / "checkout"
-        for folder in ["codegen", "runtime", "apps", "tools/sdk_release", "docs"]:
+        for folder in ["codegen", "runtime", "apps", "tools/sdk_release", "tools/host_support", "docs"]:
             (self.root / folder).mkdir(parents=True)
             (self.root / folder / "a.blood").write_text("a\n")
         (self.root / REVISION).parent.mkdir(parents=True)

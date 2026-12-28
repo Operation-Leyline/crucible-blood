@@ -15,7 +15,7 @@ from typing import Callable, Iterable
 
 import judging
 from judging import Case, Verdict, read_tree
-from sources import corpus
+from sources import corpus, releases
 
 # What `crucible generate <target>` is given beside the model and the output, for any model.
 PACKAGES: dict[str, list[str]] = {
@@ -151,10 +151,6 @@ class Suite:
         except ValueError:
             return {}
 
-    def releases(self, model: Path) -> list[str]:
-        """The older releases frozen beside a model."""
-        return [file.stem for file in sorted((model / "releases").glob("*.json"))]
-
     def model_cases(self, target: str) -> Iterable[Case]:
         for name, model in self.models:
             if target == "json-schema":
@@ -170,7 +166,7 @@ class Suite:
             if target in ("cdk", "terraform"):
                 continue
             yield Case(target, f"{name} internal", [[*line, "--audience", "internal"]])
-            for release in self.releases(model):
+            for release in releases(model):
                 yield Case(target, f"{name} @{release}", [[*line, "--api-version", release]])
             if target == "docs":
                 yield Case(target, f"{name} all-releases", [[*line, "--all-releases", "--openapi", "--schemas", "shared"]])

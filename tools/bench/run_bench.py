@@ -38,6 +38,7 @@ WORK = HERE / ".work"
 sys.path[:0] = [str(REPO / "codegen/blood/e2e"), str(REPO / "tools/parity")]
 import reference  # noqa: E402
 import verify  # noqa: E402
+from workspace_files import mirror, put as put_if_changed  # noqa: E402
 
 # Physical core layout (discovered dynamically in detect_cpu_layout, with fallback).
 SERVER_CORES_1 = [0]
@@ -393,33 +394,6 @@ def ensure_auth_fixtures() -> tuple[Path, str]:
 
 # ---------- Building Loadgen & Benchmark Servers ----------
 
-def put_if_changed(path: Path, data: bytes | str) -> None:
-    raw = data.encode() if isinstance(data, str) else data
-    if path.is_file() and path.read_bytes() == raw:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
-
-
-def mirror(src: Path, dst: Path, skip=lambda _rel: False) -> None:
-    wanted: set[str] = set()
-    for folder, _, files in os.walk(src):
-        for fname in files:
-            p = Path(folder) / fname
-            rel = str(p.relative_to(src))
-            if skip(rel):
-                continue
-            wanted.add(rel)
-            put_if_changed(dst / rel, p.read_bytes())
-    if dst.is_dir():
-        for folder, _, files in os.walk(dst):
-            for fname in files:
-                p = Path(folder) / fname
-                rel = str(p.relative_to(dst))
-                if rel not in wanted:
-                    p.unlink()
-
-
 def run_blood(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
     env = {**os.environ, **(env_extra or {})}
     cmd = [*get_blood_slot(), "blood", *args]
@@ -446,7 +420,7 @@ def build_loadgen() -> Path:
 def generator_source_stamp() -> str:
     """SHA-256 digest of every source file that `verify.prepare` copies into the codegen driver."""
     h = hashlib.sha256()
-    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release"):
+    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release", "tools/host_support"):
         root = REPO / folder
         for fdir, names, files in os.walk(root):
             names[:] = sorted(n for n in names if n != "e2e")
@@ -1656,7 +1630,7 @@ def prepare_blood_cli_build_dir(dst: Path) -> Path:
     """Clean workspace copy of crucible-blood CLI with pre-fetched pkgs."""
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True, exist_ok=True)
-    for folder in ("compiler", "codegen", "runtime", "apps", "tools/sdk_release"):
+    for folder in ("compiler", "codegen", "runtime", "apps", "tools/sdk_release", "tools/host_support"):
         shutil.copytree(REPO / folder, dst / folder)
     shutil.copy(REPO / "workspace.blood", dst / "workspace.blood")
     shutil.copy(REPO / "package.lock", dst / "package.lock")

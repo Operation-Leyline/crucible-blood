@@ -137,7 +137,7 @@ def send_raw(address, raw, frames=(), timeout=3.0, half_close=False):
         got.extend(f"<{err}>".encode())
     elapsed = time.monotonic() - t0
     head_b, _, rest = bytes(got).partition(b"\r\n\r\n")
-    return parse_answer(head_b.decode("latin-1"), rest), elapsed, err
+    return wire.parse_answer(head_b.decode("latin-1"), rest, True), elapsed, err
 
 
 def awaited_fast(link, timeout=0.5):
@@ -155,25 +155,6 @@ def awaited_fast(link, timeout=0.5):
     finally:
         link.settimeout(old)
     return bytes(got)
-
-
-def parse_answer(head, rest):
-    """Normalizes an HTTP/WebSocket answer identically to `wire.answer`."""
-    first, *lines = head.split("\r\n")
-    parts = first.split(" ")
-    found = {"status": parts[1] if len(parts) > 1 else first}
-    for line in lines:
-        name, _, value = line.partition(":")
-        name, value = name.lower(), value.strip()
-        if name == "date":
-            value = "<date>"
-        if name == "transfer-encoding" and value.lower() == "chunked":
-            rest = wire.dechunked(rest)
-        found[name] = f"{found[name]}, {wire.settled(value)}" if name in found else wire.settled(value)
-    if found.get("content-length") == str(len(rest)):
-        found["content-length"] = "<true>" if rest else "0"
-    found["body"] = wire.settled(rest.decode("utf-8", "backslashreplace"))
-    return found
 
 
 def health_probe_for(service):
@@ -207,6 +188,16 @@ def health_probe_for(service):
     return wire.request("GET", "/ping"), "200"
 
 
+def record_rss(pair):
+    br = rss_kib(pair.blood_proc.pid) if pair.blood_proc else None
+    rr = rss_kib(pair.rust_proc.pid) if pair.rust_proc else None
+    if br is not None:
+        pair.blood_rss_history.append(br)
+    if rr is not None:
+        pair.rust_rss_history.append(rr)
+    return br, rr
+
+
 class HttpPair:
     """One persistent Rust + Blood server pair for an HTTP/WebSocket service."""
 
@@ -237,7 +228,7 @@ class HttpPair:
     def start(self):
         self.rust_proc, self.rust_addr = self._launch(self.rust_prog)
         self.blood_proc, self.blood_addr = self._launch(self.blood_prog)
-        self.record_rss()
+        record_rss(self)
 
     def restart_side(self, side, crashed_proc=None):
         with self._lock:
@@ -253,15 +244,6 @@ class HttpPair:
                 if self.rust_proc in self.runner.servers.running:
                     self.runner.servers.end(self.rust_proc)
                 self.rust_proc, self.rust_addr = self._launch(self.rust_prog)
-
-    def record_rss(self):
-        br = rss_kib(self.blood_proc.pid) if self.blood_proc else None
-        rr = rss_kib(self.rust_proc.pid) if self.rust_proc else None
-        if br is not None:
-            self.blood_rss_history.append(br)
-        if rr is not None:
-            self.rust_rss_history.append(rr)
-        return br, rr
 
     def check_health(self, timeout=3.0):
         issues = []
@@ -279,7 +261,7 @@ class HttpPair:
         if r_err or r_ans.get("status") != self.probe_status:
             issues.append(("RUST_HEALTH_FAIL", f"rust {self.service} health probe got status={r_ans.get('status')!r} err={r_err!r} ({r_t:.2f}s)"))
             self.restart_side("rust")
-        br, rr = self.record_rss()
+        br, rr = record_rss(self)
         return issues, br, rr
 
 
@@ -308,7 +290,7 @@ class LambdaPair:
     def start(self):
         self.rust_api, self.rust_proc = self._launch(self.rust_prog)
         self.blood_api, self.blood_proc = self._launch(self.blood_prog)
-        self.record_rss()
+        record_rss(self)
 
     def restart_side(self, side):
         if side == "blood":
@@ -335,15 +317,6 @@ class LambdaPair:
         b_err = "TimeoutError" if b_ans.get("posted") == "nothing" else None
         return r_ans, r_t, r_err, b_ans, b_t, b_err
 
-    def record_rss(self):
-        br = rss_kib(self.blood_proc.pid) if self.blood_proc else None
-        rr = rss_kib(self.rust_proc.pid) if self.rust_proc else None
-        if br is not None:
-            self.blood_rss_history.append(br)
-        if rr is not None:
-            self.rust_rss_history.append(rr)
-        return br, rr
-
     def check_health(self):
         issues = []
         if self.blood_proc.poll() is not None:
@@ -360,7 +333,7 @@ class LambdaPair:
         if r_err or r_ans.get("posted") != "/invocation/ID/response":
             issues.append(("RUST_HEALTH_FAIL", f"rust {self.suite} health probe failed: {r_ans!r} ({r_t:.2f}s)"))
             self.restart_side("rust")
-        br, rr = self.record_rss()
+        br, rr = record_rss(self)
         return issues, br, rr
 
     def stop(self):

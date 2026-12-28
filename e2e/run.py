@@ -29,6 +29,7 @@ import reference  # noqa: E402  the Rust commit this repository is compared with
 import test_cases  # noqa: E402
 import verify  # noqa: E402  the generator's own workspace, driver and manifests
 import wire  # noqa: E402
+from workspace_files import mirror, put  # noqa: E402
 
 # The Blood packages beside this file.
 BLOOD = ("client_models", "floats_client", "hosting", "test_services", "weather_client", "weather_service")
@@ -38,35 +39,6 @@ SLOT = os.environ.get("BLOOD_SLOT", "").split()
 
 def say(text):
     print(text, flush=True)
-
-
-def mirror(source, target, skip=lambda path: False):
-    """Makes `target` hold what `source` does, writing only what differs, so that builds stay
-    incremental."""
-    wanted = set()
-    for folder, _, files in os.walk(source):
-        for file in files:
-            path = os.path.join(folder, file)
-            inside = os.path.relpath(path, source)
-            if skip(inside):
-                continue
-            wanted.add(inside)
-            put(os.path.join(target, inside), open(path, "rb").read())
-    for folder, _, files in os.walk(target):
-        for file in files:
-            path = os.path.join(folder, file)
-            if os.path.relpath(path, target) not in wanted:
-                os.remove(path)
-
-
-def put(path, data):
-    if isinstance(data, str):
-        data = data.encode()
-    if os.path.isfile(path) and open(path, "rb").read() == data:
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(data)
 
 
 def contents(root):
@@ -98,7 +70,7 @@ def blood(cwd, *args):
 def driver():
     """The generator, built from this checkout."""
     work = f"{WORK}/gen"
-    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release")))
+    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release", "tools/host_support")))
     if os.path.isfile(f"{work}/stamp") and open(f"{work}/stamp").read() == stamp:
         return f"{work}/driver"
     say("building the generator")
