@@ -77,6 +77,7 @@ To enable conflict-free parallel worktrees across agents, every PR owns **only i
 | `crucible.ir` | `compiler/ir` | `[]` | Canonical IR, `FORMAT = 5` JSON snapshot reader/writer, validation, shared semantic analyses |
 | `crucible.lang` | `compiler/lang` | `[]` | Lossless `.cru` lexer, parser with recovery, AST, resolver, lowering to `crucible.ir`, formatter, compatibility guard |
 | `crucible.policy` | `compiler/policy` | `[]` | `crucible.toml` API policy & directional compatibility checks (consumes only `crucible.ir`) |
+| `crucible.host_support` | `tools/host_support` | `[.Fs]` | Shared host filesystem, path loader and compatibility-policy helpers used by the CLI, language server and release tools |
 | `crucible.wire` | `runtime/wire` | `[]` | Shared server/client op descriptors, modelled errors, validation, timestamps, one-pass wire codecs |
 | `crucible.server` | `runtime/server` | host+net | Server framework: phased pipeline, context, protocols (JSON/Invoke/MCP), middleware, SSE/WS, HTTP hosting |
 | `crucible.lambda` | `runtime/lambda` | host+net | AWS Lambda Runtime API loop + APIGW/ALB/Function URL buffered & streaming adapters |

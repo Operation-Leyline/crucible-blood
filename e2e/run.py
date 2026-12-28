@@ -70,7 +70,7 @@ def blood(cwd, *args):
 def driver():
     """The generator, built from this checkout."""
     work = f"{WORK}/gen"
-    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release")))
+    stamp = digest(*(f"{REPO}/{folder}" for folder in ("compiler", "codegen", "apps/cli", "tools/sdk_release", "tools/host_support")))
     if os.path.isfile(f"{work}/stamp") and open(f"{work}/stamp").read() == stamp:
         return f"{work}/driver"
     say("building the generator")
