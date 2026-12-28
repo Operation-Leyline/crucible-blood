@@ -166,14 +166,13 @@ def prepare_blood_service_build_dir(rust_repo: Path, dst: Path) -> Path:
     mirror(REPO / "runtime", dst / "runtime", lambda rel: rel.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(REPO / "compiler" / folder, dst / "compiler" / folder, lambda rel: rel.endswith("_tests.blood"))
-    mirror(REPO / "tools/host_support", dst / "tools/host_support")
     for pkg in ("hosting", "weather_service"):
         mirror(REPO / "e2e" / pkg, dst / "e2e" / pkg)
 
     root_ws = (REPO / "workspace.blood").read_text()
     ws_text = re.sub(
         r"(?s)members: \[.*?\]",
-        'members: [\n        "compiler/*"\n        "runtime/*"\n        "tools/host_support"\n        "gen/*"\n        "e2e/*"\n    ]',
+        'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]',
         root_ws,
         count=1,
     )
