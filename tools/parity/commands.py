@@ -36,16 +36,11 @@ def cases(group: str, rust_repo: Path, seed: int, scale: int) -> Iterable[Case]:
     return freeze_cases(models)
 
 
-def releases(model: Path) -> list[str]:
-    """The releases frozen beside a model, oldest first."""
-    return [file.stem for file in sorted((model / "releases").glob("*.json"))]
-
-
 def check_cases(models: list[tuple[str, Path]], rust_repo: Path) -> Iterable[Case]:
     for name, model in models:
         yield Case("check", name, [["check", str(model)]])
         yield Case("check", f"{name} for each language", [["check", str(model), "--target", language] for language in LANGUAGES])
-        for release in releases(model):
+        for release in sources.releases(model):
             yield Case("check", f"{name} @{release}", [["check", str(model), "--api-version", release]])
     policed = [dict(models)[name] for name in POLICED]
     for name, policy in sources.policies(rust_repo):
@@ -60,7 +55,7 @@ def compile_cases(models: list[tuple[str, Path]]) -> Iterable[Case]:
         lines = [["compile", str(model), "--json"], ["compile", str(model)], ["compile", str(model), "--json", "--out", "model.json"]]
         yield Case("compile", name, lines)
         yield Case("compile", f"{name} service unknown", [["compile", str(model), "--json", "--service", "X"]])
-        for release in releases(model):
+        for release in sources.releases(model):
             yield Case("compile", f"{name} @{release}", [["compile", str(model), "--json", "--api-version", release]])
 
 
@@ -84,7 +79,7 @@ def diff_cases(models: list[tuple[str, Path]], rust_repo: Path, seed: int, scale
 
 def upgrade_guide_cases(models: list[tuple[str, Path]]) -> Iterable[Case]:
     for name, model in models:
-        frozen = releases(model)
+        frozen = sources.releases(model)
         for release in frozen or ["v1"]:
             line = ["upgrade-guide", str(model), "--from", release]
             lines = [line, [*line, "--audience", "internal"], [*line, "--out", "guide.md"], *([*line, "--to", to] for to in frozen)]

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import reference
+import sources
 from judging import Case
 from layer4 import PACKAGES, SDK_FILES, SHOP_SDKS, WEATHER_SDKS, Setup, chain, directories, files, links, remove
 
@@ -151,7 +152,7 @@ def read_cases(suite, one) -> Iterable[Case]:
     everything = [["config"], ["config", "--json"], ["describe"], ["generate"], ["generate"]]
     for name, model in suite.models:
         yield one(f"model {name}", *everything, sdks=every_language(), model=model, repository=False)
-        for release in suite.releases(model):
+        for release in sources.releases(model):
             line = every_language().split("\n[docs]")[0].replace("\nout = ", f"\napi_version = \"{release}\"\nout = ")
             yield one(f"model {name} @{release}", *everything, sdks=line, model=model, repository=False)
     for name, text in SDK_FILES.items():
