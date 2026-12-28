@@ -473,6 +473,7 @@ def floats():  # e2e/floats: what both write of a `float`, and numbers too large
         return (f'{{"single":{number},"singles":[{number},{number}],"gaps":[null,{number}],"distinct":[{number}],"named":{{"z":{number},"a":{number}}},'
                 f'"choice":{{"singles":[{number}]}},"nested":{nested},"assumed":{number},"huge":{number},"negativeZero":{number},"whole":{number}{extra}}}')
 
+    yield from unique_lists()
     yield "the tools", rpc("tools/list")
     powers = [f"1e{exponent}" for exponent in range(-45, 39)]
     every = ",".join(powers + [f"-{number}" for number in powers])
@@ -509,6 +510,69 @@ def floats():  # e2e/floats: what both write of a `float`, and numbers too large
         for number in numbers:
             needed = "" if member == "needed" else '"needed":1,'
             yield f"{member} {number}", call(f'{{{needed}"{member}":{shape.format(number)}}}')
+
+
+# Unique lists whose items are written two ways, or differ only as text: each is one list of `Lists`.
+# `items must be unique` compares what was read, and over MCP the schema compares what was sent first.
+TWICE = {
+    "floats": ("[0.1,0.1000000001]", "[16777216,16777217]", "[1e-46,0]", "[0,-0.0]", "[0.0,-0.0]", "[1,1.0]", "[1,1e0]", "[0.1,0.2]", "[0.1,0.1,\"x\"]", '["x",0.1,0.1]', '[0.1,"x",0.1]', "[0.1,0.1000000001,1e39]", "[1e39,0.1,0.1]", "[0.1,0.2,0.1000000001]"),
+    "doubles": ("[0.1,0.1000000000000000000001]", "[9007199254740992,9007199254740993]", "[0,-0.0]", "[1,1.0]", "[1e-400,0]", "[0.1,0.1000000001]"),
+    "times": (
+        '["2026-01-02T03:04:05Z","2026-01-02T03:04:05+00:00"]', '["2026-01-02T03:04:05Z","2026-01-02T03:04:05.000Z"]',
+        '["2026-01-02T03:04:05.5Z","2026-01-02T03:04:05.500Z"]', '["2026-01-02T03:04:05Z","2026-01-02T04:04:05+01:00"]',
+        '["2026-01-02T03:04:05Z","2026-01-02t03:04:05z"]', '["2026-01-02T03:04:05Z","2026-01-02T03:04:05.000000000001Z"]',
+        '["2026-01-02T03:04:05Z","2026-01-02T03:04:06Z"]',
+    ),
+    "epochs": ("[1,1.0]", "[1.5,1.500]", "[1,1.0000000001]", "[10,1e1]", "[1,1.0000000000001]", "[1,2]"),
+    "dates": ('["Fri, 02 Jan 2026 03:04:05 GMT","Fri, 02 Jan 2026 03:04:05 GMT"]', '["Fri, 02 Jan 2026 03:04:05 GMT","Fri, 2 Jan 2026 03:04:05 GMT"]'),
+    "blobs": ('["AQ==","AQ=="]', '["AQ==","AR=="]', '["AQ==","AQ"]', '["AQI=","AQI"]', '["AQ==","Ag=="]'),
+    # Not `-0`, which Rust refuses as floating point and Blood reads as the integer 0.
+    "integers": ("[1,1]", "[1,1.0]", "[1,1e0]", "[0,-0.0]", "[1,2]"),
+    "longs": ("[1,1]", "[1,1.0]", "[9007199254740992,9007199254740993]"),
+    "booleans": ("[true,true]", "[true,false]"),
+    "strings": ('["a","\\u0061"]', '["a","A"]'),
+    "levels": ("[1,1]", "[1,1.0]", "[1,2]"),
+    "bigIntegers": ("[1,1.0]", "[100,1e2]", "[0,-0]", "[9007199254740992,9007199254740993]", "[123456789012345678901234567890,123456789012345678901234567891]"),
+    "decimals": ("[1.0,1.00]", "[100,1e2]", "[0,-0.0]", "[0.1,0.1000000000000000000001]", "[9007199254740992,9007199254740993]"),
+    "documents": ("[1,1.0]", "[0.1,0.1000000001]", "[0.1,0.1000000000000000000001]", '[{"a":1,"b":2},{"b":2,"a":1.0}]', '[{"a":1,"a":2},{"a":2}]', '["2026-01-02T03:04:05Z","2026-01-02T03:04:05+00:00"]', "[null,null]", "[{},{\"a\":null}]"),
+    "items": (
+        '[{"value":0.1},{"value":0.1000000001}]', '[{"amount":0.1},{"amount":0.1000000000000000000001}]',
+        '[{"at":"2026-01-02T03:04:05Z"},{"at":"2026-01-02T03:04:05+00:00"}]', '[{"data":"AQ=="},{"data":"AQ=="}]',
+        '[{},{"other":1}]', '[{"value":1},{"value":1.0,"other":true}]', '[{},{"value":null}]', '[{},{"cleared":null}]', '[{},{"title":null}]',
+        '[{},{"extra":null}]', '[{},{"list":[]}]', '[{"list":[0.1]},{"list":[0.1000000001]}]', '[{"title":"a","value":1},{"value":1,"title":"a"}]',
+        '[{"value":1},{"value":2}]',
+    ),
+    "lists": ("[[0.1],[0.1000000001]]", "[[],[]]", "[[0,1],[-0.0,1]]", "[[1,2],[2,1]]"),
+    "maps": ('[{"a":0.1},{"a":0.1000000001}]', '[{"a":1,"b":2},{"b":2,"a":1}]', '[{"a":1,"a":2},{"a":2}]', '[{"a":1},{"b":1}]'),
+    "choices": ('[{"single":0.1},{"single":0.1000000001}]', '[{"double":0.1},{"double":0.1000000000000000000001}]', '[{"singles":[0.1]},{"singles":[0.1000000001]}]', '[{"single":1},{"double":1}]'),
+    "gaps": ("[null,null]", "[0.1,null,0.1000000001]", "[null,0,-0.0]", "[null,1]"),
+}
+
+
+def unique_lists():
+    def body(path, lists):
+        return request("POST", path, JSON, f'{{"lists":{lists}}}')
+
+    def call(tool_name, arguments):
+        return request(
+            "POST",
+            "/mcp",
+            {**JSON, "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"},
+            f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool_name}","arguments":{arguments}}}}}',
+        )
+
+    for member, lists in TWICE.items():
+        for items in lists:
+            one = f'{{"{member}":{items}}}'
+            yield f"echo {member} {items}", body("/unique", one)
+            yield f"count {member} {items}", body("/count", one)
+            yield f"MCP echo {member} {items}", call("Unique", f'{{"lists":{one}}}')
+            yield f"MCP count {member} {items}", call("Count", f'{{"lists":{one}}}')
+    for values in (("0.1", "0.1000000001"), ("16777216", "16777217"), ("1", "1.0"), ("0", "-0.0"), ("1", "2")):
+        yield f"query {values}", request("POST", "/count?" + "&".join(f"f={value}" for value in values), JSON, "{}")
+        yield f"header {values}", request("POST", "/count", {**JSON, "x-floats": ", ".join(values)}, "{}")
+    for values in (("2026-01-02T03:04:05Z", "2026-01-02T03:04:05.000Z"), ("2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z")):
+        yield f"query times {values}", request("POST", "/count?" + "&".join(f"t={value}" for value in values), JSON, "{}")
 
 
 def mcp_custom_secured():  # mcp_custom_tools.rs

@@ -8,6 +8,18 @@ include!(concat!(env!("OUT_DIR"), "/e2e_floats.rs"));
 
 struct Measured;
 
+impl floats::UniqueOperation for Measured {
+    async fn unique(&self, input: floats::UniqueInput) -> Result<floats::UniqueOutput> {
+        Ok(floats::UniqueOutput { lists: input.lists })
+    }
+}
+
+impl floats::CountOperation for Measured {
+    async fn count(&self, _input: floats::CountInput) -> Result<floats::CountOutput> {
+        Ok(floats::CountOutput { read: true })
+    }
+}
+
 impl floats::MeasureOperation for Measured {
     async fn measure(&self, input: floats::MeasureInput) -> Result<floats::MeasureOutput> {
         Ok(floats::MeasureOutput {
