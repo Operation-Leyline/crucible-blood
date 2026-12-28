@@ -446,7 +446,7 @@ def build_loadgen() -> Path:
 def generator_source_stamp() -> str:
     """SHA-256 digest of every source file that `verify.prepare` copies into the codegen driver."""
     h = hashlib.sha256()
-    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release"):
+    for folder in ("compiler", "codegen", "runtime", "apps/cli", "tools/sdk_release", "tools/host_support"):
         root = REPO / folder
         for fdir, names, files in os.walk(root):
             names[:] = sorted(n for n in names if n != "e2e")
@@ -515,6 +515,7 @@ def prepare_blood_workspace(rust_repo: Path) -> Path:
     mirror(REPO / "runtime", work / "runtime", lambda rel: rel.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(REPO / "compiler" / folder, work / "compiler" / folder, lambda rel: rel.endswith("_tests.blood"))
+    mirror(REPO / "tools/host_support", work / "tools/host_support")
 
     # Copy bench_server Blood source and synthesize its package.blood inside WORK/blood.
     mirror(HERE / "blood_src", work / "bench_server")
@@ -541,7 +542,7 @@ def prepare_blood_workspace(rust_repo: Path) -> Path:
     root_ws = (REPO / "workspace.blood").read_text()
     ws_text = re.sub(
         r"(?s)members: \[.*?\]",
-        'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "bench_server"\n    ]',
+        'members: [\n        "compiler/*"\n        "runtime/*"\n        "tools/host_support"\n        "gen/*"\n        "bench_server"\n    ]',
         root_ws,
         count=1,
     )
@@ -1635,13 +1636,14 @@ def prepare_blood_service_build_dir(rust_repo: Path, dst: Path) -> Path:
     mirror(REPO / "runtime", dst / "runtime", lambda rel: rel.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(REPO / "compiler" / folder, dst / "compiler" / folder, lambda rel: rel.endswith("_tests.blood"))
+    mirror(REPO / "tools/host_support", dst / "tools/host_support")
     for pkg in ("hosting", "weather_service"):
         mirror(REPO / "e2e" / pkg, dst / "e2e" / pkg)
 
     root_ws = (REPO / "workspace.blood").read_text()
     ws_text = re.sub(
         r"(?s)members: \[.*?\]",
-        'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]',
+        'members: [\n        "compiler/*"\n        "runtime/*"\n        "tools/host_support"\n        "gen/*"\n        "e2e/*"\n    ]',
         root_ws,
         count=1,
     )
@@ -1656,7 +1658,7 @@ def prepare_blood_cli_build_dir(dst: Path) -> Path:
     """Clean workspace copy of crucible-blood CLI with pre-fetched pkgs."""
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True, exist_ok=True)
-    for folder in ("compiler", "codegen", "runtime", "apps", "tools/sdk_release"):
+    for folder in ("compiler", "codegen", "runtime", "apps", "tools/sdk_release", "tools/host_support"):
         shutil.copytree(REPO / folder, dst / folder)
     shutil.copy(REPO / "workspace.blood", dst / "workspace.blood")
     shutil.copy(REPO / "package.lock", dst / "package.lock")

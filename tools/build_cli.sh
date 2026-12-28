@@ -20,7 +20,7 @@ shift
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 PATH="$PATH:$HOME/.blood/bin"
 # What the CLI is compiled from. A change anywhere else leaves it the same.
-sources=(compiler codegen runtime apps tools/sdk_release workspace.blood package.lock)
+sources=(compiler codegen runtime apps tools/sdk_release tools/host_support workspace.blood package.lock)
 
 build_in() {
   mkdir -p "$(dirname "$out")"

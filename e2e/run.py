@@ -145,11 +145,12 @@ def workspace(rust_repo):
     mirror(f"{REPO}/runtime", f"{work}/runtime", lambda path: path.endswith("_tests.blood"))
     for folder in ("ir", "lang", "revision"):
         mirror(f"{REPO}/compiler/{folder}", f"{work}/compiler/{folder}", lambda path: path.endswith("_tests.blood"))
+    mirror(f"{REPO}/tools/host_support", f"{work}/tools/host_support")
     for package in BLOOD:
         mirror(f"{HERE}/{package}", f"{work}/e2e/{package}")
     put(f"{work}/e2e/test_services/additive.blood", additive_shop())
     root = open(f"{REPO}/workspace.blood").read()
-    put(f"{work}/workspace.blood", re.sub(r'(?s)members: \[.*?\]', 'members: [\n        "compiler/*"\n        "runtime/*"\n        "gen/*"\n        "e2e/*"\n    ]', root, count=1))
+    put(f"{work}/workspace.blood", re.sub(r'(?s)members: \[.*?\]', 'members: [\n        "compiler/*"\n        "runtime/*"\n        "tools/host_support"\n        "gen/*"\n        "e2e/*"\n    ]', root, count=1))
     # Refresh an older workspace too. Blood shares fetched packages between workspaces.
     put(f"{work}/package.lock", verify.read(f"{REPO}/package.lock"))
     blood(work, "pkg", "fetch")
