@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-COMMIT = "50dcaa6ac29ed9101e0ef54a2993ccad4446a2fd"
+COMMIT = "1212b01954cf770b185664db204aad3d808a508a"
 # A checkout of it on the shared machine, which is only read.
 CHECKOUT = Path("/home/orca/orca/workspaces/crucible/blood-eval")
 
